@@ -132,3 +132,9 @@ Decision:
 - Eject order is enforced: the outer volume can't be ejected while an inner one is mounted; `chonkfs eject --recursive` does both in order.
 - **Self-copy guard:** a volume refuses writes that begin with its own image's header and UUID (copying an image into itself would grow forever).
 - No depth limit, only a warning. Performance cost (two FUSE hops) is documented.
+
+## No-compression images (2026-10-12)
+- **`--level none`** is supported: store codec only, no type detection, no recompression by squeeze. Levels are `none | balanced | max`; the default stays `balanced`.
+- Everything else still applies: single file or pieces, crash safety, checksums + recovery data, rollback, dedup (`--dedup on|off`, default on), later snapshots and encryption. Small-file packing stays available (cuts per-file overhead even uncompressed).
+- The level can be changed after creation: `chonkfs set level <level>`; squeeze converts existing data gradually.
+- Use cases: already-compressed media, zero CPU cost, pure VeraCrypt-style container, encryption without compression (avoids compression-based size leaks).

@@ -159,7 +159,7 @@ Crates:
 - Open/close: `chonkfs check --deep` exists; a normal mount only checks the header and the root checksum.
 
 ## 8. UX
-- CLI: `chonkfs create | mount | eject | info | squeeze | scrub | check`. Create defaults: `--level balanced --recovery 5%`, case-insensitive, growing with no cap.
+- CLI: `chonkfs create | mount | eject | info | squeeze | scrub | check | set`. Levels: `none | balanced | max`. Create defaults: `--level balanced --recovery 5%`, case-insensitive, growing with no cap.
 - **chonkfs.app:** host app that owns the `.chonk` file type; on double-click it starts the chonkfs daemon (libfuse, `-o backend=fskit`) and opens Finder. A menu bar item lists mounted images with their compression ratio, squeeze progress and an eject button. First run checks that macFUSE is installed and its FSKit extension is enabled. Note: enable it via **By Category → File System Extensions**; the By App toggle doesn't stick on macOS 27.0.1.
 - Finder shows the **real host free space**.
 
