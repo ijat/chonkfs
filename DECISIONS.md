@@ -1,4 +1,4 @@
-# chonk — decisions so far
+# chonkfs — decisions so far
 
 Compressed, file-backed, mountable volume (VeraCrypt-like UX, heavy smart compression; encryption later).
 
@@ -10,7 +10,7 @@ Compressed, file-backed, mountable volume (VeraCrypt-like UX, heavy smart compre
 
 ## Compression
 - Two speeds: fast codec (zstd-1/LZ4) on write; background "squeeze" recompresses data that has stopped changing.
-- Squeeze runs **when idle, plus on demand** (`chonk squeeze`).
+- Squeeze runs **when idle, plus on demand** (`chonkfs squeeze`).
 - Strength is a **preset at create time** (`--level balanced|max`, default balanced).
 - Type detection by magic bytes + compressibility sample; extension only a grouping hint; never store larger than the original.
 - Small files packed into per-type packs (~1–4 MB, to be benchmarked); dedup (whole-file for small, content-defined chunks for large).
@@ -27,13 +27,13 @@ Compressed, file-backed, mountable volume (VeraCrypt-like UX, heavy smart compre
 
 ## Corruption safety — **paranoid by default**
 - Crash: append-only writes; data → `F_FULLFSYNC` → header (plain fsync isn't enough on macOS); two header copies with sequence number + checksum.
-- Bit rot: metadata always stored twice; **5% Reed-Solomon recovery data per pack by default** (`--recovery N%` adjusts, 0 disables); `chonk scrub` verifies + repairs.
+- Bit rot: metadata always stored twice; **5% Reed-Solomon recovery data per pack by default** (`--recovery N%` adjusts, 0 disables); `chonkfs scrub` verifies + repairs.
 - Bugs: squeeze/compaction = write new, verify, commit, then free old; keep last 8 versions (`--rollback`); fuzzing + simulated power-cut tests; written format spec.
 - Misuse: exclusive lock + "mounted" flag; reserved space so deletes work on a full disk; warn when a sync client touches a mounted image.
 
 ## User experience
-- CLI: `chonk create | mount | eject | info | squeeze | scrub` (flags: `--level`, `--max-size`, `--recovery`, `--case-sensitive`, `--readonly`, `--rollback`).
-- Chonk.app registers `.chonk`; double-click mounts and opens Finder. Eject via Finder or CLI; eject only flushes (no heavy work).
+- CLI: `chonkfs create | mount | eject | info | squeeze | scrub` (flags: `--level`, `--max-size`, `--recovery`, `--case-sensitive`, `--readonly`, `--rollback`).
+- chonkfs.app registers `.chonk`; double-click mounts and opens Finder. Eject via Finder or CLI; eject only flushes (no heavy work).
 - Finder free space = **real host free space** (honest; never fails a copy early).
 - **Case-insensitive by default**; `--case-sensitive` opt-in.
 - **Small menu bar app**: mounted images, ratio, squeeze progress, eject.
@@ -44,7 +44,7 @@ Compressed, file-backed, mountable volume (VeraCrypt-like UX, heavy smart compre
 - **`.chonkrules`** (gitignore-style) / xattr per folder: `fast` or `passthrough` (stored on host disk, outside the image).
 - Short write buffer: files created and deleted within seconds never reach the image.
 - Small packs (64–256 KB) grouped by folder + per-type dictionaries for hot/warm data; big type-grouped packs only for cold.
-- **Host decompressed cache: yes, capped** (default 10 GB, `~/Library/Caches/chonk`, LRU, each entry checked against its chunk hash). Must be disabled or encrypted once encryption lands.
+- **Host decompressed cache: yes, capped** (default 10 GB, `~/Library/Caches/chonkfs`, LRU, each entry checked against its chunk hash). Must be disabled or encrypted once encryption lands.
 
 ## Platform, signing, license
 - **Minimum macOS 27** (FSKit handler API).
@@ -53,7 +53,7 @@ Compressed, file-backed, mountable volume (VeraCrypt-like UX, heavy smart compre
 
 ## Spike R1 findings (2026-10-12)
 - Spike builds (Rust staticlib → Swift FSKit extension, macOS 27 handler API) and registers with `pluginkit` even when ad-hoc signed.
-- **Ad-hoc signed: could not be enabled.** The System Settings toggle wouldn't stay on; `mount -t chonk` → "Module … is disabled!". Cause UNVERIFIED: the "did not find team ID" lines in the `fskitd` log also appear for Developer-ID-signed macFUSE, whose toggle failed the same way on this Mac.
+- **Ad-hoc signed: could not be enabled.** The System Settings toggle wouldn't stay on; `mount -t chonk` (spike short name) → "Module … is disabled!". Cause UNVERIFIED: the "did not find team ID" lines in the `fskitd` log also appear for Developer-ID-signed macFUSE, whose toggle failed the same way on this Mac.
 - **Free Personal Team: not allowed.** Xcode: "Personal development teams … do not support the FSKit Module capability."
 - ⇒ A native FSKit adapter requires a **paid Apple Developer Program** membership, even for personal use.
 - **macFUSE 5.4 FSKit backend works with no kernel extension and no reboot**: mounted with `-o backend=fskit` (mount shows `fskit`). Its kernel-extension backend reports "not available".
@@ -72,19 +72,19 @@ Compressed, file-backed, mountable volume (VeraCrypt-like UX, heavy smart compre
 - **Small whole files are checked while writing** (cheap). **Large-file chunk dedup (FastCDC) runs during squeeze**, keeping copies and builds fast.
 - **The hash index lives in the on-disk B-tree**, not in RAM (avoids ZFS's dedup-table memory problem). BLAKE3-256; no byte-compare by default.
 - **Deduplication never works across images** (matters once encryption lands).
-- **`chonk info --dupes`** reports duplicate trees and the space they save.
+- **`chonkfs info --dupes`** reports duplicate trees and the space they save.
 
 ## Versioning & upgrades (2026-10-12)
 - **Feature flags, ext4-style, instead of one version number.** The header carries three bitsets:
-  - `compat`: an older chonk ignores these and can still read and write.
-  - `ro_compat`: an older chonk can mount the image read-only only.
-  - `incompat`: an older chonk must refuse, with a clear message ("needs chonk ≥ X.Y").
+  - `compat`: an older chonkfs ignores these and can still read and write.
+  - `ro_compat`: an older chonkfs can mount the image read-only only.
+  - `incompat`: an older chonkfs must refuse, with a clear message ("needs chonkfs ≥ X.Y").
   The header also records the image's creator version and last-writer version (diagnostics only, never used for decisions).
 - **Self-describing structures:** every on-disk record has a type tag + length (+ checksum), so unknown records and fields can be skipped; the header has reserved space.
-- **Never drop a decoder:** codec ids are stable forever, and every chonk can read every older codec and structure.
-- **No silent upgrades:** a newer chonk mounts an older image read-write *without* changing its feature bits, so the image stays usable by the older chonk. New features that set `incompat` bits only arrive through an explicit `chonk upgrade [--dry-run]`, which lists what gets enabled and which older versions will lose access.
-- **Upgrades are lazy and crash-safe:** an upgrade is one ordinary commit (flip the bits); existing data is rewritten into newer formats gradually by squeeze, never in one big pass. Until incompat data is written, `chonk downgrade` can clear the bits again; the pre-upgrade root stays in the rollback ring.
-- **Dependency formats:** zstd/xz streams are stable standards. The metadata store (redb) has its own file format, so pin the redb version per chonk format feature and ship migration code if redb's format ever changes. (redb has changed its file format in the past: UNVERIFIED, check before relying on it.)
+- **Never drop a decoder:** codec ids are stable forever, and every chonkfs can read every older codec and structure.
+- **No silent upgrades:** a newer chonkfs mounts an older image read-write *without* changing its feature bits, so the image stays usable by the older chonkfs. New features that set `incompat` bits only arrive through an explicit `chonkfs upgrade [--dry-run]`, which lists what gets enabled and which older versions will lose access.
+- **Upgrades are lazy and crash-safe:** an upgrade is one ordinary commit (flip the bits); existing data is rewritten into newer formats gradually by squeeze, never in one big pass. Until incompat data is written, `chonkfs downgrade` can clear the bits again; the pre-upgrade root stays in the rollback ring.
+- **Dependency formats:** zstd/xz streams are stable standards. The metadata store (redb) has its own file format, so pin the redb version per chonkfs format feature and ship migration code if redb's format ever changes. (redb has changed its file format in the past: UNVERIFIED, check before relying on it.)
 - **Tests:** a golden corpus of images from every released version (`tests/fixtures/images/<version>/`), read and verified in CI forever; forward-compat tests with unknown compat/ro_compat bits and unknown record types; fuzzing of all parsers.
 - **Spec:** `FORMAT.md` documents every structure, feature bit and codec id; any format change updates it in the same commit.
 
@@ -96,5 +96,11 @@ Compressed, file-backed, mountable volume (VeraCrypt-like UX, heavy smart compre
 ## Encryption — future, not v1 (2026-10-12)
 - Goes in the block-transform stage after compression; each feature gets its own `incompat` bit. Full considerations: DESIGN.md → "Future: encryption".
 - Key slots wrapping one master key (passphrase/Argon2id, key file, Keychain/Touch ID, recovery key, YubiKey); consider the `age` format for slots.
-- `chonk encrypt` / `decrypt` convert in place lazily, with the documented caveat that old plaintext may survive (freed space, SSD, backups).
+- `chonkfs encrypt` / `decrypt` convert in place lazily, with the documented caveat that old plaintext may survive (freed space, SSD, backups).
 - Per-folder **vaults** with their own keys: yes. Read-only keys via signed commits: maybe. **VeraCrypt-style hidden volumes / deniability: no** (conflicts with growth, compaction, dedup).
+
+## Name & brand (2026-10-12)
+- **Renamed chonk → chonkfs:** product, CLI command (`chonkfs …`), crates (`chonkfs-*`), Homebrew (`brew install chonkfs`), app (`chonkfs.app`), repo folder `~/Projects/chonkfs`. **Images keep the `.chonk` extension**; per-folder rules stay `.chonkrules`.
+- Checked 2026-10-12: `chonkfs` and every planned `chonkfs-*` crate name are free on crates.io; no `chonkfs` formula or cask in Homebrew. (`chonk` and `chonk-cli` crates are taken.) GitHub, domains and trademarks not checked.
+- **Mascot: a big chonky cat.** Pair the playful brand with serious engineering messaging.
+- Positioning notes (marketing, NTFS comparison): see the session summary in STATE.md → "Pitch".

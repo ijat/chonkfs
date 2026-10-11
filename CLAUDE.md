@@ -1,4 +1,4 @@
-# chonk
+# chonkfs
 
 A single-file, mountable, heavily compressed volume, like a VeraCrypt container but compressing instead of encrypting (encryption comes later). Mac first. Rust core with a thin mount adapter per OS.
 
@@ -20,7 +20,7 @@ Product code doesn't exist yet. Milestone 2 (core store) will create it.
 - **Mount layer = FUSE through macFUSE's FSKit backend** (`-o backend=fskit`), using **libfuse's own C API**. Don't use the `fuser` crate on macOS: it fails with that backend ("Unspecified Error").
 - **No NFS work** until the user asks. NFS loopback is a future optional add-on.
 - **No own FSKit extension:** a free Personal Team can't sign the FSKit capability. Shelved unless the user gets a paid Apple Developer account.
-- **No kernel extensions, never restart the machine**, and don't ask the user to reboot for chonk work.
+- **No kernel extensions, never restart the machine**, and don't ask the user to reboot for chonkfs work.
 - macOS 27+ only. License: MIT OR Apache-2.0.
 - Durability on macOS: commits use `F_FULLFSYNC`; a plain `fsync` isn't enough.
 - The user prefers a single session for coding, not orchestration mode.
@@ -37,18 +37,18 @@ The user expects idiomatic best practice, clean code, a sound project structure 
 **Target workspace layout** (create crates as milestones need them, keep the boundaries):
 ```
 crates/
-  chonk-format/      on-disk types + (de)serialization, versioning, feature flags; no I/O
-  chonk-store/       container file: headers, extents, allocator, commit, compaction
-  chonk-meta/        metadata B-tree (redb StorageBackend over chonk-store)
-  chonk-codec/       Codec trait + registry, type detection, packing, dedup
-  chonk-vfs/         OS-neutral file-system trait + types (the only API adapters see)
-  chonk-core/        implements chonk-vfs on store + meta + codec; squeeze, scrub
-  chonk-mount-fuse/  libfuse adapter (C shim + safe Rust wrapper); all FUSE unsafe lives here
-  chonk-mount-nfs/   future add-on, behind a cargo feature
-  chonk-cli/         `chonk` binary (clap)
-apps/macos/          Chonk.app (Swift), later
+  chonkfs-format/      on-disk types + (de)serialization, versioning, feature flags; no I/O
+  chonkfs-store/       container file: headers, extents, allocator, commit, compaction
+  chonkfs-meta/        metadata B-tree (redb StorageBackend over chonkfs-store)
+  chonkfs-codec/       Codec trait + registry, type detection, packing, dedup
+  chonkfs-vfs/         OS-neutral file-system trait + types (the only API adapters see)
+  chonkfs-core/        implements chonkfs-vfs on store + meta + codec; squeeze, scrub
+  chonkfs-mount-fuse/  libfuse adapter (C shim + safe Rust wrapper); all FUSE unsafe lives here
+  chonkfs-mount-nfs/   future add-on, behind a cargo feature
+  chonkfs-cli/         `chonkfs` binary (clap)
+apps/macos/          chonkfs.app (Swift), later
 ```
-- **Dependencies point inward only:** adapters/cli → core → (store, meta, codec) → format. Nothing depends on an adapter. Mount adapters only see `chonk-vfs`.
+- **Dependencies point inward only:** adapters/cli → core → (store, meta, codec) → format. Nothing depends on an adapter. Mount adapters only see `chonkfs-vfs`.
 - **Extension points are traits with registries**, not `match` trees spread across crates:
   - `Codec` (id, detect/score, compress, decompress), registered by id.
   - `MountBackend` (FUSE now; NFS, own FSKit, WinFsp later).
