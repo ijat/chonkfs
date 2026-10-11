@@ -1,0 +1,218 @@
+# chonk — design (draft 1, 2026-10-12)
+
+A single-file, mountable, heavily compressed volume. VeraCrypt-style UX, smart per-type compression, crash- and rot-safe. Encryption later. Mac first. Decisions log: [DECISIONS.md](DECISIONS.md).
+
+Items tagged **UNVERIFIED** come from memory or a single forum report and must be confirmed by a spike before relying on them.
+
+---
+
+## 1. Goals / non-goals
+
+**Goals (v1, macOS)**
+- `chonk create` → one `.chonk` file; double-click or `chonk mount` → a Finder volume; manual eject.
+- Heavy compression chosen by content type; packing small files; dedup.
+- Millions of small files (dev trees, `node_modules`, git) without falling over.
+- Crash-safe without repair; detect *and repair* bit rot by default.
+- Image shrinks after deletes.
+
+**Not in v1 (format must allow them)**: encryption (§12), snapshots, exact-byte repacking of JPEG/zip/PNG, multi-file/parity images, NFS loopback add-on, Linux/Windows adapters.
+
+## 1a. Why chonk — what it uniquely solves
+
+Each piece exists somewhere already. What doesn't exist on macOS without a kernel extension is the **combination**. That claim comes from reasoning, not a market survey (UNVERIFIED).
+
+| | zip / 7z / tar.zst | APFS compression | DwarFS / SquashFS | VeraCrypt / ZFS in a file | **chonk** |
+|---|---|---|---|---|---|
+| Work inside it live (git, IDE, builds) | ❌ extract first | ✅ | ❌ read-only | ✅ | ✅ |
+| Changing 1 file costs | rewrite the archive (7z solid: whole block) | that file | rebuild the image | that block | that chunk |
+| Compression | one codec, set when archiving | weak (LZFSE), per file, doesn't apply automatically | strong, small files packed together | none / one codec | per type, small files packed, deduplicated, recompressed later |
+| New files compressed automatically | n/a | ❌ | n/a | ZFS ✅ | ✅ |
+| Survives a crash mid-write | ❌ zip's file index at the end gets lost | ✅ | n/a | ✅ | ✅ A/B headers |
+| Repairs bit rot | ❌ (RAR has recovery records) | ❌ | ❌ | ZFS: only with redundant disks | ✅ 5% recovery data |
+| File shrinks after deletes | ❌ | ✅ | n/a | ❌ | ✅ compaction |
+| Needs a kernel extension on Mac | ❌ | ❌ | macFUSE | ✅ | ❌ (macFUSE FSKit backend) |
+
+**Where zip still wins:** anyone can open it with nothing installed. chonk needs chonk, so offer `chonk export --zip|--tar.zst` for handing files to other people.
+
+## 1b. Transferring an image over the network
+- **Integrity:** every extent and header is BLAKE3-checksummed, so `chonk check` on the receiving side proves the copy is bit-exact. `chonk info --hash` prints one image hash to compare on both ends.
+- **Damage in transit:** scattered corruption is repaired from the recovery data, up to 5% per pack. A truncated transfer is detected through the tail header and recorded length. Everything up to the last intact root stays readable.
+- **Never copy a mounted image with plain tools:** squeeze and compaction can move data mid-copy. Provide `chonk send` / `chonk export` to stream a consistent copy of a committed version; `cp` and `rsync` on a mounted image warn or refuse (via the mounted flag and lock).
+- **Incremental sync:** append-only writes suit `rsync --inplace`, but compaction moves data and makes the deltas worse. Later: `chonk sync` that ships only new packs and roots.
+- **Portable by construction:** fixed little-endian layout, no host IDs, case and Unicode-normalization policy recorded in the header. Image size is limited only by the target file system (FAT32 caps a file at 4 GB; exFAT and APFS are fine). Split volumes could come later.
+
+## 2. Architecture
+
+```
+chonk-core (Rust, no OS code)
+  ├─ store     : single-file container, extents, headers, allocator, compaction
+  ├─ meta      : CoW B-tree (redb via custom StorageBackend) — inodes, dirents, extent maps
+  ├─ codec     : type detection, codec pipeline, packs, dictionaries, dedup
+  ├─ ecc       : Reed-Solomon recovery data, scrub
+  └─ vfs       : OS-neutral file-system interface (lookup/getattr/read/write/readdir/rename/…)
+chonk-mount-fuse  ──►  libfuse adapter (C shim) → macFUSE FSKit backend   macOS
+(crate layout: CLAUDE.md → Engineering standards)
+                        (later: NFS loopback add-on, own FSKit extension if a paid account appears)
+                        Chonk.app (host app, menu bar, double-click, CLI wrapper)
+later: chonk-fuse (Linux), chonk-winfsp (Windows) on the same vfs trait
+```
+
+## 3. Mount layer
+
+**Decided:** primary = FUSE through **macFUSE's FSKit backend** (libfuse API, no kernel extension, no reboot). Later, an optional **NFS loopback** add-on for users who won't install macFUSE. Our own FSKit extension is shelved because it needs a paid Apple Developer account (see DECISIONS.md). The FSKit findings below remain as background.
+
+### FSKit findings
+
+- FSKit exists since macOS 15.4; **macOS 26 added `FSPathURLResource`**, which lets a module mount a plain path. That is our case: the source is the `.chonk` file, so no `hdiutil attach` is needed. Flow: `mount -t chonk ~/x.chonk /Volumes/x`, where `chonk` is the `FSShortName` in the extension's Info.plist. In `loadResource`, cast to `FSPathURLResource` and call `startAccessingSecurityScopedResource()`.
+- **macOS 27 adds a handler-style API** (`FSVolume.Handler`, `ReadWriteHandler`, `XattrHandler`, `DataCacheHandler`, `SeekRegionHandler` for SEEK_HOLE/DATA). The older `*Operations` protocols are deprecated. Only `KernelOffloadedIOHandler` and `SeekRegionHandler` have a confirmed 27.0 availability tag; the rest is UNVERIFIED.
+- Kernel-offloaded I/O needs a block device. Because chonk data is compressed, **every read and write goes through our extension process**. That is the main performance risk.
+- Packaging: an app extension inside a host app, with the `com.apple.developer.fskit.fsmodule` entitlement. The user has to **enable it once** in System Settings → General → Login Items & Extensions → File System Extensions. No kext.
+- Forum reports (UNVERIFIED as Apple guidance):
+  - DiskArbitration-based mounting only works with block devices.
+  - `mount` from a **sandboxed** app looks unworkable, so the host app likely ships as a non-sandboxed Developer ID app that runs `mount`.
+  - Path resources need the Info.plist key `FSRequiresSecurityScopedPathURLResources`.
+- Distribution outside the Mac App Store probably needs a paid Developer ID and notarization (UNVERIFIED).
+- Known complaints:
+  - Higher CPU than macFUSE; ExtendFS calls FSKit slower than a kext.
+  - Missing readdirplus, fallocate and copy_file_range.
+  - No information about which process made a request.
+  - Intermittent mount failures on macOS 26.
+- Fallback if FSKit performance isn't good enough: libfuse3 through **macFUSE's FSKit backend** (`-o backend=fskit`, macOS 26+) or **FUSE-T**. The `vfs` trait makes swapping cheap.
+- Code to learn from: Apple's PassthroughFS sample; ExtendFS (read-only ext4 in Swift, GPLv3, so read it but don't copy).
+
+**Minimum OS: macOS 27** (decided): use the handler API directly.
+
+## 4. On-disk format
+
+### 4.1 Container layout (single file, grows on demand)
+```
+[Header A 4K][Header B 4K][ extents … appended / reused … ][Tail header copy 4K]
+```
+- **Headers:** magic, format version, `compat` / `incompat` / `ro_compat` feature bitsets (ext4-style), image UUID, sequence number, pointer to the root of the metadata tree, a ring of the last 8 roots, allocator state root, settings (level, recovery %, case sensitivity, cap), and a BLAKE3 checksum of the header. A and B alternate; on open, take the highest valid sequence number. The tail copy is a last resort if the start of the file gets overwritten.
+- **Versioning:** compat / ro_compat / incompat feature bitsets; self-describing tagged records; decoders never removed; no silent upgrades (`chonk upgrade [--dry-run]`, lazy rewrite by squeeze, `downgrade` until incompat data exists); golden-image corpus in CI. Details: DECISIONS.md → Versioning & upgrades; spec in `FORMAT.md`.
+- **Extent:** `{piece_id, offset, len, kind, codec, checksum}` (piece_id is always 0 in v1; reserved for the future multi-file/parity add-on, see DECISIONS.md). Every extent is BLAKE3-checksummed. Free space is tracked in the metadata tree; the allocator fills free gaps before appending.
+- **Shrinking:** compaction moves live extents from the tail into gaps, commits, then calls `ftruncate`. It never moves anything that isn't committed yet.
+
+### 4.2 Metadata
+- The **redb** B-tree is embedded through its public `StorageBackend` trait (`len/read/write/set_len/sync_data`). The backend maps redb's logical address space onto metadata extents inside the image and **mirrors every write to two extents**, which gives the two metadata copies. `sync_data` = `F_FULLFSYNC`. Whether redb's commit ordering fits our header commit needs a spike (*risk R3*).
+- Tables:
+  - `inode`: id → attrs, xattr ref, size, link count.
+  - `dirent`: (parent, name-key) → inode. The name key is a case-folded, NFD-normalized name for case-insensitive images, with the original name stored alongside.
+  - `extmap`: (inode, file offset) → chunk ref.
+  - `chunk`: hash → (pack, offset, len, refcount).
+  - `pack`: id → (extent, codec, live bytes, recovery-data ref).
+  - `dict`: trained zstd dictionaries.
+  - `free`: free-space index.
+- Inode and directory sizes have no fixed limits; there's no inode table to run out of.
+
+### 4.3 Data: packs and chunks
+- **Small files** (below roughly 64 KiB, to tune) go into **packs** of about 1–4 MiB, grouped by detected type and similarity, borrowing DwarFS's similarity ordering. Each pack is compressed as one unit. Reading a file decompresses its pack, and a decompressed-pack LRU cache absorbs repeated reads.
+- **Large files** are split with **FastCDC** (target ~1 MiB) into content-addressed chunks, deduplicated by BLAKE3 hash and packed like restic/borg.
+- **Deduplication:** identical data is stored once, never blocked. Small whole files are checked while writing; large-file chunks are deduplicated during squeeze. The hash index lives in the `chunk` table (on disk, not a RAM table); refcounts free a chunk when its last file goes. Never across images. `chonk info --dupes` reports savings.
+- All-zero ranges are stored as holes and answered through `SeekRegionHandler`.
+
+## 5. Write path and squeeze
+
+1. **Hot path:** writes land in a per-file buffer, then get flushed as chunks compressed with zstd level 1 (or stored raw if a sample barely compresses). A commit happens on `fsync`, roughly every 5 s, or on eject: data → `F_FULLFSYNC` → header → `F_FULLFSYNC`.
+2. **Squeeze** runs when idle (no writes for N seconds, on AC power) or via `chonk squeeze`:
+   - Pick cold data: unchanged for more than T minutes, still lightly compressed, or in packs with less than 50% live data.
+   - Regroup small files by type and similarity, retrain dictionaries, recompress at the preset level.
+   - **Write the new copy → decompress it and verify its hash → commit → only then free the old copy.**
+   - Compact and truncate the tail.
+3. Hard links and rename are metadata-only. `mmap` gets no special handling: reads go through the page cache and writes come back to us as ordinary writes. Its behaviour under FSKit is UNVERIFIED (*risk R2*).
+
+## 5a. Dev-machine performance
+- **Bottleneck = per-call overhead** (`stat`/`open`/lookup crossing into our process), not decompression. The main lever is **kernel caching** with long attribute, name and data lifetimes via `DataCacheHandler`. This is safe because chonk holds an exclusive lock. Effect UNVERIFIED until spike R2.
+- **Compression by activity:** per-inode rewrite counter and last-write time.
+  - Hot = LZ4 or raw, never squeezed.
+  - Warm = zstd-1.
+  - Cold (unchanged for longer than T) = squeezed at the preset level.
+- **Short write buffer:** files created and deleted within a few seconds never reach the image.
+- **Two pack layouts:** hot and warm data go in small packs (64–256 KiB) grouped by folder and compressed with per-type dictionaries, for read locality. Squeeze rewrites cold data into large packs grouped by type and similarity, for ratio.
+- **`.chonkrules`** (gitignore syntax, or an xattr `chonk.policy`): `fast` = always hot codec; `passthrough` = contents live in a host-disk directory next to the image's state and are not compressed. Default rules mark `target/`, `build/`, `DerivedData/` and `*.o` as `fast`.
+- **Host decompressed cache:** default 10 GB LRU in `~/Library/Caches/chonk/<image-uuid>/`, keyed and checked by chunk BLAKE3; the RAM LRU sits in front of it. **Must be disabled or encrypted when encryption ships.**
+- **Parallelism:** multi-threaded request handling; compression runs on background threads; writes return once buffered; `fsync` is honoured with `F_FULLFSYNC`.
+
+## 6. Compression pipeline
+
+**Detection order:** magic bytes (`infer`, with `file-format` as fallback) → a compressibility sample (zstd-1 on 64 KiB; less than about 3% saved means already compressed) → extension as a grouping hint. Hard rule: **never store larger than the input**.
+
+| Class | balanced | max |
+|---|---|---|
+| text, source, JSON, logs, SVG | zstd-19 + per-type dictionary | zstd-22 with long-distance matching, or LZMA (whichever is smaller) |
+| executables, libraries (Mach-O, ELF, PE) | ARM64 / x86 executable filter + zstd-19 | executable filter + LZMA level 9 |
+| already compressed (mp4, mp3, zip, gz, 7z, heic, webp, jpg*, png*) | stored as-is | stored as-is |
+| databases, VM disks, unknown binary | chunked, deduplicated, zstd-19 | chunked, deduplicated, LZMA |
+
+\* The JPEG and zip/PNG repack codecs come later: JPEG XL lossless-JPEG transcoding (Lepton is archived), and preflate-style exact rebuild of deflate data. Each gets a new codec id behind an `incompat` feature bit.
+
+Crates:
+- `zstd` (UNVERIFIED this session).
+- `liblzma` 0.4.8 (bundles XZ 5.8; the C library has an ARM64 executable filter, but whether the crate exposes it is UNVERIFIED), or the pure-Rust `lzma-rust2` (has executable filters; architecture coverage UNVERIFIED).
+- `fastcdc`, `blake3`, `reed-solomon-simd`, `infer` (all UNVERIFIED this session).
+
+## 7. Corruption safety (paranoid by default)
+- **Crash:** append-only writes plus ordered `F_FULLFSYNC` commits and an A/B header pair → opening always finds the last complete version.
+- **Bit rot:** BLAKE3 on every extent; metadata stored twice; **5% Reed-Solomon recovery data per pack by default** (`--recovery N%`, 0 disables); `chonk scrub` verifies everything and repairs from the mirror copy or recovery data.
+- **Bugs:** verify before freeing anything; keep 8 old roots (`chonk mount --rollback N`); fuzzing of the format; a test harness that cuts power at every write; a written format spec.
+- **Misuse:** `flock` plus a "mounted" flag; reserved space (about 1% or 64 MiB) so deletes and commits work on a full disk; warn if the image sits inside a folder synced by iCloud, Dropbox or Google Drive.
+- Open/close: `chonk check --deep` exists; a normal mount only checks the header and the root checksum.
+
+## 8. UX
+- CLI: `chonk create | mount | eject | info | squeeze | scrub | check`. Create defaults: `--level balanced --recovery 5%`, case-insensitive, growing with no cap.
+- **Chonk.app:** host app that owns the `.chonk` file type; on double-click it starts the chonk daemon (libfuse, `-o backend=fskit`) and opens Finder. A menu bar item lists mounted images with their compression ratio, squeeze progress and an eject button. First run checks that macFUSE is installed and its FSKit extension is enabled. Note: enable it via **By Category → File System Extensions**; the By App toggle doesn't stick on macOS 27.0.1.
+- Finder shows the **real host free space**.
+
+## 9. Risks and spikes (do these first, in order)
+
+| # | Risk | Spike | Kill / fallback |
+|---|---|---|---|
+| R1 | ~~FSKit mount of a file~~ **Done:** own FSKit needs a paid account; macFUSE FSKit backend works without kext or reboot | — | — |
+| R2 | macFUSE-FSKit too slow for millions of small files | Benchmark the real core through the libfuse adapter (`spikes/r2-bakeoff/bench.sh`) against APFS | Tune caching; NFS add-on; own FSKit with a paid account |
+| R3 | redb inside our single file doesn't fit our commit ordering or metadata mirroring | Implement `StorageBackend` over extents; crash-test it | Our own CoW B-tree, or a log-structured metadata store |
+| R4 | Squeeze CPU and disk I/O hurts foreground work | Measure on a 50 GB dev tree | Throttle, run only on AC power / when idle, nice levels |
+| R5 | POSIX corners (rename over open files, hard links, xattrs, locks, mmap) break git or IDE tooling | Run the `pjdfstest` and `fsx` test suites plus the git test suite inside a mounted volume | Fix it or document the limits |
+
+## 10. Milestones
+1. ~~Spikes R1 + R2: decide the mount layer~~ **Done:** macFUSE FSKit backend (see DECISIONS.md).
+2. **Core store:** container, headers, redb backend, allocator, commit, crash-test harness, `create`/`check`. No compression yet.
+3. **VFS + libfuse adapter:** full read/write, passes basic POSIX tests; then benchmark (R2).
+4. **Codec pipeline:** detection, packs, dedup, zstd/LZMA, squeeze, compaction.
+5. **Safety:** Reed-Solomon recovery data, scrub, rollback, fuzzing.
+6. **App:** double-click, menu bar, `info` stats, first-run extension setup.
+7. Later: encryption → snapshots → JPEG/zip repack codecs → Linux FUSE → Windows WinFsp.
+
+## 11. Open questions
+- Resolved: macOS 27+, MIT OR Apache-2.0, free Personal Team signing tried first (see DECISIONS.md).
+- Resolved: a free Personal Team **cannot** sign FSKit extensions ("Personal development teams … do not support the FSKit Module capability").
+- Thresholds (small-file cutoff, pack sizes, cold-data age T, idle delay, cache size) are placeholders until benchmarked.
+
+## 12. Future: encryption (not v1; considerations only)
+- **Placement:** block-transform stage after compression (compress → encrypt → checksum + recovery data). Each feature below gets its own `incompat` bit.
+- **Cipher:** authenticated encryption per extent: XChaCha20-Poly1305 or AES-256-GCM-SIV (hardware AES on Apple Silicon); random nonces. Append-only storage means a block is never rewritten under the same nonce. Audited crates only (RustCrypto, `argon2`, `zeroize`); keys kept out of swap (mlocked) and wiped after use.
+- **What stays plaintext:** only magic, version, feature bits and key slots. Names, sizes and folder structure are encrypted.
+- **Key without a password:** BLAKE3 checksums and Reed-Solomon recovery data cover the *ciphertext*, so `chonk scrub` verifies and repairs without the key.
+- **Key slots (LUKS-style):** one random master key, wrapped once per slot: passphrase (Argon2id), key file, macOS Keychain / Touch ID, recovery key, YubiKey. Adding/removing a slot or changing a password is instant; rotating the master key = gradual rewrite by squeeze. Consider the audited **age** format (`rage`) for slots, which already has passphrase, X25519, YubiKey and Secure Enclave plugins.
+- **Convert in place:** `chonk encrypt` / `chonk decrypt` flip the bit; new writes follow it immediately and squeeze rewrites old extents. **Caveat (must be documented):** previously written plaintext can survive in freed space, SSD wear-levelling, Time Machine, APFS snapshots and cloud copies. Encrypting later protects future copies only; encrypt at creation for sensitive data.
+- **Vaults:** a folder subtree with its own master key and key slots, its own metadata tree, and extents tagged by key id. It shows as locked or hidden until unlocked. No deduplication across vaults (would reveal what's inside).
+- **Read-only vs read-write keys (optional, more work):** writers also sign commits (Ed25519); reader slots get only the decryption key.
+- **Not supported: hidden volumes / plausible deniability.** A growing file, compaction, deduplication and free-space tracking would overwrite or reveal hidden data; VeraCrypt depends on a fixed-size container filled with random data.
+- **Other interactions:** the host-disk cache of decompressed data must be encrypted or turned off; extent sizes reveal rough file sizes (optional padding); deduplication only within one key domain.
+
+## Sources
+- FSKit overview: https://developer.apple.com/documentation/fskit
+- FSPathURLResource: https://developer.apple.com/documentation/fskit/fspathurlresource
+- Passthrough sample: https://developer.apple.com/documentation/fskit/building-a-passthrough-file-system
+- FSVolume (handlers): https://developer.apple.com/documentation/fskit/fsvolume
+- KernelOffloadedIOHandler: https://developer.apple.com/documentation/fskit/fsvolume/kerneloffloadediohandler
+- SeekRegionHandler: https://developer.apple.com/documentation/fskit/fsvolume/seekregionhandler
+- fsmodule entitlement: https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.fskit.fsmodule
+- Forum: no process attribution: https://developer.apple.com/forums/thread/766793
+- Forum: macOS 26 mount flakiness: https://developer.apple.com/forums/thread/804432
+- Forum: path-resource mounting notes: https://origin-devforums.apple.com/forums/profile/sgrabar/replies
+- ExtendFS: https://github.com/kthchew/ExtendFS
+- macFUSE FSKit backend: https://forums.macrumors.com/threads/macfuse-veracrypt.2485302/
+- FUSE-T via FSKit: https://forum.rclone.org/t/macos-rclone-mount-with-fuse-t-via-fskit/53608
+- redb StorageBackend: https://docs.rs/redb/latest/redb/trait.StorageBackend.html
+- liblzma crate: https://docs.rs/crate/liblzma/latest
+- lzma-rust2 filters: https://www.rustmax.net/api/lzma_rust2/filter/bcj

@@ -1,0 +1,100 @@
+# chonk — decisions so far
+
+Compressed, file-backed, mountable volume (VeraCrypt-like UX, heavy smart compression; encryption later).
+
+## Architecture
+- Rust core (format, compression, packing, dedup) behind a shared file-system interface.
+- Native adapter per OS: macOS FSKit, Linux FUSE, Windows WinFsp.
+- **Mac first**: build core + FSKit adapter only; Linux/Windows later.
+- Unverified: whether macOS 27 FSKit can mount a file directly.
+
+## Compression
+- Two speeds: fast codec (zstd-1/LZ4) on write; background "squeeze" recompresses data that has stopped changing.
+- Squeeze runs **when idle, plus on demand** (`chonk squeeze`).
+- Strength is a **preset at create time** (`--level balanced|max`, default balanced).
+- Type detection by magic bytes + compressibility sample; extension only a grouping hint; never store larger than the original.
+- Small files packed into per-type packs (~1–4 MB, to be benchmarked); dedup (whole-file for small, content-defined chunks for large).
+- Exact-byte repacking (JPEG, zip-based, PNG) **deferred**, but the format must allow adding codecs later without breaking old images.
+
+## Image format
+- **Single `.chonk` file** (not a bundle); shrinking via compaction during squeeze.
+- **Grows as needed**, optional cap (`--max-size`).
+- Append-only (copy-on-write) layout; two header copies point to the latest complete version → crash-safe without repair.
+- BLAKE3 checksum on every block; metadata in an append-only B-tree (no fixed file-count limit).
+- Header carries format version + feature flags (old readers refuse unknown required features).
+- Encryption later: encrypt each block after compressing; password-protected key slots in header (LUKS-style).
+- **Snapshots deferred**, format must allow them.
+
+## Corruption safety — **paranoid by default**
+- Crash: append-only writes; data → `F_FULLFSYNC` → header (plain fsync isn't enough on macOS); two header copies with sequence number + checksum.
+- Bit rot: metadata always stored twice; **5% Reed-Solomon recovery data per pack by default** (`--recovery N%` adjusts, 0 disables); `chonk scrub` verifies + repairs.
+- Bugs: squeeze/compaction = write new, verify, commit, then free old; keep last 8 versions (`--rollback`); fuzzing + simulated power-cut tests; written format spec.
+- Misuse: exclusive lock + "mounted" flag; reserved space so deletes work on a full disk; warn when a sync client touches a mounted image.
+
+## User experience
+- CLI: `chonk create | mount | eject | info | squeeze | scrub` (flags: `--level`, `--max-size`, `--recovery`, `--case-sensitive`, `--readonly`, `--rollback`).
+- Chonk.app registers `.chonk`; double-click mounts and opens Finder. Eject via Finder or CLI; eject only flushes (no heavy work).
+- Finder free space = **real host free space** (honest; never fails a copy early).
+- **Case-insensitive by default**; `--case-sensitive` opt-in.
+- **Small menu bar app**: mounted images, ratio, squeeze progress, eject.
+
+## Dev-machine performance
+- Bottleneck is per-call FSKit overhead, not codecs → lean on kernel caching (safe: exclusive lock).
+- **Compression by activity**: hot (often rewritten) = LZ4/raw, never squeezed; warm = zstd-1; cold = full squeeze.
+- **`.chonkrules`** (gitignore-style) / xattr per folder: `fast` or `passthrough` (stored on host disk, outside the image).
+- Short write buffer: files created and deleted within seconds never reach the image.
+- Small packs (64–256 KB) grouped by folder + per-type dictionaries for hot/warm data; big type-grouped packs only for cold.
+- **Host decompressed cache: yes, capped** (default 10 GB, `~/Library/Caches/chonk`, LRU, each entry checked against its chunk hash). Must be disabled or encrypted once encryption lands.
+
+## Platform, signing, license
+- **Minimum macOS 27** (FSKit handler API).
+- **Signing:** try a free Xcode Personal Team first (spike R1 checks whether it can sign the FSKit extension); paid Developer ID + notarization only if needed or when sharing. The Rust CLI needs only the automatic ad-hoc signature.
+- **License: MIT OR Apache-2.0.**
+
+## Spike R1 findings (2026-10-12)
+- Spike builds (Rust staticlib → Swift FSKit extension, macOS 27 handler API) and registers with `pluginkit` even when ad-hoc signed.
+- **Ad-hoc signed: could not be enabled.** The System Settings toggle wouldn't stay on; `mount -t chonk` → "Module … is disabled!". Cause UNVERIFIED: the "did not find team ID" lines in the `fskitd` log also appear for Developer-ID-signed macFUSE, whose toggle failed the same way on this Mac.
+- **Free Personal Team: not allowed.** Xcode: "Personal development teams … do not support the FSKit Module capability."
+- ⇒ A native FSKit adapter requires a **paid Apple Developer Program** membership, even for personal use.
+- **macFUSE 5.4 FSKit backend works with no kernel extension and no reboot**: mounted with `-o backend=fskit` (mount shows `fskit`). Its kernel-extension backend reports "not available".
+- System Settings quirk (macOS 27.0.1): enabling an FSKit extension **from the "By App" list doesn't stick; the "By Category" → File System Extensions list works**. (Not re-tested for ChonkFS, which is still blocked by Personal Team signing.)
+- **NFS loopback** (Rust `nfsserve`) mounts as a normal user with nothing installed.
+- Bake-off results: see spikes/r2-bakeoff/results-*.tsv.
+
+## Mount layer — decided (2026-10-12)
+- **Primary: FUSE via macFUSE's FSKit backend** (libfuse API; no kext, no reboot, no paid Apple account). The `fuser` crate is out on macOS; use libfuse's own API.
+- **NFS loopback = future optional compatibility add-on** for users who won't install macFUSE. **Not being worked on now.**
+- Native FSKit (own extension) is shelved: needs a paid Apple Developer account.
+- Bake-off stopped early by choice. Only the NFS run completed (copy-in 158 s vs 6–8 s APFS; read-all 113 s vs 3.4 s; rm -rf 167 s vs 2.2 s). Likely mostly the naive nfsserve/memfs spike (UNVERIFIED). No FUSE numbers were recorded; benchmark FUSE properly once the real core exists.
+
+## Deduplication (2026-10-12)
+- **Store duplicates once, never block or merge them visibly.** Each copy stays an independent file; editing one writes new chunks for that copy only (append-only storage + refcounts).
+- **Small whole files are checked while writing** (cheap). **Large-file chunk dedup (FastCDC) runs during squeeze**, keeping copies and builds fast.
+- **The hash index lives in the on-disk B-tree**, not in RAM (avoids ZFS's dedup-table memory problem). BLAKE3-256; no byte-compare by default.
+- **Deduplication never works across images** (matters once encryption lands).
+- **`chonk info --dupes`** reports duplicate trees and the space they save.
+
+## Versioning & upgrades (2026-10-12)
+- **Feature flags, ext4-style, instead of one version number.** The header carries three bitsets:
+  - `compat`: an older chonk ignores these and can still read and write.
+  - `ro_compat`: an older chonk can mount the image read-only only.
+  - `incompat`: an older chonk must refuse, with a clear message ("needs chonk ≥ X.Y").
+  The header also records the image's creator version and last-writer version (diagnostics only, never used for decisions).
+- **Self-describing structures:** every on-disk record has a type tag + length (+ checksum), so unknown records and fields can be skipped; the header has reserved space.
+- **Never drop a decoder:** codec ids are stable forever, and every chonk can read every older codec and structure.
+- **No silent upgrades:** a newer chonk mounts an older image read-write *without* changing its feature bits, so the image stays usable by the older chonk. New features that set `incompat` bits only arrive through an explicit `chonk upgrade [--dry-run]`, which lists what gets enabled and which older versions will lose access.
+- **Upgrades are lazy and crash-safe:** an upgrade is one ordinary commit (flip the bits); existing data is rewritten into newer formats gradually by squeeze, never in one big pass. Until incompat data is written, `chonk downgrade` can clear the bits again; the pre-upgrade root stays in the rollback ring.
+- **Dependency formats:** zstd/xz streams are stable standards. The metadata store (redb) has its own file format, so pin the redb version per chonk format feature and ship migration code if redb's format ever changes. (redb has changed its file format in the past: UNVERIFIED, check before relying on it.)
+- **Tests:** a golden corpus of images from every released version (`tests/fixtures/images/<version>/`), read and verified in CI forever; forward-compat tests with unknown compat/ro_compat bits and unknown record types; fuzzing of all parsers.
+- **Spec:** `FORMAT.md` documents every structure, feature bit and codec id; any format change updates it in the same commit.
+
+## Multi-file / RAID-style images (2026-10-12)
+- **Not for speed:** on one SSD it adds parity work and extra writes; across disks it mainly helps sequential throughput, which isn't the dev-workload bottleneck (per-call FUSE overhead and metadata are).
+- **Future add-on** for surviving a dead disk (parity across 3+/4+ drives), FAT32's 4 GB limit, and per-piece sync/resumable transfer.
+- **Format is ready now:** every extent address is `(piece_id, offset)` (piece_id always 0 in v1); the header has an image-set UUID, piece index and piece count (always 1). The add-on gets an `incompat` feature bit when it lands.
+
+## Encryption — future, not v1 (2026-10-12)
+- Goes in the block-transform stage after compression; each feature gets its own `incompat` bit. Full considerations: DESIGN.md → "Future: encryption".
+- Key slots wrapping one master key (passphrase/Argon2id, key file, Keychain/Touch ID, recovery key, YubiKey); consider the `age` format for slots.
+- `chonk encrypt` / `decrypt` convert in place lazily, with the documented caveat that old plaintext may survive (freed space, SSD, backups).
+- Per-folder **vaults** with their own keys: yes. Read-only keys via signed commits: maybe. **VeraCrypt-style hidden volumes / deniability: no** (conflicts with growth, compaction, dedup).

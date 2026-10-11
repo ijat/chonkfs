@@ -1,0 +1,61 @@
+name: ChonkSpike
+options:
+  bundleIdPrefix: my.ijat.chonk
+  deploymentTarget:
+    macOS: "27.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    ARCHS: arm64
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+targets:
+  ChonkSpike:
+    type: application
+    platform: macOS
+    sources: [Host]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: my.ijat.chonk.spike
+      GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - target: ChonkFS
+        embed: true
+        codeSign: true
+  ChonkFS:
+    type: extensionkit-extension
+    platform: macOS
+    sources:
+      - path: ChonkFS
+    entitlements:
+      path: ChonkFS/ChonkFS.entitlements
+      properties:
+        com.apple.developer.fskit.fsmodule: true
+        com.apple.security.app-sandbox: true
+    info:
+      path: ChonkFS/Info.plist
+      properties:
+        CFBundleDisplayName: ChonkFS
+        EXAppExtensionAttributes:
+          EXExtensionPointIdentifier: com.apple.fskit.fsmodule
+          FSShortName: chonk
+          FSMediaTypes: {}
+          FSPersonalities:
+            ChonkPersonality:
+              FSName: chonk
+              FSfileObjectsAreCaseSensitive: false
+          FSActivateOptionSyntax:
+            shortOptions: "o:"
+          FSSupportsPathURLs: true
+          FSRequiresSecurityScopedPathURLResources: true
+          FSSupportsBlockResources: false
+          FSSupportsGenericURLResources: false
+          FSSupportsServerURLs: false
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: my.ijat.chonk.spike.fs
+      SWIFT_OBJC_BRIDGING_HEADER: ChonkFS/Bridging-Header.h
+      LIBRARY_SEARCH_PATHS: $(PROJECT_DIR)/rust/target/release
+      OTHER_LDFLAGS: -lchonk_spike
+    preBuildScripts:
+      - name: Build Rust
+        script: cd "$PROJECT_DIR/rust" && "$HOME/.cargo/bin/cargo" build --release
+        basedOnDependencyAnalysis: false

@@ -1,0 +1,67 @@
+# chonk
+
+A single-file, mountable, heavily compressed volume, like a VeraCrypt container but compressing instead of encrypting (encryption comes later). Mac first. Rust core with a thin mount adapter per OS.
+
+## Read first, every session
+1. **`STATE.md`:** where work stopped and what to do next. Update it whenever you stop.
+2. **`DECISIONS.md`:** settled decisions and findings. Don't re-open them unless the user asks.
+3. **`DESIGN.md`:** the full design (format, compression, safety, UX, risks, milestones). Claims tagged UNVERIFIED haven't been checked; verify before relying on them.
+
+## Layout
+```
+DECISIONS.md   decisions log + spike findings (append, don't rewrite history)
+DESIGN.md      design doc
+STATE.md       resume point for the next agent
+spikes/        throwaway experiments, not product code (see spikes/CLAUDE.md)
+```
+Product code doesn't exist yet. Milestone 2 (core store) will create it.
+
+## Hard constraints
+- **Mount layer = FUSE through macFUSE's FSKit backend** (`-o backend=fskit`), using **libfuse's own C API**. Don't use the `fuser` crate on macOS: it fails with that backend ("Unspecified Error").
+- **No NFS work** until the user asks. NFS loopback is a future optional add-on.
+- **No own FSKit extension:** a free Personal Team can't sign the FSKit capability. Shelved unless the user gets a paid Apple Developer account.
+- **No kernel extensions, never restart the machine**, and don't ask the user to reboot for chonk work.
+- macOS 27+ only. License: MIT OR Apache-2.0.
+- Durability on macOS: commits use `F_FULLFSYNC`; a plain `fsync` isn't enough.
+- The user prefers a single session for coding, not orchestration mode.
+
+## Environment facts (checked 2026-10-12)
+- macOS 27.0.1, Apple Silicon, Xcode 27.0, cargo 1.92, XcodeGen 2.46 (Homebrew).
+- macFUSE 5.4.0 is installed; its FSKit extension is enabled. Headers are in `/usr/local/include/fuse` and `/usr/local/include/fuse3`, libraries in `/usr/local/lib`.
+- To enable a third-party FSKit extension in System Settings, use **General → Login Items & Extensions → By Category → File System Extensions**. The toggle in the "By App" list doesn't stay on in macOS 27.0.1.
+- Debug FSKit/macFUSE with `/usr/bin/log show …` (in zsh, plain `log` is a builtin) and `pluginkit -mA -p com.apple.fskit.fsmodule`.
+
+## Engineering standards
+The user expects idiomatic best practice, clean code, a sound project structure and extension points that make future add-ons (NFS, encryption, new codecs, Linux/Windows, snapshots) cheap. Concretely:
+
+**Target workspace layout** (create crates as milestones need them, keep the boundaries):
+```
+crates/
+  chonk-format/      on-disk types + (de)serialization, versioning, feature flags; no I/O
+  chonk-store/       container file: headers, extents, allocator, commit, compaction
+  chonk-meta/        metadata B-tree (redb StorageBackend over chonk-store)
+  chonk-codec/       Codec trait + registry, type detection, packing, dedup
+  chonk-vfs/         OS-neutral file-system trait + types (the only API adapters see)
+  chonk-core/        implements chonk-vfs on store + meta + codec; squeeze, scrub
+  chonk-mount-fuse/  libfuse adapter (C shim + safe Rust wrapper); all FUSE unsafe lives here
+  chonk-mount-nfs/   future add-on, behind a cargo feature
+  chonk-cli/         `chonk` binary (clap)
+apps/macos/          Chonk.app (Swift), later
+```
+- **Dependencies point inward only:** adapters/cli → core → (store, meta, codec) → format. Nothing depends on an adapter. Mount adapters only see `chonk-vfs`.
+- **Extension points are traits with registries**, not `match` trees spread across crates:
+  - `Codec` (id, detect/score, compress, decompress), registered by id.
+  - `MountBackend` (FUSE now; NFS, own FSKit, WinFsp later).
+  - A block-transform stage between codec and store, so encryption slots in later without touching codecs.
+  - On-disk codec ids and feature bits are stable and never reused.
+- **Errors:** `thiserror` enums in library crates, `anyhow` only in binaries. No `unwrap`/`expect`/`panic!` in library code paths except provable invariants with a comment. Map to errno only at the adapter edge.
+- **Unsafe:** only in FFI/adapter crates. Every block gets a `// SAFETY:` comment; the safe wrapper upholds the invariants.
+- **Quality gates** before calling work done: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`. Unit tests next to the code; crash, fuzz and property tests (`proptest`) for format/store; integration tests mount a real volume.
+- **Style:** small modules with one job, descriptive names, doc comments (`///`) on public items explaining *why*, no dead code or commented-out code, no premature generalisation beyond the extension points above.
+- **Logging:** `tracing` (structured), no `println!` in libraries.
+- **Format changes:** follow DECISIONS.md → Versioning & upgrades. Add a feature bit (compat/ro_compat/incompat, chosen honestly), never reuse ids, never remove a decoder, update `FORMAT.md` and DESIGN.md §4, and add a golden fixture image in the same change. Never auto-upgrade an image on mount.
+
+## Conventions
+- Rust 2024 edition rules: `#[unsafe(no_mangle)]`, `unsafe extern "C" {}`.
+- Unmount everything you mounted and stop background servers before you finish.
+- Benchmark claims need numbers from `spikes/r2-bakeoff/bench.sh` (or its successor) against an APFS baseline; sanity-check implausibly fast results.

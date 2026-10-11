@@ -1,0 +1,15 @@
+[package]
+name = "chonk_spike"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "chonk-spike-pack"
+path = "src/bin/pack.rs"
+
+[profile.release]
+panic = "abort"
