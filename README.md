@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="branding/mascot.jpg" alt="chonkfs mascot: a very chonky orange cat sitting on a box that is far too small for it" width="320">
+  <img src="branding/mascot.jpg" alt="chonkfs mascot: a cute chubby orange cat sitting in a cardboard box labelled chonkfs" width="320">
 </p>
 
 <h1 align="center">chonkfs</h1>
