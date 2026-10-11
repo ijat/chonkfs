@@ -20,7 +20,7 @@ Per DESIGN.md §4 and §7:
 5. Metadata: redb B-tree through its `StorageBackend` trait, mirrored to two extents (risk R3; crash-test it).
 6. Crash-test harness: simulate a power cut at every write, then check the image reopens at the last commit.
 7. CLI: `chonkfs create` / `chonkfs check`.
-8. Versioning from day one (DECISIONS.md → Versioning & upgrades): feature bitsets + tagged records in `chonkfs-format`, start `FORMAT.md`, and commit the first golden fixture image with a test that reads it (there is no CI yet; wire it up when the repo gets a remote).
+8. Versioning from day one (DECISIONS.md → Versioning & upgrades): feature bitsets + tagged records in `chonkfs-format`, start `FORMAT.md`, and commit the first golden fixture image with a test that reads it (no CI yet; add GitHub Actions on the `origin` remote, github.com/ijat/chonkfs).
 
 Design hooks milestone 2 must leave in place (all decided; see DECISIONS.md):
 - `piece_id` in extent addresses + image-set fields in the header (multi-file add-on).
