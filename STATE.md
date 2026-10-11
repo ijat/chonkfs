@@ -23,7 +23,7 @@ Per DESIGN.md §4 and §7:
 8. Versioning from day one (DECISIONS.md → Versioning & upgrades): feature bitsets + tagged records in `chonkfs-format`, start `FORMAT.md`, and commit the first golden fixture image with a test that reads it (no CI yet; add GitHub Actions on the `origin` remote, github.com/ijat/chonkfs).
 
 Design hooks milestone 2 must leave in place (all decided; see DECISIONS.md):
-- `piece_id` in extent addresses + image-set fields in the header (multi-file add-on).
+- `piece_id` in extent addresses + image-set fields in the header (split images, priority raised: right after compression; see DECISIONS.md → Sync-friendly mode).
 - A block-transform stage between codec and store (encryption).
 - Stable codec ids + a codec registry (later codecs: JPEG/zip repack).
 - Rollback ring of roots (rollback now, snapshots later).

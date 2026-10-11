@@ -15,7 +15,7 @@ Items tagged **UNVERIFIED** come from memory or a single forum report and must b
 - Crash-safe without repair; detect *and repair* bit rot by default.
 - Image shrinks after deletes.
 
-**Not in v1 (format must allow them)**: encryption (§12), snapshots, exact-byte repacking of JPEG/zip/PNG, multi-file/parity images, NFS loopback add-on, Linux/Windows adapters.
+**Not in v1 (format must allow them)**: encryption (§12), snapshots, exact-byte repacking of JPEG/zip/PNG, parity across pieces, NFS loopback add-on, Linux/Windows adapters.
 
 ## 1a. Why chonkfs — what it uniquely solves
 
@@ -178,6 +178,7 @@ Crates:
 2. **Core store:** container, headers, redb backend, allocator, commit, crash-test harness, `create`/`check`. No compression yet.
 3. **VFS + libfuse adapter:** full read/write, passes basic POSIX tests; then benchmark (R2).
 4. **Codec pipeline:** detection, packs, dedup, zstd/LZMA, squeeze, compaction.
+4b. **Sync-friendly split images:** ~1 GB pieces, active vs sealed pieces, per-piece throttled/scheduled squeeze, sync-safe handoff (DECISIONS.md → Sync-friendly mode).
 5. **Safety:** Reed-Solomon recovery data, scrub, rollback, fuzzing.
 6. **App:** double-click, menu bar, `info` stats, first-run extension setup.
 7. Later: encryption → snapshots → JPEG/zip repack codecs → Linux FUSE → Windows WinFsp.

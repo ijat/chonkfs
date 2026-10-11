@@ -104,3 +104,16 @@ Compressed, file-backed, mountable volume (VeraCrypt-like UX, heavy smart compre
 - Checked 2026-10-12: `chonkfs` and every planned `chonkfs-*` crate name are free on crates.io; no `chonkfs` formula or cask in Homebrew. (`chonk` and `chonk-cli` crates are taken.) GitHub, domains and trademarks not checked.
 - **Mascot: a big chonky cat.** Pair the playful brand with serious engineering messaging.
 - Positioning notes (marketing, NTFS comparison): see the session summary in STATE.md → "Pitch".
+
+## Sync-friendly mode — priority raised (2026-10-12)
+Motivation: a user's Syncthing sync of a huge many-file folder takes weeks. A single image removes per-file overhead and shrinks bytes, but one giant file has problems:
+- Syncthing re-hashes a whole changed file to find changed blocks, so one 300 GB image means a 300 GB rescan per change. (Block-level transfer itself is fine: only changed blocks, up to ~16 MiB each, are sent. Block-size details from memory: UNVERIFIED.)
+- Squeeze/compaction move data, which looks like huge changes to a block-sync tool.
+- Syncing while mounted can ship a half-written state.
+
+Decision:
+- **Split images ("pieces") move up: right after the compression milestone**, no longer a someday add-on. The image is a directory or set of ~1 GB piece files (`(piece_id, offset)` addressing is already reserved). Its `incompat` feature bit stays as planned.
+- **Writes go to a few active pieces**; sealed pieces stay byte-identical for long periods.
+- **Squeeze/compaction work one piece at a time**, are throttled, and can be scheduled ("only idle", "only overnight", "off").
+- **Sync-safe handoff:** a piece is sealed (fully written + `F_FULLFSYNC`) before it changes on disk in a way a sync tool would ship; the header/manifest piece is written last, so a receiver always holds a consistent last commit.
+- Single-file images remain the default for portability; piece mode is a create-time option (`--pieces 1G`).
