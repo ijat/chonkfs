@@ -157,3 +157,10 @@ Supersedes the generic `pieces/` folder (it clashes when several images share a 
 - Code and docs say "slice" for a split part from now on; `piece_id` in extent addresses = slice index.
 - Terminology applied across DESIGN/STATE/README: `slice_id`, `--slices <size>`, "slices" (earlier entries in this log keep "piece").
 - Slice files are named **without zero padding**: `1.slice`, `2.slice`, … `600.slice`. chonkfs never relies on directory listing order (the key file holds the slice list); Finder and Explorer sort them naturally, while plain `ls` sorts them lexically, which is cosmetic only.
+
+## Slice names: UUIDv7 (2026-10-12)
+Supersedes the numbered names (`1.slice`, …).
+- Slice files are named by **UUIDv7** (RFC 9562), e.g. `0192f3a1-7c2e-7b3d-9a1e-4f5c6d7e8f90.slice`: unique even across image copies and merged folders, never reused, time-ordered so they sort by age everywhere (including plain `ls`).
+- No hidden slice id or climbing counter needed. The slice header repeats its own UUIDv7 + the image UUID; mount checks them against the key file's slice list, so stray, foreign or sync-conflict slices are reported, never read.
+- Extents don't embed the 16-byte id: they keep a compact `slice_id` (u32) that indexes the key file's slice table (index → UUIDv7). Indexes are never reused.
+- Chonkfs never depends on file order or clock correctness; the random part keeps names unique if the clock jumps. The name reveals each slice's creation time (file dates show that anyway).

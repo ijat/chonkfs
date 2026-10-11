@@ -115,14 +115,15 @@ later: chonkfs-fuse (Linux), chonkfs-winfsp (Windows) on the same vfs trait
 ```
 projects/                 any folder; several images can live side by side
 ├── A.chonk               key file: A/B header slots (version, flags, image UUID, slice size,
-│                         slice list, metadata root, checksum); double-click to mount on any OS
-├── A.chonk-loaf/         A's parts folder (a loaf of slices)
-│   ├── 1.slice           sealed slices: full, untouched except by squeeze/compaction
-│   ├── …                 each = slice header (image UUID, index) + extents
-│   └── 600.slice         active slice: new extents are appended here
+│                         slice table (index → UUIDv7), metadata root, checksum); double-click to mount
+├── A.chonk-loaf/         A's parts folder (a loaf of slices), named by UUIDv7
+│   ├── 0192f3a1-7c2e-7b3d-9a1e-4f5c6d7e8f90.slice   sealed: untouched except by squeeze/compaction
+│   ├── …                                            each = slice header (own UUIDv7, image UUID) + extents
+│   └── 0192f7c4-…-….slice                           active slice: new extents are appended here
 ├── B.chonk
 └── B.chonk-loaf/
 ```
+- Extents store a compact `slice_id` (u32 index into the key file's slice table, never reused), not the 16-byte UUID.
 - `chonkfs rename` moves the key file and its loaf together; a mismatched loaf is relinked only when its slices carry the key file's image UUID.
 - Extent address = `(slice_id, offset)`. Single-file mode is the same format with one slice and the headers inside the file.
 - **Commit:** append to the active slice → `F_FULLFSYNC` → write the other header slot in the key file → `F_FULLFSYNC`. Per commit a sync tool sees one slice + the key file change.
