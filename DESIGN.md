@@ -113,15 +113,16 @@ later: chonkfs-fuse (Linux), chonkfs-winfsp (Windows) on the same vfs trait
 
 ### 4.4 Split-image layout (`--pieces`, default 512 MB)
 ```
-work.chonk/            folder (may appear as one bundle in Finder)
-├── manifest-a         ┐ header copies, written alternately (crash-safe)
-├── manifest-b         ┘ version, feature flags, image UUID, piece size, piece list, metadata root, checksum
-├── 000001.piece       ┐ sealed pieces: full, untouched except by squeeze/compaction
-├── …                  ┘ each = piece header (image UUID, index) + extents (data packs, metadata pages, recovery data)
-└── 000600.piece       ← active piece: new extents are appended here
+projects/              ordinary folder, any name; move/sync it as one unit (same on every OS)
+├── work.chonk         key file: manifest with A/B header slots (version, flags, image UUID,
+│                      piece size, piece list, metadata root, checksum); double-click to mount
+└── pieces/
+    ├── 000001.piece   sealed pieces: full, untouched except by squeeze/compaction
+    ├── …              each = piece header (image UUID, index) + extents
+    └── 000600.piece   active piece: new extents are appended here
 ```
 - Extent address = `(piece_id, offset)`. Single-file mode is the same format with one piece and the headers inside the file.
-- **Commit:** append to the active piece → `F_FULLFSYNC` → write the other manifest → `F_FULLFSYNC`. Per commit a sync tool sees one piece + one manifest change.
+- **Commit:** append to the active piece → `F_FULLFSYNC` → write the other header slot in the key file → `F_FULLFSYNC`. Per commit a sync tool sees one piece + one manifest change.
 - **Seal:** when the active piece reaches the piece size, it is flushed and closed; a new active piece starts.
 - **Delete / compaction:** freed space in sealed pieces becomes dead; squeeze moves the live data of mostly-dead pieces into the active piece, commits, then deletes the old piece file.
 

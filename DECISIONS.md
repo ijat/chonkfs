@@ -142,3 +142,10 @@ Decision:
 ## Default piece size (2026-10-12)
 - **Fixed 512 MB default** for split images (supersedes the 1 GB mentioned earlier); override with `--pieces <size>`; pieces live in the `work.chonk/` folder. No auto-sizing.
 - Reasoning: ~600 files for 300 GB (~4,000 for 2 TB), trivial for file systems and sync tools; worst-case re-upload on whole-file-upload clouds is half of 1 GB. Which clouds upload whole files (iCloud Drive, Google Drive, OneDrive suspected) is UNVERIFIED.
+
+## Split-image layout: folder + `.chonk` key file (2026-10-12)
+Supersedes the `work.chonk/` bundle-folder layout (a bundle only on macOS; elsewhere a strangely named folder that opens instead of mounting).
+- The split image is an **ordinary folder (any name)** containing:
+  - **`<name>.chonk`**: small key file = manifest with A/B header slots; double-click to mount on any OS.
+  - **`pieces/NNNNNN.piece`**: 512 MB parts.
+- The folder is moved and synced as one unit. The key file and each piece header carry the image UUID, so a stray or mismatched piece is detected, never misread.
