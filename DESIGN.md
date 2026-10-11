@@ -219,6 +219,13 @@ Crates:
 - **Not supported: hidden volumes / plausible deniability.** A growing file, compaction, deduplication and free-space tracking would overwrite or reveal hidden data; VeraCrypt depends on a fixed-size container filled with random data.
 - **Other interactions:** the host-disk cache of decompressed data must be encrypted or turned off; extent sizes reveal rough file sizes (optional padding); deduplication only within one key domain.
 
+## 13. Future: ransomware resilience (with snapshots)
+- Snapshots alone don't protect: they're inside the image, which an attacker running as the user can encrypt or delete on the host, or purge through the CLI.
+- **Retention lock:** snapshots can't be deleted before N days; early deletion needs password/Touch ID.
+- **Detection:** per-write compressibility is already measured. A burst of compressible→random rewrites plus mass renames → instant snapshot, read-only freeze, alert. Tunable sensitivity and per-folder exclusions.
+- **Immutable sealed slices:** user-immutable flag on sealed slices; any modification is reported as tampering (naive tools only).
+- **Off-device versioned/immutable copies** (Syncthing versioning, cloud version history, S3/R2 object lock) are the only defence against root-level compromise; sealed slices never change, so they're ideal for this.
+
 ## Sources
 - FSKit overview: https://developer.apple.com/documentation/fskit
 - FSPathURLResource: https://developer.apple.com/documentation/fskit/fspathurlresource

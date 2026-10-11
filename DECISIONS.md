@@ -164,3 +164,11 @@ Supersedes the numbered names (`1.slice`, …).
 - No hidden slice id or climbing counter needed. The slice header repeats its own UUIDv7 + the image UUID; mount checks them against the key file's slice list, so stray, foreign or sync-conflict slices are reported, never read.
 - Extents don't embed the 16-byte id: they keep a compact `slice_id` (u32) that indexes the key file's slice table (index → UUIDv7). Indexes are never reused.
 - Chonkfs never depends on file order or clock correctness; the random part keeps names unique if the clock jumps. The name reveals each slice's creation time (file dates show that anyway).
+
+## Ransomware resilience — future, with snapshots (2026-10-12)
+Snapshots alone are not a defense: they live inside the image, which ransomware running as the user can encrypt or delete on the host disk, or purge via the CLI. Layers:
+1. **Snapshots with a retention lock:** can't be deleted before N days, even by chonkfs; early deletion needs the user's password or Touch ID (via chonkfs.app).
+2. **Ransomware detection:** chonkfs already measures compressibility per write. Mass rewrites that turn compressible files into random-looking data, plus mass renames, trigger an instant snapshot, a switch to read-only and an alert. Needs a sensitivity setting and per-folder exclusions (video export, encrypted archives cause false positives).
+3. **Immutable sealed slices:** in split mode a change to a sealed slice can only mean tampering; set the user-immutable flag on sealed slices and report any modification. (Only stops naive tools: malware running as the user can clear the flag.)
+4. **Off-device versioned/immutable copies:** documented guidance (Syncthing versioning, cloud version history, S3/R2 object lock). Sealed slices never change, so they suit immutable storage. The only layer that survives root-level compromise.
+Messaging: "detects ransomware and freezes itself" is a complement to backups, never a replacement.
