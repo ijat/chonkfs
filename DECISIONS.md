@@ -149,3 +149,10 @@ Supersedes the `work.chonk/` bundle-folder layout (a bundle only on macOS; elsew
   - **`<name>.chonk`**: small key file = manifest with A/B header slots; double-click to mount on any OS.
   - **`pieces/NNNNNN.piece`**: 512 MB parts.
 - The folder is moved and synced as one unit. The key file and each piece header carry the image UUID, so a stray or mismatched piece is detected, never misread.
+
+## Split-image naming: the loaf (2026-10-12)
+Supersedes the generic `pieces/` folder (it clashes when several images share a folder).
+- `A.chonk` = key file; **`A.chonk-loaf/`** = its parts folder; parts are **slices**: `000001.slice`, `000002.slice`, …. Several images can share one folder.
+- Renaming: `chonkfs rename A.chonk B.chonk` renames the key file and its loaf together. If the loaf doesn't match the key file's name (manual rename), chonkfs finds the sibling `*.chonk-loaf/` whose slices carry the same image UUID and offers to relink it; it never guesses across UUIDs.
+- Code and docs say "slice" for a split part from now on; `piece_id` in extent addresses = slice index.
+- Terminology applied across DESIGN/STATE/README: `slice_id`, `--slices <size>`, "slices" (earlier entries in this log keep "piece").

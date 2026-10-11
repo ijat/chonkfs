@@ -15,11 +15,11 @@ Items tagged **UNVERIFIED** come from memory or a single forum report and must b
 - Crash-safe without repair; detect *and repair* bit rot by default.
 - Image shrinks after deletes.
 
-**Not in v1 (format must allow them)**: encryption (§12), snapshots, exact-byte repacking of JPEG/zip/PNG, parity across pieces, NFS loopback add-on, Linux/Windows adapters.
+**Not in v1 (format must allow them)**: encryption (§12), snapshots, exact-byte repacking of JPEG/zip/PNG, parity across slices, NFS loopback add-on, Linux/Windows adapters.
 
 ## 1a. Why chonkfs — what it uniquely solves
 
-Each piece exists somewhere already. What doesn't exist on macOS without a kernel extension is the **combination**. That claim comes from reasoning, not a market survey (UNVERIFIED).
+Each slice exists somewhere already. What doesn't exist on macOS without a kernel extension is the **combination**. That claim comes from reasoning, not a market survey (UNVERIFIED).
 
 | | zip / 7z / tar.zst | APFS compression | DwarFS / SquashFS | VeraCrypt / ZFS in a file | **chonkfs** |
 |---|---|---|---|---|---|
@@ -90,7 +90,7 @@ later: chonkfs-fuse (Linux), chonkfs-winfsp (Windows) on the same vfs trait
 ```
 - **Headers:** magic, format version, `compat` / `incompat` / `ro_compat` feature bitsets (ext4-style), image UUID, sequence number, pointer to the root of the metadata tree, a ring of the last 8 roots, allocator state root, settings (level, recovery %, case sensitivity, cap), and a BLAKE3 checksum of the header. A and B alternate; on open, take the highest valid sequence number. The tail copy is a last resort if the start of the file gets overwritten.
 - **Versioning:** compat / ro_compat / incompat feature bitsets; self-describing tagged records; decoders never removed; no silent upgrades (`chonkfs upgrade [--dry-run]`, lazy rewrite by squeeze, `downgrade` until incompat data exists); golden-image corpus in CI. Details: DECISIONS.md → Versioning & upgrades; spec in `FORMAT.md`.
-- **Extent:** `{piece_id, offset, len, kind, codec, checksum}` (piece_id is always 0 in v1; reserved for the future multi-file/parity add-on, see DECISIONS.md). Every extent is BLAKE3-checksummed. Free space is tracked in the metadata tree; the allocator fills free gaps before appending.
+- **Extent:** `{slice_id, offset, len, kind, codec, checksum}` (slice_id is always 0 in v1; reserved for the future multi-file/parity add-on, see DECISIONS.md). Every extent is BLAKE3-checksummed. Free space is tracked in the metadata tree; the allocator fills free gaps before appending.
 - **Shrinking:** compaction moves live extents from the tail into gaps, commits, then calls `ftruncate`. It never moves anything that isn't committed yet.
 
 ### 4.2 Metadata
@@ -111,20 +111,23 @@ later: chonkfs-fuse (Linux), chonkfs-winfsp (Windows) on the same vfs trait
 - **Deduplication:** identical data is stored once, never blocked. Small whole files are checked while writing; large-file chunks are deduplicated during squeeze. The hash index lives in the `chunk` table (on disk, not a RAM table); refcounts free a chunk when its last file goes. Never across images. `chonkfs info --dupes` reports savings.
 - All-zero ranges are stored as holes and answered through `SeekRegionHandler`.
 
-### 4.4 Split-image layout (`--pieces`, default 512 MB)
+### 4.4 Split-image layout (`--slices`, default 512 MB): the chonk and its loaf
 ```
-projects/              ordinary folder, any name; move/sync it as one unit (same on every OS)
-├── work.chonk         key file: manifest with A/B header slots (version, flags, image UUID,
-│                      piece size, piece list, metadata root, checksum); double-click to mount
-└── pieces/
-    ├── 000001.piece   sealed pieces: full, untouched except by squeeze/compaction
-    ├── …              each = piece header (image UUID, index) + extents
-    └── 000600.piece   active piece: new extents are appended here
+projects/                 any folder; several images can live side by side
+├── A.chonk               key file: A/B header slots (version, flags, image UUID, slice size,
+│                         slice list, metadata root, checksum); double-click to mount on any OS
+├── A.chonk-loaf/         A's parts folder (a loaf of slices)
+│   ├── 000001.slice      sealed slices: full, untouched except by squeeze/compaction
+│   ├── …                 each = slice header (image UUID, index) + extents
+│   └── 000600.slice      active slice: new extents are appended here
+├── B.chonk
+└── B.chonk-loaf/
 ```
-- Extent address = `(piece_id, offset)`. Single-file mode is the same format with one piece and the headers inside the file.
-- **Commit:** append to the active piece → `F_FULLFSYNC` → write the other header slot in the key file → `F_FULLFSYNC`. Per commit a sync tool sees one piece + the key file change.
-- **Seal:** when the active piece reaches the piece size, it is flushed and closed; a new active piece starts.
-- **Delete / compaction:** freed space in sealed pieces becomes dead; squeeze moves the live data of mostly-dead pieces into the active piece, commits, then deletes the old piece file.
+- `chonkfs rename` moves the key file and its loaf together; a mismatched loaf is relinked only when its slices carry the key file's image UUID.
+- Extent address = `(slice_id, offset)`. Single-file mode is the same format with one slice and the headers inside the file.
+- **Commit:** append to the active slice → `F_FULLFSYNC` → write the other header slot in the key file → `F_FULLFSYNC`. Per commit a sync tool sees one slice + the key file change.
+- **Seal:** when the active slice reaches the slice size, it is flushed and closed; a new active slice starts.
+- **Delete / compaction:** freed space in sealed slices becomes dead; squeeze moves the live data of mostly-dead slices into the active slice, commits, then deletes the old slice file.
 
 ## 5. Write path and squeeze
 
@@ -193,7 +196,7 @@ Crates:
 2. **Core store:** container, headers, redb backend, allocator, commit, crash-test harness, `create`/`check`. No compression yet.
 3. **VFS + libfuse adapter:** full read/write, passes basic POSIX tests; then benchmark (R2).
 4. **Codec pipeline:** detection, packs, dedup, zstd/LZMA, squeeze, compaction.
-4b. **Sync-friendly split images:** ~512 MB pieces, active vs sealed pieces, per-piece throttled/scheduled squeeze, sync-safe handoff (DECISIONS.md → Sync-friendly mode).
+4b. **Sync-friendly split images:** ~512 MB slices, active vs sealed slices, per-slice throttled/scheduled squeeze, sync-safe handoff (DECISIONS.md → Sync-friendly mode).
 5. **Safety:** Reed-Solomon recovery data, scrub, rollback, fuzzing.
 6. **App:** double-click, menu bar, `info` stats, first-run extension setup.
 7. Later: encryption → snapshots → JPEG/zip repack codecs → Linux FUSE → Windows WinFsp.

@@ -14,8 +14,8 @@ _Last updated: 2026-10-12. Paused by the user after design + spikes R1/R2._
 ## Next: milestone 2 — core store (Rust, no compression yet)
 Per DESIGN.md §4 and §7:
 1. Set up a Cargo workspace (git repo already initialised on `main`) following the layout in CLAUDE.md → Engineering standards (start with `chonkfs-format`, `chonkfs-store`, `chonkfs-cli`).
-2. Single-file container: A/B headers at the start plus a tail header copy (magic, version, compat/incompat/ro_compat feature flags, UUID, image-set UUID + piece index/count (1 piece in v1), sequence number, root pointer, ring of the last 8 roots, settings, BLAKE3 checksum).
-3. Extents addressed by `(piece_id, offset)` (piece_id = 0; reserved for multi-file images) with a BLAKE3 checksum each; allocator (fill gaps, then append); free-space tracking.
+2. Single-file container: A/B headers at the start plus a tail header copy (magic, version, compat/incompat/ro_compat feature flags, UUID, image-set UUID + slice index/count (1 slice in v1), sequence number, root pointer, ring of the last 8 roots, settings, BLAKE3 checksum).
+3. Extents addressed by `(slice_id, offset)` (slice_id = 0; reserved for multi-file images) with a BLAKE3 checksum each; allocator (fill gaps, then append); free-space tracking.
 4. Commit order: data → `F_FULLFSYNC` → header → `F_FULLFSYNC`. Open = newest valid header.
 5. Metadata: redb B-tree through its `StorageBackend` trait, mirrored to two extents (risk R3; crash-test it).
 6. Crash-test harness: simulate a power cut at every write, then check the image reopens at the last commit.
@@ -23,7 +23,7 @@ Per DESIGN.md §4 and §7:
 8. Versioning from day one (DECISIONS.md → Versioning & upgrades): feature bitsets + tagged records in `chonkfs-format`, start `FORMAT.md`, and commit the first golden fixture image with a test that reads it (no CI yet; add GitHub Actions on the `origin` remote, github.com/ijat/chonkfs).
 
 Design hooks milestone 2 must leave in place (all decided; see DECISIONS.md):
-- `piece_id` in extent addresses + image-set fields in the header (split images, priority raised: right after compression; see DECISIONS.md → Sync-friendly mode).
+- `slice_id` in extent addresses + image-set fields in the header (split images, priority raised: right after compression; see DECISIONS.md → Sync-friendly mode).
 - A block-transform stage between codec and store (encryption).
 - Stable codec ids + a codec registry (later codecs: JPEG/zip repack).
 - Rollback ring of roots (rollback now, snapshots later).
