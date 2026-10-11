@@ -122,7 +122,7 @@ projects/              ordinary folder, any name; move/sync it as one unit (same
     └── 000600.piece   active piece: new extents are appended here
 ```
 - Extent address = `(piece_id, offset)`. Single-file mode is the same format with one piece and the headers inside the file.
-- **Commit:** append to the active piece → `F_FULLFSYNC` → write the other header slot in the key file → `F_FULLFSYNC`. Per commit a sync tool sees one piece + one manifest change.
+- **Commit:** append to the active piece → `F_FULLFSYNC` → write the other header slot in the key file → `F_FULLFSYNC`. Per commit a sync tool sees one piece + the key file change.
 - **Seal:** when the active piece reaches the piece size, it is flushed and closed; a new active piece starts.
 - **Delete / compaction:** freed space in sealed pieces becomes dead; squeeze moves the live data of mostly-dead pieces into the active piece, commits, then deletes the old piece file.
 
