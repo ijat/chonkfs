@@ -117,3 +117,18 @@ Decision:
 - **Squeeze/compaction work one piece at a time**, are throttled, and can be scheduled ("only idle", "only overnight", "off").
 - **Sync-safe handoff:** a piece is sealed (fully written + `F_FULLFSYNC`) before it changes on disk in a way a sync tool would ship; the header/manifest piece is written last, so a receiver always holds a consistent last commit.
 - Single-file images remain the default for portability; piece mode is a create-time option (`--pieces 1G`).
+
+## Split-image sizing & nested images (2026-10-12)
+**Piece count is dynamic.**
+- The user chooses only the piece size: `--pieces` = default 1 GB, `--pieces 512M` = custom.
+- Pieces are added as data grows; compaction deletes emptied pieces. `--max-size` still caps the total.
+- The piece size can change later via a gradual squeeze rewrite.
+- On-disk layout is a folder `work.chonk/` holding `manifest` + `NNNNNN.piece`; it may appear as one bundle in Finder. Single-file stays the default.
+
+**Nested `.chonk` inside `.chonk` is supported** (it's just a file):
+- The outer image stores the inner image's (incompressible) data as-is.
+- Inner `fsync` becomes a real outer commit with `F_FULLFSYNC`.
+- One daemon process per mount (avoids FUSE-on-FUSE thread starvation); the outer volume implements file locks so the inner image's lock works.
+- Eject order is enforced: the outer volume can't be ejected while an inner one is mounted; `chonkfs eject --recursive` does both in order.
+- **Self-copy guard:** a volume refuses writes that begin with its own image's header and UUID (copying an image into itself would grow forever).
+- No depth limit, only a warning. Performance cost (two FUSE hops) is documented.
