@@ -138,3 +138,7 @@ Decision:
 - Everything else still applies: single file or pieces, crash safety, checksums + recovery data, rollback, dedup (`--dedup on|off`, default on), later snapshots and encryption. Small-file packing stays available (cuts per-file overhead even uncompressed).
 - The level can be changed after creation: `chonkfs set level <level>`; squeeze converts existing data gradually.
 - Use cases: already-compressed media, zero CPU cost, pure VeraCrypt-style container, encryption without compression (avoids compression-based size leaks).
+
+## Default piece size (2026-10-12)
+- **Fixed 512 MB default** for split images (supersedes the 1 GB mentioned earlier); override with `--pieces <size>`; pieces live in the `work.chonk/` folder. No auto-sizing.
+- Reasoning: ~600 files for 300 GB (~4,000 for 2 TB), trivial for file systems and sync tools; worst-case re-upload on whole-file-upload clouds is half of 1 GB. Which clouds upload whole files (iCloud Drive, Google Drive, OneDrive suspected) is UNVERIFIED.

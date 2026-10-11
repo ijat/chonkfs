@@ -178,7 +178,7 @@ Crates:
 2. **Core store:** container, headers, redb backend, allocator, commit, crash-test harness, `create`/`check`. No compression yet.
 3. **VFS + libfuse adapter:** full read/write, passes basic POSIX tests; then benchmark (R2).
 4. **Codec pipeline:** detection, packs, dedup, zstd/LZMA, squeeze, compaction.
-4b. **Sync-friendly split images:** ~1 GB pieces, active vs sealed pieces, per-piece throttled/scheduled squeeze, sync-safe handoff (DECISIONS.md → Sync-friendly mode).
+4b. **Sync-friendly split images:** ~512 MB pieces, active vs sealed pieces, per-piece throttled/scheduled squeeze, sync-safe handoff (DECISIONS.md → Sync-friendly mode).
 5. **Safety:** Reed-Solomon recovery data, scrub, rollback, fuzzing.
 6. **App:** double-click, menu bar, `info` stats, first-run extension setup.
 7. Later: encryption → snapshots → JPEG/zip repack codecs → Linux FUSE → Windows WinFsp.

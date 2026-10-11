@@ -55,7 +55,7 @@ Rough expectation for a typical 200 GB dev folder: about **half the size**. That
 2. Core store: single-file container, crash-safe commits, metadata, `create` / `check`
 3. File-system core + libfuse adapter, POSIX tests, benchmarks
 4. Compression pipeline: type detection, packing, deduplication, squeeze
-5. Sync-friendly split images: ~1 GB pieces so Syncthing/Dropbox only rescan and send what changed
+5. Sync-friendly split images: ~512 MB pieces so Syncthing/Dropbox only rescan and send what changed
 6. Safety: recovery data, scrub, rollback, fuzzing
 7. `chonkfs.app`: double-click mounting and a menu bar item
 8. Later: encryption, snapshots, JPEG/zip recompression, NFS add-on, parity across pieces, Linux, Windows
