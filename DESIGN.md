@@ -117,9 +117,9 @@ projects/                 any folder; several images can live side by side
 ├── A.chonk               key file: A/B header slots (version, flags, image UUID, slice size,
 │                         slice list, metadata root, checksum); double-click to mount on any OS
 ├── A.chonk-loaf/         A's parts folder (a loaf of slices)
-│   ├── 000001.slice      sealed slices: full, untouched except by squeeze/compaction
+│   ├── 1.slice      sealed slices: full, untouched except by squeeze/compaction
 │   ├── …                 each = slice header (image UUID, index) + extents
-│   └── 000600.slice      active slice: new extents are appended here
+│   └── 600.slice      active slice: new extents are appended here
 ├── B.chonk
 └── B.chonk-loaf/
 ```

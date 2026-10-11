@@ -152,7 +152,8 @@ Supersedes the `work.chonk/` bundle-folder layout (a bundle only on macOS; elsew
 
 ## Split-image naming: the loaf (2026-10-12)
 Supersedes the generic `pieces/` folder (it clashes when several images share a folder).
-- `A.chonk` = key file; **`A.chonk-loaf/`** = its parts folder; parts are **slices**: `000001.slice`, `000002.slice`, …. Several images can share one folder.
+- `A.chonk` = key file; **`A.chonk-loaf/`** = its parts folder; parts are **slices**: `1.slice`, `2.slice`, …. Several images can share one folder.
 - Renaming: `chonkfs rename A.chonk B.chonk` renames the key file and its loaf together. If the loaf doesn't match the key file's name (manual rename), chonkfs finds the sibling `*.chonk-loaf/` whose slices carry the same image UUID and offers to relink it; it never guesses across UUIDs.
 - Code and docs say "slice" for a split part from now on; `piece_id` in extent addresses = slice index.
 - Terminology applied across DESIGN/STATE/README: `slice_id`, `--slices <size>`, "slices" (earlier entries in this log keep "piece").
+- Slice files are named **without zero padding**: `1.slice`, `2.slice`, … `600.slice`. chonkfs never relies on directory listing order (the key file holds the slice list); Finder and Explorer sort them naturally, while plain `ls` sorts them lexically, which is cosmetic only.
