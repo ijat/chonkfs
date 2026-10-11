@@ -111,6 +111,20 @@ later: chonkfs-fuse (Linux), chonkfs-winfsp (Windows) on the same vfs trait
 - **Deduplication:** identical data is stored once, never blocked. Small whole files are checked while writing; large-file chunks are deduplicated during squeeze. The hash index lives in the `chunk` table (on disk, not a RAM table); refcounts free a chunk when its last file goes. Never across images. `chonkfs info --dupes` reports savings.
 - All-zero ranges are stored as holes and answered through `SeekRegionHandler`.
 
+### 4.4 Split-image layout (`--pieces`, default 512 MB)
+```
+work.chonk/            folder (may appear as one bundle in Finder)
+├── manifest-a         ┐ header copies, written alternately (crash-safe)
+├── manifest-b         ┘ version, feature flags, image UUID, piece size, piece list, metadata root, checksum
+├── 000001.piece       ┐ sealed pieces: full, untouched except by squeeze/compaction
+├── …                  ┘ each = piece header (image UUID, index) + extents (data packs, metadata pages, recovery data)
+└── 000600.piece       ← active piece: new extents are appended here
+```
+- Extent address = `(piece_id, offset)`. Single-file mode is the same format with one piece and the headers inside the file.
+- **Commit:** append to the active piece → `F_FULLFSYNC` → write the other manifest → `F_FULLFSYNC`. Per commit a sync tool sees one piece + one manifest change.
+- **Seal:** when the active piece reaches the piece size, it is flushed and closed; a new active piece starts.
+- **Delete / compaction:** freed space in sealed pieces becomes dead; squeeze moves the live data of mostly-dead pieces into the active piece, commits, then deletes the old piece file.
+
 ## 5. Write path and squeeze
 
 1. **Hot path:** writes land in a per-file buffer, then get flushed as chunks compressed with zstd level 1 (or stored raw if a sample barely compresses). A commit happens on `fsync`, roughly every 5 s, or on eject: data → `F_FULLFSYNC` → header → `F_FULLFSYNC`.
