@@ -1,0 +1,17 @@
+//! chonkfs container: one image file holding header copies and extents.
+//!
+//! The store knows nothing about files or directories. It hands out
+//! checksummed extents, mirrors metadata, and turns a set of new extents plus
+//! a metadata root into one crash-safe commit. Layers above (metadata, codecs)
+//! decide what the bytes mean.
+
+mod alloc;
+mod backing;
+mod error;
+mod store;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
+
+pub use backing::{Backing, FileBacking};
+pub use error::{Result, StoreError};
+pub use store::{CreateOptions, OpenOptions, OpenReport, Store};

@@ -1,0 +1,29 @@
+[package]
+name = "chonkfs-store"
+description = "chonkfs container: headers, extents, allocator, crash-safe commits"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Exposes the in-memory crash-simulating backing for other crates' tests.
+testing = []
+
+[dependencies]
+chonkfs-format.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+chonkfs-store = { path = ".", features = ["testing"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

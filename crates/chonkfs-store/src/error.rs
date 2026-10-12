@@ -1,0 +1,89 @@
+use chonkfs_format::FormatError;
+use thiserror::Error;
+
+/// Errors from the container layer.
+#[derive(Debug, Error)]
+pub enum StoreError {
+    /// The backing file failed.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// A structure failed to decode.
+    #[error(transparent)]
+    Format(#[from] FormatError),
+    /// None of the header copies is valid: not a chonkfs image, or destroyed.
+    #[error("no valid chonkfs header found")]
+    NoValidHeader,
+    /// The image uses features this build doesn't know and must refuse.
+    #[error("image needs a newer chonkfs (unknown incompat features {unknown:#x})")]
+    UnsupportedFeatures {
+        /// Unknown `incompat` bits.
+        unknown: u64,
+    },
+    /// The image uses features this build may only read.
+    #[error(
+        "image can only be opened read-only by this chonkfs (unknown ro_compat features {unknown:#x})"
+    )]
+    ReadOnlyFeatures {
+        /// Unknown `ro_compat` bits.
+        unknown: u64,
+    },
+    /// A write was attempted on a read-only store.
+    #[error("image is open read-only")]
+    ReadOnly,
+    /// Another process holds the image.
+    #[error("image is in use by another process")]
+    Locked,
+    /// `create` was pointed at something that isn't empty.
+    #[error("refusing to create an image over existing data")]
+    NotEmpty,
+    /// An extent's bytes don't match its pointer, or it lies outside the image.
+    #[error("extent {offset}+{len} in slice {slice_id}: {problem}")]
+    CorruptExtent {
+        /// Slice of the extent.
+        slice_id: u32,
+        /// Offset of the extent.
+        offset: u64,
+        /// Length of the extent.
+        len: u32,
+        /// What is wrong.
+        problem: &'static str,
+    },
+    /// Both copies of a mirrored structure are unreadable.
+    #[error("both copies of mirrored extent at {offset_a}/{offset_b} are unreadable")]
+    MirrorLost {
+        /// Offset of copy A.
+        offset_a: u64,
+        /// Offset of copy B.
+        offset_b: u64,
+    },
+    /// The allocator state contradicts itself (double free, overlap, …).
+    #[error("inconsistent allocator state: {0}")]
+    AllocatorCorrupt(String),
+    /// The file ends before the extent area recorded in the header: a
+    /// truncated copy or transfer.
+    #[error("image is truncated: {actual} bytes, but extents reach {expected}")]
+    Truncated {
+        /// Length the header implies.
+        expected: u64,
+        /// Actual length.
+        actual: u64,
+    },
+    /// A single extent can hold at most `u32::MAX` bytes.
+    #[error("extent of {0} bytes is too large")]
+    ExtentTooLarge(usize),
+    /// The requested rollback root isn't in the ring.
+    #[error("rollback {requested} not available: the image keeps {available} roots")]
+    NoSuchRoot {
+        /// Requested ring index.
+        requested: usize,
+        /// Roots in the ring.
+        available: usize,
+    },
+    /// An earlier write failed mid-commit; the in-memory state can't be
+    /// trusted any more, but the image on disk is still at its last commit.
+    #[error("store is unusable after an earlier write failure; reopen the image")]
+    Poisoned,
+}
+
+/// Result alias for this crate.
+pub type Result<T> = std::result::Result<T, StoreError>;

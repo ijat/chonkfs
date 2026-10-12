@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# Spikes are standalone experiments with their own lockfiles.
+exclude = ["spikes"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ijat/chonkfs"
+
+[workspace.dependencies]
+chonkfs-format = { path = "crates/chonkfs-format" }
+chonkfs-store = { path = "crates/chonkfs-store" }
+chonkfs-meta = { path = "crates/chonkfs-meta" }
+
+anyhow = "1.0.104"
+blake3 = "1.8.7"
+clap = { version = "4.6.7", features = ["derive"] }
+proptest = "1.12.0"
+# Pinned exactly: redb's file format is part of the chonkfs on-disk format
+# (FORMAT.md → Metadata). Changing it needs a feature bit and a migration.
+redb = "=4.3.0"
+rustix = { version = "1.1.5", features = ["fs"] }
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+uuid = { version = "1.28.0", features = ["v4"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
