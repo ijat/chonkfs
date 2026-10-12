@@ -1,0 +1,122 @@
+//! `chonkfs check`: read-only verification. Exit status 0 = clean,
+//! 1 = problems found, 2 = couldn't check at all.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use chonkfs_format::{Level, VolumeState};
+use chonkfs_meta::{Meta, MetaError};
+use chonkfs_store::{FileBacking, OpenOptions, Store};
+
+pub(crate) fn run(path: &Path, rollback: usize) -> Result<bool> {
+    let backing =
+        FileBacking::open(path, false).with_context(|| format!("can't open {}", path.display()))?;
+    let (store, report) = Store::open(
+        backing,
+        OpenOptions {
+            writable: false,
+            rollback,
+        },
+    )?;
+    let header = store.header()?;
+    let mut problems = Vec::new();
+
+    println!("image     {}", path.display());
+    println!("uuid      {}", hex(&header.image_uuid));
+    println!(
+        "commit    {} (opened from {:?}{})",
+        header.sequence,
+        report.slot,
+        if rollback > 0 {
+            format!(", rolled back {rollback}")
+        } else {
+            String::new()
+        }
+    );
+    println!(
+        "state     {}",
+        match header.state {
+            VolumeState::Clean => "closed cleanly",
+            VolumeState::Open => "open, or not closed cleanly (last commit is intact)",
+        }
+    );
+    println!(
+        "settings  level {}, {}, recovery {}%",
+        match header.settings.level {
+            Level::None => "none",
+            Level::Balanced => "balanced",
+            Level::Max => "max",
+        },
+        if header.settings.case_sensitive {
+            "case-sensitive"
+        } else {
+            "case-insensitive"
+        },
+        header.settings.recovery_percent
+    );
+    println!(
+        "versions  created by {}, last written by {}",
+        header.creator_version, header.writer_version
+    );
+    println!("roots     {} kept for rollback", header.roots.len());
+
+    for (slot, res) in store.header_copies()? {
+        match res {
+            Ok(seq) => println!("header    {slot:?}: commit {seq}"),
+            Err(why) => {
+                // After a single commit one start slot is legitimately empty.
+                let expected_empty = header.sequence == 1
+                    && slot != chonkfs_format::HeaderSlot::for_sequence(1)
+                    && slot != chonkfs_format::HeaderSlot::Tail;
+                if expected_empty {
+                    println!("header    {slot:?}: not written yet");
+                } else {
+                    problems.push(format!("header copy {slot:?}: {why}"));
+                }
+            }
+        }
+    }
+
+    let store = Arc::new(store);
+    match Meta::open(store.clone()) {
+        Ok(mut meta) => {
+            if meta.repaired_on_open() {
+                problems.push("metadata needed repair on open".into());
+            }
+            let v = meta.verify()?;
+            println!(
+                "metadata  {} bytes in {} blocks, {} extent copies verified",
+                v.logical_len, v.blocks, v.copies_checked
+            );
+            problems.extend(v.problems);
+        }
+        Err(MetaError::Missing) => problems.push("image has no metadata store".into()),
+        Err(e) => problems.push(format!("metadata: {e}")),
+    }
+    println!(
+        "space     {} bytes in extents, {} reusable",
+        store.data_end()?,
+        store.free_bytes()?
+    );
+    if store.degraded_reads()? > 0 {
+        problems.push(format!(
+            "{} mirrored reads fell back to the second copy",
+            store.degraded_reads()?
+        ));
+    }
+
+    if problems.is_empty() {
+        println!("OK");
+        Ok(true)
+    } else {
+        for p in &problems {
+            println!("PROBLEM   {p}");
+        }
+        Ok(false)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}

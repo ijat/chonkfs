@@ -1,0 +1,27 @@
+[package]
+name = "chonkfs-cli"
+description = "The chonkfs command-line tool"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "chonkfs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chonkfs-format.workspace = true
+chonkfs-meta.workspace = true
+chonkfs-store.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

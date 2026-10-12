@@ -1,0 +1,93 @@
+//! End-to-end: the real binary against real files.
+
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use chonkfs_store::{FileBacking, OpenOptions, Store};
+
+fn chonkfs(args: &[&str], path: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_chonkfs"))
+        .args(args)
+        .arg(path)
+        .output()
+        .unwrap()
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+#[test]
+fn create_then_check_is_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    let o = chonkfs(&["create", "--level", "max", "--case-sensitive"], &img);
+    assert!(o.status.success(), "{o:?}");
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(stdout(&o).contains("level max, case-sensitive"));
+    assert!(stdout(&o).ends_with("OK\n"));
+
+    // Refuses to overwrite.
+    assert_eq!(chonkfs(&["create"], &img).status.code(), Some(2));
+}
+
+#[test]
+fn damaged_header_copy_is_reported_but_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    assert!(chonkfs(&["create"], &img).status.success());
+    let mut bytes = std::fs::read(&img).unwrap();
+    bytes[100] ^= 0xff; // inside header slot A
+    std::fs::write(&img, bytes).unwrap();
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(stdout(&o).contains("PROBLEM   header copy A"));
+    assert!(stdout(&o).contains("opened from B"));
+}
+
+#[test]
+fn not_an_image_fails_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("junk.chonk");
+    std::fs::write(&img, vec![7u8; 64 * 1024]).unwrap();
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no valid chonkfs header"));
+}
+
+#[test]
+fn check_refuses_an_image_open_for_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    assert!(chonkfs(&["create"], &img).status.success());
+    let (writer, _) = Store::open(
+        FileBacking::open(&img, true).unwrap(),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("in use by another process"));
+    writer.close().unwrap();
+    assert_eq!(chonkfs(&["check"], &img).status.code(), Some(0));
+}
+
+#[test]
+fn rollback_checks_older_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    assert!(chonkfs(&["create"], &img).status.success());
+    let o = chonkfs(&["check", "--rollback", "1"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(stdout(&o).contains("rolled back 1"));
+    assert_eq!(
+        chonkfs(&["check", "--rollback", "8"], &img).status.code(),
+        Some(2)
+    );
+}

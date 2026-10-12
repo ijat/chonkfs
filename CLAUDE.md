@@ -11,10 +11,12 @@ A single-file, mountable, heavily compressed volume, like a VeraCrypt container 
 ```
 DECISIONS.md   decisions log + spike findings (append, don't rewrite history)
 DESIGN.md      design doc
+FORMAT.md      on-disk format spec (keep in sync with crates/chonkfs-format)
 STATE.md       resume point for the next agent
+crates/        product code (Cargo workspace; layout below)
+tests/fixtures/images/<version>/   golden images, read by crates/chonkfs-meta/tests/golden.rs
 spikes/        throwaway experiments, not product code (see spikes/CLAUDE.md)
 ```
-Product code doesn't exist yet. Milestone 2 (core store) will create it.
 
 ## Hard constraints
 - **Mount layer = FUSE through macFUSE's FSKit backend** (`-o backend=fskit`), using **libfuse's own C API**. Don't use the `fuser` crate on macOS: it fails with that backend ("Unspecified Error").

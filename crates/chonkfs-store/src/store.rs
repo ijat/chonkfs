@@ -260,6 +260,32 @@ impl Store {
         Ok(self.lock()?.degraded_reads)
     }
 
+    /// Decodes all three header copies for `check`: slots A and B, and the
+    /// tail copy belonging to the newest root (also when opened with
+    /// rollback). Each entry is the copy's sequence number or why it is
+    /// unusable.
+    pub fn header_copies(&self) -> Result<Vec<(HeaderSlot, std::result::Result<u64, String>)>> {
+        let len = self.backing.len()?;
+        let start: Vec<_> = [HeaderSlot::A, HeaderSlot::B]
+            .into_iter()
+            .map(|slot| (slot, read_header(&*self.backing, slot_offset(slot), len)))
+            .collect();
+        let newest_end = start
+            .iter()
+            .filter_map(|(_, h)| h.as_ref().ok())
+            .max_by_key(|h| h.sequence)
+            .and_then(|h| h.current_root().map(|r| r.data_end));
+        let tail = match newest_end {
+            Some(at) => read_header(&*self.backing, at, len),
+            None => Err(StoreError::NoValidHeader),
+        };
+        Ok(start
+            .into_iter()
+            .chain([(HeaderSlot::Tail, tail)])
+            .map(|(slot, h)| (slot, h.map(|h| h.sequence).map_err(|e| e.to_string())))
+            .collect())
+    }
+
     /// Reads and verifies one extent.
     pub fn read_extent(&self, r: &ExtentRef) -> Result<Vec<u8>> {
         let corrupt = |problem| StoreError::CorruptExtent {
@@ -479,7 +505,7 @@ fn extent_len(data: &[u8]) -> Result<u64> {
         .map_err(|_| StoreError::ExtentTooLarge(data.len()))
 }
 
-fn read_header(backing: &impl Backing, at: u64, len: u64) -> Result<Header> {
+fn read_header(backing: &(impl Backing + ?Sized), at: u64, len: u64) -> Result<Header> {
     if at + HEADER_SIZE as u64 > len {
         return Err(StoreError::Truncated {
             expected: at + HEADER_SIZE as u64,

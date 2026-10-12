@@ -172,3 +172,20 @@ Snapshots alone are not a defense: they live inside the image, which ransomware 
 3. **Immutable sealed slices:** in split mode a change to a sealed slice can only mean tampering; set the user-immutable flag on sealed slices and report any modification. (Only stops naive tools: malware running as the user can clear the flag.)
 4. **Off-device versioned/immutable copies:** documented guidance (Syncthing versioning, cloud version history, S3/R2 object lock). Sealed slices never change, so they suit immutable storage. The only layer that survives root-level compromise.
 Messaging: "detects ransomware and freezes itself" is a complement to backups, never a replacement.
+
+## Milestone 2 — core store: decisions and findings (2026-10-12)
+Built: `chonkfs-format`, `chonkfs-store`, `chonkfs-meta`, `chonkfs-cli` (`create`, `check`). Byte-level spec: FORMAT.md.
+- **Allocator state is its own mirrored record, referenced from each root**, not a table in the metadata tree (supersedes DESIGN's "free space tracked in the metadata tree"). Keeps the allocator independent of redb, whose own pages need allocating. Its extents are placed before it is serialised (carving a gap never lengthens the free list); appending it instead made the image grow 8 KiB per commit, caught by a steady-state test.
+- **Extents carry no inline header.** The pointer holds the BLAKE3 checksum (ZFS-style); kind and codec live in whatever points to the extent. Structural records (allocator state, page table) start with an 8-byte kind/length envelope.
+- **Rollback safety by deferred frees:** a range freed in commit S is reused only once every root in the on-disk ring has seq ≥ S. All 8 kept roots stay readable; the crash test opens every one.
+- **Header-only commits** mark the image open/clean (and do writable rollback) without spending a ring entry; `ring[0].seq ≤ sequence`.
+- **Tail copy** sits at `data_end` and is checked only when A and B are both invalid.
+- **redb (risk R3 — fits):** logical file → 16 KiB blocks (placeholder size), dirty blocks buffered in RAM, flushed copy-on-write with a flat page table at each store commit; redb's `sync_data` is a no-op. `Meta::commit` holds redb's write slot during the flush so it captures a transaction boundary.
+  - **`set_quick_repair(true)` on every write transaction is required.** Without it, every reopen after an unclean stop runs redb's full repair (verified: disabling it makes the crash test fail with "redb needed repair").
+  - redb has no read-only constructor for custom backends (`open_read_only` takes a path, checked in 4.3.0 source). Read-only opens buffer any redb writes in RAM and never flush them.
+  - redb pinned to `=4.3.0` because its file format is part of ours.
+- **Power-cut tests** (`SimDisk`: unsynced writes may be lost in any subset, prefix or torn at 512 bytes): store 1,282 images over 141 crash points; redb on top 6,761 images over 211 crash points. Every image opened at the last or in-flight commit with exact contents. The harness itself was validated by removing the pre-header barrier, which it caught immediately.
+- **`F_FULLFSYNC`:** called explicitly via `rustix::fs::fcntl_fullfsync`. (std's `File::sync_all` also uses it on Apple, checked in the Rust 1.92 std source, but crash safety shouldn't hinge on that.)
+- **Space overhead (to tune):** an empty image is 260 KiB; the 300-row golden fixture is 900 KiB (19 KiB gzipped). Causes: 16 KiB blocks × 2 mirrors, frees held for 8 roots. The flat page table is rewritten at every commit (96 bytes per 16 KiB block, ~0.6% of the metadata size); it needs to become a tree once metadata gets large. Measure in milestone 3.
+- `max_size` is recorded but not enforced yet.
+- Images are byte-for-byte deterministic for a fixed UUID (tested), so golden fixtures are reproducible.

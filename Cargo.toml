@@ -38,3 +38,8 @@ missing_docs = "warn"
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
+
+# Crash tests replay thousands of images through redb and BLAKE3; optimising
+# dependencies keeps `cargo test` fast without slowing our own rebuilds.
+[profile.dev.package."*"]
+opt-level = 2

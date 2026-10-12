@@ -1,0 +1,22 @@
+[package]
+name = "chonkfs-meta"
+description = "chonkfs metadata store: redb embedded in the container via StorageBackend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+chonkfs-format.workspace = true
+chonkfs-store.workspace = true
+redb.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+chonkfs-store = { workspace = true, features = ["testing"] }
+proptest.workspace = true
+
+[lints]
+workspace = true

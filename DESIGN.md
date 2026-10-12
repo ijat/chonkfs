@@ -90,11 +90,11 @@ later: chonkfs-fuse (Linux), chonkfs-winfsp (Windows) on the same vfs trait
 ```
 - **Headers:** magic, format version, `compat` / `incompat` / `ro_compat` feature bitsets (ext4-style), image UUID, sequence number, pointer to the root of the metadata tree, a ring of the last 8 roots, allocator state root, settings (level, recovery %, case sensitivity, cap), and a BLAKE3 checksum of the header. A and B alternate; on open, take the highest valid sequence number. The tail copy is a last resort if the start of the file gets overwritten.
 - **Versioning:** compat / ro_compat / incompat feature bitsets; self-describing tagged records; decoders never removed; no silent upgrades (`chonkfs upgrade [--dry-run]`, lazy rewrite by squeeze, `downgrade` until incompat data exists); golden-image corpus in CI. Details: DECISIONS.md → Versioning & upgrades; spec in `FORMAT.md`.
-- **Extent:** `{slice_id, offset, len, kind, codec, checksum}` (slice_id is always 0 in v1; reserved for the future multi-file/parity add-on, see DECISIONS.md). Every extent is BLAKE3-checksummed. Free space is tracked in the metadata tree; the allocator fills free gaps before appending.
+- **Extent:** pointers are `{slice_id, offset, len, checksum}` (slice_id is always 0 in v1; split images index the slice table, §4.4). Every extent is BLAKE3-checksummed; codec and kind live in the metadata that points to the extent. **Implemented (M2):** free space is tracked in a mirrored allocator-state record referenced from each root (not in the metadata tree, so the allocator doesn't depend on redb); the allocator fills free gaps before appending, and freed space is reused only after every root in the rollback ring has let go of it. Byte-level spec: FORMAT.md.
 - **Shrinking:** compaction moves live extents from the tail into gaps, commits, then calls `ftruncate`. It never moves anything that isn't committed yet.
 
 ### 4.2 Metadata
-- The **redb** B-tree is embedded through its public `StorageBackend` trait (`len/read/write/set_len/sync_data`). The backend maps redb's logical address space onto metadata extents inside the image and **mirrors every write to two extents**, which gives the two metadata copies. `sync_data` = `F_FULLFSYNC`. Whether redb's commit ordering fits our header commit needs a spike (*risk R3*).
+- The **redb** B-tree is embedded through its public `StorageBackend` trait (`len/read/write/set_len/sync_data`). The backend maps redb's logical address space onto metadata extents inside the image and **mirrors every write to two extents**, which gives the two metadata copies. `sync_data` = `F_FULLFSYNC`. **Implemented (M2), risk R3 closed:** redb's writes are buffered as 16 KiB logical blocks and flushed copy-on-write with a page table at each store commit, so redb's own `sync_data` is a no-op. A power-cut test over every write found no corruption and no redb repair on reopen (DECISIONS.md → Milestone 2 findings).
 - Tables:
   - `inode`: id → attrs, xattr ref, size, link count.
   - `dirent`: (parent, name-key) → inode. The name key is a case-folded, NFD-normalized name for case-insensitive images, with the original name stored alongside.
@@ -188,13 +188,13 @@ Crates:
 |---|---|---|---|
 | R1 | ~~FSKit mount of a file~~ **Done:** own FSKit needs a paid account; macFUSE FSKit backend works without kext or reboot | — | — |
 | R2 | macFUSE-FSKit too slow for millions of small files | Benchmark the real core through the libfuse adapter (`spikes/r2-bakeoff/bench.sh`) against APFS | Tune caching; NFS add-on; own FSKit with a paid account |
-| R3 | redb inside our single file doesn't fit our commit ordering or metadata mirroring | Implement `StorageBackend` over extents; crash-test it | Our own CoW B-tree, or a log-structured metadata store |
+| R3 | ~~redb inside our single file doesn't fit our commit ordering or metadata mirroring~~ **Done (M2):** fits; power-cut test passes | — | — |
 | R4 | Squeeze CPU and disk I/O hurts foreground work | Measure on a 50 GB dev tree | Throttle, run only on AC power / when idle, nice levels |
 | R5 | POSIX corners (rename over open files, hard links, xattrs, locks, mmap) break git or IDE tooling | Run the `pjdfstest` and `fsx` test suites plus the git test suite inside a mounted volume | Fix it or document the limits |
 
 ## 10. Milestones
 1. ~~Spikes R1 + R2: decide the mount layer~~ **Done:** macFUSE FSKit backend (see DECISIONS.md).
-2. **Core store:** container, headers, redb backend, allocator, commit, crash-test harness, `create`/`check`. No compression yet.
+2. ~~**Core store:** container, headers, redb backend, allocator, commit, crash-test harness, `create`/`check`. No compression yet.~~ **Done.**
 3. **VFS + libfuse adapter:** full read/write, passes basic POSIX tests; then benchmark (R2).
 4. **Codec pipeline:** detection, packs, dedup, zstd/LZMA, squeeze, compaction.
 4b. **Sync-friendly split images:** ~512 MB slices, active vs sealed slices, per-slice throttled/scheduled squeeze, sync-safe handoff (DECISIONS.md → Sync-friendly mode).

@@ -11,9 +11,9 @@
 </p>
 
 > [!WARNING]
-> **chonkfs is in the design phase. There is no usable release yet.** This repository holds the
-> design, the decisions behind it, and the experiments that chose the mount layer. Numbers below
-> are goals or estimates until benchmarks are published.
+> **chonkfs is early in development. There is no usable release yet.** The crash-safe container
+> and `chonkfs create` / `chonkfs check` exist; nothing can be mounted or stored in an image yet.
+> Numbers below are goals or estimates until benchmarks are published.
 
 ## Why
 
@@ -52,7 +52,7 @@ Rough expectation for a typical 200 GB dev folder: about **half the size**. That
 ## Roadmap
 
 1. ~~Design and mount-layer spikes~~ ✅
-2. Core store: single-file container, crash-safe commits, metadata, `create` / `check`
+2. ~~Core store: single-file container, crash-safe commits, metadata, `create` / `check`~~ ✅
 3. File-system core + libfuse adapter, POSIX tests, benchmarks
 4. Compression pipeline: type detection, packing, deduplication, squeeze
 5. Sync-friendly split images: ~512 MB slices so Syncthing/Dropbox only rescan and send what changed
@@ -60,10 +60,19 @@ Rough expectation for a typical 200 GB dev folder: about **half the size**. That
 7. `chonkfs.app`: double-click mounting and a menu bar item
 8. Later: encryption, snapshots, JPEG/zip recompression, NFS add-on, parity across slices, Linux, Windows
 
+## Building
+
+```sh
+cargo build --release          # binary: target/release/chonkfs
+chonkfs create work.chonk      # new empty image
+chonkfs check work.chonk       # verify headers, every metadata copy, allocator, database
+```
+
 ## Docs
 
 - [`DESIGN.md`](DESIGN.md): the full design (format, compression, safety, UX, risks).
 - [`DECISIONS.md`](DECISIONS.md): every decision and spike finding, with reasons.
+- [`FORMAT.md`](FORMAT.md): the on-disk format spec.
 - [`STATE.md`](STATE.md): where development is and what's next.
 - [`spikes/`](spikes/): experiments behind the mount-layer choice.
 
