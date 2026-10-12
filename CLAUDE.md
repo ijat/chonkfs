@@ -25,7 +25,6 @@ spikes/        throwaway experiments, not product code (see spikes/CLAUDE.md)
 - **No kernel extensions, never restart the machine**, and don't ask the user to reboot for chonkfs work.
 - macOS 27+ only. License: MIT OR Apache-2.0.
 - Durability on macOS: commits use `F_FULLFSYNC`; a plain `fsync` isn't enough.
-- The user prefers a single session for coding, not orchestration mode.
 
 ## Environment facts (checked 2026-10-12)
 - macOS 27.0.1, Apple Silicon, Xcode 27.0, cargo 1.92, XcodeGen 2.46 (Homebrew).
