@@ -12,7 +12,7 @@ _Last updated: 2026-10-12. Milestone 2 (core store) done._
   - `chonkfs-store`: `Backing` trait (`F_FULLFSYNC`), allocator (gaps first, deferred frees for rollback), crash-safe commit, mirrored reads; `testing::SimDisk` power-cut simulator.
   - `chonkfs-meta`: redb 4.3.0 inside the image via `StorageBackend` (risk R3 closed), `verify()`.
   - `chonkfs-cli`: `chonkfs create`, `chonkfs check [--rollback N]` (exit 0 ok / 1 problems / 2 can't check).
-  - Golden fixture `tests/fixtures/images/0.1.0/basic.chonk` + test; GitHub Actions CI (macOS + Linux: fmt, clippy, test).
+  - Golden fixture `tests/fixtures/images/0.1.0/basic.chonk` + test; GitHub Actions CI (macOS + Linux: fmt, clippy, test), green on the first run.
   - Findings: DECISIONS.md → Milestone 2.
 - Quality gates pass: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (36 tests; the redb crash test takes ~75 s).
 - Nothing is mounted or running.
@@ -29,7 +29,6 @@ _Last updated: 2026-10-12. Milestone 2 (core store) done._
 - `max_size` stored but not enforced; reserved space (DESIGN §7) not implemented.
 - No FUSE benchmark numbers yet.
 - NFS spike results likely reflect the naive spike server (UNVERIFIED). Irrelevant until the NFS add-on.
-- First CI run on GitHub not yet observed (workflow added in the milestone-2 commit).
 
 ## Pitch (for later marketing)
 - One-liner: "a folder that takes up half the space and still works like a folder." Mount one `.chonk` file; per-type compression, duplicates stored once, self-healing; tools never notice.
