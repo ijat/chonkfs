@@ -1,6 +1,6 @@
 # STATE — resume here
 
-_Last updated: 2026-10-13. Milestone 3 (VFS + libfuse adapter) implemented on branch `orch/m3-vfs-fuse`; review rounds 1 (F1–F3, S1–S3), 2 (F2 again, F4, F5, S4) and 4 (F6, S5, S6) fixed, **awaiting scoped re-review; not merged**._
+_Last updated: 2026-10-13. Milestone 3 merged into `main` (CI green at dd6ecd6). Pre-M4 profiling done (`chonkfs mount --profile`, `bench/profile.sh`); **paused at the user's request after profiling**: no fixes and no M4 work started._
 
 **Start a session from `~/Projects/chonkfs`** so CLAUDE.md and the project memory load. Nothing is mounted or running.
 
@@ -8,7 +8,7 @@ _Last updated: 2026-10-13. Milestone 3 (VFS + libfuse adapter) implemented on br
 - **Design: done.** `DESIGN.md`, `DECISIONS.md`, `FORMAT.md` are current as of M3.
 - **Mount layer:** macFUSE FSKit backend through libfuse3's **low-level** API (C shim in `chonkfs-mount-fuse`). NFS stays a later add-on (don't start it).
 - **Milestone 2: done.** Container, headers, allocator, crash-safe commit, redb backend, `create`/`check`.
-- **Milestone 3: done, pending review and merge.** Workspace crates: `chonkfs-format`, `-store`, `-meta`, `-vfs` (OS-neutral `Filesystem`/`MountBackend`), `-core` (`Volume`: namespace, data path, scheduled commits, orphans, fsck), `-mount-fuse` (only `unsafe`), `-cli` (`create`, `check`, `mount`, `eject`).
+- **Milestone 3: done and merged** (code and security review passed, round 4). Workspace crates: `chonkfs-format`, `-store`, `-meta`, `-vfs` (OS-neutral `Filesystem`/`MountBackend`), `-core` (`Volume`: namespace, data path, scheduled commits, orphans, fsck), `-mount-fuse` (only `unsafe`), `-cli` (`create`, `check`, `mount`, `eject`).
   - Use: `chonkfs create x.chonk; chonkfs mount x.chonk [MOUNTPOINT]; chonkfs eject MOUNTPOINT; chonkfs check x.chonk`. `--sync`, `--readonly`, `--foreground`. User text on durability and stuck mounts: README.
   - Durability (D17): commit ~1 s after activity stops, ≤ 5 s while busy, at eject/SIGTERM; `fsync` is a no-op under FSKit (P9).
   - Tests: unit, proptest, SimDisk power-cut and process-abort crash tests, fsck, golden images (`basic.chonk`, `fs-basic.chonk`), plus gated mount suites (below).
@@ -17,22 +17,26 @@ _Last updated: 2026-10-13. Milestone 3 (VFS + libfuse adapter) implemented on br
 - Review fix round 1 (2026-10-13): registry liveness from the daemon's lock on its own entry (D22 revised), format limits that bound per-read work on crafted images (FORMAT.md → Extent mapping), out-of-range inode numbers/sizes rejected on decode, a quarantined image's contents inherit its quarantine (probed: Gatekeeper honours it). DECISIONS.md → "Milestone 3 — review fix round 1". Gates after the fixes: `cargo test --workspace` 336 / 0 / 40 with FUSE, 332 / 0 / 40 stub; fmt and clippy clean.
 - Review fix round 2 (2026-10-13): bounded waits poll and abandon instead of `alarm(2)` (bench.sh, CLAUDE.md T3); the extra read budget is dropped, the three format limits alone bound a read (≈ 17 × the request); registry probes use shared locks; on a quarantined image, quarantine values stored in the image are ignored and values set through the mount live in memory for that mount only (Gatekeeper probe: blocked). DECISIONS.md → "Milestone 3 — review fix round 2". Gates: `cargo test --workspace` 340 / 0 / 40 with FUSE, 336 / 0 / 40 stub; fmt and clippy clean; gated mount suites (e2e 2, mount 12, posix 21, smoke 4) 5 consecutive clean runs.
 - Review fix round 4 (2026-10-13): on a quarantined image the inherited quarantine is reported on every existing item even when the image's xattr rows are damaged (no EIO); quarantine values set through a quarantined mount are also stored in the image (ignored while it stays quarantined, honoured once trusted; removals stay in the mount); bench verification and the spike's `umount` are bounded. DECISIONS.md → "Milestone 3 — review fix round 4". Gates: `cargo test --workspace` 343 / 0 / 41 with FUSE, 339 / 0 / 41 stub; fmt and clippy clean; gated mount suites (e2e 2, mount 13, posix 21, smoke 4) 5 consecutive clean runs.
+- Profiling change (2026-10-13): gates `cargo test --workspace` 345 / 0 / 41 with FUSE, 341 / 0 / 41 stub; fmt and clippy clean; gated mount suites (e2e 2, mount 13, posix 21, smoke 4) 5 consecutive clean runs.
 - Quality gates (last run, 2026-10-13, before review): `cargo fmt --check` clean; clippy `-D warnings` clean (real FUSE and stub); `cargo test --workspace` 319 passed / 0 failed / 38 ignored with FUSE, 315 / 0 / 38 as the stub. Gated mount suites (posix 21, e2e 2, mount 10, smoke 4) 5 consecutive clean runs after the `O_SYMLINK` fix.
 
 ## Running things
 - Gates: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`; on this Mac with `CHONKFS_REQUIRE_FUSE=1`, and once with `CHONKFS_FUSE_INCLUDE=/nonexistent` (the stub build CI uses).
 - Gated mount suites (one at a time, never in parallel with other mount work): `CHONKFS_REQUIRE_FUSE=1 CHONKFS_MOUNT_TESTS=1 CHONKFS_FSX=<fsx 0.3.2> cargo test -p chonkfs-cli --test posix --test e2e --test mount -- --ignored --test-threads=1`, and `cargo test -p chonkfs-mount-fuse --test smoke -- --ignored --test-threads=1`. Mount-safety rules T1-T3: CLAUDE.md.
 
-## Next: review, then milestone 4 — codec pipeline
-1. Code review (and the accepted security review) of `orch/m3-vfs-fuse`, then merge.
-2. Decide whether to **profile and cut per-request cost before** the codec work (the follow-ups below), since M4 adds CPU on every read and write. Plan: DESIGN §10 item 4 (detection, packs, dedup, zstd/LZMA, squeeze, compaction); `chonkfs-codec` crate with a `Codec` registry; the block-transform stage between codec and store; add `chunk`/`pack`/`dict` tables with a feature bit.
+## Profile result (2026-10-13; DECISIONS.md → "Pre-M4 profile")
+83–97 % of each benchmark step's wall time is outside chonkfs: the macFUSE FSKit round trip (≈ 135–260 µs per request) times many requests per file (copy-in 33.3: 12.8 `statfs`, 8.6 `setattr`; `tar` 17.5; `rm -rf` 12.4). Inside chonkfs, the main cost is one redb write transaction per mutation (≈ 94 µs; 36 s of copy-in's 44 s inside). Commits cost 1 s in total. Reports: `bench/results/2026-10-13-profile/`.
+
+## Next (user decides; paused here)
+1. Optional: cut requests and mutation cost before M4: find who sends the `statfs` flood and why `setattr` comes 8.6× per file (log the valid mask), skip write transactions for no-op `setattr`, check redb `Durability::None` per mutation (UNVERIFIED that it's safe with our backend), look at the double `open` in `tar`. The round trip itself can't be removed from our side.
+2. Then milestone 4, the codec pipeline. Plan: DESIGN §10 item 4 (detection, packs, dedup, zstd/LZMA, squeeze, compaction); `chonkfs-codec` crate with a `Codec` registry; the block-transform stage between codec and store; add `chunk`/`pack`/`dict` tables with a feature bit.
 3. M4 constraint from M3 (I-COHERENT): squeeze must not change visible attributes.
 4. M4 constraint from the M3 review (F4/S1): the direct-mapping caps (64 KiB logical, 69,632 stored, starts ≥ 4 KiB apart) bound a read to ≈ 17 × its length. Chunk and pack mapping kinds (FastCDC ~1 MiB chunks, 64 KiB–4 MiB packs) exceed them: each new kind needs its own caps and a per-kind read bound in FORMAT.md, enforced by the decoder and the reader and checked by fsck, so `check` and the reader keep agreeing.
 
 ## Follow-ups from the M3 benchmark (numbers: DECISIONS.md)
-All candidate fixes are **UNVERIFIED**:
-- **Profile first:** per-request latency counters (tracing) in core and the adapter. A11 (a redb transaction per mutation is well under 1 ms) is not confirmed: copy-in costs 7.8 ms per file and `tar` 3.9 ms per file, far above the ~145 us FSKit floor (P19); where the time goes is unknown.
-- Traversals (`find`, `du`, `rg`, `git status`): readdirplus (entries with attributes) to avoid a lookup + getattr round trip per entry; the floor alone explains only ~6 s of `find`'s 13.7 s.
+All candidate fixes are **UNVERIFIED**; the profile (above) reorders them: request count first, then mutation cost.
+- ~~Profile first~~ done; A11 confirmed (≈ 94 µs per write transaction).
+- Traversals (`find`, `du`, `rg`, `git status`): ≈ 1 lookup per entry at ≈ 140 µs each, chonkfs ≈ 5 µs of it; readdirplus would only help if FSKit used it (UNVERIFIED).
 - Mutations (copy-in, `rm -rf`): batch redb write transactions, a write-back buffer for small files (DESIGN §5 hot path), fewer requests per create (3 today).
 - Reads (read-all, vite build, `rg`): per-file open/read/release cost; avoid the extent checksum + copy per small file where a cached copy exists; zero-copy read replies (copied once today).
 - Space: image is 1.43x the data with no compression (16 MB metadata mirrored x2, held frees, page-table rewrites are suspects); no compaction after `rm -rf` (the file does not shrink).
