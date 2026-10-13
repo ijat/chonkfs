@@ -31,7 +31,7 @@ use chonkfs_vfs::{Filesystem, MountBackend, MountOptions};
 use rustix::process::{Pid, Signal, kill_process};
 use tracing::{error, info, warn};
 
-use crate::registry::{self, Entry, Liveness};
+use crate::registry::{self, Entry, Liveness, Registration};
 
 /// How long a background parent waits for its child's `READY`.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -248,8 +248,8 @@ fn wait_exit(child: &mut Child, timeout: Duration) -> bool {
 enum Phase {
     /// Mounting; not reported yet.
     Mounting,
-    /// Reported live; the registry entry exists.
-    Ready(Entry),
+    /// Reported live; the registry entry exists and is locked.
+    Ready(Registration),
     /// `mount()` returned.
     Done,
 }
@@ -310,10 +310,20 @@ fn serve(args: &Args, detached: bool) -> Result<u8> {
             "{e:#}; the image is consistent as of its last commit"
         ),
     }
+    // Removing the entry tells `eject` the image closed cleanly, so it's
+    // removed only then; otherwise it stays (unlocked once this process
+    // exits) and `eject` reports the close as unconfirmed.
     let was_ready = match ended {
-        Phase::Ready(entry) => {
-            if let Err(e) = entry.remove() {
-                warn!("{e:#}");
+        Phase::Ready(registration) => {
+            if closed.is_ok() {
+                if let Err(e) = registration.remove() {
+                    warn!("{e:#}");
+                }
+            } else {
+                warn!(
+                    entry = ?registration.entry().id,
+                    "leaving the mount's registry entry: the image wasn't closed cleanly"
+                );
             }
             true
         }
@@ -381,17 +391,17 @@ fn open_volume(image: &Path, args: &Args) -> Result<(Volume, String)> {
 /// Refuses a mount point that already has a registered mount, live or not,
 /// without touching the path (plan D22).
 fn refuse_registered(mountpoint: &Path) -> Result<()> {
-    for entry in registry::list()? {
+    for (entry, liveness) in registry::list()? {
         if entry.mountpoint != mountpoint {
             continue;
         }
-        match entry.liveness() {
-            Ok(Liveness::Alive) => bail!(
+        match liveness {
+            Liveness::Alive => bail!(
                 "{} already has a chonkfs mount ({}); eject it first",
                 mountpoint.display(),
                 entry.image.display()
             ),
-            Ok(Liveness::Gone) | Err(_) => bail!(
+            Liveness::Gone => bail!(
                 "a previous chonkfs mount at {} ended abnormally and may be stuck; \
                  run `chonkfs eject {}` or pick another mount point",
                 mountpoint.display(),
@@ -444,19 +454,22 @@ fn announce_when_mounted(
             return;
         }
         if mounted {
-            if let Err(e) = entry.write() {
-                // Without an entry `eject` can't find this mount: unmount
-                // again instead of serving it.
-                error!("{e:#}; unmounting");
-                if detached {
-                    let _ = report_child_error(e);
+            let registration = match entry.register() {
+                Ok(registration) => registration,
+                Err(e) => {
+                    // Without an entry `eject` can't find this mount: unmount
+                    // again instead of serving it.
+                    error!("{e:#}; unmounting");
+                    if detached {
+                        let _ = report_child_error(e);
+                    }
+                    drop(phase);
+                    unmount_self();
+                    return;
                 }
-                drop(phase);
-                unmount_self();
-                return;
-            }
+            };
             announce(image, mountpoint, detached);
-            *phase = Phase::Ready(entry);
+            *phase = Phase::Ready(registration);
             return;
         }
         drop(phase);

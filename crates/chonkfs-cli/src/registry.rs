@@ -3,14 +3,18 @@
 //! daemon of a mount point or image without asking the system's mount table
 //! (which can hang on a mount whose daemon died, plan C-DEADMOUNT).
 //!
-//! A daemon is alive only if its pid exists **and** its image's `flock` is
-//! still held; the lock dies with its process, so a reused pid can't make a
-//! dead mount look alive (plan D22). Entries are never trusted beyond that.
+//! A daemon is alive only if its pid exists **and** it still holds the
+//! exclusive `flock` on its own entry file ([`Registration`]). The lock dies
+//! with its process, so a reused pid can't make a dead mount look alive (plan
+//! D22), and it never depends on the image: an image that was moved, renamed
+//! or deleted while mounted, or that the caller can't open, doesn't make an
+//! entry undecidable (review F1). Entries are never trusted beyond that.
 
 use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use rustix::io::Errno;
@@ -40,11 +44,54 @@ pub(crate) struct Entry {
 /// Whether a registered daemon is still serving.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Liveness {
-    /// Its process exists and holds the image lock.
+    /// Its process exists and holds its entry's lock.
     Alive,
-    /// Its process is gone, or the image lock is free: the mount ended
+    /// Its process is gone, or the entry's lock is free: the mount ended
     /// abnormally (a clean exit removes the entry).
     Gone,
+}
+
+/// How a daemon's registration ended, seen from outside (see
+/// [`Entry::wait_released`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Release {
+    /// The daemon closed the image cleanly and removed its entry.
+    Closed,
+    /// The daemon let go of its entry without removing it: closing the image
+    /// failed, or the process died.
+    NotConfirmed,
+    /// The daemon still held its entry when the wait ran out.
+    TimedOut,
+}
+
+/// A mount's entry while its daemon serves: the entry file, exclusively
+/// `flock`ed for as long as this value lives. The lock is the daemon's proof
+/// of life (see the module docs); the descriptor is close-on-exec and the CLI
+/// never forks, so no other process can inherit it.
+#[derive(Debug)]
+pub(crate) struct Registration {
+    entry: Entry,
+    path: PathBuf,
+    _lock: fs::File,
+}
+
+impl Registration {
+    /// Removes the entry file, then releases the lock. In that order: whoever
+    /// gets the lock afterwards sees the file gone, which is how `eject` tells
+    /// a clean close from a failed one ([`Entry::wait_released`]).
+    pub fn remove(self) -> Result<()> {
+        match fs::remove_file(&self.path) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("can't remove {}", self.path.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The registered entry.
+    pub fn entry(&self) -> &Entry {
+        &self.entry
+    }
 }
 
 impl Entry {
@@ -104,25 +151,41 @@ impl Entry {
         })
     }
 
-    /// Writes the entry atomically (temp file + rename).
-    pub fn write(&self) -> Result<()> {
-        let dir = dir()?;
-        fs::create_dir_all(&dir).with_context(|| format!("can't create {}", dir.display()))?;
+    /// Writes the entry atomically (temp file + rename) and keeps it locked
+    /// until the returned [`Registration`] is dropped or removed.
+    pub fn register(self) -> Result<Registration> {
+        self.register_in(&dir()?)
+    }
+
+    fn register_in(self, dir: &Path) -> Result<Registration> {
+        fs::create_dir_all(dir).with_context(|| format!("can't create {}", dir.display()))?;
         let tmp = dir.join(format!(".{}.tmp", self.id));
-        let path = self.path(&dir);
-        let res = (|| -> io::Result<()> {
+        let path = self.path(dir);
+        let res = (|| -> io::Result<fs::File> {
             let mut f = fs::File::create(&tmp)?;
             f.write_all(self.encode().as_bytes())?;
             f.sync_all()?;
-            fs::rename(&tmp, &path)
+            // Locked before it gets its listed name, so no reader ever sees
+            // this entry unlocked while the daemon lives. A fresh temp file
+            // nobody else knows about: the lock can't be contended.
+            f.try_lock().map_err(io::Error::from)?;
+            fs::rename(&tmp, &path)?;
+            Ok(f)
         })();
-        if res.is_err() {
-            let _ = fs::remove_file(&tmp);
+        match res {
+            Ok(lock) => Ok(Registration {
+                entry: self,
+                path,
+                _lock: lock,
+            }),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                Err(e).with_context(|| format!("can't write {}", path.display()))
+            }
         }
-        res.with_context(|| format!("can't write {}", path.display()))
     }
 
-    /// Removes the entry; already gone is fine.
+    /// Removes a stale entry; already gone is fine.
     pub fn remove(&self) -> Result<()> {
         let path = self.path(&dir()?);
         match fs::remove_file(&path) {
@@ -137,19 +200,52 @@ impl Entry {
         dir.join(format!("{}.{SUFFIX}", self.id))
     }
 
-    /// Whether the daemon still serves (plan D22). Never touches the mount
-    /// point. Fails only if the image can't be inspected (e.g. deleted), in
-    /// which case nothing can be concluded.
-    pub fn liveness(&self) -> Result<Liveness> {
-        if !pid_exists(self.pid) {
-            return Ok(Liveness::Gone);
-        }
-        if image_locked(&self.image)
-            .with_context(|| format!("can't inspect {}", self.image.display()))?
-        {
-            Ok(Liveness::Alive)
-        } else {
-            Ok(Liveness::Gone)
+    /// Waits until the daemon lets go of this entry (it exits, or closes the
+    /// image and drops its [`Registration`]), polling every `poll` until
+    /// `deadline`. Needs neither the image nor the mount point.
+    pub fn wait_released(&self, deadline: Instant, poll: std::time::Duration) -> Release {
+        let path = match dir() {
+            Ok(dir) => self.path(&dir),
+            Err(_) => return Release::NotConfirmed,
+        };
+        wait_released_at(&path, deadline, poll)
+    }
+}
+
+fn wait_released_at(path: &Path, deadline: Instant, poll: std::time::Duration) -> Release {
+    loop {
+        let file = match fs::File::open(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Release::Closed,
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "can't open mount entry");
+                return Release::NotConfirmed;
+            }
+            Ok(file) => file,
+        };
+        match file.try_lock() {
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                drop(file);
+                std::thread::sleep(poll);
+            }
+            Err(fs::TryLockError::WouldBlock) => return Release::TimedOut,
+            Err(fs::TryLockError::Error(e)) => {
+                tracing::warn!(path = %path.display(), error = %e, "can't probe mount entry");
+                return Release::NotConfirmed;
+            }
+            // The daemon removes its entry *before* releasing the lock, so
+            // with the lock in hand the name tells: gone (or replaced) means
+            // it was removed after a clean close.
+            Ok(()) => {
+                let same = match (file.metadata(), fs::symlink_metadata(path)) {
+                    (Ok(held), Ok(named)) => held.dev() == named.dev() && held.ino() == named.ino(),
+                    _ => false,
+                };
+                return if same {
+                    Release::NotConfirmed
+                } else {
+                    Release::Closed
+                };
+            }
         }
     }
 }
@@ -171,11 +267,15 @@ fn home() -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("HOME is not set"))
 }
 
-/// Every readable entry. Unreadable or malformed files are skipped with a
-/// warning: they can't name a daemon to act on.
-pub(crate) fn list() -> Result<Vec<Entry>> {
-    let dir = dir()?;
-    let read = match fs::read_dir(&dir) {
+/// Every readable entry with its daemon's [`Liveness`] at the time of
+/// listing. Unreadable or malformed files are skipped with a warning: they
+/// can't name a mount point or image, so they never block or match anything.
+pub(crate) fn list() -> Result<Vec<(Entry, Liveness)>> {
+    list_in(&dir()?)
+}
+
+fn list_in(dir: &Path) -> Result<Vec<(Entry, Liveness)>> {
+    let read = match fs::read_dir(dir) {
         Ok(read) => read,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| format!("can't read {}", dir.display())),
@@ -189,14 +289,49 @@ pub(crate) fn list() -> Result<Vec<Entry>> {
         let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        match fs::read_to_string(&path).map(|text| Entry::decode(id, &text)) {
-            Ok(Some(entry)) => entries.push(entry),
-            Ok(None) => tracing::warn!(path = %path.display(), "ignoring malformed mount entry"),
+        let read = fs::File::open(&path).and_then(|mut file| {
+            let mut text = String::new();
+            file.read_to_string(&mut text)?;
+            Ok((file, text))
+        });
+        match read {
+            Ok((file, text)) => match Entry::decode(id, &text) {
+                Some(entry) => {
+                    let liveness = liveness(&entry, &file, &path);
+                    entries.push((entry, liveness));
+                }
+                None => tracing::warn!(path = %path.display(), "ignoring malformed mount entry"),
+            },
+            // Removed by its daemon between `read_dir` and here: it ended.
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => tracing::warn!(path = %path.display(), error = %e, "can't read mount entry"),
         }
     }
-    entries.sort_by(|a, b| a.id.cmp(&b.id));
+    entries.sort_by(|a, b| a.0.id.cmp(&b.0.id));
     Ok(entries)
+}
+
+/// Whether `entry`'s daemon still serves (plan D22): its pid exists and the
+/// lock on `file` (the entry file, already open) is held. Never touches the
+/// image or the mount point, so it always reaches a verdict.
+fn liveness(entry: &Entry, file: &fs::File, path: &Path) -> Liveness {
+    if !pid_exists(entry.pid) {
+        return Liveness::Gone;
+    }
+    match file.try_lock() {
+        // Released again when `file` is dropped; only ever contended with a
+        // daemon that took its lock before the entry got this name.
+        Ok(()) => Liveness::Gone,
+        Err(fs::TryLockError::WouldBlock) => Liveness::Alive,
+        // Unexpected on a file this process just read. Gone is the safe
+        // verdict: it never sends `umount` to a mount whose daemon may be
+        // dead (C-DEADMOUNT); wrongly applied to a live daemon, it only
+        // drops that mount's entry, and the mount still ends normally.
+        Err(fs::TryLockError::Error(e)) => {
+            tracing::warn!(path = %path.display(), error = %e, "can't probe mount entry; treating it as gone");
+            Liveness::Gone
+        }
+    }
 }
 
 /// An absolute spelling of `path` that is the same however the user wrote it
@@ -212,20 +347,6 @@ pub(crate) fn normalize(path: &Path) -> Result<PathBuf> {
             .with_context(|| format!("can't resolve {}", parent.display()))?
             .join(name)),
         _ => Ok(abs),
-    }
-}
-
-/// Whether some process holds the image's `flock` (shared or exclusive).
-///
-/// Probes with a non-blocking exclusive lock on a read-only descriptor, so it
-/// detects read-only mounts too and needs no write permission. The probe lock
-/// is released before returning.
-pub(crate) fn image_locked(image: &Path) -> io::Result<bool> {
-    let file = fs::File::open(image)?;
-    match file.try_lock() {
-        Ok(()) => Ok(false),
-        Err(fs::TryLockError::WouldBlock) => Ok(true),
-        Err(fs::TryLockError::Error(e)) => Err(e),
     }
 }
 
@@ -289,19 +410,93 @@ mod tests {
         Ok(())
     }
 
+    fn own_entry(image: &str) -> Entry {
+        Entry::new(image.into(), "/Volumes/mp".into(), "00".into(), false)
+    }
+
+    fn only(dir: &Path) -> Result<(Entry, Liveness)> {
+        let mut all = list_in(dir)?;
+        assert_eq!(all.len(), 1, "{all:?}");
+        Ok(all.remove(0))
+    }
+
+    /// F1: liveness never looks at the image, so a mount whose image was
+    /// moved or deleted (or is unreadable) still resolves to alive or gone.
     #[test]
-    fn lock_probe_sees_shared_and_exclusive_locks() -> Result<()> {
+    fn liveness_follows_the_entry_lock_not_the_image() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("img");
-        fs::write(&path, b"x")?;
-        assert!(!image_locked(&path)?);
-        let holder = fs::File::open(&path)?;
-        holder.lock_shared()?;
-        assert!(image_locked(&path)?);
-        holder.unlock()?;
-        assert!(!image_locked(&path)?);
-        holder.lock()?;
-        assert!(image_locked(&path)?);
+        let reg = own_entry("/nonexistent/moved.chonk").register_in(dir.path())?;
+        assert_eq!(only(dir.path())?, (reg.entry().clone(), Liveness::Alive));
+        // Probing twice doesn't disturb the daemon's lock.
+        assert_eq!(only(dir.path())?.1, Liveness::Alive);
+        // A daemon that died (lock released) leaves a gone entry, even though
+        // its pid (this process) still exists: pid reuse can't revive it.
+        drop(reg);
+        assert_eq!(only(dir.path())?.1, Liveness::Gone);
+        Ok(())
+    }
+
+    #[test]
+    fn a_held_lock_with_a_dead_pid_is_gone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut child = std::process::Command::new("/usr/bin/true").spawn()?;
+        let dead = i32::try_from(child.id())?;
+        child.wait()?;
+        let mut e = own_entry("/nonexistent/x.chonk");
+        e.pid = dead;
+        let _reg = e.register_in(dir.path())?;
+        assert_eq!(only(dir.path())?.1, Liveness::Gone);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_and_foreign_files_are_skipped() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("junk.mount"), b"\xff\xfe not utf-8")?;
+        fs::write(dir.path().join("half.mount"), b"pid=1\n")?;
+        fs::write(
+            dir.path().join("other.txt"),
+            b"pid=1\nimage=/a\nmountpoint=/b\n",
+        )?;
+        assert!(list_in(dir.path())?.is_empty());
+        Ok(())
+    }
+
+    fn entry_path(dir: &Path, reg: &Registration) -> PathBuf {
+        reg.entry().path(dir)
+    }
+
+    #[test]
+    fn release_tells_a_clean_close_from_an_unconfirmed_one() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let poll = std::time::Duration::from_millis(5);
+        let now = Instant::now;
+
+        let reg = own_entry("/x").register_in(dir.path())?;
+        let path = entry_path(dir.path(), &reg);
+        assert_eq!(wait_released_at(&path, now(), poll), Release::TimedOut);
+        reg.remove()?;
+        assert_eq!(wait_released_at(&path, now(), poll), Release::Closed);
+
+        let reg = own_entry("/y").register_in(dir.path())?;
+        let path = entry_path(dir.path(), &reg);
+        drop(reg);
+        assert_eq!(
+            wait_released_at(&path, now(), poll),
+            Release::NotConfirmed,
+            "released without removing: the close failed or the daemon died"
+        );
+
+        // A daemon that closes while eject waits.
+        let reg = own_entry("/z").register_in(dir.path())?;
+        let path = entry_path(dir.path(), &reg);
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            reg.remove()
+        });
+        let deadline = now() + std::time::Duration::from_secs(30);
+        assert_eq!(wait_released_at(&path, deadline, poll), Release::Closed);
+        closer.join().map_err(|_| anyhow!("closer panicked"))??;
         Ok(())
     }
 

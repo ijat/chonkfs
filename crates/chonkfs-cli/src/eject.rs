@@ -5,6 +5,12 @@
 //! Exit status: 0 ejected and the image confirmed closed cleanly; 1 busy
 //! (files open); 2 anything else, including a daemon that died (D22).
 //!
+//! "Confirmed closed cleanly" is the daemon's own verdict: it removes its
+//! registry entry only after closing the image succeeded, and releases the
+//! entry's lock only after that ([`registry::Registration::remove`]). So
+//! neither liveness nor the close check needs the image at its registered
+//! path: a mount whose image was moved or deleted ejects by mount point.
+//!
 //! The only thing ever done to a mount point is `/sbin/umount` while its
 //! daemon is verifiably alive, with a bounded wait (plan C-DEADMOUNT, T3):
 //! no mount-table queries, no `stat`, no `diskutil`.
@@ -16,9 +22,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use chonkfs_store::{FileBacking, OpenOptions, Store};
 
-use crate::registry::{self, Entry, Liveness};
+use crate::registry::{self, Entry, Liveness, Release};
 
 /// Longest wait for `umount` to return (T3).
 const UMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -28,13 +33,10 @@ const DISKUTIL_HINT: &str = " -- try 'diskutil unmount'";
 
 pub(crate) fn run(target: &Path, force: bool, timeout: Duration) -> Result<u8> {
     let wanted = registry::normalize(target)?;
-    let mut found = Vec::new();
-    for entry in registry::list()? {
-        if entry.mountpoint == wanted || entry.image == wanted {
-            let liveness = entry.liveness()?;
-            found.push((entry, liveness));
-        }
-    }
+    let mut found: Vec<_> = registry::list()?
+        .into_iter()
+        .filter(|(entry, _)| entry.mountpoint == wanted || entry.image == wanted)
+        .collect();
     // A live daemon wins over stale entries for the same path.
     found.sort_by_key(|(_, l)| *l != Liveness::Alive);
     let Some((entry, liveness)) = found.into_iter().next() else {
@@ -74,45 +76,28 @@ fn eject_live(entry: &Entry, force: bool, timeout: Duration) -> Result<u8> {
         ),
     }
 
-    // The daemon closes the image after the kernel unmounted it; its lock
-    // goes away once the image file is closed.
-    let deadline = Instant::now() + timeout;
-    while registry::image_locked(&entry.image)
-        .with_context(|| format!("can't inspect {}", entry.image.display()))?
-    {
-        if Instant::now() >= deadline {
-            bail!(
-                "unmounted {}, but couldn't confirm the image was closed within {} s",
-                mp.display(),
-                timeout.as_secs()
-            );
+    // The daemon closes the image after the kernel unmounted it, then
+    // removes its entry and exits.
+    match entry.wait_released(Instant::now() + timeout, POLL) {
+        Release::Closed => {
+            println!("ejected {}", mp.display());
+            Ok(0)
         }
-        thread::sleep(POLL);
+        Release::TimedOut => bail!(
+            "unmounted {}, but couldn't confirm the image was closed within {} s",
+            mp.display(),
+            timeout.as_secs()
+        ),
+        Release::NotConfirmed => {
+            entry.remove()?;
+            bail!(
+                "unmounted {}, but couldn't confirm the image was closed cleanly (its last \
+                 commit is intact; `chonkfs check {}`; see the mount's log)",
+                mp.display(),
+                entry.image.display()
+            )
+        }
     }
-    if !entry.read_only && !closed_cleanly(&entry.image)? {
-        bail!(
-            "unmounted {}, but couldn't confirm the image was closed: it isn't marked closed \
-             cleanly (its last commit is intact; see the mount's log)",
-            mp.display()
-        );
-    }
-    entry.remove()?;
-    println!("ejected {}", mp.display());
-    Ok(0)
-}
-
-fn closed_cleanly(image: &Path) -> Result<bool> {
-    let backing = FileBacking::open(image, false)
-        .with_context(|| format!("can't open {}", image.display()))?;
-    let (_, report) = Store::open(
-        backing,
-        OpenOptions {
-            writable: false,
-            rollback: 0,
-        },
-    )
-    .with_context(|| format!("can't open {}", image.display()))?;
-    Ok(report.was_clean)
 }
 
 enum Umount {

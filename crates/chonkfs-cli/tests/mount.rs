@@ -379,6 +379,36 @@ fn sync_mount_commits_before_the_write_returns() {
     env.assert_check_clean(&img);
 }
 
+/// F1: neither liveness nor eject's close check needs the image at its
+/// registered path. Moving or deleting the image while mounted still ejects
+/// by mount point, cleanly, and leaves no entry behind.
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn eject_by_mount_point_works_after_the_image_moved_or_was_deleted() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.image("moving");
+    let mp = env.mountpoint();
+    env.mount_bg(&img, &mp, &[]);
+    write_file(mp.join("a.txt"), b"moved".to_vec());
+    let moved = env.dir().join("moved.chonk");
+    fs::rename(&img, &moved).unwrap();
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(env.registry_entries().is_empty());
+    env.assert_check_clean(&moved);
+
+    // Read-only, and the image deleted outright.
+    env.mount_bg(&moved, &mp, &["--readonly"]);
+    assert_eq!(read_file(mp.join("a.txt")), b"moved");
+    fs::remove_file(&moved).unwrap();
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(env.registry_entries().is_empty());
+}
+
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn a_stale_entry_is_reported_and_blocks_its_mount_point() {
@@ -414,12 +444,16 @@ fn a_stale_entry_is_reported_and_blocks_its_mount_point() {
     };
     let write_entry = || write_entry_for(dead_pid);
 
-    // Alive needs both a live pid and a held image lock (D22): a live pid
-    // (this test) with a free lock is gone, and so is a dead pid while
+    // Alive needs both a live pid and a held entry lock (D22, F1): a live
+    // pid (this test) with a free lock is gone, and so is a dead pid while
     // something else holds the lock.
     for (pid, hold_lock) in [(std::process::id(), false), (dead_pid, true)] {
         write_entry_for(pid);
-        let lock = hold_lock.then(|| FileBacking::open(&img, false).unwrap());
+        let lock = hold_lock.then(|| {
+            let f = File::open(&entry).unwrap();
+            f.try_lock().unwrap();
+            f
+        });
         let o = env.eject(&mp);
         drop(lock);
         assert_eq!(
