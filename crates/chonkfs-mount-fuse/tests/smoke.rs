@@ -212,6 +212,7 @@ fn mount(image: &Image) -> Mounted {
         read_only: false,
         attr_timeout: Duration::from_secs(1),
         entry_timeout: Duration::from_secs(1),
+        inherited_xattrs: Vec::new(),
     };
     let daemon = thread::spawn(move || FuseBackend.mount(fs, &opts));
     let mut m = Mounted {

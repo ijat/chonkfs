@@ -263,6 +263,15 @@ fn serve(args: &Args, detached: bool) -> Result<u8> {
     refuse_registered(&target.mountpoint)?;
 
     let parent_dev = check_mountpoint(&target.mountpoint)?;
+    let inherited_xattrs = quarantine_of(&target.image)?
+        .map(|value| {
+            info!(
+                image = %target.image.display(),
+                "the image is quarantined; its contents report the same quarantine"
+            );
+            vec![(QUARANTINE.as_bytes().to_vec(), value)]
+        })
+        .unwrap_or_default();
     let (volume, uuid) = open_volume(&target.image, args)?;
     let volume = Arc::new(volume);
     let entry = Entry::new(
@@ -287,6 +296,7 @@ fn serve(args: &Args, detached: bool) -> Result<u8> {
         read_only: args.read_only,
         attr_timeout: Duration::from_secs(1),
         entry_timeout: Duration::from_secs(1),
+        inherited_xattrs,
     };
     info!(image = %target.image.display(), mountpoint = %target.mountpoint.display(), "mounting");
     let fs: Arc<dyn Filesystem> = volume.clone();
@@ -338,6 +348,39 @@ fn serve(args: &Args, detached: bool) -> Result<u8> {
         Err(e) => Err(e.into()),
         Ok(()) if !was_ready => Err(anyhow!("the volume was unmounted before it was ready")),
         Ok(()) => closed.map(|()| 0),
+    }
+}
+
+/// The extended attribute macOS puts on downloaded files; Gatekeeper checks
+/// only items that carry it.
+const QUARANTINE: &str = "com.apple.quarantine";
+
+/// Largest quarantine value read from an image (real ones are well under
+/// 1 KiB).
+const MAX_QUARANTINE_LEN: usize = 64 * 1024;
+
+/// The image file's own `com.apple.quarantine` value, if it has one.
+///
+/// A downloaded image is quarantined, but the attacker controls every
+/// attribute inside it; without this, its contents would come out
+/// unquarantined and skip Gatekeeper (security review S2). The volume reports
+/// this value on every item that has no quarantine of its own (probed: FSKit
+/// passes it to Gatekeeper, DECISIONS.md → S2). Fails closed: if the image's
+/// attributes can't be read, nothing is mounted.
+fn quarantine_of(image: &Path) -> Result<Option<Vec<u8>>> {
+    let mut value = Vec::with_capacity(MAX_QUARANTINE_LEN);
+    match rustix::fs::getxattr(
+        image,
+        QUARANTINE,
+        rustix::buffer::spare_capacity(&mut value),
+    ) {
+        Ok(_) => Ok(Some(value)),
+        // No attribute, or a file system without attributes: not quarantined.
+        Err(rustix::io::Errno::NOATTR | rustix::io::Errno::NOTSUP) => Ok(None),
+        Err(e) => Err(anyhow!(
+            "can't check whether {} is quarantined: {e}",
+            image.display()
+        )),
     }
 }
 

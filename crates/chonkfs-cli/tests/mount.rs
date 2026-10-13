@@ -379,6 +379,74 @@ fn sync_mount_commits_before_the_write_returns() {
     env.assert_check_clean(&img);
 }
 
+const QUARANTINE: &str = "com.apple.quarantine";
+
+/// An item's `com.apple.quarantine`, read through the mount (bounded).
+fn quarantine(path: PathBuf) -> Option<Vec<u8>> {
+    within("getxattr", move || {
+        let mut v = Vec::with_capacity(4096);
+        rustix::fs::getxattr(&path, QUARANTINE, rustix::buffer::spare_capacity(&mut v))
+            .ok()
+            .map(|_| v)
+    })
+}
+
+fn xattr_names(path: PathBuf) -> Vec<u8> {
+    within("listxattr", move || {
+        let mut v = Vec::with_capacity(4096);
+        rustix::fs::listxattr(&path, rustix::buffer::spare_capacity(&mut v)).unwrap();
+        v
+    })
+}
+
+/// S2: a quarantined image's contents report its quarantine (so Gatekeeper
+/// checks them, as for a quarantined disk image); an item's own value wins,
+/// and nothing is written into the image.
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn a_quarantined_images_contents_report_its_quarantine() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.image("quarantined");
+    let mp = env.mountpoint();
+    let value = b"0081;6acdef41;chonkfs-test;".to_vec();
+    rustix::fs::setxattr(&img, QUARANTINE, &value, rustix::fs::XattrFlags::empty()).unwrap();
+
+    env.mount_bg(&img, &mp, &[]);
+    write_file(mp.join("a.txt"), b"a".to_vec());
+    write_file(mp.join("own.txt"), b"o".to_vec());
+    let d = mp.join("d");
+    within("mkdir", move || fs::create_dir(d)).unwrap();
+    for item in [mp.clone(), mp.join("a.txt"), mp.join("d")] {
+        assert_eq!(quarantine(item.clone()), Some(value.clone()), "{item:?}");
+    }
+    let names = xattr_names(mp.join("a.txt"));
+    assert!(
+        names.split(|b| *b == 0).any(|n| n == QUARANTINE.as_bytes()),
+        "{names:?}"
+    );
+    let own = mp.join("own.txt");
+    within("setxattr", move || {
+        rustix::fs::setxattr(&own, QUARANTINE, b"own", rustix::fs::XattrFlags::empty())
+    })
+    .unwrap();
+    assert_eq!(quarantine(mp.join("own.txt")), Some(b"own".to_vec()));
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+
+    // Without the image's quarantine only the stored value is left.
+    rustix::fs::removexattr(&img, QUARANTINE).unwrap();
+    env.mount_bg(&img, &mp, &[]);
+    assert_eq!(quarantine(mp.join("a.txt")), None);
+    assert_eq!(quarantine(mp.clone()), None);
+    assert_eq!(quarantine(mp.join("own.txt")), Some(b"own".to_vec()));
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    env.assert_check_clean(&img);
+}
+
 /// F1: neither liveness nor eject's close check needs the image at its
 /// registered path. Moving or deleting the image while mounted still ejects
 /// by mount point, cleanly, and leaves no entry behind.

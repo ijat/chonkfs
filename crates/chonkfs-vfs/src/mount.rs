@@ -21,6 +21,13 @@ pub struct MountOptions {
     pub attr_timeout: Duration,
     /// How long the kernel may cache name lookups, for backends that honour it.
     pub entry_timeout: Duration,
+    /// Extended attributes `(name, value)` every item reports when it has no
+    /// attribute of that name itself: a read-only overlay that is never
+    /// stored. Setting the name on an item stores the item's own value, which
+    /// then wins. Used to carry a downloaded image's quarantine
+    /// (`com.apple.quarantine`) onto everything inside it, so Gatekeeper
+    /// still checks what the image contains.
+    pub inherited_xattrs: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// Why mounting or serving failed.

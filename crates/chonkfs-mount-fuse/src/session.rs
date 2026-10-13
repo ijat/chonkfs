@@ -52,6 +52,8 @@ pub(crate) struct Session {
     pub(crate) attr_timeout: Duration,
     pub(crate) entry_timeout: Duration,
     pub(crate) case_insensitive: bool,
+    /// [`MountOptions::inherited_xattrs`].
+    pub(crate) inherited_xattrs: Vec<(Vec<u8>, Vec<u8>)>,
     /// Set when the session must not serve (failed start): every request
     /// gets EIO until the unmount it triggered completes.
     refusing: AtomicBool,
@@ -152,6 +154,7 @@ pub(crate) fn run(fs: Arc<dyn Filesystem>, opts: &MountOptions) -> Result<(), Mo
         attr_timeout: opts.attr_timeout,
         entry_timeout: opts.entry_timeout,
         case_insensitive,
+        inherited_xattrs: opts.inherited_xattrs.clone(),
         refusing: AtomicBool::new(false),
         failure: Mutex::new(None),
         destroyed: AtomicBool::new(false),

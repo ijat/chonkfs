@@ -86,6 +86,10 @@ chonkfs commits about 1 s after activity stops, at least every 5 s while busy, a
 - `ctime` right after `setxattr` can look stale until the volume is remounted (FSKit re-reads attributes only after its own changes).
 - `flock`/`fcntl` locks work between processes on the same Mac (the kernel handles them); they aren't visible inside the image.
 
+### Images from other people
+
+A downloaded image carries macOS's quarantine (`com.apple.quarantine`). chonkfs passes it on: every file and folder in the mounted volume that has no quarantine of its own reports the image's, so Gatekeeper checks apps and scripts from the image just as it would for a quarantined disk image (checked on macOS 27: an unsigned app inside a quarantined image is blocked). Nothing is written into the image for this, and `xattr -d com.apple.quarantine` on an item inside can't remove the inherited value; remove it from the image file itself (`xattr -d com.apple.quarantine work.chonk`) and remount if you trust the image. Damaged or hostile images make reads fail with an I/O error instead of hanging the volume: per read, chonkfs never loads much more stored data than was asked for.
+
 ### If a mount gets stuck
 
 If the chonkfs process dies without unmounting (for example `kill -9`), macOS can keep listing the mount, and programs that touch it (`mount`, `df`, Finder, `ls`) may hang. The image is fine: run `chonkfs check work.chonk`. Always stop a mounted volume with `chonkfs eject` (or SIGTERM / Ctrl-C), never `kill -9`, and don't run `diskutil` on the mount path. `chonkfs eject` on a mount whose process is gone says so and clears its record, but it can't clear macOS's side; that has needed help from the user (see [`DECISIONS.md`](DECISIONS.md) → Milestone 3, P18).
