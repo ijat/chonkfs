@@ -123,9 +123,9 @@ fn entries_the_consumer_did_not_take_are_still_listed_after_deletions() {
     let f = fixture(false);
     let v = &f.vol;
     let total = 40;
-    let inos: Vec<_> = (0..total)
-        .map(|i| touch(v, ROOT, &format!("e{i:02}")))
-        .collect();
+    for i in 0..total {
+        touch(v, ROOT, &format!("e{i:02}"));
+    }
     let fh = v.opendir(&CTX, ROOT).unwrap();
     // One batch carries everything; the consumer takes the first 30 entries
     // (". .." + e00..e27) and the program deletes what it has seen.
