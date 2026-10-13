@@ -760,3 +760,84 @@ pub fn set_next_pack(vol: &Volume, next: Option<u64>) {
 pub fn pack_cache_stats(vol: &Volume) -> PackCacheStats {
     vol.shared.cache.stats()
 }
+
+/// Where the space of a committed image goes (see [`image_space`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageSpace {
+    /// End of the extent area (the file is this plus the tail header).
+    pub data_end: u64,
+    /// Blocks of live file data: kind-1 extents and pack extents.
+    pub data: u64,
+    /// Blocks of live metadata: both copies of every metadata block, of the
+    /// page table and of the allocator state.
+    pub metadata: u64,
+    /// Roots kept for rollback, the newest included.
+    pub roots: usize,
+}
+
+impl ImageSpace {
+    /// Bytes of the extent area that hold nothing live (free gaps, space
+    /// waiting for the ring).
+    pub fn slack(&self) -> u64 {
+        (self.data_end - chonkfs_format::DATA_START).saturating_sub(self.data + self.metadata)
+    }
+}
+
+/// Measures a committed image: its extent area against the blocks its
+/// newest root keeps live.
+///
+/// # Panics
+///
+/// If the image doesn't open or a row doesn't decode.
+#[allow(clippy::expect_used)]
+pub fn image_space(image: Vec<u8>) -> ImageSpace {
+    let blocks = |len: u32| u64::from(len).div_ceil(4096) * 4096;
+    let (store, _) = Store::open(
+        SimDisk::from_image(image),
+        OpenOptions {
+            writable: false,
+            rollback: 0,
+        },
+    )
+    .expect("open store");
+    let header = store.header().expect("header");
+    let root = *header.current_root().expect("a root");
+    let mirrored =
+        |m: &chonkfs_format::MirrorRef| m.copies.iter().map(|c| blocks(c.len)).sum::<u64>();
+    let mut metadata = mirrored(&root.alloc);
+    if let Some(table_ref) = root.meta {
+        metadata += mirrored(&table_ref);
+        let table = chonkfs_format::MetaPageTable::decode(
+            &store.read_mirrored(&table_ref).expect("page table"),
+        )
+        .expect("decode page table");
+        metadata += table.blocks.iter().flatten().map(mirrored).sum::<u64>();
+    }
+    let data_end = store.data_end().expect("data end");
+    let meta = Meta::open(Arc::new(store)).expect("open meta");
+    let txn = meta.db().begin_read().expect("read txn");
+    let mut data = 0;
+    for row in txn
+        .open_table(EXTMAP)
+        .expect("extmap")
+        .iter()
+        .expect("iter")
+    {
+        let (_, v) = row.expect("row");
+        if let Mapping::Direct(d) = Mapping::decode(v.value()).expect("mapping") {
+            data += blocks(d.extent.len);
+        }
+    }
+    if let Ok(t) = txn.open_table(PACK) {
+        for row in t.iter().expect("iter") {
+            let (_, v) = row.expect("row");
+            data += blocks(PackRecord::decode(v.value()).expect("pack").extent.len);
+        }
+    }
+    ImageSpace {
+        data_end,
+        data,
+        metadata,
+        roots: header.roots.len(),
+    }
+}

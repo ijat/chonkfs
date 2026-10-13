@@ -1,0 +1,456 @@
+//! Relocation and compaction: live extents only ever move down, nothing
+//! visible changes (I-COHERENT), refcounts stay exact (I-REF), a row the
+//! user changes first wins (C-CAS), and `compact` leaves one root and a file
+//! cut to its live data.
+
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+
+use chonkfs_core::testing::{
+    Fixture, committed_sequence, fixture_with, force_commit, image_space, is_bg_dirty, is_dirty,
+    mappings, namespace_rows, pack_file_as, pack_rows, ref_problems, reopen, set_race_hook,
+    verify_image, while_squeezing,
+};
+use chonkfs_core::{CompactReport, CoreError, SqueezeOptions, Volume};
+use chonkfs_format::{CodecId, Level, Mapping, ROOT_RING_LEN};
+use chonkfs_store::testing::SimDisk;
+use chonkfs_store::{OpenOptions, Store, StoreError};
+use chonkfs_vfs::{Filesystem, Ino, VfsError};
+use common::*;
+
+const MIB: usize = 1 << 20;
+/// Free or pinned bytes a compacted image may keep besides its live data.
+const SLACK: u64 = 16 * 4096;
+/// And the metadata blocks redb rewrites as it closes, after the last
+/// compaction pass (their old copies become gaps): up to 8 blocks, both
+/// copies (measured: 4.5 on the tree below).
+const METADATA_SLACK: u64 = 8 * 2 * 16 * 1024;
+
+/// A volume without a pack cache, so every read goes to the extents.
+fn quiet() -> Fixture {
+    fixture_with(false, |o| o.pack_cache_bytes = 0)
+}
+
+/// Writes `data` (any length) to a new file `name`.
+fn file(v: &Volume, parent: Ino, name: &str, data: &[u8]) -> Ino {
+    let ino = touch(v, parent, name);
+    for (i, part) in data.chunks(MIB).enumerate() {
+        put(v, ino, (i * MIB) as u64, part);
+    }
+    ino
+}
+
+/// Offsets of every kind-1 extent of `ino`, by file offset.
+fn block_offsets(v: &Volume, ino: Ino) -> BTreeMap<u64, u64> {
+    mappings(v, ino.0)
+        .into_iter()
+        .filter_map(|(at, m)| match m {
+            Mapping::Direct(d) => Some((at, d.extent.offset)),
+            Mapping::Chunk(_) => None,
+        })
+        .collect()
+}
+
+fn pack_offsets(v: &Volume) -> BTreeMap<u64, u64> {
+    pack_rows(v)
+        .into_iter()
+        .map(|(id, p)| (id, p.extent.offset))
+        .collect()
+}
+
+/// Commits a full ring's worth, so space freed before is reusable.
+fn turn_the_ring(v: &Volume) {
+    for _ in 0..=ROOT_RING_LEN {
+        force_commit(v);
+    }
+}
+
+fn assert_consistent(f: &Fixture, what: &str) {
+    let problems = ref_problems(&f.vol);
+    assert!(problems.is_empty(), "{what}: {problems:#?}");
+    assert_image_clean(f, what);
+}
+
+/// A file of kind-1 blocks low down whose space is free again, and above it
+/// `high` (kind-1 blocks) and two small files packed into packs of their own.
+struct Layout {
+    high: Ino,
+    small: [Ino; 2],
+}
+
+fn tail_layout(f: &Fixture) -> Layout {
+    let v = &f.vol;
+    file(v, ROOT, "low", &noise(1, 2 * MIB));
+    let high = file_with(v, ROOT, "high", &noise(2, 300_000));
+    let small = [
+        file_with(v, ROOT, "small-0", &text(3, 20_000)),
+        file_with(v, ROOT, "small-1", &text(4, 30_000)),
+    ];
+    for ino in small {
+        pack_file_as(v, ino.0, Some(CodecId::RAW));
+    }
+    force_commit(v);
+    v.unlink(&CTX, ROOT, b"low").unwrap();
+    v.commit_now().unwrap();
+    turn_the_ring(v);
+    Layout { high, small }
+}
+
+#[test]
+fn relocation_moves_tail_extents_down_and_changes_nothing_visible() {
+    let f = quiet();
+    let v = &f.vol;
+    let l = tail_layout(&f);
+    let (rows, tree, stats) = (namespace_rows(v), snapshot(v), attrs(v));
+    let (blocks, packs) = (block_offsets(v, l.high), pack_offsets(v));
+    assert_eq!((blocks.len(), packs.len()), (5, 2));
+    let roots = image_space(f.disk.image()).roots;
+    let end = image_space(f.disk.image()).data_end;
+
+    let seq = committed_sequence(v);
+    let r = v.relocate().unwrap();
+    assert_eq!(r.extents_moved, 7, "{r:?}");
+    assert_eq!(committed_sequence(v), seq + 1, "one commit for the pass");
+    assert!(!is_dirty(v) && !is_bg_dirty(v));
+    assert_eq!((r.skipped, r.no_room), (0, 0), "{r:?}");
+
+    // Every moved extent went down; the mappings and packs are the same.
+    let (blocks_now, packs_now) = (block_offsets(v, l.high), pack_offsets(v));
+    for (at, off) in &blocks {
+        assert!(
+            blocks_now[at] < *off,
+            "block at {at}: {} >= {off}",
+            blocks_now[at]
+        );
+    }
+    for (id, off) in &packs {
+        assert!(
+            packs_now[id] < *off,
+            "pack {id}: {} >= {off}",
+            packs_now[id]
+        );
+    }
+    assert_eq!(
+        namespace_rows(v),
+        rows,
+        "an inode, dirent, xattr or symlink row changed"
+    );
+    assert_eq!(snapshot(v), tree);
+    assert_eq!(attrs(v), stats, "a getattr result changed");
+    assert_consistent(&f, "after relocation");
+    let space = image_space(f.disk.image());
+    assert_eq!(space.roots, roots, "relocation keeps every root");
+    assert_eq!(
+        space.data_end, end,
+        "the moved-from space waits for the ring"
+    );
+
+    // Nothing left to move: a second pass does nothing, and commits nothing.
+    let seq = committed_sequence(v);
+    assert_eq!(v.relocate().unwrap().extents_moved, 0);
+    assert_eq!(committed_sequence(v), seq);
+
+    // Once the ring lets go, plain commits trim the file.
+    turn_the_ring(v);
+    let space = image_space(f.disk.image());
+    assert!(space.data_end < end, "{} >= {end}", space.data_end);
+    let (_, again) = reopen(f.disk.image(), &f.clock);
+    assert_eq!(snapshot(&again), tree);
+    let _ = l.small;
+}
+
+#[test]
+fn nothing_moves_up_when_no_gap_below_fits() {
+    let f = quiet();
+    let v = &f.vol;
+    file(v, ROOT, "low", &noise(1, MIB));
+    file(v, ROOT, "high", &noise(2, MIB));
+    force_commit(v);
+    v.unlink(&CTX, ROOT, b"low").unwrap();
+    v.commit_now().unwrap();
+    turn_the_ring(v);
+    // A filler takes every gap a 64 KiB block fits in, and then some at the
+    // end: the blocks at the top of the image have nowhere lower to go.
+    let (store, _) =
+        Store::open(SimDisk::from_image(f.disk.image()), OpenOptions::default()).unwrap();
+    let slots: u64 = store
+        .alloc_state()
+        .unwrap()
+        .free
+        .iter()
+        .map(|g| g.len / 65536)
+        .sum();
+    assert!(slots >= 16, "the deleted file left room: {slots}");
+    let filler = file(v, ROOT, "filler", &noise(3, (slots as usize + 8) * 65536));
+    let blocks = block_offsets(v, filler);
+    let end = store.data_end().unwrap();
+
+    let r = v.relocate().unwrap();
+    assert_eq!(r.extents_moved, 0, "{r:?}");
+    assert!(r.no_room >= 1, "{r:?}");
+    assert_eq!(
+        block_offsets(v, filler),
+        blocks,
+        "nothing moved, up or down"
+    );
+    assert_consistent(&f, "after relocation without room");
+    assert!(image_space(f.disk.image()).data_end >= end);
+}
+
+/// Runs `op` on another thread and, each time it reaches `point` (holding no
+/// lock there), runs `at(volume, n)` on this thread before it goes on.
+fn pausing<T: Send>(
+    v: &Volume,
+    point: &'static str,
+    op: impl FnOnce(&Volume) -> T + Send,
+    mut at: impl FnMut(&Volume, usize),
+) -> T {
+    // `true`: paused at the point; `false`: `op` returned.
+    let (tx, rx) = mpsc::channel::<bool>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let go_rx = Mutex::new(go_rx);
+    let hook_tx = Mutex::new(tx.clone());
+    set_race_hook(v, move |p| {
+        if p == point && hook_tx.lock().unwrap().send(true).is_ok() {
+            let _ = go_rx.lock().unwrap().recv();
+        }
+    });
+    let out = std::thread::scope(|s| {
+        let worker = s.spawn(|| {
+            let out = op(v);
+            let _ = tx.send(false);
+            out
+        });
+        let mut n = 0;
+        while rx.recv().unwrap() {
+            at(v, n);
+            n += 1;
+            go_tx.send(()).unwrap();
+        }
+        worker.join().unwrap()
+    });
+    set_race_hook(v, |_| {});
+    out
+}
+
+#[test]
+fn a_row_the_user_changes_before_the_move_wins() {
+    let f = quiet();
+    let v = &f.vol;
+    let l = tail_layout(&f);
+    let mut model = noise(2, 300_000);
+    let r = pausing(
+        v,
+        "relocate:before-apply",
+        |v| v.relocate().unwrap(),
+        |v, n| {
+            if n != 0 {
+                return;
+            }
+            // A write replaces a block's row; a deleted file takes its pack.
+            put(v, l.high, 70_000, b"user bytes");
+            model[70_000..70_010].copy_from_slice(b"user bytes");
+            v.unlink(&CTX, ROOT, b"small-1").unwrap();
+            v.commit_now().unwrap();
+        },
+    );
+    assert_eq!(r.skipped, 2, "{r:?}");
+    assert_eq!(r.extents_moved, 5, "{r:?}");
+    assert_eq!(read_all(v, l.high, 300_000), model);
+    assert_eq!(read_all(v, l.small[0], 20_000), text(3, 20_000));
+    assert!(find(v, ROOT, "small-1").is_err());
+    assert_eq!(pack_rows(v).len(), 1);
+    assert_consistent(&f, "after the race");
+}
+
+#[test]
+fn relocation_refuses_while_a_squeeze_runs_and_on_a_read_only_volume() {
+    let f = quiet();
+    let r = while_squeezing(&f.vol, || f.vol.relocate());
+    assert!(matches!(r, Err(CoreError::Vfs(VfsError::Busy))), "{r:?}");
+    f.vol.commit_now().unwrap();
+    let ro = open_read_only(f.disk.image());
+    assert!(matches!(
+        ro.relocate(),
+        Err(CoreError::Vfs(VfsError::ReadOnly))
+    ));
+    assert!(matches!(
+        ro.compact(),
+        Err(CoreError::Vfs(VfsError::ReadOnly))
+    ));
+}
+
+/// A tree that squeeze shrinks a lot, squeezed: the image keeps the raw
+/// extents it replaced for the ring.
+fn squeezed_tree(f: &Fixture) {
+    let v = &f.vol;
+    golden_tree(v);
+    let more = mkdir(v, ROOT, "more");
+    for i in 0..40 {
+        file_with(
+            v,
+            more,
+            &format!("t{i}"),
+            &text(i % 7, 3000 + 500 * i as usize),
+        );
+    }
+    file(
+        v,
+        more,
+        "big",
+        &[text(9, 2 * MIB), noise(5, 400_000)].concat(),
+    );
+    file_with(v, more, "dup", &text(9, MIB));
+    v.commit_now().unwrap();
+    let opts = SqueezeOptions {
+        threads: 2,
+        level: Some(Level::Balanced),
+        ..SqueezeOptions::default()
+    };
+    let r = v.squeeze(&opts).unwrap();
+    assert!(r.packs > 0 && r.dedup_hits > 0, "{r:?}");
+}
+
+/// Compacts `f`'s volume, checking the committed image after every pass:
+/// clean, and the same tree. Returns the report and the disk.
+fn compact_checked(f: Fixture) -> (CompactReport, Arc<SimDisk>, u32) {
+    let tree = snapshot(&f.vol);
+    let disk = f.disk.clone();
+    let checked = Arc::new(AtomicU32::new(0));
+    {
+        let (disk, checked) = (disk.clone(), checked.clone());
+        set_race_hook(&f.vol, move |p| {
+            if p != "compact:pass" {
+                return;
+            }
+            let report = verify_image(disk.image());
+            assert!(report.is_ok(), "after a pass: {:?}", report.problems);
+            assert!(
+                snapshot(&open_read_only(disk.image())) == tree,
+                "after a pass"
+            );
+            checked.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+    let report = f.vol.compact().unwrap();
+    (report, disk, checked.load(Ordering::Relaxed))
+}
+
+#[test]
+fn compact_cuts_the_file_to_its_live_data_and_keeps_one_root() {
+    let f = quiet();
+    squeezed_tree(&f);
+    force_commit(&f.vol);
+    let (rows, tree, stats) = (namespace_rows(&f.vol), snapshot(&f.vol), attrs(&f.vol));
+    let before = image_space(f.disk.image());
+    let len_before = f.disk.image().len() as u64;
+    assert!(
+        before.slack() > 4 * MIB as u64,
+        "squeeze left raw extents: {before:?}"
+    );
+    let clock = f.clock.clone();
+
+    let (report, disk, checked) = compact_checked(f);
+    assert_eq!(checked, report.passes, "every pass was checked");
+    assert!(report.passes >= 1 && report.extents_moved > 0, "{report:?}");
+    assert_eq!(report.len_before, len_before);
+    assert_eq!(report.roots_discarded, before.roots as u64 - 1);
+    let after = image_space(disk.image());
+    assert_eq!(report.len_after, disk.image().len() as u64);
+    assert_eq!(after.roots, 1, "{after:?}");
+    assert!(
+        after.slack() <= SLACK + METADATA_SLACK,
+        "{after:?} (before {before:?}), {report:?}"
+    );
+    assert!(report.len_after < report.len_before, "{report:?}");
+    println!("compact: {before:?} -> {after:?}; {report:?}");
+
+    // Nothing to roll back to.
+    let r = Store::open(
+        SimDisk::from_image(disk.image()),
+        OpenOptions {
+            writable: false,
+            rollback: 1,
+        },
+    );
+    assert!(
+        matches!(r, Err(StoreError::NoSuchRoot { .. })),
+        "{:?}",
+        r.err()
+    );
+
+    // The same volume, cleanly closed.
+    let report = verify_image(disk.image());
+    assert!(report.is_ok(), "{:?}", report.problems);
+    let (_, v) = reopen(disk.image(), &clock);
+    assert_eq!(namespace_rows(&v), rows);
+    assert_eq!(snapshot(&v), tree);
+    assert_eq!(attrs(&v), stats);
+    assert!(ref_problems(&v).is_empty());
+}
+
+#[test]
+fn compact_after_deleting_everything_gives_the_space_back() {
+    let empty = quiet();
+    force_commit(&empty.vol);
+    let empty_len = empty.disk.image().len() as u64;
+    let empty_space = image_space(empty.disk.image());
+
+    let f = quiet();
+    squeezed_tree(&f);
+    let v = &f.vol;
+    for name in names(v, ROOT) {
+        remove_tree(v, ROOT, &name);
+    }
+    assert_eq!(names(v, ROOT), Vec::<String>::new());
+    v.commit_now().unwrap();
+    let before = image_space(f.disk.image());
+    let (report, disk, _) = compact_checked(f);
+    let after = image_space(disk.image());
+    println!("compact after rm: empty {empty_space:?}, {before:?} -> {after:?}; {report:?}");
+    assert_eq!(after.data, 0, "{after:?}");
+    assert!(after.slack() <= SLACK + METADATA_SLACK, "{after:?}");
+    // What stays is metadata: redb keeps the pages the deleted rows used
+    // (free inside its file, not zeroed), so the metadata doesn't fall back
+    // to an empty volume's.
+    let residue = after.metadata - empty_space.metadata;
+    assert!(
+        report.len_after <= empty_len + residue + SLACK + METADATA_SLACK,
+        "{} > {empty_len} + metadata residue {residue}",
+        report.len_after,
+    );
+}
+
+/// Removes `name` in `parent` and everything under it.
+fn remove_tree(v: &Volume, parent: Ino, name: &str) {
+    let a = find(v, parent, name).unwrap();
+    if a.kind == chonkfs_vfs::FileKind::Dir {
+        for child in names(v, a.ino) {
+            remove_tree(v, a.ino, &child);
+        }
+        v.rmdir(&CTX, parent, name.as_bytes()).unwrap();
+    } else {
+        v.unlink(&CTX, parent, name.as_bytes()).unwrap();
+    }
+}
+
+#[test]
+fn compact_refuses_a_volume_that_served_a_session() {
+    let f = quiet();
+    file_with(&f.vol, ROOT, "a", b"bytes");
+    f.vol.init().unwrap();
+    let disk = f.disk.clone();
+    let r = f.vol.compact();
+    assert!(matches!(r, Err(CoreError::InUse)), "{r:?}");
+    // Closed, not left looking crashed, and nothing discarded.
+    let (store, open) =
+        Store::open(SimDisk::from_image(disk.image()), OpenOptions::default()).unwrap();
+    assert!(open.was_clean);
+    assert!(store.header().unwrap().roots.len() > 1);
+}

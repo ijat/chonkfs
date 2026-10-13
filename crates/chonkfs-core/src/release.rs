@@ -10,7 +10,9 @@
 //! - kind 2 holds one reference to a chunk. The chunk's refcount drops by one
 //!   (I-REF: it counts the kind-2 rows naming it); at zero the chunk row goes
 //!   and its bytes stop being live in its pack; a pack with no live bytes left
-//!   goes too, and its extent is queued in `freed`.
+//!   goes too, and its extent is queued in `freed` (repack, which moves live
+//!   chunks out of a pack, empties packs through the same
+//!   [`drop_live_bytes`]).
 //!
 //! `freed` is acted on only after the transaction commits, inside the same
 //! epoch section (I-DEFER): if the transaction aborts, the rows it would have
@@ -59,16 +61,28 @@ fn release_chunk(p: &mut PackedTables<'_>, id: &ChunkId, freed: &mut Vec<ExtentR
         return Ok(());
     }
     p.chunk.remove(id.0.as_slice())?;
-    let mut pack = find_pack(Some(&p.pack), chunk.pack)?.ok_or_else(|| {
-        CoreError::Corrupt(format!("chunk {id:?} names missing pack {}", chunk.pack))
-    })?;
-    pack.live_bytes = pack.live_bytes.checked_sub(chunk.len).ok_or_else(|| {
+    drop_live_bytes(p, chunk.pack, id, chunk.len, freed)
+}
+
+/// Chunk `id` (`len` bytes) no longer lives in pack `pack`: because its last
+/// reference went (above), or because repack moved it to another pack. A
+/// pack with no live bytes left goes, and its extent is appended to `freed`.
+pub(crate) fn drop_live_bytes(
+    p: &mut PackedTables<'_>,
+    pack_id: u64,
+    id: &ChunkId,
+    len: u32,
+    freed: &mut Vec<ExtentRef>,
+) -> Result<()> {
+    let mut pack = find_pack(Some(&p.pack), pack_id)?
+        .ok_or_else(|| CoreError::Corrupt(format!("chunk {id:?} names missing pack {pack_id}")))?;
+    pack.live_bytes = pack.live_bytes.checked_sub(len).ok_or_else(|| {
         CoreError::Corrupt(format!(
-            "pack {} has {} live bytes, fewer than its chunk {id:?} ({})",
-            chunk.pack, pack.live_bytes, chunk.len
+            "pack {pack_id} has {} live bytes, fewer than its chunk {id:?} ({len})",
+            pack.live_bytes
         ))
     })?;
-    let key = pack_key(chunk.pack);
+    let key = pack_key(pack_id);
     if pack.live_bytes > 0 {
         p.pack.insert(key.as_slice(), pack.encode().as_slice())?;
     } else {

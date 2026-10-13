@@ -30,9 +30,13 @@
 //! later pass. Changes set `bg_dirty`, never arm the committer; the engine
 //! commits every `commit_every` input bytes and once at the end, and only if
 //! it changed something (I-RING, I-IDLE).
+//!
+//! After the files, `repack` moves the live chunks of packs that are at most
+//! half live into new packs, through the same workers and in-order applies.
 
 mod apply;
 mod plan;
+mod repack;
 mod scan;
 mod worker;
 
@@ -114,6 +118,16 @@ pub struct SqueezeReport {
     pub poisoned_chunks: u64,
     /// Packs discarded because compressing or the round-trip check failed.
     pub failed_packs: u64,
+    /// Chunks repack moved out of mostly dead packs.
+    pub repacked_chunks: u64,
+    /// Bytes of those chunks.
+    pub repacked_bytes: u64,
+    /// Packs repack wrote.
+    pub repack_packs: u64,
+    /// Stored bytes of those packs.
+    pub repack_stored_bytes: u64,
+    /// Old packs that repack emptied (their space is given back).
+    pub repack_packs_freed: u64,
     /// Commits the pass made.
     pub commits: u64,
 }
@@ -183,9 +197,26 @@ impl Shared {
     }
 }
 
+/// What one apply does: swap file rows (squeeze) or move chunks (repack).
+enum Work {
+    Squeeze(plan::Unit),
+    Repack(repack::RepackUnit),
+}
+
+impl Work {
+    /// The pack to compress, if any: its raw bytes (taken by the worker) and
+    /// class.
+    fn pack_mut(&mut self) -> Option<&mut plan::PackPlan> {
+        match self {
+            Self::Squeeze(u) => u.pack.as_mut(),
+            Self::Repack(u) => Some(&mut u.pack),
+        }
+    }
+}
+
 /// A unit waiting to be applied: its plan and, for a pack, the worker's result.
 struct Pending {
-    unit: plan::Unit,
+    unit: Work,
     /// `true` while its pack is with a worker.
     waiting: bool,
     built: Option<Built>,
@@ -208,6 +239,9 @@ struct Engine<'a> {
     report: SqueezeReport,
     squeezed: HashSet<u64>,
     since_commit: u64,
+    /// Packs with lower ids existed before this pass (repack takes only
+    /// those).
+    first_new_pack: u64,
 }
 
 impl<'a> Engine<'a> {
@@ -233,6 +267,7 @@ impl<'a> Engine<'a> {
             report: SqueezeReport::default(),
             squeezed: HashSet::new(),
             since_commit: 0,
+            first_new_pack: repack::first_new_pack(shared)?,
         })
     }
 
@@ -258,15 +293,16 @@ impl<'a> Engine<'a> {
                     self.planner.settled();
                 }
                 for unit in self.planner.place(data, &mut self.report)? {
-                    self.submit(unit)?;
+                    self.submit(Work::Squeeze(unit))?;
                 }
                 self.collect(false)?;
             }
         }
         for unit in self.planner.finish() {
-            self.submit(unit)?;
+            self.submit(Work::Squeeze(unit))?;
         }
         self.drain()?;
+        self.repack(&mut planned)?;
         if self.shared.bg_dirty.load(Ordering::Acquire) {
             self.commit()?;
         }
@@ -274,18 +310,42 @@ impl<'a> Engine<'a> {
         Ok(self.report)
     }
 
+    /// Repacks the packs older than this pass that are at most half live,
+    /// after every squeeze unit has applied (so no unit of this pass still
+    /// relies on where a chunk is). Counts toward the input budget.
+    fn repack(&mut self, planned: &mut u64) -> Result<()> {
+        let mut repacker = repack::Repacker::new(self.shared);
+        for (pack, chunks) in repack::candidates(self.shared, self.first_new_pack)? {
+            if self.opts.input_budget.is_some_and(|b| *planned >= b) {
+                break;
+            }
+            let (units, read) = repacker.add_pack(pack, &chunks, &mut self.report)?;
+            *planned += read;
+            for unit in units {
+                self.submit(Work::Repack(unit))?;
+            }
+            self.collect(false)?;
+        }
+        for unit in repacker.finish() {
+            self.submit(Work::Repack(unit))?;
+        }
+        self.drain()
+    }
+
     /// Queues `unit`: its pack goes to a worker (after waiting while too many
     /// are out); a unit without a pack is ready at once.
-    fn submit(&mut self, mut unit: plan::Unit) -> Result<()> {
-        if unit.pack.is_some() {
+    fn submit(&mut self, mut unit: Work) -> Result<()> {
+        if unit.pack_mut().is_some() {
             while self.in_flight >= self.max_in_flight {
                 self.collect(true)?;
             }
         }
-        self.planner.queued(&unit);
+        if let Work::Squeeze(u) = &unit {
+            self.planner.queued(u);
+        }
         let seq = self.next_seq;
         self.next_seq += 1;
-        let job = unit.pack.as_mut().map(|p| Job {
+        let job = unit.pack_mut().map(|p| Job {
             seq,
             raw: std::mem::take(&mut p.raw),
             class: p.class,
@@ -367,13 +427,34 @@ impl<'a> Engine<'a> {
                 Some(Built::Failed(why)) => {
                     tracing::warn!(error = %why, "squeeze: a pack failed to compress or verify; discarded");
                     self.report.failed_packs += 1;
-                    self.planner.forget(p.unit.entry_ids());
+                    if let Work::Squeeze(u) = &p.unit {
+                        self.planner.forget(u.entry_ids());
+                    }
                     continue;
                 }
                 Some(Built::Pack(pack)) => Some(pack),
                 None => None,
             };
-            let applied = apply::apply(self.shared, &p.unit, built)?;
+            let unit = match p.unit {
+                Work::Squeeze(unit) => unit,
+                Work::Repack(unit) => {
+                    let Some(built) = built else {
+                        return Err(CoreError::Corrupt("repack unit without its pack".into()));
+                    };
+                    let done = repack::apply(self.shared, &unit, &built)?;
+                    self.report.repacked_chunks += done.chunks;
+                    self.report.repacked_bytes += done.bytes;
+                    self.report.skipped_changed += done.skipped;
+                    self.report.repack_packs_freed += done.packs_freed;
+                    if done.pack_used {
+                        self.report.repack_packs += 1;
+                        self.report.repack_stored_bytes += done.stored_bytes;
+                    }
+                    self.after_apply(done.bytes)?;
+                    continue;
+                }
+            };
+            let applied = apply::apply(self.shared, &unit, built)?;
             self.planner.forget(applied.unused.iter().copied());
             self.report.units += applied.units;
             self.report.bytes_in += applied.bytes_in;
@@ -386,12 +467,18 @@ impl<'a> Engine<'a> {
                 self.report.bytes_stored += applied.stored_bytes;
             }
             self.squeezed.extend(applied.inos.iter().copied());
-            self.since_commit += applied.bytes_in;
-            if self.since_commit >= self.opts.commit_every
-                && self.shared.bg_dirty.load(Ordering::Acquire)
-            {
-                self.commit()?;
-            }
+            self.after_apply(applied.bytes_in)?;
+        }
+        Ok(())
+    }
+
+    /// Counts `bytes` toward the next commit, and commits at the boundary.
+    fn after_apply(&mut self, bytes: u64) -> Result<()> {
+        self.since_commit += bytes;
+        if self.since_commit >= self.opts.commit_every
+            && self.shared.bg_dirty.load(Ordering::Acquire)
+        {
+            self.commit()?;
         }
         Ok(())
     }

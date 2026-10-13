@@ -1,16 +1,17 @@
 //! `chonkfs squeeze`: compress, pack and deduplicate the data of an image
 //! that isn't mounted, now (the background service does the same on a
-//! mounted volume, a little at a time).
+//! mounted volume, a little at a time). With `--compact`, then shrink the
+//! file to its live data, discarding the rollback history.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use chonkfs_core::{SqueezeOptions, SqueezeReport, Volume, VolumeOptions};
+use chonkfs_core::{CompactReport, SqueezeOptions, SqueezeReport, Volume, VolumeOptions};
 use chonkfs_meta::Meta;
 use chonkfs_store::{FileBacking, OpenOptions, Store};
 
-pub(crate) fn run(path: &Path, threads: Option<usize>) -> Result<u8> {
+pub(crate) fn run(path: &Path, threads: Option<usize>, compact: bool) -> Result<u8> {
     let backing = FileBacking::open(path, true)
         .with_context(|| format!("can't open {} for writing", path.display()))?;
     let (store, _) = Store::open(
@@ -51,13 +52,38 @@ pub(crate) fn run(path: &Path, threads: Option<usize>) -> Result<u8> {
         opts.threads = n;
     }
     let squeezed = volume.squeeze(&opts);
-    // Every unit applied so far is consistent on its own: close (and commit)
-    // either way.
-    let closed = volume.close();
-    let report = squeezed?;
-    closed?;
+    let report = match squeezed {
+        Ok(r) => r,
+        Err(e) => {
+            // Every unit applied so far is consistent on its own: close (and
+            // commit) anyway.
+            let _ = volume.close();
+            return Err(e.into());
+        }
+    };
     print(path, &report);
+    if compact {
+        let compacted = volume
+            .compact()
+            .with_context(|| format!("compacting {} failed", path.display()))?;
+        print_compact(&compacted);
+    } else {
+        volume.close()?;
+    }
     Ok(0)
+}
+
+fn print_compact(r: &CompactReport) {
+    println!(
+        "compacted {} passes, {} extents ({} bytes) moved down",
+        r.passes, r.extents_moved, r.bytes_moved
+    );
+    println!("file      {} -> {} bytes", r.len_before, r.len_after);
+    println!(
+        "rollback  {} older roots discarded: the image now keeps only its newest commit, \
+         so there is nothing to roll back to",
+        r.roots_discarded
+    );
 }
 
 fn print(path: &Path, r: &SqueezeReport) {

@@ -10,6 +10,7 @@
 mod cache;
 mod clock;
 mod commit;
+mod compact;
 mod data;
 mod dir;
 mod error;
@@ -34,6 +35,7 @@ mod volume;
 mod xattr;
 
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use compact::{CompactReport, RelocateReport};
 pub use data::{FILE_BLOCK, MAX_FILE_SIZE, MAX_IO};
 pub use error::{CoreError, Result};
 pub use fsck::{FsStats, FsckReport, fsck};

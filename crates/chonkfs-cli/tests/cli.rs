@@ -544,3 +544,33 @@ fn squeeze_refuses_an_old_image_and_an_image_in_use() {
     );
     writer.close().unwrap();
 }
+
+#[test]
+fn squeeze_compact_shrinks_the_file_and_discards_the_rollback_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    assert!(chonkfs(&["create"], &img).status.success());
+    let bytes = write_a_file(&img);
+    let o = chonkfs(&["check", "--rollback", "1"], &img);
+    assert_eq!(o.status.code(), Some(0), "history before: {}", stdout(&o));
+    let before = std::fs::metadata(&img).unwrap().len();
+
+    let o = chonkfs(&["squeeze", "--compact"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}{}", stdout(&o), stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("files     1 looked at, 1 squeezed"), "{out}");
+    assert!(out.contains("\ncompacted "), "{out}");
+    assert!(out.contains("older roots discarded"), "{out}");
+    let after = std::fs::metadata(&img).unwrap().len();
+    assert!(after < before, "{after} >= {before}");
+    assert!(out.contains(&format!(" -> {after} bytes")), "{out}");
+
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(stdout(&o).contains("closed cleanly"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("roots     1 kept"), "{}", stdout(&o));
+    let o = chonkfs(&["check", "--rollback", "1"], &img);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("not available"), "{}", stderr(&o));
+    assert_eq!(read_the_file(&img), bytes);
+}

@@ -387,6 +387,52 @@ impl Shared {
         Ok(())
     }
 
+    /// A commit for compaction (`Volume::compact`), which needs commits
+    /// even when no row changed: only a commit trims the free tail off the
+    /// file, and moving metadata blocks down happens inside one. With
+    /// `relocate_above`, every metadata block with a copy at or above it is
+    /// rewritten (see `Meta::commit_relocating`).
+    ///
+    /// Like `commit_now` otherwise: serialised with other commits, under the
+    /// epoch write lock, purging orphans if asked; a failure fails the volume.
+    pub(crate) fn commit_compacting(&self, relocate_above: Option<u64>) -> Result<()> {
+        not_in_epoch("commit inside an epoch section")?;
+        self.check_failed()?;
+        let _serial = self
+            .commit_mutex
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.check_failed()?;
+        let target = self.tickets().begin();
+        match self.commit_exclusive_always(relocate_above) {
+            Ok(()) => {
+                self.tickets().finish(target);
+                Ok(())
+            }
+            Err(e) => {
+                self.fail(e.to_string());
+                Err(e)
+            }
+        }
+    }
+
+    /// The body of `commit_compacting`: `commit_exclusive`, but committing
+    /// whether or not anything changed. Caller holds `commit_mutex`.
+    fn commit_exclusive_always(&self, relocate_above: Option<u64>) -> Result<()> {
+        let _exclusive = self.epoch.write().unwrap_or_else(PoisonError::into_inner);
+        self.window.reset();
+        if self.purge_pending.swap(false, Ordering::AcqRel) {
+            self.purge_orphans()?;
+        }
+        self.dirty.store(false, Ordering::Release);
+        self.bg_dirty.store(false, Ordering::Release);
+        match relocate_above {
+            Some(above) => self.meta.commit_relocating(above)?,
+            None => self.meta.commit()?,
+        };
+        Ok(())
+    }
+
     /// The committer thread's loop; returns when `signal` is raised or a
     /// commit fails.
     fn run_committer(&self, signal: &Signal) {
@@ -486,6 +532,11 @@ impl Committer {
                 Err(CoreError::Thread(e))
             }
         }
+    }
+
+    /// Whether `start` ever ran: the volume serves (or served) a session.
+    pub fn was_started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
     }
 
     /// Stops the thread and waits for it (and any commit it is running).

@@ -75,6 +75,10 @@ enum Command {
         /// Compression threads (default: one per core).
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..=256))]
         threads: Option<u16>,
+        /// Then shrink the file to its live data at once. Discards the
+        /// rollback history: only the newest commit is kept.
+        #[arg(long)]
+        compact: bool,
     },
     /// Mount an image as a folder. Runs in the background unless
     /// `--foreground` is given.
@@ -209,7 +213,11 @@ fn main() -> ExitCode {
         .map(|()| 0),
         Command::Check { path, rollback } => check::run(&path, rollback).map(|ok| u8::from(!ok)),
         Command::Upgrade { path, dry_run } => upgrade::run(&path, dry_run),
-        Command::Squeeze { path, threads } => squeeze::run(&path, threads.map(usize::from)),
+        Command::Squeeze {
+            path,
+            threads,
+            compact,
+        } => squeeze::run(&path, threads.map(usize::from), compact),
         Command::Mount {
             image,
             mountpoint,

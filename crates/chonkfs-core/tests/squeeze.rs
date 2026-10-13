@@ -9,7 +9,6 @@
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,32 +24,10 @@ use chonkfs_core::{CoreError, SqueezeOptions, SqueezeReport, Volume};
 use chonkfs_format::{
     ChunkId, ChunkMapping, ChunkRecord, CodecId, Level, Mapping, PackRecord, TransformId,
 };
-use chonkfs_vfs::{Attr, FileKind, Filesystem, Ino, OpenFlags, SetAttr, VfsError};
+use chonkfs_vfs::{Filesystem, Ino, OpenFlags, SetAttr, VfsError};
 use common::*;
 
 const MIB: usize = 1 << 20;
-
-/// Bytes that don't repeat (and don't compress).
-fn noise(seed: u64, len: usize) -> Vec<u8> {
-    let mut x = (seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-    (0..len)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            (x >> 24) as u8
-        })
-        .collect()
-}
-
-/// Text that compresses well and differs by `seed`.
-fn text(seed: u64, len: usize) -> Vec<u8> {
-    format!("line {seed}: the quick brown fox jumps over the lazy dog\n")
-        .bytes()
-        .cycle()
-        .take(len)
-        .collect()
-}
 
 fn opts(level: Level) -> SqueezeOptions {
     SqueezeOptions {
@@ -71,31 +48,6 @@ fn file(v: &Volume, parent: Ino, name: &str, data: &[u8]) -> Ino {
 
 fn content(v: &Volume, ino: Ino) -> Vec<u8> {
     read_all(v, ino, attr(v, ino).size)
-}
-
-/// Every object's attributes by inode, as `stat` sees them.
-fn attrs(v: &Volume) -> BTreeMap<u64, Attr> {
-    fn walk(v: &Volume, dir: Ino, out: &mut BTreeMap<u64, Attr>) {
-        let mut inos = Vec::new();
-        v.readdir(dir, None, 0, &mut |e| {
-            if e.name != b"." && e.name != b".." {
-                inos.push(e.ino);
-            }
-            true
-        })
-        .unwrap();
-        for ino in inos {
-            let a = v.getattr(ino, None).unwrap();
-            out.insert(ino.0, a);
-            if a.kind == FileKind::Dir {
-                walk(v, ino, out);
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    out.insert(1, v.getattr(ROOT, None).unwrap());
-    walk(v, ROOT, &mut out);
-    out
 }
 
 fn kinds(v: &Volume, ino: Ino) -> Vec<(u64, bool)> {
@@ -864,4 +816,114 @@ fn files_being_written_are_not_cold() {
     assert!(extmap_row(v, old.0, 0).is_none());
     force_commit(v);
     assert_consistent(&f, "cold age");
+}
+
+// ---- repack ----
+
+/// Six small files in one solid raw pack, four of them deleted: the pack is
+/// a third live. Returns the inodes of the two left and the pack's id.
+fn sparse_pack(f: &Fixture, names: [&str; 6], data: [Vec<u8>; 6]) -> (Vec<Ino>, u64) {
+    let v = &f.vol;
+    let inos: Vec<Ino> = names
+        .iter()
+        .zip(&data)
+        .map(|(n, d)| file(v, ROOT, n, d))
+        .collect();
+    v.commit_now().unwrap();
+    let r = v.squeeze(&opts(Level::None)).unwrap();
+    assert_eq!(r.packs, 1, "{r:?}");
+    let packs = pack_rows(v);
+    assert_eq!(packs.len(), 1);
+    (inos, packs[0].0)
+}
+
+#[test]
+fn repack_moves_the_live_chunks_out_of_mostly_dead_packs() {
+    let f = fixture(false);
+    let v = &f.vol;
+    let data: [Vec<u8>; 6] = std::array::from_fn(|i| text(i as u64, 40_000));
+    let (inos, old) = sparse_pack(&f, ["a", "b", "c", "d", "e", "f"], data.clone());
+    for name in ["a", "b", "c", "d"] {
+        v.unlink(&CTX, ROOT, name.as_bytes()).unwrap();
+    }
+    v.commit_now().unwrap();
+    let p = pack_rows(v)[0].1;
+    assert_eq!((p.live_bytes, p.raw_len), (80_000, 240_000));
+    let (rows, tree, stats) = (namespace_rows(v), snapshot(v), attrs(v));
+
+    let r = v.squeeze(&opts(Level::Balanced)).unwrap();
+    assert_eq!(r.units, 0, "{r:?}");
+    assert_eq!(
+        (
+            r.repacked_chunks,
+            r.repacked_bytes,
+            r.repack_packs,
+            r.repack_packs_freed
+        ),
+        (2, 80_000, 1, 1),
+        "{r:?}"
+    );
+    assert_eq!(r.commits, 1, "{r:?}");
+    // The old pack is gone; the new one is all live, compressed.
+    let packs = pack_rows(v);
+    assert_eq!(packs.len(), 1);
+    let (id, p) = packs[0];
+    assert!(id > old);
+    assert_eq!((p.live_bytes, p.raw_len), (80_000, 80_000));
+    assert!(u64::from(p.extent.len) < 80_000 / 10, "{p:?}");
+    assert_eq!(r.repack_stored_bytes, u64::from(p.extent.len));
+    assert_eq!(namespace_rows(v), rows, "repack changed a namespace row");
+    assert_eq!(snapshot(v), tree);
+    assert_eq!(attrs(v), stats);
+    for (ino, d) in inos[4..].iter().zip(&data[4..]) {
+        assert_eq!(&content(v, *ino), d);
+    }
+    assert_consistent(&f, "after repack");
+
+    // A full pack made by this pass is not repacked again; nothing to do.
+    let again = v.squeeze(&opts(Level::None)).unwrap();
+    assert_eq!((again.repacked_chunks, again.commits), (0, 0), "{again:?}");
+}
+
+#[test]
+fn a_chunk_that_changes_before_repack_applies_keeps_the_users_change() {
+    let f = fixture(false);
+    let v = &f.vol;
+    // `keep` and `dupe` share a chunk; `gone` will go during the pass.
+    let data = [
+        text(1, 40_000),
+        text(2, 40_000),
+        text(3, 40_000),
+        text(4, 40_000),
+        text(10, 40_000),
+        text(11, 40_000),
+    ];
+    let (inos, _) = sparse_pack(&f, ["a", "b", "c", "d", "keep", "gone"], data.clone());
+    file(v, ROOT, "dupe", &data[4]);
+    v.commit_now().unwrap();
+    assert_eq!(v.squeeze(&opts(Level::None)).unwrap().dedup_hits, 1);
+    for name in ["a", "b", "c", "d"] {
+        v.unlink(&CTX, ROOT, name.as_bytes()).unwrap();
+    }
+    v.commit_now().unwrap();
+    assert_eq!(pack_rows(v)[0].1.live_bytes, 80_000);
+
+    let r = squeeze_pausing(v, &opts(Level::None), "repack:before-apply", |v, n| {
+        if n == 0 {
+            // `keep` loses a reference but stays put; `gone` goes entirely.
+            v.unlink(&CTX, ROOT, b"dupe").unwrap();
+            v.unlink(&CTX, ROOT, b"gone").unwrap();
+            v.commit_now().unwrap();
+        }
+    });
+    assert_eq!((r.repacked_chunks, r.skipped_changed), (1, 1), "{r:?}");
+    assert_eq!(r.repack_packs_freed, 1, "{r:?}");
+    let chunks = chunk_rows(v);
+    assert_eq!(chunks.len(), 1);
+    let (id, rec) = chunks[0];
+    assert_eq!(id, ChunkId::of(&data[4]));
+    assert_eq!(rec.refcount, 1, "the user's release is kept");
+    assert_eq!(pack_rows(v)[0].0, rec.pack);
+    assert_eq!(content(v, inos[4]), data[4]);
+    assert_consistent(&f, "after the race");
 }

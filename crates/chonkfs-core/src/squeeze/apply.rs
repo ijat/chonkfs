@@ -30,7 +30,7 @@ use redb::ReadableTable;
 use crate::data::{Fresh, mapping_at_or_before, mappings_in};
 use crate::error::{CoreError, Result};
 use crate::release::release;
-use crate::schema::{Tables, find_chunk, find_inode};
+use crate::schema::{PackedTables, Tables, find_chunk, find_inode};
 use crate::volume::{Outcome, Shared};
 
 use super::plan::{Entry, Swap, Target, Unit};
@@ -131,34 +131,14 @@ fn swap_rows(
 
     // 2. The pack id (I-ID).
     let pack_id = match pack {
-        Some(_) => {
-            let id = t
-                .sup
-                .get(NEXT_PACK_KEY)?
-                .map_or(FIRST_PACK_ID, |v| v.value());
-            let next = id
-                .checked_add(1)
-                .filter(|_| id >= FIRST_PACK_ID)
-                .ok_or_else(|| CoreError::Corrupt(format!("next_pack is {id}")))?;
-            t.sup.insert(NEXT_PACK_KEY, next)?;
-            Some(id)
-        }
+        Some(_) => Some(take_pack_id(t)?),
         None => None,
     };
 
     // 3. New references first.
     let mut live_bytes = 0u32;
     {
-        let packed = t.packed.as_mut().ok_or_else(|| {
-            CoreError::Corrupt("squeeze on an image without the packed tables".into())
-        })?;
-        if let Some(id) = pack_id
-            && packed.pack.get(pack_key(id).as_slice())?.is_some()
-        {
-            return Err(CoreError::Corrupt(format!(
-                "next_pack names pack {id}, which exists"
-            )));
-        }
+        let packed = packed_tables(t)?;
         for (e, &n) in entries.iter().zip(&uses) {
             let Some(pack_id) = pack_id.filter(|_| n > 0) else {
                 continue;
@@ -238,9 +218,7 @@ fn swap_rows(
 
     // 5. The pack row.
     if let (Some(id), Some((extent, bytes))) = (pack_id, pack) {
-        let packed = t.packed.as_mut().ok_or_else(|| {
-            CoreError::Corrupt("squeeze on an image without the packed tables".into())
-        })?;
+        let packed = packed_tables(t)?;
         let rec = PackRecord {
             extent,
             codec: bytes.codec,
@@ -255,6 +233,38 @@ fn swap_rows(
         applied.stored_bytes = u64::from(extent.len);
     }
     Ok(Outcome::Changed(applied))
+}
+
+/// The id of the pack this transaction inserts: `next_pack`, which moves on
+/// by one. Fails closed (I-ID) if that id is out of range or already names a
+/// pack: the transaction must abort rather than overwrite anything.
+pub(super) fn take_pack_id(t: &mut Tables<'_>) -> Result<u64> {
+    let id = t
+        .sup
+        .get(NEXT_PACK_KEY)?
+        .map_or(FIRST_PACK_ID, |v| v.value());
+    let next = id
+        .checked_add(1)
+        .filter(|_| id >= FIRST_PACK_ID)
+        .ok_or_else(|| CoreError::Corrupt(format!("next_pack is {id}")))?;
+    t.sup.insert(NEXT_PACK_KEY, next)?;
+    if packed_tables(t)?
+        .pack
+        .get(pack_key(id).as_slice())?
+        .is_some()
+    {
+        return Err(CoreError::Corrupt(format!(
+            "next_pack names pack {id}, which exists"
+        )));
+    }
+    Ok(id)
+}
+
+/// `fs.chunk` and `fs.pack` of a transaction on a `packed` image.
+pub(super) fn packed_tables<'a, 't>(t: &'a mut Tables<'t>) -> Result<&'a mut PackedTables<'t>> {
+    t.packed
+        .as_mut()
+        .ok_or_else(|| CoreError::Corrupt("squeeze on an image without the packed tables".into()))
 }
 
 /// C-CAS for one swap: whether the file and the chunk it would name are as

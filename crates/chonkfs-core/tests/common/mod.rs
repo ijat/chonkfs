@@ -324,3 +324,52 @@ pub fn golden_tree(v: &Volume) -> Golden {
         fifo,
     }
 }
+
+// ---- data and attribute helpers (squeeze and compaction tests) ----
+
+/// Bytes that don't repeat (and don't compress).
+pub fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = (seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// Text that compresses well and differs by `seed`.
+pub fn text(seed: u64, len: usize) -> Vec<u8> {
+    format!("line {seed}: the quick brown fox jumps over the lazy dog\n")
+        .bytes()
+        .cycle()
+        .take(len)
+        .collect()
+}
+
+/// Every object's attributes by inode, as `stat` sees them.
+pub fn attrs(v: &Volume) -> BTreeMap<u64, Attr> {
+    fn walk(v: &Volume, dir: Ino, out: &mut BTreeMap<u64, Attr>) {
+        let mut inos = Vec::new();
+        v.readdir(dir, None, 0, &mut |e| {
+            if e.name != b"." && e.name != b".." {
+                inos.push(e.ino);
+            }
+            true
+        })
+        .unwrap();
+        for ino in inos {
+            let a = v.getattr(ino, None).unwrap();
+            out.insert(ino.0, a);
+            if a.kind == FileKind::Dir {
+                walk(v, ino, out);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    out.insert(1, v.getattr(ROOT, None).unwrap());
+    walk(v, ROOT, &mut out);
+    out
+}
