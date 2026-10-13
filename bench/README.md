@@ -20,9 +20,9 @@ BENCH_META=bench/results/<date>-m3-chonkfs-sync.meta.tsv COPY_TIMEOUT=10800 \
                                                     bench/bench.sh tree chonkfs-sync 1 > bench/results/<date>-m3-chonkfs-sync.tsv
 ```
 
-The tree has 36,069 files, 3,918 directories, 1,485 symlinks (pnpm's `node_modules`) and 325,135,270 bytes. Other tools: `rg` 15.0.0, `git`, `tsc` and `vite` from the tree's own `node_modules`. The scratch directory is created under `$BENCH_SCRATCH` (default `$TMPDIR`) and removed on exit; the script only ever stops the daemon with `chonkfs eject` and bounds every mount-touching command with `alarm(2)`.
+The tree has 36,069 files, 3,918 directories, 1,485 symlinks (pnpm's `node_modules`) and 325,135,270 bytes. Other tools: `rg` 15.0.0, `git`, `tsc` and `vite` from the tree's own `node_modules`. The scratch directory is created under `$BENCH_SCRATCH` (default `$TMPDIR`) and removed on exit; the script only ever stops the daemon with `chonkfs eject` and bounds every mount-touching command with `bounded` (a polled background child that is abandoned, after one SIGTERM, on timeout; `alarm(2)` can't end a process stuck in uninterruptible sleep on a dead mount). A timeout on a chonkfs mount stops the script with exit 3 and the stuck pid, without eject or retry.
 
-`chonkfs-sync` was run once only: one copy-in took 81 min (347,271 commits, 9.6 per file), so three runs (4+ h) were not worth it. Do not stop `bench.sh` while it runs (it only handles signals between commands); if you must, kill the `cp` first and check `mount` afterwards.
+`chonkfs-sync` was run once only: one copy-in took 81 min (347,271 commits, 9.6 per file), so three runs (4+ h) were not worth it. Do not stop `bench.sh` while it runs: Ctrl-C stops the script within 0.1 s but not the running step's command (background children ignore SIGINT), so the exit trap's eject fails as busy; if you must, kill the `cp` first and check `mount` afterwards.
 
 Medians (three runs per kind):
 

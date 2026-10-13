@@ -13,4 +13,5 @@ xcuserdata/
 spikes/r2-bakeoff/mnt-*/
 spikes/r2-bakeoff/bench-apfs/
 spikes/r2-bakeoff/last-step.err
+spikes/r2-bakeoff/mount-table.txt
 spikes/r1-fskit/test/

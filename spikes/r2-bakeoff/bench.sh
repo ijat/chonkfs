@@ -6,6 +6,24 @@ SRC=$1 KIND=$2 RUNS=${3:-1}
 HERE=$(cd "$(dirname "$0")" && pwd)
 BIN=$HERE/target/release/bakeoff
 now() { perl -MTime::HiRes=time -e 'printf "%.3f\n", time'; }
+# bounded <seconds> <cmd...>: polls cmd (a background child) and returns its exit code, or 142 after
+# one SIGTERM if it is still running; never waits on it, because a mount(8) stuck in uninterruptible
+# sleep on a dead daemon ignores every signal (alarm(2) too). Redirect its output to a file, never a pipe.
+bounded() {
+  local end=$((SECONDS + $1)) pid
+  shift
+  "$@" &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$SECONDS" -ge "$end" ]; then
+      kill -TERM "$pid" 2>/dev/null
+      echo "TIMEOUT: '$*' (pid $pid) still running; not waiting for it" >&2
+      return 142
+    fi
+    sleep 0.1
+  done
+  wait "$pid"
+}
 step() { # step <name> <cmd...>
   local t0 t1 rc; t0=$(now); "${@:2}" >/dev/null 2>"$HERE/last-step.err"; rc=$?; t1=$(now)
   printf "%s\t%s\t%s\t%.2f\t%s\n" "$KIND" "$RUN" "$1" "$(echo "$t1 - $t0" | bc)" "$rc"
@@ -19,7 +37,7 @@ mount_it() {
     fuse) MNT=$HERE/mnt-fuse; mkdir -p "$MNT"
           "$BIN" fuse "$MNT" -o backend=fskit,entry_timeout=120,attr_timeout=120,negative_timeout=120,volname=bakeoff; sleep 2 ;;
   esac
-  [ "$KIND" = apfs ] || { perl -e 'alarm 10; exec @ARGV' /sbin/mount | grep -q "$MNT"; } || { echo "mount failed" >&2; exit 1; }
+  [ "$KIND" = apfs ] || { bounded 10 /sbin/mount >"$HERE/mount-table.txt" && grep -q "$MNT" "$HERE/mount-table.txt"; } || { echo "mount failed" >&2; exit 1; }
 }
 unmount_it() {
   case $KIND in
