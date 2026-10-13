@@ -118,7 +118,7 @@ impl Profile {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let mut rows: Vec<_> = stats.into_iter().collect();
-        rows.sort_by(|a, b| b.1.total.cmp(&a.1.total));
+        rows.sort_by_key(|(_, s)| std::cmp::Reverse(s.total));
         let fuse_total: Duration = rows
             .iter()
             .filter(|(k, _)| k.starts_with("fuse "))
