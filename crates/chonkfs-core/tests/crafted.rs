@@ -10,14 +10,20 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use std::io::Read;
 use std::sync::Arc;
 
-use chonkfs_core::testing::{START, fixture, reopen, verify_image};
+use chonkfs_core::testing::{
+    Fixture, START, edit_inode, fixture, fixture_with, force_commit, pack_cache_stats,
+    put_chunk_row, put_mapping_row, put_pack_row, reopen, set_next_pack, verify_image,
+    write_extent,
+};
 use chonkfs_core::{ManualClock, Volume};
 use chonkfs_format::{
-    DATA_START, DIRENT_TABLE, DirentRecord, EXTMAP_TABLE, ExtentMapping, ExtentRef, FileKind,
-    INODE_TABLE, InodeRecord, MAX_INO, MAX_MAPPED_EXTENT_LEN, MIN_MAPPING_SPACING, ROOT_INO,
-    dirent_key, extmap_key, inode_key, name_key,
+    ChunkId, ChunkMapping, ChunkRecord, CodecId, DATA_START, DIRENT_TABLE, DirentRecord,
+    EXTMAP_TABLE, ExtentMapping, ExtentRef, FileKind, INODE_TABLE, InodeRecord, MAX_INO,
+    MAX_MAPPED_EXTENT_LEN, MAX_PACK_STORED_LEN, MIN_CHUNK_MAPPING_SPACING, MIN_MAPPING_SPACING,
+    Mapping, PackRecord, ROOT_INO, TransformId, dirent_key, extmap_key, inode_key, name_key,
 };
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
@@ -369,4 +375,436 @@ fn sizes_and_parents_above_the_maximum_are_io_errors() {
     });
     let (_disk, vol) = open(img);
     assert!(is_io(&vol.getattr(Ino::ROOT, None)));
+}
+
+// ---- kind 2: pack references (feature `packed`) ----
+//
+// The per-kind read bound (FORMAT.md → Limits that bound a read): a read of
+// `L` bytes meets `N = 1 + ⌈(L − 1) / 4096⌉` mappings, `N₂ = 1 +
+// ⌈(L − 1) / 262,144⌉` of them kind 2, loads at most `N × 69,632 +
+// N₂ × 1,052,672` stored bytes and decodes at most `N₂ × 1 MiB`. Loads are
+// counted with `SimDisk::read_bytes` (cache off), decodes with the cache's
+// `decode_bytes` (the sum of `raw_len` handed to decoders, each capped at it).
+
+/// The bounds `(stored bytes loaded, bytes decoded)` for a read of `len`.
+fn chunk_read_bound(len: u64) -> (u64, u64) {
+    let n = 1 + (len - 1).div_ceil(MIN_MAPPING_SPACING);
+    let n2 = 1 + (len - 1).div_ceil(MIN_CHUNK_MAPPING_SPACING);
+    (
+        n * u64::from(MAX_MAPPED_EXTENT_LEN) + n2 * u64::from(MAX_PACK_STORED_LEN),
+        n2 * MIB,
+    )
+}
+
+/// Incompressible, distinct per seed (xorshift).
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// A volume with the pack cache off (so every read decodes and is counted).
+fn uncached() -> Fixture {
+    fixture_with(true, |o| o.pack_cache_bytes = 0)
+}
+
+fn empty_file(vol: &Volume, name: &[u8]) -> u64 {
+    let flags = OpenFlags {
+        read: true,
+        write: true,
+        ..OpenFlags::default()
+    };
+    let (e, fh) = vol
+        .create(&CTX, Ino::ROOT, name, 0o644, flags, false)
+        .unwrap();
+    vol.release(e.attr.ino, fh);
+    e.attr.ino.0
+}
+
+/// Pack `id` holding `raw` stored as it is (codec raw); returns its chunk,
+/// which covers all of it and is named `refs` times.
+fn plant_raw_pack(vol: &Volume, id: u64, raw: &[u8], refs: u64) -> ChunkId {
+    let chunk = ChunkId::of(raw);
+    put_pack_row(
+        vol,
+        id,
+        &PackRecord {
+            extent: write_extent(vol, raw),
+            codec: CodecId::RAW,
+            transform: TransformId::NONE,
+            raw_len: raw.len() as u32,
+            live_bytes: raw.len() as u32,
+        },
+    );
+    put_chunk_row(
+        vol,
+        &chunk,
+        &ChunkRecord {
+            pack: id,
+            skip: 0,
+            len: raw.len() as u32,
+            refcount: refs,
+        },
+    );
+    chunk
+}
+
+fn chunk_mapping(chunk: ChunkId, skip: u32, logical_len: u32) -> Mapping {
+    Mapping::Chunk(ChunkMapping {
+        chunk,
+        skip,
+        logical_len,
+    })
+}
+
+/// One file of `size` bytes holding a single kind-2 mapping at 0 over a raw
+/// pack of `raw`; returns the volume, the file and the pack.
+fn one_packed_file(raw: &[u8], size: u64) -> (Fixture, u64) {
+    let f = uncached();
+    let ino = empty_file(&f.vol, b"p");
+    let chunk = plant_raw_pack(&f.vol, 1, raw, 1);
+    put_mapping_row(&f.vol, ino, 0, &chunk_mapping(chunk, 0, size as u32));
+    set_next_pack(&f.vol, Some(2));
+    edit_inode(&f.vol, ino, |r| r.size = size);
+    force_commit(&f.vol);
+    (f, ino)
+}
+
+/// Reads and returns the result with the disk bytes it cost and the bytes it
+/// handed to decoders.
+fn read_costs(
+    f: &Fixture,
+    ino: u64,
+    offset: u64,
+    len: u32,
+) -> (Result<Vec<u8>, VfsError>, u64, u64) {
+    let decoded = pack_cache_stats(&f.vol).decode_bytes;
+    let (r, n) = read_during(&f.disk, || f.vol.read(Ino(ino), None, offset, len));
+    (r, n, pack_cache_stats(&f.vol).decode_bytes - decoded)
+}
+
+/// The instruments on known answers: loading a pack costs its stored length,
+/// decoding it counts its `raw_len`, and with the cache off every read does both.
+#[test]
+fn the_pack_instruments_count_a_load_and_a_decode() {
+    let raw = noise(1, 100_000);
+    let (f, ino) = one_packed_file(&raw, 100_000);
+    let extent = chonkfs_core::testing::pack_rows(&f.vol)[0].1.extent;
+    assert_eq!(extent.len, 100_000);
+
+    // A store on a copy of the image: one extent read = its length.
+    let disk = SimDisk::from_image(f.disk.image());
+    let (store, _) = Store::open(
+        disk.clone(),
+        OpenOptions {
+            writable: false,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let (r, n) = read_during(&disk, || store.read_extent(&extent));
+    assert_eq!(r.unwrap(), raw);
+    assert_eq!(n, 100_000);
+
+    let (r, n, decoded) = read_costs(&f, ino, 0, 4096);
+    assert_eq!(r.unwrap(), raw[..4096]);
+    assert!((100_000..100_000 + MIB).contains(&n), "{n}");
+    assert_eq!(decoded, 100_000);
+    let (_, _, decoded) = read_costs(&f, ino, 0, 4096);
+    assert_eq!(decoded, 100_000, "cache off: decoded again");
+    let (_, _, decoded) = read_costs(&f, ino, 100_000, 10);
+    assert_eq!(decoded, 0, "past the end of the file: nothing to load");
+}
+
+/// (1) The densest layout `check` accepts: kind-2 mappings every 256 KiB, each
+/// over its own distinct incompressible 1 MiB pack. A 1 MiB read starting one
+/// byte in meets N₂ = 5 of them, reads the right bytes, and sits exactly at
+/// the decode bound.
+#[test]
+fn the_densest_check_clean_kind_2_layout_reads_within_the_bound() {
+    let f = uncached();
+    let ino = empty_file(&f.vol, b"dense");
+    let step = MIN_CHUNK_MAPPING_SPACING;
+    let mut want = Vec::new();
+    for i in 0..5u64 {
+        let raw = noise(10 + i, MIB as usize);
+        let chunk = plant_raw_pack(&f.vol, i + 1, &raw, 1);
+        let skip = (i % 4) * step;
+        put_mapping_row(
+            &f.vol,
+            ino,
+            i * step,
+            &chunk_mapping(chunk, skip as u32, step as u32),
+        );
+        want.extend_from_slice(&raw[skip as usize..(skip + step) as usize]);
+    }
+    set_next_pack(&f.vol, Some(6));
+    edit_inode(&f.vol, ino, |r| r.size = 5 * step);
+    force_commit(&f.vol);
+    let report = verify_image(f.disk.image());
+    assert!(report.is_ok(), "{:#?}", report.problems);
+
+    let (stored_bound, decode_bound) = chunk_read_bound(MIB);
+    assert_eq!(decode_bound, 5 * MIB);
+    let (r, n, decoded) = read_costs(&f, ino, 1, MIB as u32);
+    assert!(r.unwrap() == want[1..=MIB as usize], "content differs");
+    assert!(n >= 5 * MIB, "loads every pack whole: {n}");
+    assert!(n <= stored_bound, "a 1 MiB read read {n} bytes");
+    assert_eq!(decoded, decode_bound, "five packs, and no more");
+}
+
+/// (2) Kind-2 mappings 4096 apart: the layout `check` refuses (so the reader
+/// may too), refused before any pack is loaded.
+#[test]
+fn kind_2_mappings_closer_than_the_spacing_fail_before_any_pack_load() {
+    for (count, len) in [(64u64, 256 * KIB as u32), (256, MIB as u32)] {
+        let f = uncached();
+        let ino = empty_file(&f.vol, b"close");
+        let raw = noise(3, MIB as usize);
+        let chunk = plant_raw_pack(&f.vol, 1, &raw, count);
+        for i in 0..count {
+            put_mapping_row(&f.vol, ino, i * 4096, &chunk_mapping(chunk, 0, 4096));
+        }
+        set_next_pack(&f.vol, Some(2));
+        edit_inode(&f.vol, ino, |r| r.size = count * 4096);
+        force_commit(&f.vol);
+
+        let (stored_bound, decode_bound) = chunk_read_bound(u64::from(len));
+        let (r, n, decoded) = read_costs(&f, ino, 0, len);
+        assert!(is_io(&r), "{r:?}");
+        assert!(
+            n <= stored_bound && decoded <= decode_bound,
+            "{n} {decoded}"
+        );
+        assert_eq!(decoded, 0, "no pack was decoded");
+        assert!(n < MIB, "no pack was loaded: {n}");
+
+        // And check says so too (reader refuses => check reports).
+        let report = verify_image(f.disk.image());
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("previous kind-2 mapping")),
+            "{:#?}",
+            report.problems
+        );
+    }
+}
+
+/// (3) A zstd frame of 1 GiB of zeros claimed to hold 4 KiB: refused, and the
+/// decoder is only ever handed `raw_len`.
+#[test]
+fn a_zstd_bomb_is_refused_at_its_claimed_length() {
+    let mut frame = Vec::new();
+    {
+        let mut enc = zstd::stream::write::Encoder::new(&mut frame, 1).unwrap();
+        std::io::copy(&mut std::io::repeat(0).take(1 << 30), &mut enc).unwrap();
+        enc.finish().unwrap();
+    }
+    assert!(frame.len() < 200_000, "{}", frame.len());
+    // The instrument: the frame really does expand to 1 GiB.
+    let expanded = std::io::copy(
+        &mut zstd::stream::read::Decoder::new(&frame[..]).unwrap(),
+        &mut std::io::sink(),
+    )
+    .unwrap();
+    assert_eq!(expanded, 1 << 30);
+
+    let f = uncached();
+    let ino = empty_file(&f.vol, b"bomb");
+    let chunk = ChunkId::of(b"bomb");
+    put_pack_row(
+        &f.vol,
+        1,
+        &PackRecord {
+            extent: write_extent(&f.vol, &frame),
+            codec: CodecId::ZSTD,
+            transform: TransformId::NONE,
+            raw_len: 4096,
+            live_bytes: 4096,
+        },
+    );
+    put_chunk_row(
+        &f.vol,
+        &chunk,
+        &ChunkRecord {
+            pack: 1,
+            skip: 0,
+            len: 4096,
+            refcount: 1,
+        },
+    );
+    put_mapping_row(&f.vol, ino, 0, &chunk_mapping(chunk, 0, 4096));
+    set_next_pack(&f.vol, Some(2));
+    edit_inode(&f.vol, ino, |r| r.size = 4096);
+    force_commit(&f.vol);
+    let (r, n, decoded) = read_costs(&f, ino, 0, 4096);
+    assert!(is_io(&r), "{r:?}");
+    assert_eq!(decoded, 4096, "the decoder's output cap is raw_len");
+    assert!(n < MIB, "{n}");
+}
+
+/// (4) An xz stream whose dictionary needs 64 MiB is refused by the decoder's
+/// memory limit.
+#[test]
+fn an_xz_pack_with_a_64_mib_dictionary_is_refused() {
+    use liblzma::stream::{Action, Check, Filters, LzmaOptions, Status, Stream};
+
+    let data = noise(4, 4096);
+    let mut options = LzmaOptions::new_preset(1).unwrap();
+    options.dict_size(64 << 20);
+    let mut filters = Filters::new();
+    filters.lzma2(&options);
+    let mut stream = Stream::new_stream_encoder(&filters, Check::None).unwrap();
+    let mut stored = Vec::with_capacity(8192);
+    loop {
+        let done = stream.total_in() as usize;
+        match stream
+            .process_vec(&data[done..], &mut stored, Action::Finish)
+            .unwrap()
+        {
+            Status::StreamEnd => break,
+            _ => stored.reserve(4096),
+        }
+    }
+    let f = uncached();
+    let ino = empty_file(&f.vol, b"xz");
+    let chunk = ChunkId::of(&data);
+    put_pack_row(
+        &f.vol,
+        1,
+        &PackRecord {
+            extent: write_extent(&f.vol, &stored),
+            codec: CodecId::XZ,
+            transform: TransformId::NONE,
+            raw_len: 4096,
+            live_bytes: 4096,
+        },
+    );
+    put_chunk_row(
+        &f.vol,
+        &chunk,
+        &ChunkRecord {
+            pack: 1,
+            skip: 0,
+            len: 4096,
+            refcount: 1,
+        },
+    );
+    put_mapping_row(&f.vol, ino, 0, &chunk_mapping(chunk, 0, 4096));
+    set_next_pack(&f.vol, Some(2));
+    edit_inode(&f.vol, ino, |r| r.size = 4096);
+    force_commit(&f.vol);
+    let (r, _, _) = read_costs(&f, ino, 0, 4096);
+    match r {
+        Err(VfsError::Io(msg)) => assert!(msg.contains("memory"), "{msg}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The remaining crafted rows: each reads as EIO, decodes nothing and loads
+/// no pack (cross-record bounds and ids are checked before any pack I/O).
+#[test]
+fn inconsistent_pack_records_fail_before_any_pack_io() {
+    let raw = noise(5, 200_000);
+    let rows = |f: &Fixture| {
+        (
+            chonkfs_core::testing::pack_rows(&f.vol)[0].1,
+            chonkfs_core::testing::chunk_rows(&f.vol)[0],
+        )
+    };
+    type Plant = Box<dyn Fn(&Fixture, u64)>;
+    let cases: Vec<(&str, Plant, Option<&str>)> = vec![
+        (
+            "(5) chunk bytes past the pack's raw length",
+            Box::new(move |f, _| {
+                let (_, (id, c)) = rows(f);
+                put_chunk_row(&f.vol, &id, &ChunkRecord { len: 200_001, ..c });
+            }),
+            None,
+        ),
+        (
+            "(6) mapping bytes past the chunk",
+            Box::new(move |f, ino| {
+                let (_, (id, _)) = rows(f);
+                put_mapping_row(&f.vol, ino, 0, &chunk_mapping(id, 100, 200_000));
+            }),
+            None,
+        ),
+        (
+            "(7) unknown codec id",
+            Box::new(move |f, _| {
+                let (p, _) = rows(f);
+                put_pack_row(
+                    &f.vol,
+                    1,
+                    &PackRecord {
+                        codec: CodecId(9),
+                        ..p
+                    },
+                );
+            }),
+            Some("codec 9"),
+        ),
+        (
+            "(8) pack extent over the stored cap",
+            Box::new(move |f, _| {
+                let (mut p, _) = rows(f);
+                p.extent.len = MAX_PACK_STORED_LEN + 1;
+                put_pack_row(&f.vol, 1, &p);
+            }),
+            None,
+        ),
+        (
+            "(9) chunk naming a missing pack",
+            Box::new(move |f, _| {
+                let (_, (id, c)) = rows(f);
+                put_chunk_row(&f.vol, &id, &ChunkRecord { pack: 77, ..c });
+            }),
+            Some("missing pack 77"),
+        ),
+        (
+            "unknown transform id",
+            Box::new(move |f, _| {
+                let (p, _) = rows(f);
+                put_pack_row(
+                    &f.vol,
+                    1,
+                    &PackRecord {
+                        transform: TransformId(4),
+                        ..p
+                    },
+                );
+            }),
+            Some("transform 4"),
+        ),
+    ];
+    for (name, plant, needle) in cases {
+        let (f, ino) = one_packed_file(&raw, 200_000);
+        let control = read_costs(&f, ino, 0, 4096);
+        assert_eq!(control.0.unwrap(), raw[..4096], "control before {name}");
+        plant(&f, ino);
+        let (r, n, decoded) = read_costs(&f, ino, 0, 4096);
+        match (&r, needle) {
+            (Err(VfsError::Io(msg)), Some(needle)) => {
+                assert!(msg.contains(needle), "{name}: {msg}")
+            }
+            (Err(VfsError::Io(_)), None) => {}
+            _ => panic!("{name}: {r:?}"),
+        }
+        assert_eq!(decoded, 0, "{name}: decoded something");
+        assert!(n < 100_000, "{name}: read {n} bytes, the pack is 200,000");
+        force_commit(&f.vol);
+        assert!(
+            !verify_image(f.disk.image()).is_ok(),
+            "{name}: check accepts it"
+        );
+    }
 }

@@ -8,9 +8,15 @@ use std::io::ErrorKind;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chonkfs_core::testing::{committed_sequence, extmap_row, mappings, reopen, set_extmap_row};
+use chonkfs_core::testing::{
+    chunk_rows, committed_sequence, extmap_row, fixture_with, force_commit, mappings,
+    pack_cache_stats, pack_file, pack_file_as, pack_rows, put_chunk_row, put_mapping_row,
+    put_pack_row, remove_chunk_row, reopen, set_extmap_row, verify_image, write_extent,
+};
 use chonkfs_core::{Clock, FILE_BLOCK, MAX_FILE_SIZE, MAX_IO, Volume};
-use chonkfs_format::ExtentMapping;
+use chonkfs_format::{
+    ChunkId, ChunkMapping, ChunkRecord, CodecId, ExtentMapping, Mapping, PackRecord,
+};
 use chonkfs_meta::Meta;
 use chonkfs_store::Store;
 use chonkfs_store::testing::SimDisk;
@@ -809,4 +815,317 @@ fn a_mapping_longer_than_its_extent_is_damage() {
     set_extmap_row(&f.vol, ino.0, 0, &bad.encode());
     chonkfs_core::testing::edit_inode(&f.vol, ino.0, |r| r.size = 101);
     assert!(matches!(err(f.vol.read(ino, None, 0, 10)), VfsError::Io(_)));
+}
+
+// ---- kind-2 reads and the decoded-pack cache ----
+
+const MIB: usize = 1 << 20;
+
+/// A file of `len` bytes of `pattern(seed)` made into raw packs on the grid.
+fn packed_raw(f: &Fixture, name: &str, seed: u8, len: usize) -> (Ino, Vec<u8>) {
+    let (ino, fh) = create_file(&f.vol, ROOT, name);
+    f.vol.release(ino, fh);
+    let data = pattern(seed, len);
+    for (i, part) in data.chunks(MIB).enumerate() {
+        write(f, ino, (i * MIB) as u64, part);
+    }
+    pack_file_as(&f.vol, ino.0, Some(CodecId::RAW));
+    (ino, data)
+}
+
+#[test]
+fn a_packed_file_reads_back_and_the_second_read_is_a_cache_hit() {
+    let f = fixture(false);
+    let (ino, fh) = create_file(&f.vol, ROOT, "f");
+    f.vol.release(ino, fh);
+    let data = pattern(3, 2 * MIB + 777);
+    for (i, part) in data.chunks(MIB).enumerate() {
+        write(&f, ino, (i * MIB) as u64, part);
+    }
+    pack_file(&f.vol, ino.0);
+    force_commit(&f.vol);
+    assert!(
+        mappings(&f.vol, ino.0)
+            .iter()
+            .all(|(_, m)| matches!(m, Mapping::Chunk(_)))
+    );
+    // Across the grid, inside a cell, past the end, at the very end.
+    for (off, len) in [
+        (0, 100),
+        (MIB as u64 - 10, 20),
+        (2 * MIB as u64, 5000),
+        (2 * MIB as u64 + 777, 5),
+    ] {
+        let want = data
+            .get(off as usize..)
+            .map_or(&[][..], |d| &d[..d.len().min(len)]);
+        assert_eq!(read(&f, ino, off, len), want, "{off}+{len}");
+    }
+    let before = pack_cache_stats(&f.vol);
+    assert_eq!(read(&f, ino, 0, 100), data[..100]);
+    let after = pack_cache_stats(&f.vol);
+    assert_eq!(
+        after.decode_bytes, before.decode_bytes,
+        "served from the cache"
+    );
+    assert_eq!(after.hits, before.hits + 1);
+    assert_eq!(after.misses, before.misses);
+    assert_eq!(read_all_of(&f, ino, data.len()), data);
+}
+
+fn read_all_of(f: &Fixture, ino: Ino, len: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    while out.len() < len {
+        let part = read(f, ino, out.len() as u64, MIB);
+        assert!(!part.is_empty());
+        out.extend(part);
+    }
+    out
+}
+
+/// The cache is keyed by the stored bytes' checksum, not the pack id: a pack
+/// id reused for other bytes after the old ones are gone reads the new bytes.
+#[test]
+fn a_reused_pack_id_never_serves_stale_bytes() {
+    let f = fixture(false);
+    let (ino, fh) = create_file(&f.vol, ROOT, "f");
+    f.vol.release(ino, fh);
+    write(&f, ino, 0, &pattern(1, 3000));
+    pack_file_as(&f.vol, ino.0, Some(CodecId::RAW));
+    force_commit(&f.vol);
+    assert_eq!(read(&f, ino, 0, 3000), pattern(1, 3000), "fills the cache");
+
+    // Pack 1 and its chunk are replaced by other bytes of the same length.
+    let new = pattern(2, 3000);
+    let (old_chunk, _) = chunk_rows(&f.vol)[0];
+    let old_pack = pack_rows(&f.vol)[0].1;
+    let new_chunk = ChunkId::of(&new);
+    put_pack_row(
+        &f.vol,
+        1,
+        &PackRecord {
+            extent: write_extent(&f.vol, &new),
+            ..old_pack
+        },
+    );
+    put_chunk_row(
+        &f.vol,
+        &new_chunk,
+        &ChunkRecord {
+            pack: 1,
+            skip: 0,
+            len: 3000,
+            refcount: 1,
+        },
+    );
+    remove_chunk_row(&f.vol, &old_chunk);
+    put_mapping_row(
+        &f.vol,
+        ino.0,
+        0,
+        &Mapping::Chunk(ChunkMapping {
+            chunk: new_chunk,
+            skip: 0,
+            logical_len: 3000,
+        }),
+    );
+    force_commit(&f.vol);
+    assert_eq!(read(&f, ino, 0, 3000), new);
+    let report = verify_image(f.disk.image());
+    assert!(
+        report
+            .problems
+            .iter()
+            .all(|p| p.contains("referenced by nothing")),
+        "only the old extent is left over: {:#?}",
+        report.problems
+    );
+}
+
+#[test]
+fn the_cache_evicts_above_its_budget_and_is_off_at_zero() {
+    let f = fixture_with(false, |o| o.pack_cache_bytes = 5 * MIB as u64 / 2);
+    let files: Vec<_> = (0..3u8)
+        .map(|i| packed_raw(&f, &format!("f{i}"), i, MIB))
+        .collect();
+    for (ino, data) in &files {
+        assert!(read(&f, *ino, 0, MIB) == *data);
+    }
+    let s = pack_cache_stats(&f.vol);
+    assert_eq!(
+        (s.entries, s.cached_bytes, s.misses),
+        (2, 2 * MIB as u64, 3)
+    );
+    assert!(read(&f, files[2].0, 0, MIB) == files[2].1);
+    assert_eq!(pack_cache_stats(&f.vol).hits, 1, "the newest is cached");
+    assert!(read(&f, files[0].0, 0, MIB) == files[0].1);
+    assert_eq!(pack_cache_stats(&f.vol).misses, 4, "the oldest was evicted");
+
+    let off = fixture_with(false, |o| o.pack_cache_bytes = 0);
+    let (ino, data) = packed_raw(&off, "f", 9, 5000);
+    for _ in 0..3 {
+        assert_eq!(read(&off, ino, 0, 5000), data);
+    }
+    let s = pack_cache_stats(&off.vol);
+    assert_eq!(
+        (s.hits, s.misses, s.entries, s.decode_bytes),
+        (0, 3, 0, 15_000)
+    );
+}
+
+#[test]
+fn concurrent_reads_of_packed_files_agree_with_the_data() {
+    let f = fixture_with(false, |o| o.pack_cache_bytes = 2 * MIB as u64);
+    let files: Vec<_> = (0..4u8)
+        .map(|i| packed_raw(&f, &format!("f{i}"), i, MIB + 4000))
+        .collect();
+    force_commit(&f.vol);
+    let vol = &f.vol;
+    std::thread::scope(|scope| {
+        for t in 0..6usize {
+            let files = &files;
+            scope.spawn(move || {
+                for i in 0..80usize {
+                    let (ino, data) = &files[(t + i) % files.len()];
+                    let off = (i * 37_171 + t * 1009) % data.len();
+                    let len = 1 + (i * 7919) % 100_000;
+                    let end = (off + len).min(data.len());
+                    let got = vol.read(*ino, None, off as u64, len as u32).unwrap();
+                    assert!(got == data[off..end], "thread {t} read {off}+{len}");
+                }
+            });
+        }
+    });
+    let s = pack_cache_stats(vol);
+    assert!(s.hits > 0 && s.cached_bytes <= 2 * MIB as u64, "{s:?}");
+}
+
+mod model {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// F4 class: every image `check` accepts reads without error and equals
+    /// the model. Random files are built by ordinary writes and a truncate,
+    /// made into packed form on the grid, and then re-sliced into several
+    /// kind-2 mappings per chunk (the densest spacing the format allows,
+    /// `skip` ≠ 0) before the check and the reads.
+    fn run(
+        writes: &[(u64, usize, u8)],
+        truncate: Option<u64>,
+        pieces: &[u8],
+        reads: &[(u64, usize)],
+    ) {
+        let f = fixture(true);
+        let (ino, fh) = create_file(&f.vol, ROOT, "f");
+        f.vol.release(ino, fh);
+        let mut model: Vec<u8> = Vec::new();
+        for &(off, len, seed) in writes {
+            let data = pattern(seed, len);
+            write(&f, ino, off, &data);
+            let end = off as usize + len;
+            model.resize(model.len().max(end), 0);
+            model[off as usize..end].copy_from_slice(&data);
+        }
+        if let Some(size) = truncate {
+            f.vol
+                .setattr(
+                    &CTX,
+                    ino,
+                    None,
+                    &SetAttr {
+                        size: Some(size),
+                        ..SetAttr::default()
+                    },
+                )
+                .unwrap();
+            model.resize(size as usize, 0);
+        }
+        pack_file_as(&f.vol, ino.0, Some(CodecId::RAW));
+
+        const STEP: u64 = 262_144;
+        let packed = mappings(&f.vol, ino.0);
+        assert_eq!(
+            packed.len(),
+            model.len().div_ceil(MIB),
+            "one mapping per cell"
+        );
+        for (cell, (offset, m)) in packed.into_iter().enumerate() {
+            let Mapping::Chunk(c) = m else {
+                panic!("{m:?}")
+            };
+            let len = u64::from(c.logical_len);
+            let pieces = u64::from(pieces[cell % pieces.len()]).min(len.div_ceil(STEP));
+            let (_, row) = chunk_rows(&f.vol)
+                .into_iter()
+                .find(|(k, _)| *k == c.chunk)
+                .unwrap();
+            put_chunk_row(
+                &f.vol,
+                &c.chunk,
+                &ChunkRecord {
+                    refcount: row.refcount + pieces - 1,
+                    ..row
+                },
+            );
+            for j in 0..pieces {
+                let piece_len = if j + 1 == pieces {
+                    len - j * STEP
+                } else {
+                    STEP
+                };
+                put_mapping_row(
+                    &f.vol,
+                    ino.0,
+                    offset + j * STEP,
+                    &Mapping::Chunk(ChunkMapping {
+                        chunk: c.chunk,
+                        skip: (j * STEP) as u32,
+                        logical_len: piece_len as u32,
+                    }),
+                );
+            }
+        }
+        force_commit(&f.vol);
+        let report = verify_image(f.disk.image());
+        assert!(report.is_ok(), "{:#?}", report.problems);
+
+        assert!(read_all_of(&f, ino, model.len()) == model);
+        for &(off, len) in reads {
+            let got = f.vol.read(ino, None, off, len as u32).unwrap();
+            let lo = (off as usize).min(model.len());
+            let hi = (off as usize + len).min(model.len());
+            assert!(got == model[lo..hi], "read {off}+{len}");
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(40))]
+
+        #[test]
+        fn what_check_accepts_reads_like_the_model(
+            writes in proptest::collection::vec((0u64..3 << 20, 1usize..70_000, any::<u8>()), 1..5),
+            truncate in proptest::option::of(0u64..(3 << 20) + 70_000),
+            pieces in proptest::collection::vec(1u8..=4, 1..4),
+            reads in proptest::collection::vec((0u64..(3 << 20) + 100_000, 0usize..400_000), 1..6),
+        ) {
+            run(&writes, truncate, &pieces, &reads);
+        }
+    }
+}
+
+/// Until kind-2 data can be rewritten, a write or a shrinking truncate that
+/// reaches it fails without changing anything.
+#[test]
+fn changing_packed_data_fails_safe() {
+    let f = fixture(false);
+    let (ino, data) = packed_raw(&f, "f", 6, 2 * MIB);
+    force_commit(&f.vol);
+    let before = mappings(&f.vol, ino.0);
+    assert!(f.vol.write(ino, None, 100, b"xyz").is_err());
+    assert!(truncate(&f, ino, 10).is_err());
+    assert!(truncate(&f, ino, MIB as u64).is_err());
+    assert_eq!(mappings(&f.vol, ino.0), before);
+    assert_eq!(attr(&f.vol, ino).size, 2 * MIB as u64);
+    assert!(read_all_of(&f, ino, 2 * MIB) == data);
 }

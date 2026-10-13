@@ -216,6 +216,7 @@ fn process_crash_child() {
             settle: Duration::from_millis(10),
             commit_interval: Duration::from_millis(50),
             sync: false,
+            ..VolumeOptions::default()
         },
     )
     .unwrap();

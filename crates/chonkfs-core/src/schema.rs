@@ -8,9 +8,9 @@
 use std::ops::Bound;
 
 use chonkfs_format::{
-    CHUNK_TABLE, DIRENT_TABLE, DirentRecord, EXTMAP_TABLE, INODE_TABLE, InodeRange, InodeRecord,
-    ORPHAN_TABLE, PACK_TABLE, SUPER_TABLE, SYMLINK_TABLE, XATTR_TABLE, decode_inode_key, inode_key,
-    inode_range,
+    CHUNK_TABLE, ChunkId, ChunkRecord, DIRENT_TABLE, DirentRecord, EXTMAP_TABLE, INODE_TABLE,
+    InodeRange, InodeRecord, ORPHAN_TABLE, PACK_TABLE, PackRecord, SUPER_TABLE, SYMLINK_TABLE,
+    XATTR_TABLE, decode_inode_key, inode_key, inode_range, pack_key,
 };
 use chonkfs_vfs::VfsError;
 use redb::{
@@ -102,6 +102,26 @@ pub(crate) fn open_optional(
         Err(TableError::TableDoesNotExist(_)) => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+/// The chunk with this id; a missing table is an empty one.
+pub(crate) fn find_chunk<T: Rows>(t: Option<&T>, id: &ChunkId) -> Result<Option<ChunkRecord>> {
+    t.map(|t| t.get(id.0.as_slice()))
+        .transpose()?
+        .flatten()
+        .map(|v| ChunkRecord::decode(v.value()))
+        .transpose()
+        .map_err(CoreError::from)
+}
+
+/// The pack with this id; a missing table is an empty one.
+pub(crate) fn find_pack<T: Rows>(t: Option<&T>, id: u64) -> Result<Option<PackRecord>> {
+    t.map(|t| t.get(pack_key(id).as_slice()))
+        .transpose()?
+        .flatten()
+        .map(|v| PackRecord::decode(v.value()))
+        .transpose()
+        .map_err(CoreError::from)
 }
 
 /// The inode, or `None` if there is no such row.

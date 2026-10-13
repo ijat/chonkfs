@@ -15,6 +15,7 @@ use chonkfs_store::{CreateOptions, OpenOptions, Store};
 use chonkfs_vfs::{Ino, Timestamp};
 use redb::{ReadableDatabase, ReadableTable};
 
+pub use crate::cache::PackCacheStats;
 use crate::clock::ManualClock;
 use crate::data::MAX_IO;
 use crate::fsck::{FsckReport, fsck};
@@ -106,18 +107,27 @@ fn options(clock: &Arc<ManualClock>) -> VolumeOptions {
     }
 }
 
-#[allow(clippy::expect_used)]
-fn open_meta(meta: Meta, clock: &Arc<ManualClock>) -> Volume {
-    Volume::open(meta, options(clock)).expect("open volume")
-}
-
 /// Opens the image bytes `image` writable, as after a crash or a copy.
 ///
 /// # Panics
 ///
 /// On any failure to open.
-#[allow(clippy::expect_used)]
 pub fn reopen(image: Vec<u8>, clock: &Arc<ManualClock>) -> (Arc<SimDisk>, Volume) {
+    reopen_with(image, clock, |_| {})
+}
+
+/// Like [`reopen`], with `tune` applied to the volume options (the pack cache
+/// size, say).
+///
+/// # Panics
+///
+/// On any failure to open.
+#[allow(clippy::expect_used)]
+pub fn reopen_with(
+    image: Vec<u8>,
+    clock: &Arc<ManualClock>,
+    tune: impl FnOnce(&mut VolumeOptions),
+) -> (Arc<SimDisk>, Volume) {
     let disk = SimDisk::from_image(image);
     let (store, _) = Store::open(
         disk.clone(),
@@ -128,7 +138,9 @@ pub fn reopen(image: Vec<u8>, clock: &Arc<ManualClock>) -> (Arc<SimDisk>, Volume
     )
     .expect("open store");
     let meta = Meta::open(Arc::new(store)).expect("open meta");
-    (disk, open_meta(meta, clock))
+    let mut opts = options(clock);
+    tune(&mut opts);
+    (disk, Volume::open(meta, opts).expect("open volume"))
 }
 
 /// Reads the stored record of `ino`, bypassing the VFS.
@@ -626,4 +638,10 @@ pub fn set_next_pack(vol: &Volume, next: Option<u64>) {
         .expect("edit");
     }
     txn.commit().expect("commit");
+}
+
+/// What the decoded-pack cache has done so far: hits, misses, bytes handed to
+/// decoders, and what it holds.
+pub fn pack_cache_stats(vol: &Volume) -> PackCacheStats {
+    vol.shared.cache.stats()
 }

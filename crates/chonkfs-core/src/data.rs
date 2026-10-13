@@ -2,17 +2,19 @@
 //!
 //! A regular file's bytes are described by *mappings*: row `(ino, offset)` of
 //! `fs.extmap` says that file bytes `[offset, offset + logical_len)` live in
-//! one extent. The reader accepts any sorted, non-overlapping mappings within
-//! the format's limits (each covers at most `MAX_MAPPING_LEN` bytes from an
-//! extent of at most `MAX_MAPPED_EXTENT_LEN`, starts `MIN_MAPPING_SPACING`
-//! apart) and treats gaps as zeros (a hole), so later layouts (chunks, packs)
-//! need no new reader. Those limits alone bound what one read loads and
-//! hashes by a function of the requested length, whatever an image claims
-//! (see `Shared::read_in`): a read that meets more mappings than the spacing
-//! allows fails as corrupt (EIO) before loading anything more, and every image
-//! within the limits reads. The writer is deliberately narrower: it only produces mappings that
-//! start on a multiple of [`FILE_BLOCK`] and cover at most one block, and
-//! refuses (`Unsupported`) to rewrite a block whose mapping is anything else.
+//! one extent (kind 1), or inside a chunk of a pack (kind 2, feature
+//! `packed`). The reader accepts any sorted, non-overlapping mappings within
+//! the format's limits (kind 1 covers at most `MAX_MAPPING_LEN` bytes from an
+//! extent of at most `MAX_MAPPED_EXTENT_LEN`; every kind starts
+//! `MIN_MAPPING_SPACING` apart and kind 2 `MIN_CHUNK_MAPPING_SPACING`) and
+//! treats gaps as zeros (a hole). Those limits alone bound what one read
+//! loads, hashes and decodes by a function of the requested length, whatever
+//! an image claims (see `Shared::read_in`): a read that meets more mappings of
+//! a kind than its spacing allows fails as corrupt (EIO) before loading
+//! anything more, and every image within the limits reads. The writer is
+//! deliberately narrower: it only produces mappings that start on a multiple
+//! of [`FILE_BLOCK`] and cover at most one block, and refuses (`Unsupported`)
+//! to rewrite a block whose mapping is anything else.
 //!
 //! Data is copy-on-write. A write stores new extents, then one transaction
 //! swaps the mappings and the inode's size and times, and only after that
@@ -30,24 +32,28 @@
 //! transaction has committed. Reads take neither: they read one redb
 //! snapshot, and extents are never overwritten in place (a snapshot that
 //! outlives the store's rollback ring is handled by one retry; see
-//! `read_retrying`).
+//! `read_retrying`). The only lock a read takes is the decoded-pack cache's
+//! leaf mutex, held for a lookup or an insert and never while decoding.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::sync::Arc;
 
 use chonkfs_format::{
-    ExtentMapping, ExtentRef, FileKind, MAX_MAPPING_LEN, MIN_MAPPING_SPACING, Timestamp,
-    decode_extmap_key, extmap_key, inode_range,
+    ChunkMapping, ExtentMapping, ExtentRef, FileKind, MAX_MAPPING_LEN, MIN_CHUNK_MAPPING_SPACING,
+    MIN_MAPPING_SPACING, Mapping, Timestamp, decode_extmap_key, extmap_key, inode_range,
 };
 use chonkfs_store::{Store, StoreError};
 use chonkfs_vfs::{Attr, Fh, Ino, VfsError};
-use redb::{ReadTransaction, ReadableTable};
+use redb::{ReadOnlyTable, ReadTransaction, ReadableTable};
 
 use crate::error::{CoreError, Result, vfs};
 use crate::inode::{Working, attr_of};
 use crate::pipeline;
-use crate::schema::{EXTMAP, INODE, Rows, Tables, get_inode};
+use crate::schema::{
+    CHUNK, EXTMAP, INODE, PACK, Rows, Tables, find_chunk, find_pack, get_inode, open_optional,
+};
 use crate::volume::{Outcome, Shared};
 
 /// Bytes of file data per stored block: the size writes are cut into. A
@@ -72,7 +78,7 @@ pub const MAX_IO: usize = 1 << 20;
 const BLOCK: u64 = FILE_BLOCK as u64;
 
 /// A mapping and the file offset it starts at.
-type Mapped = (u64, ExtentMapping);
+type Mapped = (u64, Mapping);
 
 fn decode_row(ino: u64, key: &[u8], value: &[u8]) -> Result<Mapped> {
     let (key_ino, offset) = decode_extmap_key(key)?;
@@ -81,19 +87,22 @@ fn decode_row(ino: u64, key: &[u8], value: &[u8]) -> Result<Mapped> {
             "extent map scan of inode {ino} met inode {key_ino}"
         )));
     }
-    Ok((offset, ExtentMapping::decode(value)?))
+    Ok((offset, Mapping::decode(value)?))
 }
 
 /// The mappings of `ino` that start in `[from, to)`, in offset order.
 ///
-/// Mapping starts are at least `MIN_MAPPING_SPACING` apart, so a valid file
-/// has at most `⌈(to − from) / MIN_MAPPING_SPACING⌉` of them here; meeting
-/// more is corruption, reported before reading further rows.
+/// Mapping starts are at least `MIN_MAPPING_SPACING` apart, and kind-2 starts
+/// at least `MIN_CHUNK_MAPPING_SPACING`, so a valid file has at most
+/// `⌈(to − from) / spacing⌉` of each here; meeting more is corruption,
+/// reported before reading further rows (so before any pack is loaded).
 fn mappings_in<T: Rows>(t: &T, ino: u64, from: u64, to: u64) -> Result<Vec<Mapped>> {
     if from >= to {
         return Ok(Vec::new());
     }
     let most = (to - from).div_ceil(MIN_MAPPING_SPACING);
+    let most_chunks = (to - from).div_ceil(MIN_CHUNK_MAPPING_SPACING);
+    let mut chunks = 0u64;
     let (lo, hi) = (extmap_key(ino, from), extmap_key(ino, to));
     let range = (
         Bound::Included(lo.as_slice()),
@@ -108,7 +117,17 @@ fn mappings_in<T: Rows>(t: &T, ino: u64, from: u64, to: u64) -> Result<Vec<Mappe
             )));
         }
         let (k, v) = item?;
-        out.push(decode_row(ino, k.value(), v.value())?);
+        let row = decode_row(ino, k.value(), v.value())?;
+        if matches!(row.1, Mapping::Chunk(_)) {
+            chunks += 1;
+            if chunks > most_chunks {
+                return Err(CoreError::Corrupt(format!(
+                    "inode {ino}: more than {most_chunks} kind-2 mappings start in [{from}, \
+                     {to}), closer than {MIN_CHUNK_MAPPING_SPACING} bytes apart"
+                )));
+            }
+        }
+        out.push(row);
     }
     Ok(out)
 }
@@ -167,6 +186,22 @@ impl Drop for Fresh<'_> {
                 tracing::error!(error = %err, "returning the extent of a failed write failed");
             }
         }
+    }
+}
+
+/// The packed tables of one read snapshot; a table the image doesn't have yet
+/// reads as empty.
+struct PackedView {
+    chunk: Option<ReadOnlyTable<&'static [u8], &'static [u8]>>,
+    pack: Option<ReadOnlyTable<&'static [u8], &'static [u8]>>,
+}
+
+impl PackedView {
+    fn open(txn: &ReadTransaction) -> Result<Self> {
+        Ok(Self {
+            chunk: open_optional(txn, CHUNK)?,
+            pack: open_optional(txn, PACK)?,
+        })
     }
 }
 
@@ -233,14 +268,17 @@ impl Shared {
     /// Reads `[offset, offset + size)` in one snapshot.
     ///
     /// Bound (S1, F4), from the format's limits alone: a read of `L` bytes
-    /// meets at most `1 + ⌈(L − 1) / MIN_MAPPING_SPACING⌉` mappings (the one
-    /// at or before `offset`, then `mappings_in`'s count limit), and loads each
-    /// one's extent (at most `MAX_MAPPED_EXTENT_LEN` stored bytes) one at a
-    /// time. So it reads and hashes at most `(L / 4096 + 2) × 69,632` bytes,
-    /// about 17 × `L` (≈ 17.9 MB for a 1 MiB read), and holds the output plus
-    /// one extent in memory; the stale-extent retry in `read` doubles the
-    /// work at most. Images within the limits always read, so `check` and the
-    /// reader agree.
+    /// meets at most `N = 1 + ⌈(L − 1) / MIN_MAPPING_SPACING⌉` mappings (the
+    /// one at or before `offset`, then `mappings_in`'s count limit), at most
+    /// `N₂ = 1 + ⌈(L − 1) / MIN_CHUNK_MAPPING_SPACING⌉` of them kind 2, and
+    /// loads one extent per mapping, one at a time. Kind-1 extents are at most
+    /// `MAX_MAPPED_EXTENT_LEN` stored bytes, packs at most
+    /// `MAX_PACK_STORED_LEN` and decode to at most `MAX_PACK_RAW_LEN`. So a
+    /// read loads at most `N × 69,632 + N₂ × 1,052,672` bytes (≈ 2.2 MB for a
+    /// 4 KiB read, ≈ 23.2 MB for 1 MiB), decodes at most `N₂ × 1 MiB`, and
+    /// holds the output plus one pack in memory (plus what the cache keeps);
+    /// the stale-extent retry in `read` doubles the work at most. Images
+    /// within the limits always read, so `check` and the reader agree.
     fn read_in(&self, txn: &ReadTransaction, ino: Ino, offset: u64, size: u32) -> Result<Vec<u8>> {
         if size as usize > MAX_IO {
             return vfs(VfsError::InvalidArgument);
@@ -258,14 +296,40 @@ impl Shared {
             .collect();
         mapped.extend(mappings_in(&extmap, ino.0, offset + 1, end)?);
         let store = self.meta.store();
+        let mut packed: Option<PackedView> = None;
         let mut out = vec![0u8; (end - offset) as usize];
         for (start, m) in mapped {
             let lo = start.max(offset);
-            let hi = (start + u64::from(m.logical_len)).min(end);
+            let hi = (start + u64::from(m.logical_len())).min(end);
             if lo >= hi {
                 continue;
             }
-            let bytes = pipeline::load(store, &m)?;
+            // Owns the bytes of whichever kind this mapping is.
+            let direct;
+            let raw;
+            let bytes: &[u8] = match m {
+                Mapping::Direct(d) => {
+                    direct = pipeline::load(store, &d)?;
+                    &direct
+                }
+                Mapping::Chunk(c) => {
+                    if packed.is_none() {
+                        packed = Some(PackedView::open(txn)?);
+                    }
+                    let Some(view) = packed.as_ref() else {
+                        return Err(CoreError::Corrupt("packed tables unavailable".into()));
+                    };
+                    let (pack, skip) = self.load_chunk(view, &c)?;
+                    raw = pack;
+                    raw.get(skip..skip + c.logical_len as usize)
+                        .ok_or_else(|| {
+                            CoreError::Corrupt(format!(
+                                "inode {} mapping at {start} doesn't fit its pack",
+                                ino.0
+                            ))
+                        })?
+                }
+            };
             let dst = out.get_mut((lo - offset) as usize..(hi - offset) as usize);
             let src = bytes.get((lo - start) as usize..(hi - start) as usize);
             match (dst, src) {
@@ -279,6 +343,58 @@ impl Shared {
             }
         }
         Ok(out)
+    }
+
+    /// The decoded pack holding kind-2 mapping `c`'s bytes, and where the
+    /// mapping's first byte is inside it.
+    ///
+    /// Every cross-record bound is checked before the pack is touched, so a
+    /// crafted row costs a few metadata lookups, not a decode: the mapping
+    /// must lie inside its chunk, the chunk inside its pack, and the pack's
+    /// codec and transform must be known. The pack comes from the cache or is
+    /// decoded (extent checksum verified first); either way it has exactly
+    /// `raw_len` bytes.
+    fn load_chunk(&self, view: &PackedView, c: &ChunkMapping) -> Result<(Arc<Vec<u8>>, usize)> {
+        if !self.packed {
+            return Err(CoreError::Corrupt(
+                "kind-2 mapping on an image without the packed feature".into(),
+            ));
+        }
+        let chunk = find_chunk(view.chunk.as_ref(), &c.chunk)?.ok_or_else(|| {
+            CoreError::Corrupt(format!("mapping names missing chunk {:?}", c.chunk))
+        })?;
+        if u64::from(c.skip) + u64::from(c.logical_len) > u64::from(chunk.len) {
+            return Err(CoreError::Corrupt(format!(
+                "mapping bytes {}+{} lie beyond chunk {:?} ({} bytes)",
+                c.skip, c.logical_len, c.chunk, chunk.len
+            )));
+        }
+        let pack = find_pack(view.pack.as_ref(), chunk.pack)?.ok_or_else(|| {
+            CoreError::Corrupt(format!(
+                "chunk {:?} names missing pack {}",
+                c.chunk, chunk.pack
+            ))
+        })?;
+        if u64::from(chunk.skip) + u64::from(chunk.len) > u64::from(pack.raw_len) {
+            return Err(CoreError::Corrupt(format!(
+                "chunk {:?} bytes {}+{} lie beyond pack {} ({} raw bytes)",
+                c.chunk, chunk.skip, chunk.len, chunk.pack, pack.raw_len
+            )));
+        }
+        self.pipeline.check_pack_ids(&pack)?;
+        let raw = self.cache.get_or_decode(&pack, || {
+            self.pipeline.decode_pack(self.meta.store(), &pack)
+        })?;
+        if raw.len() != pack.raw_len as usize {
+            return Err(CoreError::Corrupt(format!(
+                "pack {} decoded to {} bytes, expected {}",
+                chunk.pack,
+                raw.len(),
+                pack.raw_len
+            )));
+        }
+        let at = (chunk.skip as usize) + (c.skip as usize);
+        Ok((raw, at))
     }
 
     /// Writes `data` at `offset` (at the end of the file for an append handle)
@@ -374,12 +490,16 @@ impl Shared {
         // one that isn't exactly one block, can't be rewritten block by block.
         if let Some(before) = first.checked_sub(1)
             && let Some((start, m)) = mapping_at_or_before(&extmap, ino, before)?
-            && start + u64::from(m.logical_len) > first
+            && start + u64::from(m.logical_len()) > first
         {
             return vfs(VfsError::Unsupported);
         }
         let mut old: BTreeMap<u64, ExtentMapping> = BTreeMap::new();
         for (start, m) in mappings_in(&extmap, ino, first, last + BLOCK)? {
+            // Kind-2 data can't be rewritten block by block (yet).
+            let Mapping::Direct(m) = m else {
+                return vfs(VfsError::Unsupported);
+            };
             if start % BLOCK != 0 || u64::from(m.logical_len) > BLOCK {
                 return vfs(VfsError::Unsupported);
             }
@@ -497,9 +617,13 @@ pub(crate) fn truncate_rows(
             freed.push(m?.extent);
         }
         if let Some(before) = new_size.checked_sub(1)
-            && let Some((start, mut m)) = mapping_at_or_before(&t.extmap, ino, before)?
-            && start + u64::from(m.logical_len) > new_size
+            && let Some((start, m)) = mapping_at_or_before(&t.extmap, ino, before)?
+            && start + u64::from(m.logical_len()) > new_size
         {
+            // Kind-2 data can't be shortened (yet): the transaction aborts.
+            let Mapping::Direct(mut m) = m else {
+                return vfs(VfsError::Unsupported);
+            };
             m.logical_len = u32::try_from(new_size - start)
                 .map_err(|_| CoreError::Corrupt("mapping longer than 4 GiB".into()))?;
             t.extmap

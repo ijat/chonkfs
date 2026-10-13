@@ -13,12 +13,14 @@ use chonkfs_meta::Meta;
 use chonkfs_vfs::{StatFs, VfsError};
 use redb::{ReadTransaction, ReadableDatabase, ReadableTableMetadata, TableError};
 
+use crate::cache::PackCache;
 use crate::clock::{Clock, SystemClock};
 use crate::commit::{Committer, Tickets, Window};
 use crate::error::{CoreError, Result, vfs};
 use crate::handles::Handles;
 use crate::inode::ts_in;
 use crate::locks::InodeLocks;
+use crate::pipeline::Pipeline;
 use crate::refs::Refs;
 use crate::schema::{SUPER, Tables, View};
 
@@ -48,6 +50,9 @@ pub struct VolumeOptions {
     /// durable on return, at the cost of one commit per mutation, shared by
     /// concurrent callers.
     pub sync: bool,
+    /// Bytes of decoded packs kept in memory (least recently used out first);
+    /// 0 turns the cache off.
+    pub pack_cache_bytes: u64,
 }
 
 impl Default for VolumeOptions {
@@ -57,6 +62,7 @@ impl Default for VolumeOptions {
             commit_interval: Duration::from_secs(5),
             settle: Duration::from_secs(1),
             sync: false,
+            pack_cache_bytes: 32 << 20,
         }
     }
 }
@@ -78,6 +84,10 @@ pub(crate) struct Shared {
     /// The image has the `packed` feature (read from the header at open; only
     /// `chonkfs upgrade` changes it, on an unmounted image).
     pub packed: bool,
+    /// Codecs and transforms for decoding packs.
+    pub pipeline: Pipeline,
+    /// Decoded packs, so small reads inside one pack decode it once.
+    pub cache: PackCache,
     /// Read side: held by every mutation for its whole body. Write side: held
     /// by commits, so a commit never captures half an operation.
     pub epoch: RwLock<()>,
@@ -295,6 +305,8 @@ impl Volume {
             case_sensitive,
             read_only,
             packed,
+            pipeline: Pipeline::builtin(),
+            cache: PackCache::new(opts.pack_cache_bytes),
             epoch: RwLock::new(()),
             dirty: AtomicBool::new(false),
             window: Window::default(),

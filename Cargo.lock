@@ -229,12 +229,14 @@ dependencies = [
  "chonkfs-meta",
  "chonkfs-store",
  "chonkfs-vfs",
+ "liblzma",
  "proptest",
  "redb",
  "rustix",
  "tempfile",
  "thiserror",
  "tracing",
+ "zstd",
 ]
 
 [[package]]

@@ -7,6 +7,7 @@
 //! lock, which lets a commit capture only whole operations. File bytes live in
 //! extents of the container, located by `fs.extmap` mappings (see `data.rs`).
 
+mod cache;
 mod clock;
 mod commit;
 mod data;
