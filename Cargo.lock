@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chonkfs-core",
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-codec"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chonkfs-format",
  "infer",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chonkfs-core",
  "chonkfs-format",
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-format"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "proptest",
@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-meta"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chonkfs-format",
  "chonkfs-store",
@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-mount-fuse"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cc",
  "chonkfs-core",
@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chonkfs-format",
  "chonkfs-store",
@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-vfs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
 ]

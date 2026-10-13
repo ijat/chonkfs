@@ -250,3 +250,135 @@ fn unavailable_and_unknown_backends_are_refused_before_mounting() {
         stderr(&o)
     );
 }
+
+/// An image as chonkfs 0.1.0 made it: a formatted file system, no feature bits.
+fn make_v1_image(img: &Path) {
+    use std::sync::Arc;
+
+    use chonkfs_core::{Owner, SystemClock, Volume};
+    use chonkfs_meta::Meta;
+    use chonkfs_store::CreateOptions;
+
+    let store = Store::create(FileBacking::create(img).unwrap(), CreateOptions::default()).unwrap();
+    let meta = Meta::create(Arc::new(store)).unwrap();
+    Volume::format(&meta, Owner { uid: 501, gid: 20 }, &SystemClock).unwrap();
+    let store = meta.close().unwrap();
+    Arc::into_inner(store).unwrap().close().unwrap();
+}
+
+fn features_of(img: &Path) -> chonkfs_format::FeatureSet {
+    let (store, _) = Store::open(
+        FileBacking::open(img, false).unwrap(),
+        OpenOptions::default(),
+    )
+    .unwrap();
+    store.features().unwrap()
+}
+
+#[test]
+fn create_sets_the_packed_feature_and_check_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    assert!(chonkfs(&["create"], &img).status.success());
+    assert_eq!(features_of(&img), chonkfs_format::CREATE_FEATURES);
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("\nfeatures  packed\n"),
+        "{}",
+        stdout(&o)
+    );
+    assert!(stdout(&o).ends_with("OK\n"));
+}
+
+#[test]
+fn check_shows_an_image_without_features() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("v1.chonk");
+    make_v1_image(&img);
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(stdout(&o).contains("\nfeatures  none\n"), "{}", stdout(&o));
+}
+
+#[test]
+fn upgrade_dry_run_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("v1.chonk");
+    make_v1_image(&img);
+    let before = std::fs::read(&img).unwrap();
+    let o = chonkfs(&["upgrade", "--dry-run"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(stdout(&o).contains("would enable packed"), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("chonkfs older than 0.2.0 will no longer open this image"),
+        "{}",
+        stdout(&o)
+    );
+    assert!(std::fs::read(&img).unwrap() == before, "the file changed");
+    assert!(features_of(&img).is_empty());
+}
+
+#[test]
+fn upgrade_sets_the_bit_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("v1.chonk");
+    make_v1_image(&img);
+    let o = chonkfs(&["upgrade"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(stdout(&o).contains("enabled packed"), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("older than 0.2.0 will no longer open"),
+        "{}",
+        stdout(&o)
+    );
+    assert_eq!(features_of(&img), chonkfs_format::CREATE_FEATURES);
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(stdout(&o).contains("\nfeatures  packed\n"));
+
+    // Second run: nothing to do, and nothing written.
+    let before = std::fs::read(&img).unwrap();
+    for args in [&["upgrade"][..], &["upgrade", "--dry-run"]] {
+        let o = chonkfs(args, &img);
+        assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+        assert!(stdout(&o).contains("nothing to do"), "{}", stdout(&o));
+    }
+    assert!(std::fs::read(&img).unwrap() == before, "the file changed");
+}
+
+#[test]
+fn upgrade_refuses_an_image_in_use_and_things_that_are_not_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("v1.chonk");
+    make_v1_image(&img);
+    let (writer, _) = Store::open(
+        FileBacking::open(&img, true).unwrap(),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let before = std::fs::read(&img).unwrap();
+    for args in [&["upgrade"][..], &["upgrade", "--dry-run"]] {
+        let o = chonkfs(args, &img);
+        assert_eq!(o.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("in use by another process"));
+    }
+    assert!(std::fs::read(&img).unwrap() == before);
+    writer.close().unwrap();
+    assert!(features_of(&img).is_empty());
+
+    let junk = dir.path().join("junk.chonk");
+    std::fs::write(&junk, vec![7u8; 64 * 1024]).unwrap();
+    let o = chonkfs(&["upgrade"], &junk);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no valid chonkfs header"));
+    assert_eq!(
+        chonkfs(&["upgrade"], &dir.path().join("missing"))
+            .status
+            .code(),
+        Some(2)
+    );
+}

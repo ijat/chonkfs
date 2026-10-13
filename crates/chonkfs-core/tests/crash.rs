@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chonkfs_core::testing::{fixture_with, orphans, reopen};
 use chonkfs_core::{ManualClock, Volume, VolumeOptions, fsck};
-use chonkfs_format::Settings;
+use chonkfs_format::{CREATE_FEATURES, Settings};
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{CreateOptions, OpenOptions, Store, StoreError};
@@ -127,6 +127,7 @@ fn workload(disk: &Arc<SimDisk>, mut states: Option<&mut Vec<Tree>>) -> Option<u
                 case_sensitive: false,
                 ..Settings::default()
             },
+            features: CREATE_FEATURES,
             image_uuid: Some([7; 16]),
         },
     )

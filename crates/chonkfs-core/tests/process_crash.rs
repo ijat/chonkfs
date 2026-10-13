@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use chonkfs_core::testing::{OWNER, START, fixture};
 use chonkfs_core::{ManualClock, Volume, VolumeOptions, fsck};
-use chonkfs_format::Settings;
+use chonkfs_format::{CREATE_FEATURES, Settings};
 use chonkfs_meta::Meta;
 use chonkfs_store::{CreateOptions, FileBacking, OpenOptions, Store};
 use chonkfs_vfs::{Filesystem, Ino, SetAttr};
@@ -262,6 +262,7 @@ fn make_image(path: &Path) {
                 case_sensitive: false,
                 ..Settings::default()
             },
+            features: CREATE_FEATURES,
             image_uuid: Some([7; 16]),
         },
     )

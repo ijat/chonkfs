@@ -54,6 +54,61 @@ pub enum Access {
 }
 
 impl FeatureSet {
+    /// Whether every bit of `other` is also set here.
+    pub fn contains(&self, other: &Self) -> bool {
+        self.compat & other.compat == other.compat
+            && self.ro_compat & other.ro_compat == other.ro_compat
+            && self.incompat & other.incompat == other.incompat
+    }
+
+    /// The bits set in either set.
+    #[must_use]
+    pub fn union(&self, other: &Self) -> Self {
+        Self {
+            compat: self.compat | other.compat,
+            ro_compat: self.ro_compat | other.ro_compat,
+            incompat: self.incompat | other.incompat,
+        }
+    }
+
+    /// The bits set here and not in `other`.
+    #[must_use]
+    pub fn difference(&self, other: &Self) -> Self {
+        Self {
+            compat: self.compat & !other.compat,
+            ro_compat: self.ro_compat & !other.ro_compat,
+            incompat: self.incompat & !other.incompat,
+        }
+    }
+
+    /// Whether no bit is set.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The set in words for `check` and `upgrade`: feature names, bits this
+    /// build doesn't name as `<set> 0x…`, or `none`.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if self.incompat & INCOMPAT_PACKED != 0 {
+            parts.push("packed".to_owned());
+        }
+        for (set, bits, named) in [
+            ("compat", self.compat, 0),
+            ("ro_compat", self.ro_compat, 0),
+            ("incompat", self.incompat, INCOMPAT_PACKED),
+        ] {
+            if bits & !named != 0 {
+                parts.push(format!("{set} {:#x}", bits & !named));
+            }
+        }
+        if parts.is_empty() {
+            "none".to_owned()
+        } else {
+            parts.join(", ")
+        }
+    }
+
     /// Decides how this build (which knows `known`) may use an image with
     /// these bits. Unknown `compat` bits never restrict access.
     pub fn access(&self, known: &FeatureSet) -> Access {
@@ -101,6 +156,39 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn set_algebra() {
+        let packed = CREATE_FEATURES;
+        let other = FeatureSet {
+            compat: 1 << 2,
+            ro_compat: 1 << 4,
+            incompat: 1 << 9,
+        };
+        let both = packed.union(&other);
+        assert!(both.contains(&packed) && both.contains(&other));
+        assert!(!packed.contains(&other));
+        assert!(packed.contains(&FeatureSet::default()));
+        assert_eq!(both.difference(&packed), other);
+        assert_eq!(both.difference(&both), FeatureSet::default());
+        assert!(FeatureSet::default().is_empty() && !packed.is_empty());
+        assert!(KNOWN.contains(&packed) && !KNOWN.contains(&other));
+    }
+
+    #[test]
+    fn describe_names_known_bits_and_shows_unknown_ones() {
+        assert_eq!(FeatureSet::default().describe(), "none");
+        assert_eq!(CREATE_FEATURES.describe(), "packed");
+        let odd = FeatureSet {
+            compat: 1,
+            ro_compat: 2,
+            incompat: INCOMPAT_PACKED | 4,
+        };
+        assert_eq!(
+            odd.describe(),
+            "packed, compat 0x1, ro_compat 0x2, incompat 0x4"
+        );
     }
 
     #[test]

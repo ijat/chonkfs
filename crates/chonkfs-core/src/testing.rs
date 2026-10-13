@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use chonkfs_format::{
-    ExtentMapping, InodeRecord, Settings, decode_extmap_key, extmap_key, inode_key, inode_range,
+    CREATE_FEATURES, ExtentMapping, FeatureSet, InodeRecord, Settings, decode_extmap_key,
+    extmap_key, inode_key, inode_range,
 };
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
@@ -36,7 +37,8 @@ pub struct Fixture {
     pub vol: Volume,
 }
 
-/// Formats a fresh volume with the given name sensitivity.
+/// Formats a fresh volume with the given name sensitivity and the feature
+/// bits a new image gets (`chonkfs create`).
 ///
 /// # Panics
 ///
@@ -45,14 +47,32 @@ pub fn fixture(case_sensitive: bool) -> Fixture {
     fixture_with(case_sensitive, |_| {})
 }
 
+/// Like [`fixture`], but an image as 0.1.0 made it: no feature bits. For
+/// tests of what an old image does and doesn't gain.
+///
+/// # Panics
+///
+/// On any setup failure; this is test scaffolding.
+pub fn fixture_v1(case_sensitive: bool) -> Fixture {
+    build(case_sensitive, FeatureSet::default(), |_| {})
+}
+
 /// Like [`fixture`], with `tune` applied to the volume options (commit
 /// timing, `sync`); the clock stays the fixture's.
 ///
 /// # Panics
 ///
 /// On any setup failure; this is test scaffolding.
-#[allow(clippy::expect_used)]
 pub fn fixture_with(case_sensitive: bool, tune: impl FnOnce(&mut VolumeOptions)) -> Fixture {
+    build(case_sensitive, CREATE_FEATURES, tune)
+}
+
+#[allow(clippy::expect_used)]
+fn build(
+    case_sensitive: bool,
+    features: FeatureSet,
+    tune: impl FnOnce(&mut VolumeOptions),
+) -> Fixture {
     let disk = SimDisk::new();
     let clock = Arc::new(ManualClock::new(START));
     let store = Store::create(
@@ -62,6 +82,7 @@ pub fn fixture_with(case_sensitive: bool, tune: impl FnOnce(&mut VolumeOptions))
                 case_sensitive,
                 ..Settings::default()
             },
+            features,
             image_uuid: Some([7; 16]),
         },
     )

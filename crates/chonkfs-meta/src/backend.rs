@@ -188,6 +188,27 @@ impl Pages {
         Ok(())
     }
 
+    /// Marks dirty every block with a copy at offset `above` or higher, so the
+    /// next [`flush`](Self::flush) rewrites it through the allocator (first fit,
+    /// which prefers gaps near the front). Returns how many blocks it marked.
+    pub(crate) fn mark_relocating(&mut self, above: u64) -> Result<usize> {
+        let high: Vec<usize> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, m)| {
+                let m = m.as_ref()?;
+                m.copies.iter().any(|c| c.offset >= above).then_some(idx)
+            })
+            .filter(|idx| !self.dirty.contains_key(&(*idx as u64)))
+            .collect();
+        for &idx in &high {
+            let data = self.block(idx as u64)?;
+            self.dirty.insert(idx as u64, data);
+        }
+        Ok(high.len())
+    }
+
     /// Writes dirty blocks and a new page table; returns the table's
     /// location, to be committed as the metadata root. Old copies are freed
     /// (the store defers reuse until the rollback ring lets go of them).

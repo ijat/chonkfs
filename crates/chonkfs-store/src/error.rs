@@ -1,4 +1,4 @@
-use chonkfs_format::FormatError;
+use chonkfs_format::{FeatureSet, FormatError};
 use thiserror::Error;
 
 /// Errors from the container layer.
@@ -26,6 +26,12 @@ pub enum StoreError {
     ReadOnlyFeatures {
         /// Unknown `ro_compat` bits.
         unknown: u64,
+    },
+    /// A caller asked to set feature bits this build doesn't know.
+    #[error("can't set feature bits this build doesn't know ({})", .unknown.describe())]
+    UnknownFeatureBits {
+        /// The requested bits that aren't in `KNOWN_FEATURES`.
+        unknown: FeatureSet,
     },
     /// A write was attempted on a read-only store.
     #[error("image is open read-only")]

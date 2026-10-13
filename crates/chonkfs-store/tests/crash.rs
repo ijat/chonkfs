@@ -7,7 +7,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use chonkfs_format::{Checksum, DATA_START, ExtentRef, MirrorRef, ROOT_RING_LEN};
+use chonkfs_format::{
+    CREATE_FEATURES, Checksum, DATA_START, ExtentRef, FeatureSet, MirrorRef, ROOT_RING_LEN,
+};
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{CreateOptions, OpenOptions, Result, Store, StoreError};
 
@@ -113,7 +115,12 @@ fn verify(store: &Store) -> u32 {
     round
 }
 
-fn check_image(img: Vec<u8>, committed: Option<u32>) {
+/// `shrunk_rollback_ok`: a rollback root whose `data_end` lies past the end of
+/// the file is refused with `Truncated` rather than opened. That happens in
+/// plain operation too, for the commits after the file shrinks (the check is
+/// conservative: such a root's own extents are all below the new end), so a
+/// test that shrinks the file on purpose tolerates exactly that error.
+fn check_image(img: Vec<u8>, committed: Option<u32>, shrunk_rollback_ok: bool) {
     let opened = Store::open(SimDisk::from_image(img.clone()), OpenOptions::default());
     let (store, _) = match (opened, committed) {
         (Ok(s), _) => s,
@@ -131,15 +138,18 @@ fn check_image(img: Vec<u8>, committed: Option<u32>) {
     let ring = store.header().unwrap().roots.len();
     assert!(ring <= ROOT_RING_LEN);
     for k in 1..ring {
-        let (old, _) = Store::open(
+        let old = Store::open(
             SimDisk::from_image(img.clone()),
             OpenOptions {
                 writable: false,
                 rollback: k,
             },
-        )
-        .unwrap();
-        assert_eq!(verify(&old), got - k as u32, "rollback {k}");
+        );
+        match old {
+            Ok((old, _)) => assert_eq!(verify(&old), got - k as u32, "rollback {k}"),
+            Err(StoreError::Truncated { .. }) if shrunk_rollback_ok => {}
+            Err(e) => panic!("rollback {k}: {e}"),
+        }
     }
 
     // The image must also accept new work and survive a clean close.
@@ -182,11 +192,98 @@ fn survives_power_cut_at_every_write() {
         let committed = workload(&disk);
         assert!(disk.crashed());
         for img in disk.crash_images() {
-            check_image(img, committed);
+            check_image(img, committed, false);
             images += 1;
         }
     }
     eprintln!("checked {images} crash images over {total} crash points");
+}
+
+/// The header-only operations the store offers on a finished image.
+#[derive(Debug, Clone, Copy)]
+enum HeaderOp {
+    EnableFeatures,
+    DropHistory,
+}
+
+/// Opens the image, runs `op`, keeps working (so ranges `drop_history`
+/// released get reused), and closes. Stops at the first error, like a crash.
+fn header_op_workload(disk: &Arc<SimDisk>, op: HeaderOp) -> Result<()> {
+    let (store, _) = Store::open(
+        disk.clone(),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )?;
+    match op {
+        HeaderOp::EnableFeatures => store.enable_features(CREATE_FEATURES)?,
+        HeaderOp::DropHistory => {
+            store.drop_history()?;
+        }
+    }
+    let mut live = match store.meta_root()? {
+        Some(m) => decode_meta(&store.read_mirrored(&m)?).1,
+        None => Vec::new(),
+    };
+    round(&store, ROUNDS + 1, &mut live)?;
+    store.close()
+}
+
+/// Power cut at every mutating call of a header-only operation: every
+/// possible image opens (with or without the new bit) with an intact ring,
+/// at the round the workload had reached, and keeps accepting work.
+#[test]
+fn header_only_operations_survive_power_cut_at_every_write() {
+    let base = SimDisk::new();
+    assert_eq!(workload(&base), Some(ROUNDS));
+    let base = base.image();
+    for op in [HeaderOp::EnableFeatures, HeaderOp::DropHistory] {
+        let clean = SimDisk::from_image(base.clone());
+        header_op_workload(&clean, op).unwrap();
+        let total = clean.ops();
+        assert!(total >= 10, "{op:?}: only {total} ops");
+        let (end, _) =
+            Store::open(SimDisk::from_image(clean.image()), OpenOptions::default()).unwrap();
+        let header = end.header().unwrap();
+        match op {
+            HeaderOp::EnableFeatures => assert_eq!(header.features, CREATE_FEATURES),
+            HeaderOp::DropHistory => {
+                assert_eq!(header.roots.len(), 2, "one kept root plus the new round");
+                assert!(header.features.is_empty());
+            }
+        }
+
+        let mut images = 0;
+        for n in 0..total {
+            let disk = SimDisk::from_image(base.clone());
+            disk.crash_at(n);
+            let _ = header_op_workload(&disk, op);
+            assert!(disk.crashed(), "{op:?} at {n}");
+            for img in disk.crash_images() {
+                let (store, _) =
+                    Store::open(SimDisk::from_image(img.clone()), OpenOptions::default())
+                        .unwrap_or_else(|e| panic!("{op:?} at {n}: image doesn't open: {e}"));
+                let features = store.features().unwrap();
+                assert!(
+                    features == FeatureSet::default() || features == CREATE_FEATURES,
+                    "{op:?} at {n}: {features:?}"
+                );
+                let ring = store.header().unwrap().roots.len();
+                match op {
+                    HeaderOp::EnableFeatures => assert!(ring >= ROOT_RING_LEN.min(8) - 1),
+                    HeaderOp::DropHistory => {
+                        assert!(features.is_empty());
+                        assert!(ring == 1 || ring == 2 || ring >= ROOT_RING_LEN - 1);
+                    }
+                }
+                drop(store);
+                check_image(img, Some(ROUNDS), matches!(op, HeaderOp::DropHistory));
+                images += 1;
+            }
+        }
+        eprintln!("{op:?}: checked {images} crash images over {total} crash points");
+    }
 }
 
 #[test]

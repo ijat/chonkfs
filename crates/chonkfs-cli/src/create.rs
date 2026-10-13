@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chonkfs_core::{Owner, SystemClock, Volume};
-use chonkfs_format::Settings;
+use chonkfs_format::{CREATE_FEATURES, Settings};
 use chonkfs_meta::Meta;
 use chonkfs_store::{CreateOptions, FileBacking, Store};
 
@@ -28,6 +28,7 @@ fn init(backing: FileBacking, settings: Settings) -> Result<()> {
         backing,
         CreateOptions {
             settings,
+            features: CREATE_FEATURES,
             image_uuid: None,
         },
     )?;

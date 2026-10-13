@@ -29,6 +29,9 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct CreateOptions {
     /// Volume settings recorded in the header.
     pub settings: Settings,
+    /// Feature bits to set on the new image; must be ones this build knows
+    /// (`KNOWN_FEATURES`). Empty makes a format-v1 image without any.
+    pub features: FeatureSet,
     /// Fixed image UUID (tests, fixtures); random when `None`.
     pub image_uuid: Option<[u8; 16]>,
 }
@@ -86,6 +89,7 @@ impl Store {
     /// Initialises an empty backing as a new image and returns it open for
     /// writing.
     pub fn create(backing: impl Backing + 'static, opts: CreateOptions) -> Result<Self> {
+        check_known(&opts.features)?;
         if !backing.is_empty()? {
             return Err(StoreError::NotEmpty);
         }
@@ -97,7 +101,7 @@ impl Store {
         let header = Header {
             slot: HeaderSlot::A,
             state: VolumeState::Open,
-            features: FeatureSet::default(),
+            features: opts.features,
             image_uuid,
             sequence: 0,
             roots: Vec::new(),
@@ -229,6 +233,11 @@ impl Store {
         self.writable
     }
 
+    /// The image's feature bits.
+    pub fn features(&self) -> Result<FeatureSet> {
+        Ok(self.lock()?.header.features)
+    }
+
     /// A copy of the newest header.
     pub fn header(&self) -> Result<Header> {
         Ok(self.lock()?.header.clone())
@@ -347,6 +356,24 @@ impl Store {
         }
     }
 
+    /// Writes `data` to a new extent in a free gap that ends at or below
+    /// `limit`, or returns `None` and changes nothing if there is no such gap
+    /// (it never appends). Used to move data toward the front of the image.
+    /// Durability and failure handling are those of [`write_extent`](Self::write_extent).
+    pub fn write_extent_below(&self, data: &[u8], limit: u64) -> Result<Option<ExtentRef>> {
+        let _span = tracing::trace_span!("store.write_extent_below").entered();
+        let len = extent_len(data)?;
+        let Some(offset) = ({
+            let mut g = self.lock_writable()?;
+            g.alloc.alloc_below(len, limit)
+        }) else {
+            return Ok(None);
+        };
+        self.write_at_padded(offset, data)
+            .map(Some)
+            .inspect_err(|_| self.give_back(offset, len))
+    }
+
     /// Writes `data` to a new extent. It becomes durable with the next
     /// [`commit`](Self::commit) and is lost if the image closes without one.
     ///
@@ -400,6 +427,51 @@ impl Store {
     /// Releases both copies of a mirrored structure.
     pub fn free_mirrored(&self, m: &MirrorRef) -> Result<()> {
         m.copies.iter().try_for_each(|c| self.free(c))
+    }
+
+    /// Sets feature bits on the image with one header-only commit: the
+    /// sequence advances, the root ring is untouched, and no root is added.
+    /// Does nothing (and writes nothing) if the bits are already set.
+    ///
+    /// This is the only way an existing image gains a feature (`chonkfs
+    /// upgrade`); opening and closing never change the bits. The tail header
+    /// copy isn't rewritten: it describes the last full commit and is used
+    /// only if both start slots are lost, and no data that needs the new bit
+    /// can exist before a full commit writes it.
+    pub fn enable_features(&self, add: FeatureSet) -> Result<()> {
+        check_known(&add)?;
+        let mut g = self.lock_writable()?;
+        if g.header.features.contains(&add) {
+            return Ok(());
+        }
+        let features = g.header.features.union(&add);
+        self.write_header_with(&mut g, VolumeState::Open, |h| h.features = features)
+    }
+
+    /// Gives up every rollback root but the newest, with one header-only
+    /// commit, then makes the space only the dropped roots held reusable.
+    /// Returns how many roots were dropped (0: nothing to do, nothing written).
+    ///
+    /// Frees wait for the ring (see the allocator), so after bulk deletes or
+    /// rewrites the file stays large until the ring has turned over. This ends
+    /// the wait at the price of rollback: the dropped roots are gone for good.
+    /// The order is what makes it safe: the header without the old roots is
+    /// durable first, and only then is anything released, so a crash leaves
+    /// either the old ring with its data intact or the short ring.
+    pub fn drop_history(&self) -> Result<usize> {
+        let mut g = self.lock_writable()?;
+        let Some(newest) = g.header.roots.first().copied() else {
+            return Ok(0);
+        };
+        let dropped = g.header.roots.len() - 1;
+        if dropped == 0 {
+            return Ok(0);
+        }
+        self.write_header_with(&mut g, VolumeState::Open, |h| h.roots.truncate(1))?;
+        // Every pending free up to the newest root was freed by a commit that
+        // root includes, so no root left in the ring references it.
+        g.alloc.release(newest.seq)?;
+        Ok(dropped)
     }
 
     /// Makes everything written so far durable and `meta` the new metadata
@@ -485,17 +557,29 @@ impl Store {
 
     /// Records a state change (open/clean, rollback) without a new root.
     fn write_header_only(&self, g: &mut Inner, state: VolumeState) -> Result<()> {
+        self.write_header_with(g, state, |_| {})
+    }
+
+    /// A header-only commit: the newest header with `state`, a new sequence
+    /// number and whatever `edit` changes, in the slot the sequence selects.
+    fn write_header_with(
+        &self,
+        g: &mut Inner,
+        state: VolumeState,
+        edit: impl FnOnce(&mut Header),
+    ) -> Result<()> {
         if g.poisoned {
             return Err(StoreError::Poisoned);
         }
         let seq = g.header.sequence + 1;
-        let header = Header {
+        let mut header = Header {
             slot: HeaderSlot::for_sequence(seq),
             state,
             sequence: seq,
             writer_version: VERSION.to_owned(),
             ..g.header.clone()
         };
+        edit(&mut header);
         let res = self
             .backing
             .write_at(slot_offset(header.slot), &header.encode()?)
@@ -537,6 +621,18 @@ impl Store {
             return Err(StoreError::ReadOnly);
         }
         self.lock()
+    }
+}
+
+/// Refuses feature bits this build doesn't know: setting one would write an
+/// image this build then can't open.
+fn check_known(features: &FeatureSet) -> Result<()> {
+    if KNOWN_FEATURES.contains(features) {
+        Ok(())
+    } else {
+        Err(StoreError::UnknownFeatureBits {
+            unknown: features.difference(&KNOWN_FEATURES),
+        })
     }
 }
 
@@ -678,5 +774,268 @@ mod tests {
             space.avail <= space.free && space.free <= space.total,
             "{space:?}"
         );
+    }
+
+    fn packed() -> FeatureSet {
+        chonkfs_format::CREATE_FEATURES
+    }
+
+    fn reopen(disk: &Arc<SimDisk>, writable: bool) -> Store {
+        Store::open(
+            SimDisk::from_image(disk.image()),
+            OpenOptions {
+                writable,
+                rollback: 0,
+            },
+        )
+        .unwrap()
+        .0
+    }
+
+    #[test]
+    fn create_sets_the_requested_features() {
+        for features in [FeatureSet::default(), packed()] {
+            let disk = SimDisk::new();
+            let store = Store::create(
+                disk.clone(),
+                CreateOptions {
+                    features,
+                    ..CreateOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(store.features().unwrap(), features);
+            store.close().unwrap();
+            assert_eq!(reopen(&disk, false).features().unwrap(), features);
+        }
+    }
+
+    #[test]
+    fn create_refuses_feature_bits_this_build_doesnt_know() {
+        let unknown = FeatureSet {
+            incompat: chonkfs_format::INCOMPAT_PACKED | (1 << 5),
+            ..FeatureSet::default()
+        };
+        for features in [
+            unknown,
+            FeatureSet {
+                compat: 1,
+                ..FeatureSet::default()
+            },
+            FeatureSet {
+                ro_compat: 1,
+                ..FeatureSet::default()
+            },
+        ] {
+            let disk = SimDisk::new();
+            let err = Store::create(
+                disk.clone(),
+                CreateOptions {
+                    features,
+                    ..CreateOptions::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, StoreError::UnknownFeatureBits { .. }),
+                "{err}"
+            );
+            assert_eq!(disk.ops(), 0, "nothing may be written");
+        }
+    }
+
+    /// I-NOUPGRADE at the store: no way of opening or closing, read-only or
+    /// writable, with or without a rollback, changes the feature bits.
+    #[test]
+    fn opening_and_closing_never_change_features() {
+        for features in [FeatureSet::default(), packed()] {
+            let disk = SimDisk::new();
+            let store = Store::create(
+                disk.clone(),
+                CreateOptions {
+                    features,
+                    ..CreateOptions::default()
+                },
+            )
+            .unwrap();
+            for _ in 0..3 {
+                store.commit(None).unwrap();
+            }
+            store.close().unwrap();
+            for writable in [false, true] {
+                let store = reopen(&disk, writable);
+                assert_eq!(store.features().unwrap(), features);
+                store.commit(None).ok();
+                store.close().unwrap();
+            }
+            let (store, _) = Store::open(
+                SimDisk::from_image(disk.image()),
+                OpenOptions {
+                    writable: true,
+                    rollback: 2,
+                },
+            )
+            .unwrap();
+            assert_eq!(store.features().unwrap(), features);
+            store.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn enable_features_is_one_header_only_commit() {
+        let (disk, store) = new_store();
+        for _ in 0..4 {
+            store.commit(None).unwrap();
+        }
+        let before = store.header().unwrap();
+        assert!(before.features.is_empty());
+        store.enable_features(packed()).unwrap();
+        let after = store.header().unwrap();
+        assert_eq!(after.sequence, before.sequence + 1);
+        assert_eq!(after.roots, before.roots, "no new root, ring unchanged");
+        assert_eq!(after.features, packed());
+        assert_eq!(after.settings, before.settings);
+
+        // Already set: nothing is written, not even a sequence number.
+        let ops = disk.ops();
+        store.enable_features(packed()).unwrap();
+        store.enable_features(FeatureSet::default()).unwrap();
+        assert_eq!(disk.ops(), ops);
+        assert_eq!(store.header().unwrap().sequence, after.sequence);
+
+        store.close().unwrap();
+        assert_eq!(reopen(&disk, false).features().unwrap(), packed());
+    }
+
+    #[test]
+    fn enable_features_refuses_unknown_bits_and_read_only_stores() {
+        let (disk, store) = new_store();
+        let seq = store.header().unwrap().sequence;
+        let ops = disk.ops();
+        let unknown = FeatureSet {
+            incompat: 1 << 7,
+            ..FeatureSet::default()
+        };
+        assert!(matches!(
+            store.enable_features(unknown),
+            Err(StoreError::UnknownFeatureBits { .. })
+        ));
+        // A known bit next to an unknown one sets neither.
+        assert!(store.enable_features(packed().union(&unknown)).is_err());
+        assert_eq!((store.header().unwrap().sequence, disk.ops()), (seq, ops));
+        store.close().unwrap();
+        let ro = reopen(&disk, false);
+        assert!(matches!(
+            ro.enable_features(packed()),
+            Err(StoreError::ReadOnly)
+        ));
+    }
+
+    #[test]
+    fn drop_history_keeps_only_the_newest_root_and_releases_what_only_it_held() {
+        let (disk, store) = new_store();
+        let victim = store.write_extent(&[1; 20_000]).unwrap();
+        store.write_extent(&[2; 100]).unwrap();
+        store.commit(None).unwrap();
+        store.free(&victim).unwrap();
+        for _ in 0..3 {
+            store.commit(None).unwrap();
+        }
+        let header = store.header().unwrap();
+        assert!(header.roots.len() > 2, "{}", header.roots.len());
+        let newest = header.roots[0].seq;
+        let state = store.alloc_state().unwrap();
+        let held: u64 = state
+            .pending
+            .iter()
+            .filter(|p| p.freed_in <= newest)
+            .map(|p| p.range.len)
+            .sum();
+        assert!(held >= 5 * BLOCK_SIZE, "the victim is pending: {held}");
+        let free_before = store.free_bytes().unwrap();
+
+        let dropped = store.drop_history().unwrap();
+
+        assert_eq!(dropped, header.roots.len() - 1);
+        let after = store.header().unwrap();
+        assert_eq!(after.roots, vec![header.roots[0]]);
+        assert_eq!(after.sequence, header.sequence + 1);
+        assert_eq!(store.free_bytes().unwrap(), free_before + held);
+        let pending_after: Vec<_> = store.alloc_state().unwrap().pending;
+        assert!(pending_after.iter().all(|p| p.freed_in > newest));
+
+        // Nothing left to drop: no write.
+        let ops = disk.ops();
+        assert_eq!(store.drop_history().unwrap(), 0);
+        assert_eq!(disk.ops(), ops);
+
+        // The released space is handed out again, and the image carries on.
+        let end = store.data_end().unwrap();
+        let again = store.write_extent(&[3; 20_000]).unwrap();
+        assert!(again.offset + 20_480 <= end, "appended instead of reusing");
+        assert_eq!(store.data_end().unwrap(), end);
+        store.commit(None).unwrap();
+        store.close().unwrap();
+        let reopened = reopen(&disk, false);
+        assert_eq!(reopened.header().unwrap().roots.len(), 2);
+    }
+
+    #[test]
+    fn drop_history_on_a_read_only_store_is_refused() {
+        let (disk, store) = new_store();
+        store.close().unwrap();
+        assert!(matches!(
+            reopen(&disk, false).drop_history(),
+            Err(StoreError::ReadOnly)
+        ));
+    }
+
+    #[test]
+    fn write_extent_below_fills_a_gap_under_the_limit() {
+        let (_disk, store) = new_store();
+        make_gap(&store);
+        let before = snapshot(&store);
+        let gap = first_gap(&before);
+        // The gap ends too low for the limit: nothing changes.
+        assert_eq!(store.write_extent_below(&[7; 4096], gap).unwrap(), None);
+        assert_eq!(snapshot(&store), before);
+        // Too big for any gap, however high the limit: no append either.
+        let too_big = vec![7; 10 * 1024 * 1024];
+        assert_eq!(store.write_extent_below(&too_big, u64::MAX).unwrap(), None);
+        assert_eq!(snapshot(&store), before);
+
+        let e = store
+            .write_extent_below(&[7; 4096], gap + BLOCK_SIZE)
+            .unwrap()
+            .expect("fits");
+        assert_eq!(e.offset, gap);
+        assert_eq!(store.read_extent(&e).unwrap(), vec![7; 4096]);
+        assert_eq!(store.data_end().unwrap(), before.1);
+    }
+
+    #[test]
+    fn a_failed_write_below_gives_the_gap_back() {
+        let (disk, store) = new_store();
+        make_gap(&store);
+        let before = snapshot(&store);
+        disk.fail_write(0, ErrorKind::Other);
+        store.write_extent_below(&[7; 4096], u64::MAX).unwrap_err();
+        assert_eq!(snapshot(&store), before);
+        assert!(
+            store
+                .write_extent_below(&[7; 4096], u64::MAX)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn write_extent_below_on_a_read_only_store_is_refused() {
+        let (disk, store) = new_store();
+        store.close().unwrap();
+        assert!(matches!(
+            reopen(&disk, false).write_extent_below(b"x", u64::MAX),
+            Err(StoreError::ReadOnly)
+        ));
     }
 }

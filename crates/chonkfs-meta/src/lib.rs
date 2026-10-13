@@ -129,10 +129,34 @@ impl Meta {
     /// Makes every finished write transaction durable as one store commit.
     /// Returns the commit's sequence number.
     pub fn commit(&self) -> Result<u64> {
+        self.commit_inner(None)
+    }
+
+    /// Like [`commit`](Self::commit), and also rewrites every metadata block
+    /// that has a copy at offset `above` or higher, so the allocator can put
+    /// them in free gaps lower down (the page table and the allocator state
+    /// are placed again by every commit anyway). Used to free the tail of the
+    /// image for truncation.
+    ///
+    /// Nothing guarantees success: copies move only if a gap that ends at or
+    /// below `above` fits them, so callers make room first. Whatever is left
+    /// at or above `above` stays valid where it is.
+    pub fn commit_relocating(&self, above: u64) -> Result<u64> {
+        self.commit_inner(Some(above))
+    }
+
+    fn commit_inner(&self, relocate_above: Option<u64>) -> Result<u64> {
         // Holding redb's single writer slot keeps it from writing pages while
         // they are flushed, so the flush captures a transaction boundary.
         let quiesce = self.db.begin_write().map_err(db_err)?;
-        let root = tracing::trace_span!("meta.flush").in_scope(|| self.backend.pages()?.flush())?;
+        let root = tracing::trace_span!("meta.flush").in_scope(|| {
+            let mut pages = self.backend.pages()?;
+            if let Some(above) = relocate_above {
+                let moved = pages.mark_relocating(above)?;
+                tracing::debug!(moved, above, "relocating metadata blocks");
+            }
+            pages.flush()
+        })?;
         let seq = self.store.commit(Some(root))?;
         quiesce.abort().map_err(db_err)?;
         Ok(seq)

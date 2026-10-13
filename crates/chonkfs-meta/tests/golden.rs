@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chonkfs_format::{HeaderSlot, Level, Settings};
+use chonkfs_format::{FeatureSet, HeaderSlot, Level, Settings};
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{CreateOptions, OpenOptions, Store};
@@ -42,6 +42,8 @@ fn build_basic() -> Vec<u8> {
                 recovery_percent: 7,
                 max_size: None,
             },
+            // The 0.1.0 image has no feature bits.
+            features: FeatureSet::default(),
             image_uuid: Some(UUID),
         },
     )

@@ -27,7 +27,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use chonkfs_core::{Owner, SystemClock, Volume, VolumeOptions, fsck};
-use chonkfs_format::Settings;
+use chonkfs_format::{CREATE_FEATURES, Settings};
 use chonkfs_meta::Meta;
 use chonkfs_mount_fuse::{FuseBackend, signal_handlers_active};
 use chonkfs_store::{CreateOptions, FileBacking, OpenOptions, Store};
@@ -73,6 +73,7 @@ fn new_image() -> Image {
         FileBacking::create(&path).unwrap(),
         CreateOptions {
             settings: Settings::default(),
+            features: CREATE_FEATURES,
             image_uuid: None,
         },
     )

@@ -1,4 +1,4 @@
-//! `chonkfs`: create, check, mount and eject chonkfs images.
+//! `chonkfs`: create, check, upgrade, mount and eject chonkfs images.
 
 mod backend;
 mod check;
@@ -7,6 +7,7 @@ mod eject;
 mod mount;
 mod profile;
 mod registry;
+mod upgrade;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -52,6 +53,17 @@ enum Command {
         /// Check the root this many commits back instead of the latest.
         #[arg(long, default_value_t = 0)]
         rollback: usize,
+    },
+    /// Enable the features of this chonkfs version on an existing image (only
+    /// `create` and this command ever set feature bits; mounting never does).
+    /// After it, chonkfs older than 0.2.0 can no longer open the image. The
+    /// image must not be mounted.
+    Upgrade {
+        /// Image to upgrade.
+        path: PathBuf,
+        /// Say what would change; write nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Mount an image as a folder. Runs in the background unless
     /// `--foreground` is given.
@@ -185,6 +197,7 @@ fn main() -> ExitCode {
         )
         .map(|()| 0),
         Command::Check { path, rollback } => check::run(&path, rollback).map(|ok| u8::from(!ok)),
+        Command::Upgrade { path, dry_run } => upgrade::run(&path, dry_run),
         Command::Mount {
             image,
             mountpoint,

@@ -57,6 +57,7 @@ pub(crate) fn run(path: &Path, rollback: usize) -> Result<bool> {
         },
         header.settings.recovery_percent
     );
+    println!("features  {}", header.features.describe());
     println!(
         "versions  created by {}, last written by {}",
         header.creator_version, header.writer_version

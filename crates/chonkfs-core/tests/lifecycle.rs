@@ -5,7 +5,12 @@
 
 mod common;
 
-use chonkfs_core::testing::{committed_sequence, has_listing, orphans, reopen, stored_inode};
+use chonkfs_core::testing::{
+    committed_sequence, fixture_v1, has_listing, orphans, reopen, stored_inode,
+};
+use chonkfs_format::{CREATE_FEATURES, FeatureSet};
+use chonkfs_store::testing::SimDisk;
+use chonkfs_store::{OpenOptions, Store};
 use chonkfs_vfs::{DirEntry, Fh, Filesystem, Ino, OpenFlags, VfsError};
 use common::*;
 
@@ -331,4 +336,54 @@ fn clean_volumes_do_not_commit() {
     assert_eq!(committed_sequence(&f.vol), start + 1);
     f.vol.commit_now().unwrap();
     assert_eq!(committed_sequence(&f.vol), start + 1);
+}
+
+/// The feature bits recorded in an image.
+fn features_of(image: &[u8]) -> FeatureSet {
+    let (store, _) =
+        Store::open(SimDisk::from_image(image.to_vec()), OpenOptions::default()).unwrap();
+    store.features().unwrap()
+}
+
+/// I-NOUPGRADE: opening an image (read-only, writable, after a crash) and
+/// closing it never changes its feature bits, with or without changes in
+/// between; `fixture` images carry `CREATE_FEATURES`, `fixture_v1` images
+/// none, and each keeps what it had.
+#[test]
+fn opening_and_closing_never_change_feature_bits() {
+    for (want, f) in [
+        (FeatureSet::default(), fixture_v1(false)),
+        (CREATE_FEATURES, fixture(false)),
+    ] {
+        let clock = f.clock.clone();
+        touch(&f.vol, ROOT, "a");
+        f.vol.close().unwrap();
+        let mut image = f.disk.image();
+        assert_eq!(features_of(&image), want);
+
+        // Read-only: serves, writes nothing, bits unchanged.
+        let ro = open_read_only(image.clone());
+        assert_eq!(names(&ro, ROOT), ["a"]);
+        drop(ro);
+
+        // Writable with changes, closed cleanly, three times over.
+        for n in 0..3 {
+            let (disk, vol) = reopen(image.clone(), &clock);
+            touch(&vol, ROOT, &format!("file{n}"));
+            vol.close().unwrap();
+            image = disk.image();
+            assert_eq!(features_of(&image), want, "after reopen {n}");
+        }
+
+        // Writable and abandoned without close, as after a crash.
+        let (disk, vol) = reopen(image.clone(), &clock);
+        touch(&vol, ROOT, "unsaved");
+        vol.commit_now().unwrap();
+        let crashed = disk.image();
+        drop(vol);
+        assert_eq!(features_of(&crashed), want);
+        let (disk, vol) = reopen(crashed, &clock);
+        vol.close().unwrap();
+        assert_eq!(features_of(&disk.image()), want);
+    }
 }

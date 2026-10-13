@@ -109,6 +109,29 @@ impl Allocator {
         }
     }
 
+    /// Like [`alloc`](Self::alloc), but only from a free gap and only if the
+    /// allocation ends at or below `limit`; never appends. `None` leaves the
+    /// allocator untouched.
+    ///
+    /// First fit takes the lowest gap that is big enough, and every later gap
+    /// starts higher, so if that one ends past `limit` nothing else can fit.
+    pub(crate) fn alloc_below(&mut self, len: u64, limit: u64) -> Option<u64> {
+        let len = blocks_for(len);
+        let (off, gap) = self
+            .free
+            .iter()
+            .find(|&(_, &gap)| gap >= len)
+            .map(|(&off, &gap)| (off, gap))?;
+        if off.checked_add(len)? > limit {
+            return None;
+        }
+        self.free.remove(&off);
+        if gap > len {
+            self.free.insert(off + len, gap - len);
+        }
+        Some(off)
+    }
+
     /// Takes back a range that [`alloc`](Self::alloc) just handed out and no
     /// root ever referenced (its write failed), so it needs no deferral.
     ///
@@ -228,6 +251,47 @@ mod tests {
         assert_eq!(a.alloc(B), DATA_START + 3 * B);
         a.release(5).unwrap();
         assert_eq!(a.alloc(B), x);
+    }
+
+    #[test]
+    fn alloc_below_uses_only_gaps_that_end_under_the_limit() {
+        let mut a = Allocator::empty();
+        let offs: Vec<u64> = (0..6).map(|_| a.alloc(B)).collect();
+        // Gaps: block 1, blocks 3-4 (two blocks).
+        for &o in &[offs[1], offs[3], offs[4]] {
+            a.free(o, B, 1).unwrap();
+        }
+        a.release(1).unwrap();
+        let before = a.clone();
+
+        // Nothing fits under a limit below the first gap's end.
+        assert_eq!(a.alloc_below(B, offs[1]), None);
+        assert_eq!(a.to_state(), before.to_state());
+        // The first gap ends exactly at the limit: fits.
+        assert_eq!(a.alloc_below(B, offs[1] + B), Some(offs[1]));
+        // A two-block request skips the used-up gap and takes the next one,
+        // if it ends under the limit.
+        assert_eq!(a.alloc_below(2 * B, offs[4] + B - 1), None);
+        assert_eq!(a.alloc_below(2 * B, offs[4] + B), Some(offs[3]));
+        // Gaps are gone; alloc_below never appends.
+        assert_eq!(a.alloc_below(B, u64::MAX), None);
+        assert_eq!(a.data_end(), before.data_end());
+        assert_eq!(a.free_bytes(), 0);
+    }
+
+    #[test]
+    fn alloc_below_splits_a_gap_and_unalloc_restores_it() {
+        let mut a = Allocator::empty();
+        let x = a.alloc(4 * B);
+        a.alloc(B);
+        a.free(x, 4 * B, 1).unwrap();
+        a.release(1).unwrap();
+        let before = a.clone();
+        let got = a.alloc_below(B + 1, u64::MAX).unwrap();
+        assert_eq!(got, x);
+        assert_eq!(a.free_bytes(), 2 * B);
+        a.unalloc(got, B + 1).unwrap();
+        assert_eq!(a.to_state(), before.to_state());
     }
 
     #[test]
