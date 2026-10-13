@@ -189,6 +189,7 @@ Crates:
 - **Bit rot:** BLAKE3 on every extent; metadata stored twice; **5% Reed-Solomon recovery data per pack by default** (`--recovery N%`, 0 disables); `chonkfs scrub` verifies everything and repairs from the mirror copy or recovery data.
 - **Bugs:** verify before freeing anything; keep 8 old roots (`chonkfs mount --rollback N`); fuzzing of the format; a test harness that cuts power at every write; a written format spec.
 - **Misuse:** `flock` plus a "mounted" flag; reserved space (about 1% or 64 MiB) so deletes and commits work on a full disk; warn if the image sits inside a folder synced by iCloud, Dropbox or Google Drive.
+- **Untrusted images (M3 review):** decoders refuse values outside the format's limits (inode numbers, sizes, mapping lengths and spacing), so per-read work stays bounded by the request; a quarantined image's contents inherit its `com.apple.quarantine`, which FSKit passes to Gatekeeper (DECISIONS.md → Milestone 3 — review fix round 1).
 - Open/close: `chonkfs check --deep` exists; a normal mount only checks the header and the root checksum.
 
 ## 8. UX
