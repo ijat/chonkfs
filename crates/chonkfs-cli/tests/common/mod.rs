@@ -57,6 +57,29 @@ pub fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'sta
     }
 }
 
+/// Runs `f` on its own thread with a bounded wait of `limit`, for a whole
+/// test body made of many file-system calls: a panic inside `f` is re-raised
+/// as itself (so its assertion message survives); no result within `limit`
+/// means a call is stuck, which is reported as such and never waited on.
+pub fn guarded<T: Send + 'static>(
+    what: &str,
+    limit: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let handle = thread::spawn(f);
+    let deadline = Instant::now() + limit;
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            panic!("WEDGED? {what} didn't finish within {limit:?}; stop and report");
+        }
+        thread::sleep(POLL);
+    }
+    match handle.join() {
+        Ok(v) => v,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
 /// [`within`] without the panic (for `Drop`): `None` on timeout.
 pub fn try_within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (tx, rx) = mpsc::channel();
@@ -107,6 +130,20 @@ fn drain(mut r: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
         let _ = r.read_to_end(&mut v);
         v
     })
+}
+
+/// Runs a Python 3 snippet (`python3 -I -c`, arguments as `sys.argv[1..]`)
+/// with a bounded wait. Used for the few syscalls Rust's std and `rustix`
+/// reach only through `unsafe` (mmap, `renamex_np`, `getattrlist`), which the
+/// workspace forbids.
+pub fn python(script: &str, args: &[&std::ffi::OsStr]) -> Output {
+    run_bounded(
+        Command::new("/usr/bin/python3")
+            .arg("-I")
+            .arg("-c")
+            .arg(script)
+            .args(args),
+    )
 }
 
 pub fn text(bytes: &[u8]) -> String {
@@ -180,10 +217,22 @@ impl Env {
 
     /// A new image `<stem>.chonk` in the temp dir.
     pub fn image(&self, stem: &str) -> PathBuf {
+        self.image_with(stem, &[])
+    }
+
+    /// [`image`](Self::image) with extra `chonkfs create` options.
+    pub fn image_with(&self, stem: &str, extra: &[&str]) -> PathBuf {
         let path = self.dir.path().join(format!("{stem}.chonk"));
-        let o = self.chonkfs(&[Path::new("create"), &path]);
+        let mut args: Vec<&std::ffi::OsStr> = vec!["create".as_ref(), path.as_ref()];
+        args.extend(extra.iter().map(std::ffi::OsStr::new));
+        let o = self.chonkfs(&args);
         assert!(o.status.success(), "create: {o:?}");
         path
+    }
+
+    /// The env's scratch directory (images, clones, helper output).
+    pub fn dir(&self) -> &Path {
+        self.dir.path()
     }
 
     /// A new, unique, empty mount point directory under `$TMPDIR`.
