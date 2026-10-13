@@ -51,7 +51,7 @@ impl Drop for EpochGuard<'_> {
 }
 
 /// Fails if this thread already holds the epoch read lock.
-fn not_in_epoch(what: &'static str) -> Result<()> {
+pub(crate) fn not_in_epoch(what: &'static str) -> Result<()> {
     if IN_EPOCH.with(Cell::get) {
         tracing::error!(
             what,
@@ -285,6 +285,12 @@ impl Shared {
         self.window.note();
     }
 
+    /// Records a squeeze change: the next commit, whoever asks for it,
+    /// captures it, but the committer isn't woken for it (I-RING).
+    pub(crate) fn note_background_change(&self) {
+        self.bg_dirty.store(true, Ordering::Release);
+    }
+
     /// An inode lost its last lookup reference or open handle. If it is an
     /// orphan, the next commit can purge it.
     ///
@@ -359,7 +365,8 @@ impl Shared {
     }
 
     /// One commit under the epoch write lock: purge orphans if asked, then a
-    /// store commit if anything changed (I-IDLE). Caller holds `commit_mutex`.
+    /// store commit if anything changed, in the foreground or by squeeze
+    /// (I-IDLE). Caller holds `commit_mutex`.
     fn commit_exclusive(&self) -> Result<()> {
         let _span = tracing::trace_span!("core.commit").entered();
         let _exclusive = tracing::trace_span!("core.commit_lock_wait")
@@ -370,7 +377,11 @@ impl Shared {
             // Marks the volume dirty if it purged anything.
             tracing::trace_span!("core.purge_orphans").in_scope(|| self.purge_orphans())?;
         }
-        if self.dirty.swap(false, Ordering::AcqRel) {
+        // Both flags are cleared, whichever is set: short-circuiting would
+        // leave `bg_dirty` set and make a later commit capture nothing new.
+        let dirty = self.dirty.swap(false, Ordering::AcqRel);
+        let background = self.bg_dirty.swap(false, Ordering::AcqRel);
+        if dirty || background {
             self.meta.commit()?;
         }
         Ok(())

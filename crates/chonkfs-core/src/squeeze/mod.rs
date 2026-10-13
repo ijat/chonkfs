@@ -1,0 +1,458 @@
+//! Squeeze: compressing, packing and deduplicating file data off the request
+//! path.
+//!
+//! Writes store raw 64 KiB blocks (kind-1 mappings). A squeeze pass turns the
+//! cold ones into chunks of solid, compressed packs (kind-2 mappings), shares
+//! identical chunks, and turns all-zero ranges into holes. It changes no
+//! inode, directory entry, extended attribute or symlink row and no file's
+//! content (I-COHERENT); only `fs.extmap`, `fs.chunk`, `fs.pack` and
+//! `next_pack` change.
+//!
+//! One coordinator (the caller's thread) does everything but compression:
+//! - `scan`: regular, linked, cold files in inode order, and their *units*: the
+//!   whole file if it is at most 64 KiB, else every 1 MiB grid range holding a
+//!   kind-1 row;
+//! - `plan`: per unit, its bytes and rows from one snapshot, then a hole, a
+//!   reference to an existing (verified) chunk, to a chunk of this pass, or new
+//!   bytes for a pack (small files share a solid pack per detected class);
+//! - `worker`: N threads compress each pack and prove it decodes back;
+//! - `apply`: results apply strictly in submission order (so the image doesn't
+//!   depend on the thread count, I-DETERMINISTIC), each in one short epoch
+//!   section that re-checks every row it replaces (C-CAS).
+//!
+//! Concurrency with live operations (lock order in `locks.rs`): nothing is
+//! held while reading, hashing or compressing. An apply takes the epoch read
+//! lock, writes its pack, takes the stripe locks of its files in ascending
+//! order (the stripes writers and truncates hold from planning to commit, so
+//! no writer sees its rows change under it), then runs one transaction that
+//! compares every row and the file's inode with the plan and skips any file
+//! that differs: the user's change always wins, and the unit is retried by a
+//! later pass. Changes set `bg_dirty`, never arm the committer; the engine
+//! commits every `commit_every` input bytes and once at the end, and only if
+//! it changed something (I-RING, I-IDLE).
+
+mod apply;
+mod plan;
+mod scan;
+mod worker;
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::{Mutex, TryLockError};
+use std::time::Duration;
+
+use chonkfs_codec::CodecRegistry;
+use chonkfs_format::{Level, Timestamp};
+use chonkfs_vfs::VfsError;
+
+use crate::commit::not_in_epoch;
+use crate::error::{CoreError, Result, vfs};
+use crate::volume::{Shared, Volume};
+
+use self::plan::Planner;
+use self::worker::{Built, Job};
+
+/// Settings for one squeeze pass ([`Volume::squeeze`]).
+#[derive(Debug, Clone)]
+pub struct SqueezeOptions {
+    /// Compression threads (at least one is used).
+    pub threads: usize,
+    /// Only files whose `ctime` is at least this old are squeezed.
+    pub cold_age: Duration,
+    /// Compression level; `None` uses the image's setting.
+    pub level: Option<Level>,
+    /// Stop planning new units after this many input bytes (`None`: no limit).
+    pub input_budget: Option<u64>,
+    /// Commit after every this many applied input bytes; the pass always
+    /// commits once at its end if it changed anything. Each commit takes a
+    /// slot of the rollback ring.
+    pub commit_every: u64,
+}
+
+impl Default for SqueezeOptions {
+    /// Everything, now, at the image's level, committed once at the end.
+    fn default() -> Self {
+        Self {
+            threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            cold_age: Duration::ZERO,
+            level: None,
+            input_budget: None,
+            commit_every: u64::MAX,
+        }
+    }
+}
+
+/// What a squeeze pass did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SqueezeReport {
+    /// Regular, linked, cold files the scan looked at.
+    pub files_seen: u64,
+    /// Files with at least one unit squeezed.
+    pub files_squeezed: u64,
+    /// Units squeezed (whole small files, 1 MiB ranges of larger ones).
+    pub units: u64,
+    /// File bytes in the units squeezed.
+    pub bytes_in: u64,
+    /// Stored bytes of the packs written.
+    pub bytes_stored: u64,
+    /// Packs written.
+    pub packs: u64,
+    /// Units that reference a chunk stored once already.
+    pub dedup_hits: u64,
+    /// File bytes in those units.
+    pub dedup_bytes: u64,
+    /// Units of zeros, now holes.
+    pub zero_units: u64,
+    /// Units left alone because the file changed between plan and apply.
+    pub skipped_changed: u64,
+    /// Files (or units) left alone because a mapping crosses a unit boundary.
+    pub skipped_layout: u64,
+    /// Units left alone because their data couldn't be read.
+    pub skipped_damaged: u64,
+    /// Existing chunks whose bytes don't hash to their key (not referenced).
+    pub poisoned_chunks: u64,
+    /// Packs discarded because compressing or the round-trip check failed.
+    pub failed_packs: u64,
+    /// Commits the pass made.
+    pub commits: u64,
+}
+
+impl Volume {
+    /// Runs one squeeze pass over the volume and returns what it did.
+    ///
+    /// Safe while the volume is in use (see the module docs). Fails with
+    /// `ReadOnly` on a read-only volume, [`CoreError::NeedsUpgrade`] on an
+    /// image without the `packed` feature, `Busy` while another pass runs, and
+    /// [`CoreError::LockOrder`] from inside an epoch section. An apply that
+    /// meets inconsistent metadata (I-ID: a pack or chunk id that must be new
+    /// but exists) fails the pass with that error; its transaction changed
+    /// nothing.
+    pub fn squeeze(&self, opts: &SqueezeOptions) -> Result<SqueezeReport> {
+        self.shared.squeeze(opts, self.shared.pipeline.codecs())
+    }
+}
+
+impl Shared {
+    /// [`Volume::squeeze`] with the codecs packs are encoded with (a test
+    /// passes a faulty one).
+    pub(crate) fn squeeze(
+        &self,
+        opts: &SqueezeOptions,
+        codecs: &CodecRegistry,
+    ) -> Result<SqueezeReport> {
+        not_in_epoch("squeeze inside an epoch section")?;
+        if self.read_only {
+            return vfs(VfsError::ReadOnly);
+        }
+        self.check_failed()?;
+        if !self.packed {
+            return Err(CoreError::NeedsUpgrade);
+        }
+        let _engine = match self.squeeze_lock.try_lock() {
+            Ok(g) => g,
+            // The guard protects no data; a panicked pass left nothing behind.
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => return vfs(VfsError::Busy),
+        };
+        let level = match opts.level {
+            Some(l) => l,
+            None => self.meta.store().header()?.settings.level,
+        };
+        let threads = opts.threads.max(1);
+        let transforms = self.pipeline.transforms();
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<Job>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<(u64, Built)>();
+        let job_rx = Mutex::new(job_rx);
+        std::thread::scope(|scope| {
+            for i in 0..threads {
+                let (jobs, done) = (&job_rx, done_tx.clone());
+                std::thread::Builder::new()
+                    .name(format!("chonkfs-squeeze-{i}"))
+                    .spawn_scoped(scope, move || {
+                        worker::run(jobs, &done, codecs, transforms, level);
+                    })
+                    .map_err(CoreError::Thread)?;
+            }
+            drop(done_tx);
+            let engine = Engine::new(self, opts, threads, job_tx, done_rx)?;
+            // Returning drops the job sender: idle workers stop, busy ones
+            // finish their job and then stop; the scope joins them.
+            engine.run()
+        })
+    }
+}
+
+/// A unit waiting to be applied: its plan and, for a pack, the worker's result.
+struct Pending {
+    unit: plan::Unit,
+    /// `true` while its pack is with a worker.
+    waiting: bool,
+    built: Option<Built>,
+}
+
+/// The coordinator of one pass.
+struct Engine<'a> {
+    shared: &'a Shared,
+    opts: &'a SqueezeOptions,
+    planner: Planner<'a>,
+    jobs: Sender<Job>,
+    done: Receiver<(u64, Built)>,
+    /// Packs with workers at most: bounds memory and keeps workers busy.
+    max_in_flight: usize,
+    in_flight: usize,
+    /// Units by submission number, applied strictly in that order.
+    pending: BTreeMap<u64, Pending>,
+    next_seq: u64,
+    next_apply: u64,
+    report: SqueezeReport,
+    squeezed: HashSet<u64>,
+    since_commit: u64,
+}
+
+impl<'a> Engine<'a> {
+    fn new(
+        shared: &'a Shared,
+        opts: &'a SqueezeOptions,
+        threads: usize,
+        jobs: Sender<Job>,
+        done: Receiver<(u64, Built)>,
+    ) -> Result<Self> {
+        let cutoff = cutoff(shared.now()?, opts.cold_age);
+        Ok(Self {
+            shared,
+            opts,
+            planner: Planner::new(shared, cutoff),
+            jobs,
+            done,
+            max_in_flight: threads.saturating_mul(2),
+            in_flight: 0,
+            pending: BTreeMap::new(),
+            next_seq: 0,
+            next_apply: 0,
+            report: SqueezeReport::default(),
+            squeezed: HashSet::new(),
+            since_commit: 0,
+        })
+    }
+
+    fn run(mut self) -> Result<SqueezeReport> {
+        let mut planned = 0u64;
+        let mut files = scan::Scan::new();
+        'scan: while let Some(file) = files.next(self.shared, self.planner.cutoff())? {
+            self.report.files_seen += 1;
+            let Some(starts) = file.units else {
+                self.report.skipped_layout += 1;
+                continue;
+            };
+            for a in starts {
+                if self.opts.input_budget.is_some_and(|b| planned >= b) {
+                    break 'scan;
+                }
+                let Some(data) = self.planner.read(file.ino, a, &mut self.report) else {
+                    continue;
+                };
+                planned += data.len();
+                if self.planner.must_settle(&data) {
+                    self.drain()?;
+                    self.planner.settled();
+                }
+                for unit in self.planner.place(data, &mut self.report)? {
+                    self.submit(unit)?;
+                }
+                self.collect(false)?;
+            }
+        }
+        for unit in self.planner.finish() {
+            self.submit(unit)?;
+        }
+        self.drain()?;
+        if self.shared.bg_dirty.load(Ordering::Acquire) {
+            self.commit()?;
+        }
+        self.report.files_squeezed = self.squeezed.len() as u64;
+        Ok(self.report)
+    }
+
+    /// Queues `unit`: its pack goes to a worker (after waiting while too many
+    /// are out); a unit without a pack is ready at once.
+    fn submit(&mut self, mut unit: plan::Unit) -> Result<()> {
+        if unit.pack.is_some() {
+            while self.in_flight >= self.max_in_flight {
+                self.collect(true)?;
+            }
+        }
+        self.planner.queued(&unit);
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let job = unit.pack.as_mut().map(|p| Job {
+            seq,
+            raw: std::mem::take(&mut p.raw),
+            class: p.class,
+        });
+        let waiting = job.is_some();
+        self.pending.insert(
+            seq,
+            Pending {
+                unit,
+                waiting,
+                built: None,
+            },
+        );
+        if let Some(job) = job {
+            self.jobs.send(job).map_err(|_| workers_gone())?;
+            self.in_flight += 1;
+        }
+        self.apply_ready()
+    }
+
+    /// Takes every finished pack, waits for one more if `block` and the next
+    /// unit to apply still needs its pack, then applies what is ready.
+    ///
+    /// Progress: after `apply_ready`, either nothing is pending or the next
+    /// unit is waiting for a worker, so a blocking call always has a result
+    /// to wait for.
+    fn collect(&mut self, block: bool) -> Result<()> {
+        loop {
+            match self.done.try_recv() {
+                Ok(r) => self.finished(r),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) if self.in_flight == 0 => break,
+                Err(TryRecvError::Disconnected) => return Err(workers_gone()),
+            }
+        }
+        self.apply_ready()?;
+        if block && self.next_is_waiting() {
+            let r = self.done.recv().map_err(|_| workers_gone())?;
+            self.finished(r);
+        }
+        self.apply_ready()
+    }
+
+    /// Records a worker's result for unit `seq`.
+    fn finished(&mut self, (seq, built): (u64, Built)) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if let Some(p) = self.pending.get_mut(&seq) {
+            p.waiting = false;
+            p.built = Some(built);
+        }
+    }
+
+    /// Applies every queued unit.
+    fn drain(&mut self) -> Result<()> {
+        while self.next_apply < self.next_seq {
+            self.collect(true)?;
+        }
+        Ok(())
+    }
+
+    fn next_is_waiting(&self) -> bool {
+        self.pending
+            .get(&self.next_apply)
+            .is_some_and(|p| p.waiting)
+    }
+
+    /// Applies units in submission order while the next one is ready.
+    fn apply_ready(&mut self) -> Result<()> {
+        while self
+            .pending
+            .get(&self.next_apply)
+            .is_some_and(|p| !p.waiting)
+        {
+            let Some(p) = self.pending.remove(&self.next_apply) else {
+                break;
+            };
+            self.next_apply += 1;
+            let built = match p.built {
+                Some(Built::Failed(why)) => {
+                    tracing::warn!(error = %why, "squeeze: a pack failed to compress or verify; discarded");
+                    self.report.failed_packs += 1;
+                    self.planner.forget(p.unit.entry_ids());
+                    continue;
+                }
+                Some(Built::Pack(pack)) => Some(pack),
+                None => None,
+            };
+            let applied = apply::apply(self.shared, &p.unit, built)?;
+            self.planner.forget(applied.unused.iter().copied());
+            self.report.units += applied.units;
+            self.report.bytes_in += applied.bytes_in;
+            self.report.zero_units += applied.zero_units;
+            self.report.dedup_hits += applied.dedup_hits;
+            self.report.dedup_bytes += applied.dedup_bytes;
+            self.report.skipped_changed += applied.skipped;
+            if applied.pack_used {
+                self.report.packs += 1;
+                self.report.bytes_stored += applied.stored_bytes;
+            }
+            self.squeezed.extend(applied.inos.iter().copied());
+            self.since_commit += applied.bytes_in;
+            if self.since_commit >= self.opts.commit_every
+                && self.shared.bg_dirty.load(Ordering::Acquire)
+            {
+                self.commit()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        self.shared.commit_now()?;
+        self.report.commits += 1;
+        self.since_commit = 0;
+        Ok(())
+    }
+}
+
+/// The worker threads are gone: only possible if one panicked outside its
+/// guard, which the pass reports instead of hanging.
+fn workers_gone() -> CoreError {
+    CoreError::Thread(std::io::Error::other("the squeeze workers stopped"))
+}
+
+/// `now − age`: files changed after it are not cold yet.
+fn cutoff(now: Timestamp, age: Duration) -> Timestamp {
+    let secs = i64::try_from(age.as_secs()).unwrap_or(i64::MAX);
+    let mut t = Timestamp {
+        secs: now.secs.saturating_sub(secs),
+        nanos: now.nanos,
+    };
+    let nanos = age.subsec_nanos();
+    if t.nanos >= nanos {
+        t.nanos -= nanos;
+    } else {
+        t.secs = t.secs.saturating_sub(1);
+        t.nanos += 1_000_000_000 - nanos;
+    }
+    t
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cutoff_borrows_nanoseconds() {
+        let now = Timestamp {
+            secs: 100,
+            nanos: 100,
+        };
+        assert_eq!(cutoff(now, Duration::ZERO), now);
+        assert_eq!(
+            cutoff(now, Duration::new(10, 200)),
+            Timestamp {
+                secs: 89,
+                nanos: 999_999_900
+            }
+        );
+    }
+
+    #[test]
+    fn squeeze_from_inside_an_epoch_section_is_refused() {
+        let f = crate::testing::fixture(false);
+        let s = &f.vol.shared;
+        let r = s.epoch_section(|| f.vol.squeeze(&SqueezeOptions::default()));
+        assert!(matches!(r, Err(CoreError::LockOrder(_))), "{r:?}");
+    }
+}

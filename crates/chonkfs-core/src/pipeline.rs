@@ -81,6 +81,16 @@ impl Pipeline {
         Self { codecs, transforms }
     }
 
+    /// The codecs packs are encoded and decoded with.
+    pub(crate) fn codecs(&self) -> &CodecRegistry {
+        &self.codecs
+    }
+
+    /// The block transforms packs pass through.
+    pub(crate) fn transforms(&self) -> &TransformRegistry {
+        &self.transforms
+    }
+
     /// Fails with a typed error unless this build knows the pack's codec and
     /// transform. Touches no extent.
     pub(crate) fn check_pack_ids(&self, pack: &PackRecord) -> Result<()> {

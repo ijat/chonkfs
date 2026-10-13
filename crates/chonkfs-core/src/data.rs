@@ -87,7 +87,7 @@ pub const MAX_IO: usize = 1 << 20;
 const BLOCK: u64 = FILE_BLOCK as u64;
 
 /// A mapping and the file offset it starts at.
-type Mapped = (u64, Mapping);
+pub(crate) type Mapped = (u64, Mapping);
 
 fn decode_row(ino: u64, key: &[u8], value: &[u8]) -> Result<Mapped> {
     let (key_ino, offset) = decode_extmap_key(key)?;
@@ -105,7 +105,7 @@ fn decode_row(ino: u64, key: &[u8], value: &[u8]) -> Result<Mapped> {
 /// at least `MIN_CHUNK_MAPPING_SPACING`, so a valid file has at most
 /// `⌈(to − from) / spacing⌉` of each here; meeting more is corruption,
 /// reported before reading further rows (so before any pack is loaded).
-fn mappings_in<T: Rows>(t: &T, ino: u64, from: u64, to: u64) -> Result<Vec<Mapped>> {
+pub(crate) fn mappings_in<T: Rows>(t: &T, ino: u64, from: u64, to: u64) -> Result<Vec<Mapped>> {
     if from >= to {
         return Ok(Vec::new());
     }
@@ -142,7 +142,7 @@ fn mappings_in<T: Rows>(t: &T, ino: u64, from: u64, to: u64) -> Result<Vec<Mappe
 }
 
 /// The mapping of `ino` with the greatest start offset that is `<= at`.
-fn mapping_at_or_before<T: Rows>(t: &T, ino: u64, at: u64) -> Result<Option<Mapped>> {
+pub(crate) fn mapping_at_or_before<T: Rows>(t: &T, ino: u64, at: u64) -> Result<Option<Mapped>> {
     let (lo, hi) = (extmap_key(ino, 0), extmap_key(ino, at));
     let range = (
         Bound::Included(lo.as_slice()),
@@ -201,20 +201,26 @@ fn require_regular(kind: FileKind) -> Result<()> {
 /// Dropping the guard returns them, so an error on any path out of the
 /// operation can't leak space; [`keep`](Self::keep) is called once a
 /// transaction has recorded them.
-struct Fresh<'a> {
+pub(crate) struct Fresh<'a> {
     store: &'a Store,
     extents: Vec<ExtentRef>,
 }
 
 impl<'a> Fresh<'a> {
-    fn new(store: &'a Store) -> Self {
+    pub(crate) fn new(store: &'a Store) -> Self {
         Self {
             store,
             extents: Vec::new(),
         }
     }
 
-    fn keep(mut self) {
+    /// Adds an extent the operation just wrote.
+    pub(crate) fn push(&mut self, extent: ExtentRef) {
+        self.extents.push(extent);
+    }
+
+    /// A transaction now references every extent: nothing to return.
+    pub(crate) fn keep(mut self) {
         self.extents.clear();
     }
 }
@@ -231,13 +237,13 @@ impl Drop for Fresh<'_> {
 
 /// The packed tables of one read snapshot; a table the image doesn't have yet
 /// reads as empty.
-struct PackedView {
-    chunk: Option<ReadOnlyTable<&'static [u8], &'static [u8]>>,
-    pack: Option<ReadOnlyTable<&'static [u8], &'static [u8]>>,
+pub(crate) struct PackedView {
+    pub chunk: Option<ReadOnlyTable<&'static [u8], &'static [u8]>>,
+    pub pack: Option<ReadOnlyTable<&'static [u8], &'static [u8]>>,
 }
 
 impl PackedView {
-    fn open(txn: &ReadTransaction) -> Result<Self> {
+    pub(crate) fn open(txn: &ReadTransaction) -> Result<Self> {
         Ok(Self {
             chunk: open_optional(txn, CHUNK)?,
             pack: open_optional(txn, PACK)?,
@@ -322,7 +328,13 @@ impl Shared {
     /// holds the output plus one pack in memory (plus what the cache keeps);
     /// the stale-extent retry in `read` doubles the work at most. Images
     /// within the limits always read, so `check` and the reader agree.
-    fn read_in(&self, txn: &ReadTransaction, ino: Ino, offset: u64, size: u32) -> Result<Vec<u8>> {
+    pub(crate) fn read_in(
+        &self,
+        txn: &ReadTransaction,
+        ino: Ino,
+        offset: u64,
+        size: u32,
+    ) -> Result<Vec<u8>> {
         if size as usize > MAX_IO {
             return vfs(VfsError::InvalidArgument);
         }
@@ -397,7 +409,11 @@ impl Shared {
     /// codec and transform must be known. The pack comes from the cache or is
     /// decoded (extent checksum verified first); either way it has exactly
     /// `raw_len` bytes.
-    fn load_chunk(&self, view: &PackedView, c: &ChunkMapping) -> Result<(Arc<Vec<u8>>, usize)> {
+    pub(crate) fn load_chunk(
+        &self,
+        view: &PackedView,
+        c: &ChunkMapping,
+    ) -> Result<(Arc<Vec<u8>>, usize)> {
         if !self.packed {
             return Err(CoreError::Corrupt(
                 "kind-2 mapping on an image without the packed feature".into(),
@@ -462,7 +478,7 @@ impl Shared {
             let mut staged = Vec::with_capacity(plan.blocks.len());
             for block in plan.blocks {
                 let new = pipeline::store_block(store, &block.bytes)?;
-                fresh.extents.push(new.extent);
+                fresh.push(new.extent);
                 staged.push(Staged { at: block.at, new });
             }
             let mut freed = Vec::new();

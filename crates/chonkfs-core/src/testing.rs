@@ -21,8 +21,10 @@ use crate::data::MAX_IO;
 use crate::fsck::{FsckReport, fsck};
 use crate::release::release;
 use crate::schema::{
-    CHUNK, EXTMAP, INODE, ORPHAN, PACK, PackedTables, SUPER, Tables, XATTR, bounds, list_orphans,
+    CHUNK, DIRENT, EXTMAP, INODE, ORPHAN, PACK, PackedTables, SUPER, SYMLINK, Tables, XATTR,
+    bounds, list_orphans,
 };
+use crate::squeeze::{SqueezeOptions, SqueezeReport};
 use crate::volume::{Owner, Volume, VolumeOptions};
 
 /// The owner of the root directory in test volumes.
@@ -336,9 +338,69 @@ pub fn is_dirty(vol: &Volume) -> bool {
     vol.shared.dirty.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Whether squeeze changed something no commit has captured yet (it never
+/// arms the committer; see `is_dirty`).
+pub fn is_bg_dirty(vol: &Volume) -> bool {
+    vol.shared
+        .bg_dirty
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Runs a squeeze pass whose packs are encoded with `codecs` (a deliberately
+/// faulty codec, say) instead of the built-in registry.
+///
+/// # Errors
+///
+/// As [`Volume::squeeze`].
+pub fn squeeze_with_codecs(
+    vol: &Volume,
+    opts: &SqueezeOptions,
+    codecs: &CodecRegistry,
+) -> crate::Result<SqueezeReport> {
+    vol.shared.squeeze(opts, codecs)
+}
+
+/// Holds the volume's squeeze lock while `body` runs, as a running pass
+/// would (so a pass started inside sees `Busy`).
+pub fn while_squeezing<T>(vol: &Volume, body: impl FnOnce() -> T) -> T {
+    let _held = vol
+        .shared
+        .squeeze_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    body()
+}
+
+/// Every row of `fs.inode`, `fs.dirent`, `fs.xattr` and `fs.symlink` as
+/// `(table, key, value)` bytes: what squeeze must never change (I-COHERENT).
+///
+/// # Panics
+///
+/// If the database can't be read.
+#[allow(clippy::expect_used)]
+pub fn namespace_rows(vol: &Volume) -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
+    let txn = vol.shared.meta.db().begin_read().expect("read txn");
+    let mut out = Vec::new();
+    for (name, def) in [
+        ("inode", INODE),
+        ("dirent", DIRENT),
+        ("xattr", XATTR),
+        ("symlink", SYMLINK),
+    ] {
+        let t = txn.open_table(def).expect("table");
+        for row in t.iter().expect("iter") {
+            let (k, v) = row.expect("row");
+            out.push((name, k.value().to_vec(), v.value().to_vec()));
+        }
+    }
+    out
+}
+
 /// Sets a callback the volume calls at named points inside race windows
 /// (`"lookup"`, `"open"`: after the read, before the reference is counted;
-/// `"commit:finish"`: after a commit, before its tickets are marked done).
+/// `"commit:finish"`: after a commit, before its tickets are marked done;
+/// `"squeeze:planned"`: a unit's bytes and rows are read, nothing held;
+/// `"squeeze:before-apply"`: before a unit's apply, nothing held).
 /// The callback runs on the calling thread, possibly holding the epoch read
 /// lock; it may start other operations on other threads.
 pub fn set_race_hook(vol: &Volume, hook: impl Fn(&'static str) + Send + Sync + 'static) {
@@ -361,9 +423,11 @@ pub fn tickets_taken(vol: &Volume) -> u64 {
 /// 1 MiB grid: one chunk and one pack per cell, each pack compressed as the
 /// policy picks (zstd, or raw if that doesn't shrink it), chunks shared with
 /// identical cells already present (I-REF kept), the old mappings released
-/// (`release`). A stand-in for squeeze (which doesn't exist yet) that makes
-/// well-formed packed files; it bypasses the epoch lock, so call it on an idle
-/// volume, and commit afterwards (`force_commit`).
+/// (`release`). Unlike squeeze ([`Volume::squeeze`]) it takes one file
+/// whatever its age or current form (already packed data is packed again,
+/// and a small file gets a pack of its own), so tests can build exact
+/// layouts; it bypasses the epoch lock, so call it on an idle volume, and
+/// commit afterwards (`force_commit`).
 ///
 /// # Panics
 ///

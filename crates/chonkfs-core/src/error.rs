@@ -58,8 +58,11 @@ pub enum CoreError {
     /// epoch section, or a commit from inside one). Refused instead.
     #[error("internal lock-order violation: {0}")]
     LockOrder(&'static str),
-    /// The committer thread could not be started.
-    #[error("starting the committer thread failed")]
+    /// The operation needs the `packed` feature, which the image lacks.
+    #[error("the image doesn't have the packed feature; run `chonkfs upgrade` first")]
+    NeedsUpgrade,
+    /// A volume thread (the committer, a squeeze worker) could not be started.
+    #[error("starting a volume thread failed")]
     Thread(#[source] std::io::Error),
 }
 

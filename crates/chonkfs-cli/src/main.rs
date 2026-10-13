@@ -1,4 +1,4 @@
-//! `chonkfs`: create, check, upgrade, mount and eject chonkfs images.
+//! `chonkfs`: create, check, upgrade, squeeze, mount and eject chonkfs images.
 
 mod backend;
 mod check;
@@ -7,6 +7,7 @@ mod eject;
 mod mount;
 mod profile;
 mod registry;
+mod squeeze;
 mod upgrade;
 
 use std::path::PathBuf;
@@ -64,6 +65,16 @@ enum Command {
         /// Say what would change; write nothing.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Compress, pack and deduplicate the file data of an image, now. The
+    /// image must not be mounted. Nothing visible changes: names, sizes,
+    /// times, attributes and contents stay as they are.
+    Squeeze {
+        /// Image to squeeze.
+        path: PathBuf,
+        /// Compression threads (default: one per core).
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=256))]
+        threads: Option<u16>,
     },
     /// Mount an image as a folder. Runs in the background unless
     /// `--foreground` is given.
@@ -198,6 +209,7 @@ fn main() -> ExitCode {
         .map(|()| 0),
         Command::Check { path, rollback } => check::run(&path, rollback).map(|ok| u8::from(!ok)),
         Command::Upgrade { path, dry_run } => upgrade::run(&path, dry_run),
+        Command::Squeeze { path, threads } => squeeze::run(&path, threads.map(usize::from)),
         Command::Mount {
             image,
             mountpoint,

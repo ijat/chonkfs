@@ -94,6 +94,12 @@ pub(crate) struct Shared {
     /// Something changed since the last commit. Set inside the epoch section
     /// right after each transaction commits; cleared under the write lock.
     pub dirty: AtomicBool,
+    /// Squeeze changed something since the last commit. Like `dirty`, but it
+    /// never arms the committer (I-RING): the squeeze engine commits its own
+    /// changes, and any commit captures them (see `commit_exclusive`).
+    pub bg_dirty: AtomicBool,
+    /// Held by the one squeeze engine running on this volume.
+    pub squeeze_lock: Mutex<()>,
     /// Change times since the last commit, for the committer's deadlines.
     pub window: Window,
     /// An orphan may have become purgeable since the last commit.
@@ -167,6 +173,24 @@ impl Shared {
     /// The one write transaction of an operation; see [`mutate_if`](Self::mutate_if).
     /// Must run inside [`epoch_section`](Self::epoch_section).
     pub fn run_txn<T>(&self, op: impl FnOnce(&mut Tables<'_>) -> Result<Outcome<T>>) -> Result<T> {
+        self.run_txn_noting(op, Self::note_change)
+    }
+
+    /// Like [`run_txn`](Self::run_txn), for squeeze: a committed change sets
+    /// `bg_dirty` instead of arming the committer (I-RING).
+    pub fn run_background_txn<T>(
+        &self,
+        op: impl FnOnce(&mut Tables<'_>) -> Result<Outcome<T>>,
+    ) -> Result<T> {
+        self.run_txn_noting(op, Self::note_background_change)
+    }
+
+    /// The transaction of `run_txn`; `note` records a committed change.
+    fn run_txn_noting<T>(
+        &self,
+        op: impl FnOnce(&mut Tables<'_>) -> Result<Outcome<T>>,
+        note: fn(&Self),
+    ) -> Result<T> {
         let _span = tracing::trace_span!("core.write_txn").entered();
         let txn = tracing::trace_span!("redb.begin_write").in_scope(|| self.meta.begin_write())?;
         let outcome = {
@@ -178,7 +202,7 @@ impl Shared {
                 tracing::trace_span!("redb.commit").in_scope(|| txn.commit())?;
                 // Inside the epoch section, so a commit can't slip in between
                 // and miss this change.
-                self.note_change();
+                note(self);
                 Ok(v)
             }
             Ok(Outcome::Unchanged(v)) => {
@@ -309,6 +333,8 @@ impl Volume {
             cache: PackCache::new(opts.pack_cache_bytes),
             epoch: RwLock::new(()),
             dirty: AtomicBool::new(false),
+            bg_dirty: AtomicBool::new(false),
+            squeeze_lock: Mutex::new(()),
             window: Window::default(),
             purge_pending: AtomicBool::new(false),
             commit_mutex: Mutex::new(()),

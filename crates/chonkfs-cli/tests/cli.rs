@@ -19,6 +19,10 @@ fn stdout(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
 #[test]
 fn create_then_check_is_clean() {
     let dir = tempfile::tempdir().unwrap();
@@ -308,7 +312,6 @@ fn unavailable_and_unknown_backends_are_refused_before_mounting() {
     let dir = tempfile::tempdir().unwrap();
     let img = dir.path().join("a.chonk");
     assert!(chonkfs(&["create"], &img).status.success());
-    let stderr = |o: &Output| String::from_utf8_lossy(&o.stderr).into_owned();
 
     let o = chonkfs(&["mount", "--backend", "fskit"], &img);
     assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
@@ -457,4 +460,87 @@ fn upgrade_refuses_an_image_in_use_and_things_that_are_not_images() {
             .code(),
         Some(2)
     );
+}
+
+#[test]
+fn squeeze_packs_the_data_and_the_image_stays_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    assert!(chonkfs(&["create"], &img).status.success());
+    let bytes = write_a_file(&img);
+    let o = chonkfs(&["squeeze", "--threads", "2"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}{}", stdout(&o), stderr(&o));
+    let out = stdout(&o);
+    assert!(out.contains("files     1 looked at, 1 squeezed"), "{out}");
+    assert!(out.contains("data      20000 bytes in 1 units ->"), "{out}");
+    assert!(out.contains("commits   1"), "{out}");
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("\npacked    1 packs ("),
+        "{}",
+        stdout(&o)
+    );
+
+    // Nothing left to squeeze: no commit.
+    let o = chonkfs(&["squeeze"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(stdout(&o).contains("commits   0"), "{}", stdout(&o));
+    assert_eq!(read_the_file(&img), bytes);
+}
+
+/// The bytes of `/data.bin`, through the core API.
+fn read_the_file(img: &Path) -> Vec<u8> {
+    use std::sync::Arc;
+
+    use chonkfs_core::Volume;
+    use chonkfs_meta::Meta;
+    use chonkfs_vfs::{Filesystem, Ino};
+
+    let (store, _) = Store::open(
+        FileBacking::open(img, false).unwrap(),
+        OpenOptions::default(),
+    )
+    .unwrap();
+    let volume = Volume::open(Meta::open(Arc::new(store)).unwrap(), Default::default()).unwrap();
+    let attr = volume.lookup(Ino::ROOT, b"data.bin").unwrap().attr;
+    volume.read(attr.ino, None, 0, attr.size as u32).unwrap()
+}
+
+#[test]
+fn squeeze_refuses_an_old_image_and_an_image_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("v1.chonk");
+    make_v1_image(&img);
+    let o = chonkfs(&["squeeze"], &img);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).contains("chonkfs upgrade"), "{}", stderr(&o));
+    assert!(features_of(&img).is_empty());
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "the refusal left the image clean: {}",
+        stdout(&o)
+    );
+    assert!(stdout(&o).contains("closed cleanly"), "{}", stdout(&o));
+
+    let img = dir.path().join("a.chonk");
+    assert!(chonkfs(&["create"], &img).status.success());
+    let (writer, _) = Store::open(
+        FileBacking::open(&img, true).unwrap(),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let o = chonkfs(&["squeeze"], &img);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(
+        stderr(&o).contains("in use by another process"),
+        "{}",
+        stderr(&o)
+    );
+    writer.close().unwrap();
 }

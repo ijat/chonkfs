@@ -1,0 +1,284 @@
+//! Applying a planned unit: one short epoch section, one transaction.
+//!
+//! Order inside the section: write the pack extent (if any), take the stripe
+//! locks of every file in the unit (ascending, `InodeLocks::lock_many`), then
+//! one transaction:
+//! 1. C-CAS: per swap, the inode is still a linked regular file at least as
+//!    long as the unit, no row reaches into the unit from before it, the rows
+//!    in the unit are exactly the planned ones, and an existing or this-pass
+//!    chunk it names is still there (at the same place). A swap that fails
+//!    any of these is dropped: the user's change wins, a later pass retries.
+//! 2. A pack id from `next_pack`, failing closed if that id is taken (I-ID).
+//! 3. New references first: insert this pack's chunks (failing closed if one
+//!    exists, I-ID) with the number of swaps naming them, bump the refcount of
+//!    existing and this-pass chunks.
+//! 4. Swap the rows, then release every replaced row (C-RELEASE). Adding
+//!    before releasing keeps a chunk alive that a swap both drops and names.
+//! 5. The pack row, with the live bytes of the chunks inserted.
+//!
+//! After the commit: the pack extent is kept if the pack row went in, else
+//! returned (C-LEAK); released space is freed inside the same epoch section
+//! (I-DEFER). The transaction sets `bg_dirty`, never arms the committer.
+
+use chonkfs_format::{
+    ChunkId, ChunkMapping, ChunkRecord, ExtentRef, FIRST_PACK_ID, FileKind, Mapping, NEXT_PACK_KEY,
+    PackRecord, extmap_key, pack_key,
+};
+
+use redb::ReadableTable;
+
+use crate::data::{Fresh, mapping_at_or_before, mappings_in};
+use crate::error::{CoreError, Result};
+use crate::release::release;
+use crate::schema::{Tables, find_chunk, find_inode};
+use crate::volume::{Outcome, Shared};
+
+use super::plan::{Entry, Swap, Target, Unit};
+use super::worker::PackBytes;
+
+/// What one apply changed.
+#[derive(Debug, Default)]
+pub(super) struct Applied {
+    /// Swaps applied, their file bytes, and how many were holes.
+    pub units: u64,
+    pub bytes_in: u64,
+    pub zero_units: u64,
+    /// Swaps that name a chunk stored once already, and their bytes.
+    pub dedup_hits: u64,
+    pub dedup_bytes: u64,
+    /// Swaps dropped because their file changed.
+    pub skipped: u64,
+    /// Whether the pack was stored (its row inserted), and its stored size.
+    pub pack_used: bool,
+    pub stored_bytes: u64,
+    /// Files with a swap applied.
+    pub inos: Vec<u64>,
+    /// This unit's chunks that weren't stored.
+    pub unused: Vec<ChunkId>,
+}
+
+/// Applies `unit`, whose pack (if it has one) is `built`.
+pub(super) fn apply(shared: &Shared, unit: &Unit, built: Option<PackBytes>) -> Result<Applied> {
+    let entries: &[Entry] = unit.pack.as_ref().map_or(&[], |p| &p.entries);
+    if entries.is_empty() != built.is_none() {
+        return Err(CoreError::Corrupt(
+            "squeeze unit and its pack disagree".into(),
+        ));
+    }
+    // Nothing is held here, so a test can change the files first.
+    shared.race_point("squeeze:before-apply");
+    shared.epoch_section(|| {
+        let store = shared.meta.store();
+        let mut fresh = Fresh::new(store);
+        let pack = match &built {
+            Some(p) => {
+                let extent = store.write_extent(&p.stored)?;
+                fresh.push(extent);
+                Some((extent, p))
+            }
+            None => None,
+        };
+        let _stripes = shared.locks.lock_many(unit.swaps.iter().map(|s| s.ino));
+        let mut freed = Vec::new();
+        let applied =
+            shared.run_background_txn(|t| swap_rows(t, &unit.swaps, entries, pack, &mut freed))?;
+        if applied.pack_used {
+            fresh.keep();
+        } else {
+            // Unreferenced: returned now.
+            drop(fresh);
+        }
+        shared.free_extents(&freed);
+        Ok(applied)
+    })
+}
+
+/// The transaction of [`apply`].
+fn swap_rows(
+    t: &mut Tables<'_>,
+    swaps: &[Swap],
+    entries: &[Entry],
+    pack: Option<(ExtentRef, &PackBytes)>,
+    freed: &mut Vec<ExtentRef>,
+) -> Result<Outcome<Applied>> {
+    let mut applied = Applied::default();
+    let mut live: Vec<&Swap> = Vec::new();
+    for s in swaps {
+        if still_planned(t, s)? {
+            live.push(s);
+        } else {
+            applied.skipped += 1;
+        }
+    }
+    let mut uses = vec![0u64; entries.len()];
+    for s in &live {
+        if let Target::Entry(i) = s.target {
+            *uses
+                .get_mut(i)
+                .ok_or_else(|| CoreError::Corrupt("squeeze swap names no entry".into()))? += 1;
+        }
+    }
+    let pack = pack.filter(|_| uses.iter().any(|&n| n > 0));
+    applied.unused = entries
+        .iter()
+        .zip(&uses)
+        .filter(|(_, n)| pack.is_none() || **n == 0)
+        .map(|(e, _)| e.id)
+        .collect();
+    if live.is_empty() {
+        return Ok(Outcome::Unchanged(applied));
+    }
+
+    // 2. The pack id (I-ID).
+    let pack_id = match pack {
+        Some(_) => {
+            let id = t
+                .sup
+                .get(NEXT_PACK_KEY)?
+                .map_or(FIRST_PACK_ID, |v| v.value());
+            let next = id
+                .checked_add(1)
+                .filter(|_| id >= FIRST_PACK_ID)
+                .ok_or_else(|| CoreError::Corrupt(format!("next_pack is {id}")))?;
+            t.sup.insert(NEXT_PACK_KEY, next)?;
+            Some(id)
+        }
+        None => None,
+    };
+
+    // 3. New references first.
+    let mut live_bytes = 0u32;
+    {
+        let packed = t.packed.as_mut().ok_or_else(|| {
+            CoreError::Corrupt("squeeze on an image without the packed tables".into())
+        })?;
+        if let Some(id) = pack_id
+            && packed.pack.get(pack_key(id).as_slice())?.is_some()
+        {
+            return Err(CoreError::Corrupt(format!(
+                "next_pack names pack {id}, which exists"
+            )));
+        }
+        for (e, &n) in entries.iter().zip(&uses) {
+            let Some(pack_id) = pack_id.filter(|_| n > 0) else {
+                continue;
+            };
+            if packed.chunk.get(e.id.0.as_slice())?.is_some() {
+                return Err(CoreError::Corrupt(format!(
+                    "new chunk {:?} already exists",
+                    e.id
+                )));
+            }
+            let rec = ChunkRecord {
+                pack: pack_id,
+                skip: e.skip,
+                len: e.len,
+                refcount: n,
+            };
+            packed
+                .chunk
+                .insert(e.id.0.as_slice(), rec.encode().as_slice())?;
+            live_bytes = live_bytes
+                .checked_add(e.len)
+                .ok_or_else(|| CoreError::Corrupt("pack live bytes overflow".into()))?;
+            applied.dedup_hits += n - 1;
+            applied.dedup_bytes += (n - 1) * u64::from(e.len);
+        }
+        for s in &live {
+            let (Target::Existing(id, _) | Target::ThisPass(id)) = s.target else {
+                continue;
+            };
+            let mut rec = find_chunk(Some(&packed.chunk), &id)?
+                .ok_or_else(|| CoreError::Corrupt(format!("chunk {id:?} vanished")))?;
+            rec.refcount = rec
+                .refcount
+                .checked_add(1)
+                .ok_or_else(|| CoreError::Corrupt(format!("chunk {id:?} refcount overflow")))?;
+            packed
+                .chunk
+                .insert(id.0.as_slice(), rec.encode().as_slice())?;
+            applied.dedup_hits += 1;
+            applied.dedup_bytes += s.b - s.a;
+        }
+    }
+
+    // 4. Swap the rows, then release the replaced ones.
+    for s in &live {
+        for (offset, _) in &s.expected {
+            t.extmap.remove(extmap_key(s.ino, *offset).as_slice())?;
+        }
+        let chunk = match s.target {
+            Target::Hole => None,
+            Target::Entry(i) => entries.get(i).map(|e| e.id),
+            Target::Existing(id, _) | Target::ThisPass(id) => Some(id),
+        };
+        match chunk {
+            Some(chunk) => {
+                let logical_len = u32::try_from(s.b - s.a)
+                    .map_err(|_| CoreError::Corrupt("squeeze unit too long".into()))?;
+                let row = Mapping::Chunk(ChunkMapping {
+                    chunk,
+                    skip: 0,
+                    logical_len,
+                });
+                t.extmap
+                    .insert(extmap_key(s.ino, s.a).as_slice(), row.encode().as_slice())?;
+            }
+            None => applied.zero_units += 1,
+        }
+        applied.units += 1;
+        applied.bytes_in += s.b - s.a;
+        applied.inos.push(s.ino);
+    }
+    for s in &live {
+        for (_, m) in &s.expected {
+            release(t, m, freed)?;
+        }
+    }
+
+    // 5. The pack row.
+    if let (Some(id), Some((extent, bytes))) = (pack_id, pack) {
+        let packed = t.packed.as_mut().ok_or_else(|| {
+            CoreError::Corrupt("squeeze on an image without the packed tables".into())
+        })?;
+        let rec = PackRecord {
+            extent,
+            codec: bytes.codec,
+            transform: bytes.transform,
+            raw_len: bytes.raw_len,
+            live_bytes,
+        };
+        packed
+            .pack
+            .insert(pack_key(id).as_slice(), rec.encode().as_slice())?;
+        applied.pack_used = true;
+        applied.stored_bytes = u64::from(extent.len);
+    }
+    Ok(Outcome::Changed(applied))
+}
+
+/// C-CAS for one swap: whether the file and the chunk it would name are as
+/// planned.
+fn still_planned(t: &Tables<'_>, s: &Swap) -> Result<bool> {
+    match find_inode(&t.inode, s.ino)? {
+        Some(r) if r.kind == FileKind::File && r.nlink > 0 && r.size >= s.b => {}
+        _ => return Ok(false),
+    }
+    if let Some(before) = s.a.checked_sub(1)
+        && let Some((start, m)) = mapping_at_or_before(&t.extmap, s.ino, before)?
+        && start + u64::from(m.logical_len()) > s.a
+    {
+        return Ok(false);
+    }
+    if mappings_in(&t.extmap, s.ino, s.a, s.b)? != s.expected {
+        return Ok(false);
+    }
+    let chunks = t.packed.as_ref().map(|p| &p.chunk);
+    Ok(match s.target {
+        Target::Hole | Target::Entry(_) => true,
+        Target::Existing(id, planned) => find_chunk(chunks, &id)?.is_some_and(|now| {
+            (now.pack, now.skip, now.len) == (planned.pack, planned.skip, planned.len)
+        }),
+        Target::ThisPass(id) => find_chunk(chunks, &id)?.is_some(),
+    })
+}

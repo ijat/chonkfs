@@ -5,10 +5,11 @@
 //! (I-REF); every commit and the finished image must verify with exact space
 //! accounting (I-SPACE).
 //!
-//! `Pack` turns a file into kind-2 form (the stand-in for squeeze), and
-//! `Copy` gives the other file the same bytes, so packing both shares chunks:
-//! the writes, truncates and purges that follow exercise every member of the
-//! mapping-release class over packed and shared data.
+//! `Pack` turns one file into kind-2 form cell by cell (a test helper),
+//! `Squeeze` runs the real squeeze engine over the whole volume, and `Copy`
+//! gives the other file the same bytes, so packing or squeezing both shares
+//! chunks: the writes, truncates and purges that follow exercise every member
+//! of the mapping-release class over packed and shared data.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
@@ -17,8 +18,8 @@ mod common;
 use chonkfs_core::testing::{
     force_commit, mappings, pack_file_as, ref_problems, reopen, verify_image,
 };
-use chonkfs_core::{FILE_BLOCK, MAX_IO, Volume};
-use chonkfs_format::{CodecId, MAX_PACK_RAW_LEN, Mapping};
+use chonkfs_core::{FILE_BLOCK, MAX_IO, SqueezeOptions, Volume};
+use chonkfs_format::{CodecId, Level, MAX_PACK_RAW_LEN, Mapping};
 use chonkfs_vfs::{Filesystem, Ino, OpenFlags, SetAttr};
 use common::*;
 use proptest::prelude::*;
@@ -55,6 +56,8 @@ enum Op {
     Pack {
         file: usize,
     },
+    /// A squeeze pass over the volume (level none, for speed).
+    Squeeze,
     /// Makes `to` a copy of `from` (empty it, then write `from`'s bytes).
     Copy {
         from: usize,
@@ -87,6 +90,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => file.clone().prop_map(|file| Op::Empty { file }),
         2 => (file.clone(), 0..SPAN, len).prop_map(|(file, off, len)| Op::Read { file, off, len }),
         3 => file.clone().prop_map(|file| Op::Pack { file }),
+        2 => Just(Op::Squeeze),
         1 => (file.clone(), file.clone()).prop_map(|(from, to)| Op::Copy { from, to }),
         1 => file.prop_map(|file| Op::Unlink { file }),
         1 => Just(Op::Commit),
@@ -238,6 +242,14 @@ fn run(ops: &[Op]) {
                 pack_file_as(&vol, inos[file].0, Some(CodecId::RAW));
                 force_commit(&vol);
             }
+            Op::Squeeze => {
+                vol.squeeze(&SqueezeOptions {
+                    threads: 2,
+                    level: Some(Level::None),
+                    ..SqueezeOptions::default()
+                })
+                .unwrap();
+            }
             Op::Copy { from, to } => {
                 if from != to {
                     empty(&vol, inos[to]);
@@ -319,6 +331,7 @@ fn shared_packed_files_through_every_release_path() {
         Copy { from: 0, to: 1 },
         Pack { file: 0 },
         Pack { file: 1 },
+        Squeeze,
         Write {
             file: 0,
             off: 1_048_000,
@@ -339,6 +352,7 @@ fn shared_packed_files_through_every_release_path() {
         },
         Reopen,
         Truncate { file: 1, size: 10 },
+        Squeeze,
         Pack { file: 0 },
         Unlink { file: 0 },
         Commit,
