@@ -109,6 +109,25 @@ impl Allocator {
         }
     }
 
+    /// Takes back a range that [`alloc`](Self::alloc) just handed out and no
+    /// root ever referenced (its write failed), so it needs no deferral.
+    ///
+    /// The range at the end of the area rolls `data_end` back; anything else
+    /// becomes a gap again. Both leave the allocator as it was before the
+    /// `alloc` unless other allocations happened in between.
+    pub(crate) fn unalloc(&mut self, offset: u64, len: u64) -> Result<()> {
+        let len = blocks_for(len);
+        if len == 0 {
+            return Ok(());
+        }
+        if offset.checked_add(len) == Some(self.data_end) {
+            self.data_end = offset;
+            Ok(())
+        } else {
+            self.insert_free(offset, len)
+        }
+    }
+
     /// Queues a range freed by the commit being built (`freed_in`).
     pub(crate) fn free(&mut self, offset: u64, len: u64, freed_in: u64) -> Result<()> {
         let range = Range {
@@ -209,6 +228,47 @@ mod tests {
         assert_eq!(a.alloc(B), DATA_START + 3 * B);
         a.release(5).unwrap();
         assert_eq!(a.alloc(B), x);
+    }
+
+    #[test]
+    fn unalloc_restores_the_state_before_alloc() {
+        let mut a = Allocator::empty();
+        let x = a.alloc(B);
+        let y = a.alloc(2 * B);
+        a.alloc(B);
+        a.free(x, B, 1).unwrap();
+        a.free(y, 2 * B, 1).unwrap();
+        a.release(1).unwrap();
+        let before = a.clone();
+        // From a gap, splitting it.
+        let got = a.alloc(B + 1);
+        assert_eq!(got, x);
+        assert_ne!(a.to_state(), before.to_state());
+        a.unalloc(got, B + 1).unwrap();
+        assert_eq!(a.to_state(), before.to_state());
+        assert_eq!(a.data_end(), before.data_end());
+        // From the tail.
+        let tail = a.alloc(5 * B);
+        assert_eq!(tail, before.data_end());
+        a.unalloc(tail, 5 * B).unwrap();
+        assert_eq!(a.to_state(), before.to_state());
+        assert_eq!(a.data_end(), before.data_end());
+    }
+
+    #[test]
+    fn unalloc_in_the_middle_leaves_a_gap() {
+        let mut a = Allocator::empty();
+        let x = a.alloc(B);
+        let y = a.alloc(B);
+        a.unalloc(x, B).unwrap();
+        assert_eq!(a.free_bytes(), B);
+        assert_eq!(a.data_end(), y + B);
+        // Now the tail goes too; the gap in front stays until trim_tail.
+        a.unalloc(y, B).unwrap();
+        assert_eq!(a.data_end(), y);
+        assert_eq!(a.free_bytes(), B);
+        a.trim_tail();
+        assert_eq!(a.data_end(), DATA_START);
     }
 
     #[test]

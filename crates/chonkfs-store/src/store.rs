@@ -19,7 +19,7 @@ use chonkfs_format::{
 use tracing::{debug, warn};
 
 use crate::alloc::{Allocator, SLICE_ID, blocks_for};
-use crate::backing::Backing;
+use crate::backing::{Backing, HostSpace};
 use crate::error::{Result, StoreError};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -249,6 +249,12 @@ impl Store {
         Ok(self.lock()?.alloc.data_end())
     }
 
+    /// Free space on the host volume, if the backing has one (see
+    /// [`HostSpace`]). Compare with the bytes a write needs before starting it.
+    pub fn host_space(&self) -> Result<Option<HostSpace>> {
+        Ok(self.backing.host_space()?)
+    }
+
     /// Bytes in reusable gaps.
     pub fn free_bytes(&self) -> Result<u64> {
         Ok(self.lock()?.alloc.free_bytes())
@@ -333,19 +339,43 @@ impl Store {
 
     /// Writes `data` to a new extent. It becomes durable with the next
     /// [`commit`](Self::commit) and is lost if the image closes without one.
+    ///
+    /// If the write fails the space goes straight back to the allocator: no
+    /// root references it, so it needs no deferral and must not leak.
     pub fn write_extent(&self, data: &[u8]) -> Result<ExtentRef> {
+        let len = extent_len(data)?;
         let offset = {
             let mut g = self.lock_writable()?;
-            g.alloc.alloc(extent_len(data)?)
+            g.alloc.alloc(len)
         };
         self.write_at_padded(offset, data)
+            .inspect_err(|_| self.give_back(offset, len))
     }
 
-    /// Writes two copies of `data` in separate extents.
+    /// Writes two copies of `data` in separate extents. If the second copy
+    /// fails, the first is released again.
     pub fn write_mirrored(&self, data: &[u8]) -> Result<MirrorRef> {
-        Ok(MirrorRef {
-            copies: [self.write_extent(data)?, self.write_extent(data)?],
-        })
+        let a = self.write_extent(data)?;
+        let b = self
+            .write_extent(data)
+            .inspect_err(|_| self.give_back(a.offset, u64::from(a.len)))?;
+        Ok(MirrorRef { copies: [a, b] })
+    }
+
+    /// Returns a range that was allocated for a write that failed.
+    ///
+    /// Best effort: a poisoned store is finished anyway, and a failure to
+    /// return the range (allocator corruption) is logged, not raised over the
+    /// error that got us here.
+    fn give_back(&self, offset: u64, len: u64) {
+        match self.lock() {
+            Ok(mut g) => {
+                if let Err(e) = g.alloc.unalloc(offset, len) {
+                    warn!(error = %e, offset, len, "couldn't return the range of a failed write");
+                }
+            }
+            Err(e) => debug!(error = %e, "store poisoned, not returning a failed write's range"),
+        }
     }
 
     /// Releases an extent. Its space is reused only after every root that
@@ -515,4 +545,126 @@ fn read_header(backing: &(impl Backing + ?Sized), at: u64, len: u64) -> Result<H
     let mut buf = vec![0; HEADER_SIZE];
     backing.read_at(at, &mut buf)?;
     Ok(Header::decode(&buf)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::backing::FileBacking;
+    use crate::testing::SimDisk;
+
+    fn new_store() -> (Arc<SimDisk>, Store) {
+        let disk = SimDisk::new();
+        let store = Store::create(disk.clone(), CreateOptions::default()).unwrap();
+        (disk, store)
+    }
+
+    /// Everything a leaked range would change.
+    fn snapshot(store: &Store) -> (AllocState, u64, u64) {
+        (
+            store.alloc_state().unwrap(),
+            store.data_end().unwrap(),
+            store.free_bytes().unwrap(),
+        )
+    }
+
+    /// Leaves reusable gaps in front of live data.
+    fn make_gap(store: &Store) {
+        let hole = store.write_extent(&[1; 5000]).unwrap();
+        store.write_extent(&[2; 100]).unwrap();
+        store.commit(None).unwrap();
+        store.free(&hole).unwrap();
+        // The freed range is reusable once every ring root is newer.
+        for _ in 0..=ROOT_RING_LEN {
+            store.commit(None).unwrap();
+        }
+        assert!(store.free_bytes().unwrap() >= 2 * BLOCK_SIZE);
+    }
+
+    /// Where first-fit allocation puts the next block-sized extent.
+    fn first_gap(before: &(AllocState, u64, u64)) -> u64 {
+        before.0.free[0].offset
+    }
+
+    #[test]
+    fn failed_append_gives_the_space_back() {
+        let (disk, store) = new_store();
+        store.write_extent(&[9; 10]).unwrap();
+        let before = snapshot(&store);
+        disk.fail_write(0, ErrorKind::StorageFull);
+        let err = store.write_extent(&[7; 9000]).unwrap_err();
+        assert!(matches!(err, StoreError::Io(ref e) if e.kind() == ErrorKind::StorageFull));
+        assert_eq!(snapshot(&store), before);
+        // The same space is handed out again, so nothing was skipped.
+        let again = store.write_extent(&[7; 9000]).unwrap();
+        assert_eq!(again.offset, before.1);
+    }
+
+    #[test]
+    fn failed_write_into_a_gap_gives_the_gap_back() {
+        let (disk, store) = new_store();
+        make_gap(&store);
+        let before = snapshot(&store);
+        disk.fail_write(0, ErrorKind::Other);
+        store.write_extent(&[7; 4096]).unwrap_err();
+        assert_eq!(snapshot(&store), before);
+        assert_eq!(
+            store.write_extent(&[7; 4096]).unwrap().offset,
+            first_gap(&before)
+        );
+    }
+
+    #[test]
+    fn failed_second_mirror_copy_releases_the_first() {
+        let (disk, store) = new_store();
+        make_gap(&store);
+        let before = snapshot(&store);
+        disk.fail_write(1, ErrorKind::Other);
+        store.write_mirrored(&[3; 100]).unwrap_err();
+        assert_eq!(snapshot(&store), before);
+        let m = store.write_mirrored(&[3; 100]).unwrap();
+        assert_eq!(m.copies[0].offset, first_gap(&before));
+    }
+
+    #[test]
+    fn failed_first_mirror_copy_leaves_nothing() {
+        let (disk, store) = new_store();
+        let before = snapshot(&store);
+        disk.fail_write(0, ErrorKind::Other);
+        store.write_mirrored(&[3; 100]).unwrap_err();
+        assert_eq!(snapshot(&store), before);
+    }
+
+    #[test]
+    fn a_failed_write_does_not_poison_the_store() {
+        let (disk, store) = new_store();
+        disk.fail_write(0, ErrorKind::Other);
+        store.write_extent(&[1; 10]).unwrap_err();
+        let e = store.write_extent(&[1; 10]).unwrap();
+        assert_eq!(store.read_extent(&e).unwrap(), vec![1; 10]);
+        store.commit(None).unwrap();
+    }
+
+    #[test]
+    fn simulated_disks_have_no_host_space() {
+        let (_disk, store) = new_store();
+        assert_eq!(store.host_space().unwrap(), None);
+    }
+
+    #[test]
+    fn file_backing_reports_host_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let backing = FileBacking::create(&dir.path().join("a.chonk")).unwrap();
+        let store = Store::create(backing, CreateOptions::default()).unwrap();
+        let space = store.host_space().unwrap().expect("a file has a volume");
+        assert!(space.total > 0);
+        assert!(space.avail > 0, "{space:?}");
+        assert!(
+            space.avail <= space.free && space.free <= space.total,
+            "{space:?}"
+        );
+    }
 }

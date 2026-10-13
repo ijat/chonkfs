@@ -11,6 +11,17 @@ use std::sync::Arc;
 
 use crate::error::{Result, StoreError};
 
+/// Space on the host volume that holds an image, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostSpace {
+    /// Size of the volume.
+    pub total: u64,
+    /// Unused space, including what only privileged processes may use.
+    pub free: u64,
+    /// Unused space available to this process: what an image can grow into.
+    pub avail: u64,
+}
+
 /// Positional I/O on one image file.
 pub trait Backing: Debug + Send + Sync {
     /// Reads exactly `buf.len()` bytes at `offset`; reading past the end is an error.
@@ -29,6 +40,11 @@ pub trait Backing: Debug + Send + Sync {
     /// storage. On macOS that takes `F_FULLFSYNC`; plain `fsync` only reaches
     /// the drive's cache.
     fn sync(&self) -> io::Result<()>;
+    /// Free space on the volume holding the image, or `None` when the
+    /// backing has no host volume (simulated disks).
+    fn host_space(&self) -> io::Result<Option<HostSpace>> {
+        Ok(None)
+    }
 }
 
 impl<B: Backing + ?Sized> Backing for Arc<B> {
@@ -46,6 +62,9 @@ impl<B: Backing + ?Sized> Backing for Arc<B> {
     }
     fn sync(&self) -> io::Result<()> {
         (**self).sync()
+    }
+    fn host_space(&self) -> io::Result<Option<HostSpace>> {
+        (**self).host_space()
     }
 }
 
@@ -117,5 +136,16 @@ impl Backing for FileBacking {
         {
             self.file.sync_all()
         }
+    }
+
+    fn host_space(&self) -> io::Result<Option<HostSpace>> {
+        let v = rustix::fs::fstatvfs(&self.file)?;
+        // Block counts are in units of `f_frsize`.
+        let bytes = |blocks: u64| blocks.saturating_mul(v.f_frsize);
+        Ok(Some(HostSpace {
+            total: bytes(v.f_blocks),
+            free: bytes(v.f_bfree),
+            avail: bytes(v.f_bavail),
+        }))
     }
 }

@@ -12,6 +12,6 @@ mod store;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-pub use backing::{Backing, FileBacking};
+pub use backing::{Backing, FileBacking, HostSpace};
 pub use error::{Result, StoreError};
 pub use store::{CreateOptions, OpenOptions, OpenReport, Store};

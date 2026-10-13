@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use chonkfs_format::{ExtentRef, MirrorRef};
+use chonkfs_format::{BLOCK_SIZE as EXTENT_BLOCK, DATA_START, ExtentRef, MirrorRef};
 
 use crate::Meta;
 use crate::error::{Result, db_err};
@@ -31,9 +31,23 @@ impl VerifyReport {
 
 impl Meta {
     /// Reads and checksums both copies of every metadata extent, checks no
-    /// live extent overlaps another or a free range, then runs redb's
-    /// integrity check.
+    /// live extent overlaps another or a free range, that no allocated space
+    /// is unaccounted for, then runs redb's integrity check.
+    ///
+    /// Only metadata is known to be live here; use [`verify_with`](Self::verify_with)
+    /// on an image that also holds file data.
     pub fn verify(&mut self) -> Result<VerifyReport> {
+        self.verify_with(&[])
+    }
+
+    /// Like [`verify`](Self::verify), for images whose upper layers own extents
+    /// the metadata store doesn't know about. Each `extra` extent (labelled for
+    /// the report) is checksum-read and counts as live in the overlap and
+    /// space checks. Without them, file data would show up as a leak.
+    ///
+    /// Run it on a quiescent image: no operation may be between writing an
+    /// extent and committing the metadata that references it.
+    pub fn verify_with(&mut self, extra: &[(&'static str, ExtentRef)]) -> Result<VerifyReport> {
         let mut report = VerifyReport::default();
         let mut live: Vec<(&'static str, ExtentRef)> = Vec::new();
         let mut mirror = |what: &'static str, m: &MirrorRef| {
@@ -53,6 +67,7 @@ impl Meta {
         if let Some(root) = self.store.header()?.current_root() {
             mirror("allocator state", &root.alloc);
         }
+        live.extend_from_slice(extra);
 
         for (what, e) in &live {
             report.copies_checked += 1;
@@ -113,11 +128,58 @@ impl Meta {
                 .push(format!("{what} extends past the extent area ({data_end})"));
         }
 
+        check_space(&live, &alloc, data_end, &spans, &mut report);
+
         if !self.db.check_integrity().map_err(db_err)? {
             report
                 .problems
                 .push("redb integrity check failed (it repaired in memory only)".into());
         }
         Ok(report)
+    }
+}
+
+/// Allocated space (the extent area minus free ranges) must equal the
+/// block-rounded live extents plus pending frees: more means an extent was
+/// allocated and then forgotten (a leak), less means a double reference.
+fn check_space(
+    live: &[(&'static str, ExtentRef)],
+    alloc: &chonkfs_format::AllocState,
+    data_end: u64,
+    spans: &BTreeMap<u64, (u64, String)>,
+    report: &mut VerifyReport,
+) {
+    let free: u64 = alloc.free.iter().map(|r| r.len).sum();
+    let allocated = data_end.saturating_sub(DATA_START).saturating_sub(free);
+    let referenced: u64 = live
+        .iter()
+        .map(|(_, e)| u64::from(e.len).div_ceil(EXTENT_BLOCK) * EXTENT_BLOCK)
+        .sum::<u64>()
+        + alloc.pending.iter().map(|p| p.range.len).sum::<u64>();
+    if allocated > referenced {
+        // Name where: stretches of the extent area that nothing covers.
+        let mut cursor = DATA_START;
+        let mut holes = Vec::new();
+        for (start, (end, _)) in spans {
+            if *start > cursor {
+                holes.push(format!("{}+{}", cursor, start - cursor));
+            }
+            // Extents occupy whole blocks; `end` is the exact byte end.
+            cursor = cursor.max(end.div_ceil(EXTENT_BLOCK) * EXTENT_BLOCK);
+        }
+        if data_end > cursor {
+            holes.push(format!("{}+{}", cursor, data_end - cursor));
+        }
+        holes.truncate(8);
+        report.problems.push(format!(
+            "{} bytes are allocated but referenced by nothing (leak); unreferenced at {}",
+            allocated - referenced,
+            holes.join(", ")
+        ));
+    } else if allocated < referenced {
+        report.problems.push(format!(
+            "{} bytes more are referenced than allocated",
+            referenced - allocated
+        ));
     }
 }

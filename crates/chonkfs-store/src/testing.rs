@@ -28,6 +28,8 @@ struct SimState {
     ops: u64,
     crash_at: Option<u64>,
     crashed: bool,
+    /// `(writes to let through first, error kind)`; see `fail_write`.
+    fail_write: Option<(u64, io::ErrorKind)>,
 }
 
 /// In-memory image that can lose power on demand.
@@ -81,6 +83,14 @@ impl SimDisk {
     /// one fail, and none of them takes effect.
     pub fn crash_at(&self, n: u64) {
         self.state().crash_at = Some(n);
+    }
+
+    /// Makes one future `write_at` fail with `kind`, without cutting power:
+    /// `skip` writes succeed first, the next one returns the error and has no
+    /// effect (it isn't counted by [`ops`](Self::ops) either), and later
+    /// writes succeed again.
+    pub fn fail_write(&self, skip: u64, kind: io::ErrorKind) {
+        self.state().fail_write = Some((skip, kind));
     }
 
     /// Mutating calls so far.
@@ -171,6 +181,17 @@ impl Backing for SimDisk {
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        {
+            let mut s = self.state();
+            match s.fail_write {
+                Some((0, kind)) => {
+                    s.fail_write = None;
+                    return Err(io::Error::from(kind));
+                }
+                Some((skip, kind)) => s.fail_write = Some((skip - 1, kind)),
+                None => {}
+            }
+        }
         self.mutate(Some(Op::Write {
             offset,
             data: data.to_vec(),
