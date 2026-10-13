@@ -11,7 +11,19 @@ use chonkfs_core::{CompactReport, SqueezeOptions, SqueezeReport, Volume, VolumeO
 use chonkfs_meta::Meta;
 use chonkfs_store::{FileBacking, OpenOptions, Store};
 
+use crate::preflight;
+
 pub(crate) fn run(path: &Path, threads: Option<usize>, compact: bool) -> Result<u8> {
+    // Refuse before any writable open: a writable store marks the image open,
+    // and closing it again marks it clean, so even a refusal would rewrite the
+    // header of an image it then leaves changed.
+    if !preflight::probe(path)?.is_packed() {
+        bail!(
+            "{} was made by chonkfs older than 0.2.0 and can't hold squeezed data; \
+             run `chonkfs upgrade` on it first",
+            path.display()
+        );
+    }
     let backing = FileBacking::open(path, true)
         .with_context(|| format!("can't open {} for writing", path.display()))?;
     let (store, _) = Store::open(
@@ -22,16 +34,6 @@ pub(crate) fn run(path: &Path, threads: Option<usize>, compact: bool) -> Result<
         },
     )
     .with_context(|| format!("can't open {}", path.display()))?;
-    // A writable store marks the image open: close it again on every way out,
-    // so a refusal doesn't leave the image looking crashed.
-    if !store.features()?.is_packed() {
-        store.close()?;
-        bail!(
-            "{} was made by chonkfs older than 0.2.0 and can't hold squeezed data; \
-             run `chonkfs upgrade` on it first",
-            path.display()
-        );
-    }
     let store = Arc::new(store);
     let volume = match Meta::open(store.clone())
         .map_err(anyhow::Error::from)

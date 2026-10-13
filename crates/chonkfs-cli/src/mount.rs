@@ -31,6 +31,7 @@ use rustix::process::{Pid, Signal, kill_process};
 use tracing::{error, info, warn};
 
 use crate::backend;
+use crate::preflight;
 use crate::profile::Profile;
 use crate::registry::{self, Entry, Liveness, Registration};
 
@@ -493,11 +494,16 @@ fn quarantine_of(image: &Path) -> Result<Option<Vec<u8>>> {
 /// Opens image → store → metadata → volume, before anything is mounted.
 /// Returns the volume and the image uuid (hex).
 ///
-/// A writable store marks the image open as soon as it opens, so a failure
-/// after that closes the store again: refusing to mount must not leave the
-/// image looking crashed.
+/// A writable store marks the image open as soon as it opens, so a writable
+/// mount first reads the image through [`preflight::probe`]: an image that
+/// can't be mounted is refused without a byte written. A failure after the
+/// writable open (what only writing can hit) closes the store again, so the
+/// refusal doesn't leave the image looking crashed.
 fn open_volume(image: &Path, args: &Args) -> Result<(Volume, String)> {
     let writable = !args.read_only;
+    if writable {
+        preflight::probe(image)?;
+    }
     let backing = FileBacking::open(image, writable)
         .with_context(|| format!("can't open {}", image.display()))?;
     let (store, _) = Store::open(

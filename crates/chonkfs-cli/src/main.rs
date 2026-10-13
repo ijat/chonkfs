@@ -5,6 +5,7 @@ mod check;
 mod create;
 mod eject;
 mod mount;
+mod preflight;
 mod profile;
 mod registry;
 mod squeeze;
