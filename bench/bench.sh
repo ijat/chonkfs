@@ -1,11 +1,14 @@
 #!/bin/bash
-# Milestone 3 benchmark: the same dev tree, the same steps, on APFS and on a chonkfs volume
+# Milestone 3/4 benchmark: the same dev tree, the same steps, on APFS and on a chonkfs volume
 # (macFUSE FSKit backend). Successor of spikes/r2-bakeoff/bench.sh; the timing TSV is the same shape.
 #
-# Usage: bench/bench.sh <source-tree> <apfs|chonkfs|chonkfs-sync> [runs]
-#   apfs           plain directory on the host's APFS volume
-#   chonkfs        fresh image per run, default mount (commits ~1 s after activity stops, <= 5 s while busy)
-#   chonkfs-sync   fresh image per run, `mount --sync` (commit before every change returns); copy-in only
+# Usage: bench/bench.sh <source-tree> <apfs|chonkfs|chonkfs-sync|chonkfs-squeeze> [runs]
+#   apfs             plain directory on the host's APFS volume
+#   chonkfs          fresh image per run, `mount --no-squeeze` (commits ~1 s after activity stops, <= 5 s while busy)
+#   chonkfs-sync     fresh image per run, `mount --no-squeeze --sync` (commit before every change returns); copy-in only
+#   chonkfs-squeeze  fresh image per run: copy-in, eject, `squeeze --compact` (timed), remount with
+#                    --no-squeeze, the remaining steps, rm-rf, eject, `squeeze --compact` again (compact-after-rm)
+# Every chonkfs mount passes --no-squeeze so background squeeze can't run during a timed step.
 # stdout: TSV  kind, run, step, seconds, exit code
 # meta:   TSV  kind, run, key, value  -> appended to $BENCH_META (if set) and echoed to stderr
 # Env:    CHONKFS (binary, default: <repo>/target/release/chonkfs), BENCH_SCRATCH (parent of the scratch dir,
@@ -15,15 +18,15 @@
 # retry; the daemon is only ever stopped through `chonkfs eject`; the EXIT trap ejects what this script
 # mounted and removes only its own scratch dir.
 set -u
-SRC=${1:?usage: bench.sh <source-tree> <apfs|chonkfs|chonkfs-sync> [runs]}
-KIND=${2:?usage: bench.sh <source-tree> <apfs|chonkfs|chonkfs-sync> [runs]}
+SRC=${1:?usage: bench.sh <source-tree> <apfs|chonkfs|chonkfs-sync|chonkfs-squeeze> [runs]}
+KIND=${2:?usage: bench.sh <source-tree> <apfs|chonkfs|chonkfs-sync|chonkfs-squeeze> [runs]}
 RUNS=${3:-3}
 HERE=$(cd "$(dirname "$0")" && pwd)
 CHONKFS=${CHONKFS:-$HERE/../target/release/chonkfs}
 STEP_TIMEOUT=${STEP_TIMEOUT:-1200}
 COPY_TIMEOUT=${COPY_TIMEOUT:-$STEP_TIMEOUT}
 SRC=$(cd "$SRC" && pwd)
-case $KIND in apfs | chonkfs | chonkfs-sync) ;; *) echo "bench: unknown kind '$KIND'" >&2; exit 2 ;; esac
+case $KIND in apfs | chonkfs | chonkfs-sync | chonkfs-squeeze) ;; *) echo "bench: unknown kind '$KIND'" >&2; exit 2 ;; esac
 [ "$KIND" = apfs ] || [ -x "$CHONKFS" ] || { echo "bench: no chonkfs binary at $CHONKFS" >&2; exit 2; }
 
 SCRATCH=$(mktemp -d "${BENCH_SCRATCH:-${TMPDIR:-/tmp}}/chonkfs-bench.XXXXXX") || exit 2
@@ -77,7 +80,7 @@ trap 'exit 130' INT TERM
 step() { # step <name> <timeout> <cmd...>   (prints one TSV timing row)
   local name=$1 limit=$2 t0 t1 rc
   shift 2
-  t0=$(now); bounded "$limit" "$@" >/dev/null 2>"$SCRATCH/last-step.err"; rc=$?; t1=$(now)
+  t0=$(now); bounded "$limit" "$@" >"$SCRATCH/last-step.out" 2>"$SCRATCH/last-step.err"; rc=$?; t1=$(now)
   printf "%s\t%s\t%s\t%.2f\t%s\n" "$KIND" "$RUN" "$name" "$(echo "$t1 - $t0" | bc)" "$rc"
   [ "$rc" = 0 ] || { note "step $name rc=$rc: $(head -c 300 "$SCRATCH/last-step.err")"; }
   [ "$rc" != 142 ] || [ "$KIND" = apfs ] || wedged "step $name didn't finish within $limit s"
@@ -131,14 +134,22 @@ verify() {
   [ "$rc" = 0 ] || VERIFY_FAILED=1
 }
 
-run_steps() { # the spike's steps, in the spike's order; $1 = full|copy-only
-  local d=$MNT/tree
-  step copy-in "$COPY_TIMEOUT" cp -R "$SRC" "$d"
+copy_in() {
+  step copy-in "$COPY_TIMEOUT" cp -R "$SRC" "$MNT/tree"
   if [ "$KIND" != apfs ]; then SEQ_COPY=$(img_seq "$IMG"); fi
   if [ "$KIND" != apfs ]; then
     meta image_bytes_after_copy "apparent=$(stat -f %z "$IMG") allocated_kib=$(du -k "$IMG" | cut -f1)"
   fi
-  if [ "$1" = copy-only ]; then verify "$d"; return; fi
+}
+
+run_steps() { # the spike's steps, in the spike's order; $1 = full|copy-only
+  copy_in
+  if [ "$1" = copy-only ]; then verify "$MNT/tree"; return; fi
+  read_steps
+}
+
+read_steps() { # find .. vite-build, the md5 verification (it sees what the steps left behind), rm-rf
+  local d=$MNT/tree
   step find-1 "$STEP_TIMEOUT" find "$d"
   step find-2 "$STEP_TIMEOUT" find "$d"
   step stat-all "$STEP_TIMEOUT" du -sk "$d"
@@ -149,6 +160,51 @@ run_steps() { # the spike's steps, in the spike's order; $1 = full|copy-only
   step vite-build "$STEP_TIMEOUT" bash -c "cd '$d' && ./node_modules/.bin/vite build --logLevel silent"
   verify "$d" # no timing row; before rm-rf so it sees what the steps left behind
   step rm-rf "$STEP_TIMEOUT" rm -rf "$d"
+}
+
+# image_meta <key>: apparent size and allocated KiB of the (unmounted) image.
+image_meta() { meta "$1" "apparent=$(stat -f %z "$IMG") allocated_kib=$(du -k "$IMG" | cut -f1)"; }
+
+# check_meta <key>: `chonkfs check` on the unmounted image; its verdict and the lines that say where the
+# space went (data, packed, metadata, space) go to the meta TSV. Returns check's exit code.
+check_meta() {
+  local rc
+  bounded 600 "$CHONKFS" check "$IMG" >"$SCRATCH/check-$1.out" 2>&1; rc=$?
+  meta "$1" "rc=$rc: $(tail -n 1 "$SCRATCH/check-$1.out")"
+  meta "$1.lines" "$(grep -E '^(roots|data|packed|metadata|space) ' "$SCRATCH/check-$1.out" | tr -s ' ' | tr '\n' ';')"
+  return $rc
+}
+
+# squeeze_step <step name> <meta key>: `chonkfs squeeze --compact` on the unmounted image, timed like a
+# step; the report it prints and the image size afterwards go to the meta TSV.
+squeeze_step() {
+  step "$1" "$STEP_TIMEOUT" "$CHONKFS" squeeze --compact "$IMG"
+  meta "$2.report" "$(tr '\n' ';' <"$SCRATCH/last-step.out")"
+  image_meta "$2"
+}
+
+# mount_image <step name>: mount $IMG on $MNT with --no-squeeze, bounded; prints the timing row.
+mount_image() {
+  local t0 rc
+  t0=$(now)
+  # shellcheck disable=SC2086
+  bounded 120 "$CHONKFS" mount --no-squeeze $SYNC_FLAG --log-file "$SCRATCH/daemon-$RUN-$1.log" "$IMG" "$MNT" >&2; rc=$?
+  [ "$rc" != 142 ] || wedged "chonkfs mount didn't return within 120 s"
+  [ "$rc" = 0 ] || { note "mount failed"; exit 1; }
+  printf "%s\t%s\t%s\t%.2f\t%s\n" "$KIND" "$RUN" "$1" "$(echo "$(now) - $t0" | bc)" 0
+  MOUNTED=1
+  is_mounted || { note "mount point not in mount table"; exit 1; }
+}
+
+# eject_image <step name>: eject $MNT, bounded; prints the timing row.
+eject_image() {
+  local t0 rc
+  t0=$(now)
+  bounded 180 "$CHONKFS" eject "$MNT" >&2; rc=$?
+  printf "%s\t%s\t%s\t%.2f\t%s\n" "$KIND" "$RUN" "$1" "$(echo "$(now) - $t0" | bc)" "$rc"
+  [ "$rc" != 142 ] || wedged "chonkfs eject didn't return within 180 s"
+  [ "$rc" = 0 ] || { note "eject failed (rc=$rc)"; exit 1; }
+  MOUNTED=0
 }
 
 note "source $SRC; kind $KIND; $RUNS runs; scratch $SCRATCH"
@@ -172,21 +228,23 @@ for RUN in $(seq 1 "$RUNS"); do
   "$CHONKFS" create "$IMG" >/dev/null || { note "create failed"; exit 1; }
   SEQ0=$(img_seq "$IMG")
   SYNC_FLAG=""; [ "$KIND" = chonkfs-sync ] && SYNC_FLAG="--sync"
-  t0=$(now)
-  # shellcheck disable=SC2086
-  bounded 120 "$CHONKFS" mount $SYNC_FLAG --log-file "$SCRATCH/daemon-$RUN.log" "$IMG" "$MNT" >&2; rc=$?
-  [ "$rc" != 142 ] || wedged "chonkfs mount didn't return within 120 s"
-  [ "$rc" = 0 ] || { note "mount failed"; exit 1; }
-  printf "%s\t%s\t%s\t%.2f\t%s\n" "$KIND" "$RUN" mount "$(echo "$(now) - $t0" | bc)" 0
-  MOUNTED=1
-  is_mounted || { note "mount point not in mount table"; exit 1; }
-  if [ "$KIND" = chonkfs-sync ]; then run_steps copy-only; else run_steps full; fi
-  t0=$(now)
-  bounded 180 "$CHONKFS" eject "$MNT" >&2; rc=$?
-  printf "%s\t%s\t%s\t%.2f\t%s\n" "$KIND" "$RUN" eject "$(echo "$(now) - $t0" | bc)" "$rc"
-  [ "$rc" != 142 ] || wedged "chonkfs eject didn't return within 180 s"
-  [ "$rc" = 0 ] || { note "eject failed (rc=$rc)"; exit 1; }
-  MOUNTED=0
+  mount_image mount
+  if [ "$KIND" = chonkfs-squeeze ]; then
+    copy_in
+    eject_image eject-copy
+    squeeze_step squeeze image_after_squeeze
+    SRC_BYTES=$(echo "$SRC_COUNTS" | sed -n 's/.*bytes=\([0-9]*\)/\1/p')
+    meta ratio_source_over_image "$SRC_BYTES / $(stat -f %z "$IMG") = $(echo "scale=3; $SRC_BYTES / $(stat -f %z "$IMG")" | bc)"
+    t0=$(now); check_meta check_after_squeeze || VERIFY_FAILED=1
+    printf "%s\t%s\t%s\t%.2f\t%s\n" "$KIND" "$RUN" check-after-squeeze "$(echo "$(now) - $t0" | bc)" 0
+    mount_image remount
+    read_steps
+    eject_image eject
+    squeeze_step compact-after-rm image_after_rm_compact
+  else
+    if [ "$KIND" = chonkfs-sync ]; then run_steps copy-only; else run_steps full; fi
+    eject_image eject
+  fi
   SEQ_END=$(img_seq "$IMG")
   meta commits "copy_in=$((SEQ_COPY - SEQ0)) total=$((SEQ_END - SEQ0)) (header sequence $SEQ0 -> $SEQ_COPY after copy-in -> $SEQ_END after eject)"
   meta image_bytes_final "apparent=$(stat -f %z "$IMG") allocated_kib=$(du -k "$IMG" | cut -f1)"

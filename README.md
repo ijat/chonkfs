@@ -105,7 +105,9 @@ If the chonkfs process dies without unmounting (for example `kill -9`), macOS ca
 
 ### Performance today
 
-First measurement against APFS (a 36,069-file React/Vite tree, 325 MB, copied in and then scanned, searched, type-checked and built; median of 3): `tsc` 2.3x slower, `vite build` 3.9x, `rg` 11.7x, `git status` 11.5x, copy-in 33x, `rm -rf` 30x, `find` 47x, `du` 95x. Every call crosses FSKit (about 145 µs per `stat` against 1.4 µs on APFS) and chonkfs hasn't been profiled or tuned yet. Details: [`DECISIONS.md`](DECISIONS.md) → Milestone 3 — benchmark vs APFS; method in [`bench/README.md`](bench/README.md).
+Compression, measured on that same tree after `chonkfs squeeze --compact` (milestone 4, pending review): 325 MB of files become a **97 MB image, 3.3× smaller** (the files alone squeeze 5.2×; metadata is 26% of the image and is not compressed yet), squeeze plus compaction took 8.3 s on 10 cores, and reads are as fast as from an unsqueezed volume. Unsqueezed, the image is 1.4× the data. Details: [`DECISIONS.md`](DECISIONS.md) → Milestone 4 — benchmark.
+
+First measurement against APFS (a 36,069-file React/Vite tree, 325 MB, copied in and then scanned, searched, type-checked and built; median of 3): `tsc` 2.3x slower, `vite build` 3.9x, `rg` 11.7x, `git status` 11.5x, copy-in 33x, `rm -rf` 30x, `find` 47x, `du` 95x. Every call crosses FSKit (about 145 µs per `stat` against 1.4 µs on APFS); the profile shows where the time goes (DECISIONS.md → Pre-M4 profile) and nothing has been tuned since. Details: [`DECISIONS.md`](DECISIONS.md) → Milestone 3 — benchmark vs APFS; method in [`bench/README.md`](bench/README.md).
 
 ## Docs
 

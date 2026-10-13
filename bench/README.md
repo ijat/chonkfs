@@ -1,6 +1,6 @@
-# Milestone 3 benchmark: chonkfs vs APFS
+# Milestones 3 and 4 benchmark: chonkfs vs APFS
 
-`bench.sh` runs the same dev-tree workload on a plain APFS directory and on a freshly created chonkfs volume (macFUSE FSKit backend), and prints one TSV row per step. It is the successor of `spikes/r2-bakeoff/bench.sh`. Results and the analysis live in `results/` and in DECISIONS.md → "Milestone 3 — benchmark vs APFS".
+`bench.sh` runs the same dev-tree workload on a plain APFS directory and on a freshly created chonkfs volume (macFUSE FSKit backend), and prints one TSV row per step. It is the successor of `spikes/r2-bakeoff/bench.sh`. Results and the analysis live in `results/` and in DECISIONS.md → "Milestone 3 — benchmark vs APFS" (no compression) and "Milestone 4 — benchmark" (squeezed images). Since M4 every chonkfs kind mounts with `--no-squeeze`, so background squeeze never runs inside a timed step.
 
 ## Reproduce
 
@@ -13,12 +13,19 @@ git -C tree checkout e16c87f213a5ba5e45964e9b67c792105ec74d26
 # pnpm 11 writes an untracked pnpm-workspace.yaml (allowBuilds) during install; it is part of the tree.
 cargo build --release -p chonkfs-cli
 
-# kinds: apfs | chonkfs | chonkfs-sync (copy-in only); third argument = runs (default 3)
+# kinds: apfs | chonkfs | chonkfs-sync (copy-in only) | chonkfs-squeeze; third argument = runs (default 3)
 BENCH_META=bench/results/<date>-m3-apfs.meta.tsv  bench/bench.sh tree apfs 3           > bench/results/<date>-m3-apfs.tsv
 BENCH_META=bench/results/<date>-m3-chonkfs.meta.tsv bench/bench.sh tree chonkfs 3      > bench/results/<date>-m3-chonkfs.tsv
 BENCH_META=bench/results/<date>-m3-chonkfs-sync.meta.tsv COPY_TIMEOUT=10800 \
                                                     bench/bench.sh tree chonkfs-sync 1 > bench/results/<date>-m3-chonkfs-sync.tsv
+
+# M4: chonkfs-squeeze x3, chonkfs x1 (regression against the M3 medians), apfs x1 (same-session baseline)
+BENCH_META=bench/results/<date>-m4-chonkfs-squeeze.meta.tsv bench/bench.sh tree chonkfs-squeeze 3 > bench/results/<date>-m4-chonkfs-squeeze.tsv
+BENCH_META=bench/results/<date>-m4-chonkfs.meta.tsv         bench/bench.sh tree chonkfs 1         > bench/results/<date>-m4-chonkfs.tsv
+BENCH_META=bench/results/<date>-m4-apfs.meta.tsv            bench/bench.sh tree apfs 1            > bench/results/<date>-m4-apfs.tsv
 ```
+
+`chonkfs-squeeze` per run: create, `mount --no-squeeze`, `copy-in`, `eject-copy`, `squeeze` (`chonkfs squeeze --compact IMG`, timed), `check-after-squeeze`, `remount` (`--no-squeeze`), the read steps below (the md5 verification runs after them, so it proves the squeezed image reads back equal to the source), `rm-rf`, `eject`, `compact-after-rm` (`squeeze --compact` again), `check`. Its meta rows: `image_bytes_after_copy`, `image_after_squeeze` (apparent size and allocated KiB, after `--compact`), `squeeze.report` (the CLI's report), `ratio_source_over_image` (source bytes / image apparent size), `check_after_squeeze` and `check_after_squeeze.lines` (the `roots`, `data`, `packed`, `metadata` and `space` lines of `chonkfs check`), `image_after_rm_compact`, `image_bytes_final`, `check`.
 
 The tree has 36,069 files, 3,918 directories, 1,485 symlinks (pnpm's `node_modules`) and 325,135,270 bytes. Other tools: `rg` 15.0.0, `git`, `tsc` and `vite` from the tree's own `node_modules`. The scratch directory is created under `$BENCH_SCRATCH` (default `$TMPDIR`) and removed on exit; the script only ever stops the daemon with `chonkfs eject` and bounds every mount-touching command with `bounded` (a polled background child that is abandoned, after one SIGTERM, on timeout; `alarm(2)` can't end a process stuck in uninterruptible sleep on a dead mount). A timeout on a chonkfs mount stops the script with exit 3 and the stuck pid, without eject or retry.
 
@@ -49,7 +56,8 @@ After copy-in and the steps, before `rm-rf`: file, directory, symlink counts and
 - Warm cache: nothing is purged (`purge` needs root) and the source tree was read before the first run, so reads of the source come from the host page cache. APFS numbers are also warm.
 - Spotlight was not disabled and not inspected: whether it indexes the APFS scratch directory or the FSKit mount during a run is unknown (UNVERIFIED), so it is a possible source of noise on either side.
 - Three runs per kind (one for `chonkfs-sync`) in one session, one machine, no other load deliberately started. The medians are reported; the spread is in the TSVs.
-- Throughput comparisons are against a warm local SSD; M3 has no compression (milestone 4), so image size is about the data size plus metadata.
+- Throughput comparisons are against a warm local SSD. M3 images are not compressed (image size about the data size plus metadata); the `chonkfs-squeeze` kind measures the squeezed image of milestone 4 (DECISIONS.md → "Milestone 4 — benchmark").
+- A fresh `pnpm install` source has no `node_modules/.vite-temp`, which `tsc`/`vite build` create, so `COUNT MISMATCH ... dirs` (+1) and "SANITY CHECKS FAILED" appear on every kind even though files, bytes, md5 and symlinks match; run both tools once in the source tree first to silence it. M4 results were taken without that.
 
 ## Profiling (`profile.sh`)
 

@@ -422,3 +422,42 @@ Built: `chonkfs-codec` (codec and transform registries, type detection, the poli
 - **Open risks:** (1) a no-op background pass still scans every inode and extent-map row once per `max(idle, cold age)` (5 minutes by default); measured only on 40,000-file trees. (2) With 8 or more commits inside one pass (a tiny `commit_every`), dedup verification could meet a reused extent and count a good chunk as damaged (skips the unit; no wrong data). (3) A crafted chunk row naming the id `next_pack` is about to hand out, with refcount above 1, would let a squeezed pack's bytes be read through it; such an image already fails `check`, and squeeze doesn't scan every chunk to rule it out. (4) A crafted pack row that fails to decode ends a squeeze pass (fail closed, as other corrupt metadata); the background service logs it and stops. (5) An interrupted background pass leaves its applies uncommitted until the next commit; a crash loses only them, and they change no visible content. (6) `forget` counts as a request; A1 saw none on an idle mount. (7) Apply hold time on the 761 MB tree was not measured.
 - **Deferred:** dictionaries (D5), FastCDC (D3), write-time dedup (D4), hot/warm tiers and write-path compression, `.chonkrules`, the host-disk cache, `chonkfs downgrade`, on-demand squeeze of a mounted volume (needs a control channel), `info --dupes`, scrub, metadata compression, redb compaction, the M3 security-review hardening (STATE.md → Open items, still not done).
 
+## Milestone 4 — benchmark (2026-10-14)
+Tool and raw rows: `bench/bench.sh` kinds `chonkfs-squeeze` (×3), `chonkfs` (×1) and `apfs` (×1), `bench/results/2026-10-14-m4-{chonkfs-squeeze,chonkfs,apfs}.tsv` and `.meta.tsv` (method: `bench/README.md`). Release build of `orch/m4-codec` at 47ec4e7 plus the bench script edits, macOS 27.0.1, macFUSE 5.4.0 FSKit backend, every chonkfs mount `--no-squeeze`. Tree: `satnaing/shadcn-admin` @ `e16c87f`, **re-cloned and re-installed** (pnpm 11.6.0, node v26.10.0): 36,069 files, 1,485 symlinks, 325,137,274 bytes (M3's copy: 325,135,270; +2,004 bytes from the fresh install) and 3,917 directories, against 3,918 in the M3 source. Every run of every kind logs `COUNT MISMATCH ... dirs=3917 vs dirs=3918` and ends "SANITY CHECKS FAILED": `tsc`/`vite build` create the empty directory `node_modules/.vite-temp`, which M3's source had from earlier tool runs and this fresh install did not (checked by copying the source and running both tools: that is the only directory that appears; the APFS run shows the same +1, so chonkfs is not involved). Files, bytes, every file's md5 (`.git/index` and `dist/` excluded) and every symlink target are identical to the source in all 5 runs, and `chonkfs check` exits 0 on every image. Same session, same machine, warm cache, Spotlight not inspected (as M3).
+
+**Instruments.** Times: `bench.sh`'s `now` (perl `Time::HiRes`), one row per step. Image size: `stat -f %z` (apparent bytes), also `du -k`; `stat` checked on a 12,345-byte file → 12345, and the no-squeeze image after copy-in (462.9-463.4 MB) reproduces M3's 463.4-464.4 MB on the same step. Ratio: source bytes / apparent image size after `chonkfs squeeze --compact`, cross-checked against `chonkfs check` on the same image (`space 97,239,040 bytes in extents` against `stat` 97,243,136: 4 KiB apart, probably the tail header copy, UNVERIFIED). `du -k` reports 111,052 KiB for that image, 14 MB more than the apparent size (APFS allocation after truncation; not investigated), so apparent size is the figure used. Medians of the three `chonkfs-squeeze` runs.
+
+**Space (run 1; runs 2 and 3 in the TSV).**
+| | bytes | note |
+|---|---:|---|
+| source | 325,137,274 | |
+| image after copy-in (unsqueezed, M3 behaviour) | 462,897,152 | 1.42× the data; M3: 463-464 MB |
+| image after `squeeze`, before compaction | 556,015,616 | the replaced raw extents stay pending for the 8 rollback roots (D6) |
+| **image after `squeeze --compact`** | **97,243,136** | **3.34× smaller than the data** (runs: 3.343, 3.356, 3.343); 4.76× smaller than M3's image |
+| packs (stored) | 62,430,831 | 942 packs, 308,281,259 raw bytes: 5.21× on the data squeezed (the CLI's own figure), after 16,856,015 bytes of dedup (8,040 units) |
+| metadata | 25,341,952 | 970 blocks, 26% of the image (the A2 estimate was 16-20 MB × 2 mirrors) |
+| everything else | about 9.5 MB | image − packs − metadata: allocator state, page table and mirror copies; `check` doesn't itemise it |
+| reusable slack after compact | 806,912 | |
+| image after `rm -rf` + `squeeze --compact` | 8,880,128 / 9,408,512 / 9,605,120 | a fresh empty image compacts to 274,432, so about 8.6-9.3 MB of the deleted tree's metadata stays (2.7-2.9% of the source; redb keeps its freed pages; the step 8 estimate of ~34 MB was too high) |
+| image after `rm -rf`, no compaction (`chonkfs` kind) | 538,034,176 | M3: 528-540 MB |
+
+**Squeeze time.** The `squeeze` step is `chonkfs squeeze --compact` (default threads = one per core, 10 here): 8.39, 8.31, 8.30 s, median **8.31 s** for squeeze plus compaction on 325 MB (36,158 units, 1 commit, 2 compaction passes, 942 extents moved). `compact-after-rm` 0.25 s; `check-after-squeeze` 0.70 s; `eject-copy` (close after the copy-in) 4.62 s.
+
+**Steps, seconds (median of 3 for `chonkfs-squeeze`; M3 = M3 chonkfs medians; `chonkfs` and `apfs` ×1 this session).**
+| step | squeezed (M4) | M4 / M3 | `chonkfs` ×1, unsqueezed | APFS ×1 | squeezed / APFS |
+|---|---:|---:|---:|---:|---:|
+| copy-in | 260.60 | 0.93 | 259.70 | 8.03 | 32.5× |
+| find-1 | 12.93 | 0.94 | 12.02 | 0.35 | 37× |
+| find-2 | 12.27 | 0.90 | 11.90 | 0.35 | 35× |
+| stat-all (`du`) | 21.43 | 1.13 | 16.62 | 0.23 | 93× |
+| read-all (`tar`) | 125.96 | 0.90 | 123.58 | 4.38 | 28.8× |
+| rg | 8.18 | 0.98 | 8.30 | 0.84 | 9.7× |
+| git-status | 0.46 | 1.00 | 0.46 | 0.12 | 3.8× |
+| typecheck | 7.57 | 0.91 | 7.58 | 3.27 | 2.3× |
+| vite-build | 6.46 | 0.96 | 6.46 | 1.69 | 3.8× |
+| rm-rf | 70.11 | 0.98 | 69.90 | 2.34 | 30× |
+
+Reading squeezed data costs nothing measurable at this level: in the same session the squeezed volume is within 1-8% of the unsqueezed one on every step after the squeeze but `stat-all` (+29%, 21.4 against 16.6 s; M3's three runs were 18.6-19.4 s). Cause of that one is **not found**: `du` reads no data, the three squeezed runs agree to 1%, but the squeezed runs mount a freshly compacted image (cold metadata cache) while the unsqueezed volume has been mounted since copy-in (UNVERIFIED hypothesis; not chased, the orchestrator capped the runs). No read step is more than 2× faster than M3 (the largest gain is 10% on `find-2` and `read-all`), and the ratio is far below 10×, so neither implausibility check fired. The same-session unsqueezed run is also faster than M3's medians, by 1-13% on most steps (copy-in exits 0 now: the `O_SYMLINK` fix); the cause is not isolated. Against APFS the gaps are the M3 gaps (the FSKit round trip dominates, DECISIONS.md → Pre-M4 profile); squeeze adds none that shows.
+
+**Conclusions.** On this tree the image is 0.30× the data (M3: 1.42×), reads cost the same, and the file shrinks to that size only through `--compact` (or after 8 more commits). The planner's estimate "very roughly 0.3×" held (UNVERIFIED when written). The 5.21× on the squeezed data is close to the planner probe's 5.20× (different tree: node_modules of another project); the 3.34× whole-image figure is lower because metadata (26%) and the mirrored allocator/page-table overhead are not compressed. Compressing metadata is the largest remaining lever (open items).
+
