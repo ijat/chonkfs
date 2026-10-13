@@ -238,6 +238,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "chonkfs-vfs"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "clap"
 version = "4.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

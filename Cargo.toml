@@ -15,6 +15,7 @@ repository = "https://github.com/ijat/chonkfs"
 chonkfs-format = { path = "crates/chonkfs-format" }
 chonkfs-store = { path = "crates/chonkfs-store" }
 chonkfs-meta = { path = "crates/chonkfs-meta" }
+chonkfs-vfs = { path = "crates/chonkfs-vfs" }
 
 anyhow = "1.0.104"
 blake3 = "1.8.7"
