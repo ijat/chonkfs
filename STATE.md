@@ -1,6 +1,6 @@
 # STATE — resume here
 
-_Last updated: 2026-10-13. Milestone 3 (VFS + libfuse adapter) implemented on branch `orch/m3-vfs-fuse`; review round 1 (code F1–F3, security S1–S3) fixed, **awaiting re-review; not merged**._
+_Last updated: 2026-10-13. Milestone 3 (VFS + libfuse adapter) implemented on branch `orch/m3-vfs-fuse`; review rounds 1 (F1–F3, S1–S3) and 2 (F2 again, F4, F5, S4) fixed, **awaiting re-review; not merged**._
 
 **Start a session from `~/Projects/chonkfs`** so CLAUDE.md and the project memory load. Nothing is mounted or running.
 
@@ -15,6 +15,7 @@ _Last updated: 2026-10-13. Milestone 3 (VFS + libfuse adapter) implemented on br
   - No compression yet: file data is stored as plain extents (codec seam in core). The image is 1.43x the data.
 - **Benchmark vs APFS** (36,069 files, 325 MB React/Vite tree, median of 3; full table and method: DECISIONS.md → "Milestone 3 — benchmark vs APFS", `bench/README.md`): copy-in 32.9x slower, `find` 47-51x, `du` 94.8x, read-all (`tar`) 31.6x, `rg` 11.7x, `git status` 11.5x, `rm -rf` 29.6x, `vite build` 3.9x, `tsc` 2.3x; `--sync` copy-in 568x (1 run). **R2 is measured but open.**
 - Review fix round 1 (2026-10-13): registry liveness from the daemon's lock on its own entry (D22 revised), format limits that bound per-read work on crafted images (FORMAT.md → Extent mapping), out-of-range inode numbers/sizes rejected on decode, a quarantined image's contents inherit its quarantine (probed: Gatekeeper honours it). DECISIONS.md → "Milestone 3 — review fix round 1". Gates after the fixes: `cargo test --workspace` 336 / 0 / 40 with FUSE, 332 / 0 / 40 stub; fmt and clippy clean.
+- Review fix round 2 (2026-10-13): bounded waits poll and abandon instead of `alarm(2)` (bench.sh, CLAUDE.md T3); the extra read budget is dropped, the three format limits alone bound a read (≈ 17 × the request); registry probes use shared locks; on a quarantined image, quarantine values stored in the image are ignored and values set through the mount live in memory for that mount only (Gatekeeper probe: blocked). DECISIONS.md → "Milestone 3 — review fix round 2". Gates: `cargo test --workspace` 340 / 0 / 40 with FUSE, 336 / 0 / 40 stub; fmt and clippy clean; gated mount suites (e2e 2, mount 12, posix 21, smoke 4) 5 consecutive clean runs.
 - Quality gates (last run, 2026-10-13, before review): `cargo fmt --check` clean; clippy `-D warnings` clean (real FUSE and stub); `cargo test --workspace` 319 passed / 0 failed / 38 ignored with FUSE, 315 / 0 / 38 as the stub. Gated mount suites (posix 21, e2e 2, mount 10, smoke 4) 5 consecutive clean runs after the `O_SYMLINK` fix.
 
 ## Running things
@@ -25,6 +26,7 @@ _Last updated: 2026-10-13. Milestone 3 (VFS + libfuse adapter) implemented on br
 1. Code review (and the accepted security review) of `orch/m3-vfs-fuse`, then merge.
 2. Decide whether to **profile and cut per-request cost before** the codec work (the follow-ups below), since M4 adds CPU on every read and write. Plan: DESIGN §10 item 4 (detection, packs, dedup, zstd/LZMA, squeeze, compaction); `chonkfs-codec` crate with a `Codec` registry; the block-transform stage between codec and store; add `chunk`/`pack`/`dict` tables with a feature bit.
 3. M4 constraint from M3 (I-COHERENT): squeeze must not change visible attributes.
+4. M4 constraint from the M3 review (F4/S1): the direct-mapping caps (64 KiB logical, 69,632 stored, starts ≥ 4 KiB apart) bound a read to ≈ 17 × its length. Chunk and pack mapping kinds (FastCDC ~1 MiB chunks, 64 KiB–4 MiB packs) exceed them: each new kind needs its own caps and a per-kind read bound in FORMAT.md, enforced by the decoder and the reader and checked by fsck, so `check` and the reader keep agreeing.
 
 ## Follow-ups from the M3 benchmark (numbers: DECISIONS.md)
 All candidate fixes are **UNVERIFIED**:
@@ -38,6 +40,7 @@ All candidate fixes are **UNVERIFIED**:
 - Not isolated: write amplification from page-aligned rewrites into 64 KiB blocks (P8, P17); `eject` after a `--sync` copy-in took 4.9 s (default 0.08 s).
 
 ## Open items
+- **Hardening follow-ups from the M3 security review (not done):** cap rows per request in the scans that collect every row a redb range yields (readdir snapshot, `listxattr`, mount-time orphan purge, truncate's `retain_in`, fsck) so a crafted redb page layout can't make one request collect far more rows than the image holds (e.g. fail closed above `dir.size` + slack, or a format maximum); and fuzz `Meta::open` plus those scans over crafted redb pages (`cargo-fuzz`). redb verifies page checksums only on repair paths, so this is unassessed.
 - **Stuck processes from the P18 incident** (`df -H`, two `mount`, `umount -f`, started 2026-10-12 ~18:00Z) are still in state U and can't be killed; `mount` itself works. Nothing is mounted. Don't reboot (CLAUDE.md); they are harmless.
 - **Upstream reports (the user's call):** macFUSE's FSKit backend sends xattr removal as SETXATTR size 0 (D18), never forwards `fsync` (D17), delivers RENAME_SWAP as a plain rename (D19), and needs `FUSE_DARWIN_CAP_REPLY_BUF` cleared for reads above 65,024 B.
 - **Not tested:** other local users' access to a mount; close(2) vs RELEASE ordering; behaviour at logout/shutdown while mounted (SIGTERM path assumed); macFUSE versions other than 5.4.0 (re-run spike r3's probes after an update); a Linux compile of the new CLI code; the background mount's 30 s readiness-timeout path.
