@@ -1,0 +1,10 @@
+apfs	0	source_counts	files=36069 dirs=3918 links=1485 bytes=325135270
+apfs	1	tree_counts	files=36069 dirs=3918 links=1485 bytes=325135270
+apfs	1	content_md5	identical
+apfs	1	symlink_targets	identical
+apfs	2	tree_counts	files=36069 dirs=3918 links=1485 bytes=325135270
+apfs	2	content_md5	identical
+apfs	2	symlink_targets	identical
+apfs	3	tree_counts	files=36069 dirs=3918 links=1485 bytes=325135270
+apfs	3	content_md5	identical
+apfs	3	symlink_targets	identical

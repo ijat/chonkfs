@@ -1,0 +1,22 @@
+chonkfs	0	source_counts	files=36069 dirs=3918 links=1485 bytes=325135270
+chonkfs	1	image_bytes_after_copy	apparent=463437824 allocated_kib=458848
+chonkfs	1	tree_counts	files=36069 dirs=3918 links=1485 bytes=325135270
+chonkfs	1	content_md5	identical
+chonkfs	1	symlink_targets	identical
+chonkfs	1	commits	copy_in=56 total=78 (header sequence 5 -> 61 after copy-in -> 83 after eject)
+chonkfs	1	image_bytes_final	apparent=528949248 allocated_kib=524384
+chonkfs	1	check	rc=0: OK
+chonkfs	2	image_bytes_after_copy	apparent=464437248 allocated_kib=458908
+chonkfs	2	tree_counts	files=36069 dirs=3918 links=1485 bytes=325135270
+chonkfs	2	content_md5	identical
+chonkfs	2	symlink_targets	identical
+chonkfs	2	commits	copy_in=57 total=78 (header sequence 5 -> 62 after copy-in -> 83 after eject)
+chonkfs	2	image_bytes_final	apparent=535650304 allocated_kib=524444
+chonkfs	2	check	rc=0: OK
+chonkfs	3	image_bytes_after_copy	apparent=463806464 allocated_kib=458924
+chonkfs	3	tree_counts	files=36069 dirs=3918 links=1485 bytes=325135270
+chonkfs	3	content_md5	identical
+chonkfs	3	symlink_targets	identical
+chonkfs	3	commits	copy_in=55 total=76 (header sequence 5 -> 60 after copy-in -> 81 after eject)
+chonkfs	3	image_bytes_final	apparent=537468928 allocated_kib=540844
+chonkfs	3	check	rc=0: OK
