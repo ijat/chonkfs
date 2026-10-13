@@ -31,6 +31,14 @@ pub enum FormatError {
         /// Kind tag found on disk.
         found: u16,
     },
+    /// A tagged value carries a kind tag this version doesn't know.
+    #[error("{what}: unknown kind {kind}")]
+    UnknownKind {
+        /// Structure being decoded.
+        what: &'static str,
+        /// Kind tag found on disk.
+        kind: u8,
+    },
     /// A field holds a value that no version of the format allows.
     #[error("{what}: invalid value: {detail}")]
     Invalid {

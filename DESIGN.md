@@ -95,10 +95,11 @@ later: chonkfs-fuse (Linux), chonkfs-winfsp (Windows) on the same vfs trait
 
 ### 4.2 Metadata
 - The **redb** B-tree is embedded through its public `StorageBackend` trait (`len/read/write/set_len/sync_data`). The backend maps redb's logical address space onto metadata extents inside the image and **mirrors every write to two extents**, which gives the two metadata copies. `sync_data` = `F_FULLFSYNC`. **Implemented (M2), risk R3 closed:** redb's writes are buffered as 16 KiB logical blocks and flushed copy-on-write with a page table at each store commit, so redb's own `sync_data` is a no-op. A power-cut test over every write found no corruption and no redb repair on reopen (DECISIONS.md → Milestone 2 findings).
-- Tables:
-  - `inode`: id → attrs, xattr ref, size, link count.
-  - `dirent`: (parent, name-key) → inode. The name key is a case-folded, NFD-normalized name for case-insensitive images, with the original name stored alongside.
-  - `extmap`: (inode, file offset) → chunk ref.
+- Tables (exact keys and records in FORMAT.md → File system). **Exist now (M3):** `fs.super`, `fs.inode`, `fs.dirent`, `fs.extmap`, `fs.xattr`, `fs.symlink`, `fs.orphan`, and the allocator's `free` record (stored in the root ring, not in redb; DECISIONS.md → Milestone 2). **Come with M4:** `chunk`, `pack`, `dict`.
+  - `inode`: id → kind, mode, owner, link count, size, times, flags (extended attributes live in `xattr`).
+  - `dirent`: (parent, name-key) → inode. The name key is NFD-normalized, and case-folded as well on case-insensitive images; the original name is stored alongside.
+  - `extmap`: (inode, file offset) → mapping (codec, transform, logical length, extent). M3 maps 64 KiB blocks straight to raw extents; M4's chunk and pack references join as new mapping kinds.
+  - `xattr`, `symlink`, `orphan` (unlinked files still open): as named.
   - `chunk`: hash → (pack, offset, len, refcount).
   - `pack`: id → (extent, codec, live bytes, recovery-data ref).
   - `dict`: trained zstd dictionaries.

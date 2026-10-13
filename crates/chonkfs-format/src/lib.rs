@@ -7,17 +7,30 @@
 mod error;
 mod extent;
 mod features;
+mod fs;
 mod header;
+mod keys;
+mod names;
 mod record;
 mod wire;
 
 pub use error::{FormatError, Result};
 pub use extent::{Checksum, ExtentRef, MirrorRef};
 pub use features::{Access, FeatureSet, KNOWN as KNOWN_FEATURES};
+pub use fs::{
+    CodecId, DIRENT_TABLE, DirentRecord, EXTMAP_TABLE, ExtentMapping, FIRST_INO, FileKind,
+    INODE_TABLE, InodeRecord, NEXT_INO_KEY, ORPHAN_TABLE, ROOT_INO, SUPER_TABLE, SYMLINK_TABLE,
+    Timestamp, TransformId, XATTR_TABLE, XattrValue,
+};
 pub use header::{
     HEADER_SIZE, Header, HeaderSlot, Level, MAGIC, ROOT_RING_LEN, RootSet, Settings, UnknownRecord,
     VolumeState,
 };
+pub use keys::{
+    InodeRange, decode_dirent_key, decode_extmap_key, decode_inode_key, decode_xattr_key,
+    dirent_key, extmap_key, inode_key, inode_range, xattr_key,
+};
+pub use names::{MAX_NAME_LEN, NameError, name_key, validate_name};
 pub use record::{AllocState, MetaPageTable, PendingFree, Range, RecordKind};
 
 /// Allocation unit for extents. Every extent starts on a block boundary.

@@ -28,6 +28,12 @@ tempfile = "3.27.0"
 thiserror = "2.0.21"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# Pinned exactly: together these two crates *define* directory name-key
+# algorithm 1 (FORMAT.md → File system → Names). A different Unicode table
+# changes keys already on disk, so bumping either needs a feature bit and a
+# key migration.
+unicase = "=2.9.0"
+unicode-normalization = "=0.1.24"
 uuid = { version = "1.28.0", features = ["v4"] }
 
 [workspace.lints.rust]

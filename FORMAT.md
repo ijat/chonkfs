@@ -1,6 +1,6 @@
 # chonkfs on-disk format
 
-Spec for format **v1** (chonkfs 0.1.0, milestone 2: container + metadata, no file data yet). The code in `crates/chonkfs-format` is the reference; any change to either updates both in the same commit, adds a feature bit (DECISIONS.md → Versioning & upgrades) and a golden fixture under `tests/fixtures/images/<version>/`.
+Spec for format **v1** (chonkfs 0.1.0, milestones 2–3: container, metadata store and the file system on top of it). Nothing has been released, so v1 grew in place: the file-system tables below are part of v1, with no feature bit and no schema bump. The code in `crates/chonkfs-format` is the reference; any change to either updates both in the same commit, adds a feature bit (DECISIONS.md → Versioning & upgrades) and a golden fixture under `tests/fixtures/images/<version>/`.
 
 ## Conventions
 - All integers little-endian. Offsets and lengths in bytes.
@@ -65,6 +65,94 @@ Tables (v1):
 | Table | Key → value | Meaning |
 |---|---|---|
 | `chonkfs.schema` | `&str` → `u64` | `"version"` → schema version (1). Newer than supported → refuse. |
+| `fs.*` | see [File system](#file-system) | The file system: inodes, directory entries, file data mappings, extended attributes. |
+
+## File system
+The file system is a set of redb tables in the metadata store (so it is mirrored, checksummed and committed like all metadata). Keys are `&[u8]` and sort bytewise, so **every integer inside a key is big-endian** (byte order = numeric order); values are little-endian like the rest of the format. Decoders ignore trailing bytes of a value (records may grow) and reject everything else that is malformed. `chonkfs-format` (`fs.rs`, `keys.rs`, `names.rs`) is the reference.
+
+An image without the `fs.*` tables is a bare metadata image (the 0.1.0 `basic.chonk` fixture is one); the file-system layer refuses to mount it ("created before the file system existed; recreate it").
+
+### Tables
+| Table | Key | Value |
+|---|---|---|
+| `fs.super` | `&str` | `u64`. Row `"next_ino"`: the next inode number to hand out; monotonic, numbers are never reused. |
+| `fs.inode` | `ino` (8) | inode record |
+| `fs.dirent` | `parent ino` (8) ‖ name key (1..) | directory entry record |
+| `fs.extmap` | `ino` (8) ‖ `file offset` (8) | extent mapping |
+| `fs.xattr` | `ino` (8) ‖ attribute name bytes (1..) | xattr value |
+| `fs.symlink` | `ino` (8) | the target's bytes (no record around them) |
+| `fs.orphan` | `ino` (8) | empty. Unlinked inodes waiting to be purged. |
+
+Inode numbers: **1 is the root directory** (it has no directory entry; its `parent` is 1); `next_ino` starts at 2. All rows of one inode (or one directory) are adjacent and sorted by offset (or name key), which is what makes a directory listing or a file's extent scan one range read.
+
+### Inode record (96 bytes)
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 1 | kind: 1 file, 2 directory, 3 symlink, 4 fifo, 5 socket, 6 character device, 7 block device; anything else is invalid |
+| 1 | 1 | reserved, zero |
+| 2 | 2 | `perm`: mode bits `0o7777` (setuid, setgid, sticky, rwx ×3); larger is invalid |
+| 4 | 4 | `uid` |
+| 8 | 4 | `gid` |
+| 12 | 4 | `nlink` |
+| 16 | 4 | `flags`: BSD file flags, opaque to the format |
+| 20 | 4 | reserved, zero |
+| 24 | 8 | `size`: file bytes; directory: number of entries; symlink: target length |
+| 32 | 8 | `rdev` (devices; else 0) |
+| 40 | 8 | `parent` (directories; else 0) |
+| 48 | 12 each | `atime`, `mtime`, `ctime`, `btime` (birth), in that order: `secs i64` since the Unix epoch + `nanos u32` (< 1,000,000,000; larger is invalid) |
+
+Readers ignore the reserved bytes.
+
+### Directory entry record
+`ino u64` (≥ 2), `kind u8` (the inode's kind, as above), `name_len u16`, `name` (UTF-8, the name exactly as the user wrote it). The name must pass the name rules below; a record whose name doesn't is invalid.
+
+### Extent mapping (57 bytes)
+`kind u8`, `codec u16`, `transform u16`, `logical_len u32` (≥ 1), then one `ExtentRef` (48). It says that file bytes `[offset, offset + logical_len)` (the offset is in the key) are stored in that extent, compressed with `codec`, then transformed by `transform`. An unknown mapping **kind** is an error (the reader can't tell how to find the bytes).
+
+| Mapping kind | Meaning |
+|---|---|
+| 1 | direct: one checksummed extent holds the bytes |
+
+| Codec id | Meaning |
+|---|---|
+| 0 | raw: the extent holds the bytes as they are (`logical_len ≤ extent.len`; bytes past `logical_len` are ignored) |
+
+| Transform id | Meaning |
+|---|---|
+| 0 | none |
+
+Codec and transform ids are assigned once and never reused. Unknown ids decode fine; a reader rejects them only when it has to read the data ("needs a newer chonkfs"). File bytes not covered by any mapping read as zeros (holes). The reader accepts any sorted, non-overlapping mappings; the version-1 writer makes one mapping per 64 KiB block, block-aligned, which is writer policy, not format.
+
+### Xattr value
+`kind u8` then the payload. Kind 1 = inline: the payload (possibly empty) is the attribute's value, running to the end of the row. Any other kind is an error. Names are the attribute's bytes as the OS gave them; the writer caps values at 64 KiB.
+
+### Names
+A valid file name is 1 to 255 **bytes** of UTF-8, with no `/` and no NUL byte, and is not `.` or `..`. A name that isn't valid UTF-8 is rejected, as APFS does.
+
+The directory key under which an entry is stored is the **name key** (algorithm 1):
+
+| Image setting | Name key |
+|---|---|
+| case-sensitive | `NFD(name)` |
+| case-insensitive (the default) | `NFD(casefold(NFD(name)))` |
+
+where NFD is Unicode canonical decomposition, `casefold` is Unicode *full* case folding (`ß` → `ss`), and the key is the UTF-8 of the result. This is Unicode's canonical caseless match (D145) for case-insensitive images. Both modes are insensitive to Unicode normalization (`é` as U+00E9 and as `e` + U+0301 are one file), and the original spelling is kept in the entry record and returned unchanged. The setting is the header's `case_sensitive` and can't change after creation.
+
+The algorithm is defined by two crates, pinned exactly: `unicode-normalization 0.1.24` (Unicode 16.0.0) and `unicase 2.9.0` (its case-folding tables were generated on 2026-01-06; the Unicode version isn't stated by the crate, so it's unknown here). A different Unicode table can give another key for a name already stored, so **bumping either crate needs a feature bit and a key migration**. Only names containing code points assigned in a newer Unicode version are affected.
+
+### Consistency rules
+A valid image satisfies these (`chonkfs check` verifies them):
+- **Namespace.**
+  - Every directory entry's inode exists and has the entry's kind.
+  - Non-directories have `nlink` = the number of entries naming them.
+  - Each non-root directory is named by exactly one entry, its `parent` is that entry's directory, and its `nlink` = 2 + its child directories. The root has `parent` 1 and no entry; its `nlink` is computed the same way.
+  - Every inode is reachable from the root or listed in `fs.orphan`, and `fs.orphan` lists exactly the inodes with `nlink` 0.
+  - Each entry's key equals `dirent_key(parent, name_key(original name))`.
+  - Symlinks, and only symlinks, have an `fs.symlink` row, and its length equals `size`.
+  - `next_ino` is greater than every inode number.
+  - A directory's `size` is its number of entries.
+- **Data.** Mappings exist only for regular files; per file they are sorted by offset and don't overlap; they lie inside `[0, size)`; `logical_len ≥ 1`; codec and transform ids are known (to the reader that wants the data); a raw mapping has `logical_len ≤ extent.len`; every extent passes its checksum.
+- **Space.** Every extent referenced by a mapping is referenced once, lies in allocated space, and overlaps no other live extent and no free or pending range; allocated space is exactly the live extents plus pending frees.
 
 ## Commit protocol
 1. New extents go to free gaps or `data_end`; nothing referenced by any root in the ring is overwritten.
