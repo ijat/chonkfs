@@ -399,49 +399,94 @@ fn xattr_names(path: PathBuf) -> Vec<u8> {
     })
 }
 
-/// S2: a quarantined image's contents report its quarantine (so Gatekeeper
-/// checks them, as for a quarantined disk image); an item's own value wins,
-/// and nothing is written into the image.
+/// `setxattr` of the quarantine through the mount (bounded).
+fn set_quarantine(
+    path: PathBuf,
+    value: &'static [u8],
+    flags: rustix::fs::XattrFlags,
+) -> rustix::io::Result<()> {
+    within("setxattr", move || {
+        rustix::fs::setxattr(&path, QUARANTINE, value, flags)
+    })
+}
+
+/// `removexattr` of the quarantine through the mount (bounded).
+fn remove_quarantine(path: PathBuf) -> rustix::io::Result<()> {
+    within("removexattr", move || {
+        rustix::fs::removexattr(&path, QUARANTINE)
+    })
+}
+
+/// S2 + S4: a quarantined image's contents report its quarantine (so
+/// Gatekeeper checks them, as for a quarantined disk image), whatever the
+/// image stores under that name; values set through the mount last for that
+/// mount only; nothing is written into the image.
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn a_quarantined_images_contents_report_its_quarantine() {
+    use rustix::fs::XattrFlags;
     if !enabled() {
         return;
     }
     let env = Env::new();
     let img = env.image("quarantined");
     let mp = env.mountpoint();
-    let value = b"0081;6acdef41;chonkfs-test;".to_vec();
-    rustix::fs::setxattr(&img, QUARANTINE, &value, rustix::fs::XattrFlags::empty()).unwrap();
-
+    // The attacker's image: an item that stores a "user approved" quarantine.
+    let evil: &[u8] = b"00c1;6acdef41;Safari;";
     env.mount_bg(&img, &mp, &[]);
     write_file(mp.join("a.txt"), b"a".to_vec());
-    write_file(mp.join("own.txt"), b"o".to_vec());
+    write_file(mp.join("evil.txt"), b"e".to_vec());
     let d = mp.join("d");
     within("mkdir", move || fs::create_dir(d)).unwrap();
-    for item in [mp.clone(), mp.join("a.txt"), mp.join("d")] {
-        assert_eq!(quarantine(item.clone()), Some(value.clone()), "{item:?}");
-    }
-    let names = xattr_names(mp.join("a.txt"));
-    assert!(
-        names.split(|b| *b == 0).any(|n| n == QUARANTINE.as_bytes()),
-        "{names:?}"
-    );
-    let own = mp.join("own.txt");
-    within("setxattr", move || {
-        rustix::fs::setxattr(&own, QUARANTINE, b"own", rustix::fs::XattrFlags::empty())
-    })
-    .unwrap();
-    assert_eq!(quarantine(mp.join("own.txt")), Some(b"own".to_vec()));
+    set_quarantine(mp.join("evil.txt"), evil, XattrFlags::empty()).unwrap();
+    assert_eq!(quarantine(mp.join("evil.txt")), Some(evil.to_vec()));
     let o = env.eject(&mp);
     assert_eq!(o.status.code(), Some(0), "{o:?}");
 
-    // Without the image's quarantine only the stored value is left.
+    let value = b"0081;6acdef41;chonkfs-test;".to_vec();
+    rustix::fs::setxattr(&img, QUARANTINE, &value, XattrFlags::empty()).unwrap();
+    env.mount_bg(&img, &mp, &[]);
+    for item in ["", "a.txt", "d", "evil.txt"] {
+        let item = mp.join(item);
+        assert_eq!(quarantine(item.clone()), Some(value.clone()), "{item:?}");
+    }
+    let names = xattr_names(mp.join("evil.txt"));
+    let listed = names
+        .split(|b| *b == 0)
+        .filter(|n| *n == QUARANTINE.as_bytes());
+    assert_eq!(listed.count(), 1, "{names:?}");
+    // Gatekeeper-style update: REPLACE on an item that only inherits.
+    set_quarantine(mp.join("a.txt"), b"00c1;1;gk;", XattrFlags::REPLACE).unwrap();
+    assert_eq!(quarantine(mp.join("a.txt")), Some(b"00c1;1;gk;".to_vec()));
+    assert_eq!(quarantine(mp.join("d")), Some(value.clone()));
+    assert_eq!(
+        set_quarantine(mp.join("d"), b"x", XattrFlags::CREATE),
+        Err(rustix::io::Errno::EXIST)
+    );
+    // Removing drops this mount's value; the inherited one can't be removed
+    // (the call succeeds: macFUSE sends it as an empty set, D18).
+    remove_quarantine(mp.join("a.txt")).unwrap();
+    assert_eq!(quarantine(mp.join("a.txt")), Some(value.clone()));
+    remove_quarantine(mp.join("evil.txt")).unwrap();
+    assert_eq!(quarantine(mp.join("evil.txt")), Some(value.clone()));
+    set_quarantine(mp.join("evil.txt"), b"own", XattrFlags::empty()).unwrap();
+    assert_eq!(quarantine(mp.join("evil.txt")), Some(b"own".to_vec()));
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+
+    // A remount forgets the previous mount's values.
+    env.mount_bg(&img, &mp, &[]);
+    assert_eq!(quarantine(mp.join("evil.txt")), Some(value.clone()));
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+
+    // Without the image's quarantine only the stored values are left, and the
+    // quarantined mounts wrote none.
     rustix::fs::removexattr(&img, QUARANTINE).unwrap();
     env.mount_bg(&img, &mp, &[]);
     assert_eq!(quarantine(mp.join("a.txt")), None);
     assert_eq!(quarantine(mp.clone()), None);
-    assert_eq!(quarantine(mp.join("own.txt")), Some(b"own".to_vec()));
+    assert_eq!(quarantine(mp.join("evil.txt")), Some(evil.to_vec()));
     let o = env.eject(&mp);
     assert_eq!(o.status.code(), Some(0), "{o:?}");
     env.assert_check_clean(&img);

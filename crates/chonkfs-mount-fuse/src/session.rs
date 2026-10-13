@@ -25,6 +25,7 @@ use tracing::{error, info, warn};
 
 use crate::abi;
 use crate::ffi;
+use crate::overlay::InheritedXattrs;
 
 /// Request threads for `fuse_session_loop_mt` (as probed, P3).
 const MAX_THREADS: c_uint = 16;
@@ -52,8 +53,8 @@ pub(crate) struct Session {
     pub(crate) attr_timeout: Duration,
     pub(crate) entry_timeout: Duration,
     pub(crate) case_insensitive: bool,
-    /// [`MountOptions::inherited_xattrs`].
-    pub(crate) inherited_xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+    /// [`MountOptions::inherited_xattrs`] and what this mount set for them.
+    pub(crate) inherited_xattrs: InheritedXattrs,
     /// Set when the session must not serve (failed start): every request
     /// gets EIO until the unmount it triggered completes.
     refusing: AtomicBool,
@@ -154,7 +155,7 @@ pub(crate) fn run(fs: Arc<dyn Filesystem>, opts: &MountOptions) -> Result<(), Mo
         attr_timeout: opts.attr_timeout,
         entry_timeout: opts.entry_timeout,
         case_insensitive,
-        inherited_xattrs: opts.inherited_xattrs.clone(),
+        inherited_xattrs: InheritedXattrs::new(opts.inherited_xattrs.clone(), opts.read_only),
         refusing: AtomicBool::new(false),
         failure: Mutex::new(None),
         destroyed: AtomicBool::new(false),

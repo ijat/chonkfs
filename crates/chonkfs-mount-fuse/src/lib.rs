@@ -15,6 +15,7 @@ mod abi;
 mod errno;
 #[cfg(chonkfs_fuse)]
 mod ffi;
+mod overlay;
 #[cfg(chonkfs_fuse)]
 mod session;
 #[cfg(not(chonkfs_fuse))]

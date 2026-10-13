@@ -339,38 +339,6 @@ pub(crate) fn fit(data: &[u8], cap: usize) -> Option<(usize, bool)> {
     }
 }
 
-/// `getxattr` with the mount's inherited attributes
-/// ([`MountOptions::inherited_xattrs`]): an item's own value wins; an item
-/// without the attribute reports the inherited one.
-pub(crate) fn with_inherited_value(
-    stored: Result<Vec<u8>, VfsError>,
-    name: &[u8],
-    inherited: &[(Vec<u8>, Vec<u8>)],
-) -> Result<Vec<u8>, VfsError> {
-    match stored {
-        Err(VfsError::NoAttribute) => inherited
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.clone())
-            .ok_or(VfsError::NoAttribute),
-        other => other,
-    }
-}
-
-/// `listxattr` with the mount's inherited attributes: the item's own names,
-/// then each inherited name it doesn't have.
-pub(crate) fn with_inherited_names(
-    mut names: Vec<Vec<u8>>,
-    inherited: &[(Vec<u8>, Vec<u8>)],
-) -> Vec<Vec<u8>> {
-    for (name, _) in inherited {
-        if !names.contains(name) {
-            names.push(name.clone());
-        }
-    }
-    names
-}
-
 /// `listxattr`'s wire format: every name followed by a NUL.
 pub(crate) fn xattr_list(names: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::with_capacity(names.iter().map(|n| n.len() + 1).sum());
@@ -701,38 +669,6 @@ mod tests {
         assert_eq!(fit(b"abc", 3), Some((3, true)));
         assert_eq!(fit(b"", 0), Some((0, false)));
         assert_eq!(fit(b"", 4), Some((0, true)));
-    }
-
-    #[test]
-    fn inherited_xattrs_fill_in_only_where_an_item_has_none() {
-        let q = b"com.apple.quarantine".to_vec();
-        let inherited = vec![(q.clone(), b"0081;1;x;".to_vec())];
-        assert_eq!(
-            with_inherited_value(Err(VfsError::NoAttribute), &q, &inherited),
-            Ok(b"0081;1;x;".to_vec())
-        );
-        assert_eq!(
-            with_inherited_value(Ok(b"own".to_vec()), &q, &inherited),
-            Ok(b"own".to_vec())
-        );
-        assert_eq!(
-            with_inherited_value(Err(VfsError::NoAttribute), b"user.x", &inherited),
-            Err(VfsError::NoAttribute)
-        );
-        assert_eq!(
-            with_inherited_value(Err(VfsError::NotFound), &q, &inherited),
-            Err(VfsError::NotFound),
-            "only a missing attribute is filled in"
-        );
-        assert_eq!(
-            with_inherited_names(vec![b"a".to_vec()], &inherited),
-            vec![b"a".to_vec(), q.clone()]
-        );
-        assert_eq!(
-            with_inherited_names(vec![q.clone(), b"a".to_vec()], &inherited),
-            vec![q.clone(), b"a".to_vec()]
-        );
-        assert_eq!(with_inherited_names(vec![], &[]), Vec::<Vec<u8>>::new());
     }
 
     #[test]

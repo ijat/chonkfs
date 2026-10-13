@@ -784,7 +784,20 @@ unsafe extern "C" fn ck_setxattr(
                 bytes(value, value_len)?,
             )
         };
-        match abi::xattr_action(value.len(), flags, position).map_err(vfs)? {
+        let action = abi::xattr_action(value.len(), flags, position).map_err(vfs)?;
+        let inherited = &s.inherited_xattrs;
+        if inherited.covers(name) {
+            // S4: never stored; the inode must exist, as for a stored name.
+            s.fs.getattr(Ino(ino), None).map_err(vfs)?;
+            return match action {
+                XattrAction::Set(mode) => inherited.set(ino, name, value, mode).map_err(vfs),
+                XattrAction::Remove => match inherited.remove(ino, name) {
+                    Ok(()) | Err(VfsError::NoAttribute) => Ok(()),
+                    Err(e) => Err(vfs(e)),
+                },
+            };
+        }
+        match action {
             XattrAction::Set(mode) => {
                 s.fs.setxattr(&ctx, Ino(ino), name, value, mode)
                     .map_err(vfs)
@@ -817,9 +830,10 @@ unsafe extern "C" fn ck_getxattr(
         }
         // SAFETY: module contract (name).
         let name = unsafe { bytes(name, name_len) }?;
-        let value =
-            abi::with_inherited_value(s.fs.getxattr(Ino(ino), name), name, &s.inherited_xattrs)
-                .map_err(vfs)?;
+        let value = s
+            .inherited_xattrs
+            .value(ino, name, s.fs.getxattr(Ino(ino), name))
+            .map_err(vfs)?;
         // SAFETY: module contract: `buf` is writable for `cap` bytes, `len`
         // is the caller's writable `size_t`.
         unsafe { reply_bytes(&value, buf, cap, len) }
@@ -837,8 +851,9 @@ unsafe extern "C" fn ck_listxattr(
     len: *mut usize,
 ) -> c_int {
     guard(ud, |s| {
-        let names =
-            abi::with_inherited_names(s.fs.listxattr(Ino(ino)).map_err(vfs)?, &s.inherited_xattrs);
+        let names = s
+            .inherited_xattrs
+            .names(s.fs.listxattr(Ino(ino)).map_err(vfs)?);
         // SAFETY: module contract: `buf` is writable for `cap` bytes, `len`
         // is the caller's writable `size_t`.
         unsafe { reply_bytes(&abi::xattr_list(&names), buf, cap, len) }
@@ -858,6 +873,11 @@ unsafe extern "C" fn ck_removexattr(
     guard(ud, |s| {
         // SAFETY: module contract (context and name).
         let (ctx, name) = unsafe { (ctx_in(ctx)?, bytes(name, name_len)?) };
+        if s.inherited_xattrs.covers(name) {
+            // S4: only this mount's own value can be removed.
+            s.fs.getattr(Ino(ino), None).map_err(vfs)?;
+            return s.inherited_xattrs.remove(ino, name).map_err(vfs);
+        }
         s.fs.removexattr(&ctx, Ino(ino), name).map_err(vfs)
     })
 }

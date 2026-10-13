@@ -364,8 +364,8 @@ const MAX_QUARANTINE_LEN: usize = 64 * 1024;
 /// A downloaded image is quarantined, but the attacker controls every
 /// attribute inside it; without this, its contents would come out
 /// unquarantined and skip Gatekeeper (security review S2). The volume reports
-/// this value on every item that has no quarantine of its own (probed: FSKit
-/// passes it to Gatekeeper, DECISIONS.md → S2). Fails closed: if the image's
+/// this value on every item in place of any quarantine stored in the image
+/// (S4; probed: FSKit passes it to Gatekeeper, DECISIONS.md → S2). Fails closed: if the image's
 /// attributes can't be read, nothing is mounted.
 fn quarantine_of(image: &Path) -> Result<Option<Vec<u8>>> {
     let mut value = Vec::with_capacity(MAX_QUARANTINE_LEN);

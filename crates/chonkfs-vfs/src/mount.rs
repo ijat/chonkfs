@@ -21,12 +21,14 @@ pub struct MountOptions {
     pub attr_timeout: Duration,
     /// How long the kernel may cache name lookups, for backends that honour it.
     pub entry_timeout: Duration,
-    /// Extended attributes `(name, value)` every item reports when it has no
-    /// attribute of that name itself: a read-only overlay that is never
-    /// stored. Setting the name on an item stores the item's own value, which
-    /// then wins. Used to carry a downloaded image's quarantine
-    /// (`com.apple.quarantine`) onto everything inside it, so Gatekeeper
-    /// still checks what the image contains.
+    /// Extended attributes `(name, value)` every item reports in place of
+    /// any value stored in the image under that name: an overlay that is
+    /// never stored. Setting the name on an item through the mount keeps that
+    /// value in memory for the rest of the mount (it then wins); removing it
+    /// reverts to the inherited value. Used to carry a downloaded image's
+    /// quarantine (`com.apple.quarantine`) onto everything inside it, so
+    /// Gatekeeper checks what the image contains and a crafted image can't
+    /// choose the quarantine its items report (security review S4).
     pub inherited_xattrs: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
