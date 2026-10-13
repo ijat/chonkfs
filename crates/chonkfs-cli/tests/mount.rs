@@ -417,10 +417,11 @@ fn remove_quarantine(path: PathBuf) -> rustix::io::Result<()> {
     })
 }
 
-/// S2 + S4: a quarantined image's contents report its quarantine (so
+/// S2 + S4 + S6: a quarantined image's contents report its quarantine (so
 /// Gatekeeper checks them, as for a quarantined disk image), whatever the
-/// image stores under that name; values set through the mount last for that
-/// mount only; nothing is written into the image.
+/// image stores under that name; values set through the mount are what that
+/// mount reports, and are also stored in the image, where only a mount of
+/// the trusted (un-quarantined) image sees them; removals stay in the mount.
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn a_quarantined_images_contents_report_its_quarantine() {
@@ -474,19 +475,21 @@ fn a_quarantined_images_contents_report_its_quarantine() {
     let o = env.eject(&mp);
     assert_eq!(o.status.code(), Some(0), "{o:?}");
 
-    // A remount forgets the previous mount's values.
+    // A quarantined remount reports only the inherited value.
     env.mount_bg(&img, &mp, &[]);
     assert_eq!(quarantine(mp.join("evil.txt")), Some(value.clone()));
     let o = env.eject(&mp);
     assert_eq!(o.status.code(), Some(0), "{o:?}");
 
-    // Without the image's quarantine only the stored values are left, and the
-    // quarantined mounts wrote none.
+    // Without the image's quarantine the stored values are left: what the
+    // quarantined mounts set (a removal there didn't reach the image), and
+    // nothing on items they didn't set.
     rustix::fs::removexattr(&img, QUARANTINE).unwrap();
     env.mount_bg(&img, &mp, &[]);
-    assert_eq!(quarantine(mp.join("a.txt")), None);
+    assert_eq!(quarantine(mp.join("a.txt")), Some(b"00c1;1;gk;".to_vec()));
+    assert_eq!(quarantine(mp.join("evil.txt")), Some(b"own".to_vec()));
+    assert_eq!(quarantine(mp.join("d")), None);
     assert_eq!(quarantine(mp.clone()), None);
-    assert_eq!(quarantine(mp.join("evil.txt")), Some(evil.to_vec()));
     let o = env.eject(&mp);
     assert_eq!(o.status.code(), Some(0), "{o:?}");
     env.assert_check_clean(&img);

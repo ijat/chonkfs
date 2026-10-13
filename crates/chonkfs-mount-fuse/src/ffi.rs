@@ -787,11 +787,12 @@ unsafe extern "C" fn ck_setxattr(
         let action = abi::xattr_action(value.len(), flags, position).map_err(vfs)?;
         let inherited = &s.inherited_xattrs;
         if inherited.covers(name) {
-            // S4: never stored; the inode must exist, as for a stored name.
-            s.fs.getattr(Ino(ino), None).map_err(vfs)?;
+            // S4/S6: the overlay answers; sets are also stored in the image.
             return match action {
-                XattrAction::Set(mode) => inherited.set(ino, name, value, mode).map_err(vfs),
-                XattrAction::Remove => match inherited.remove(ino, name) {
+                XattrAction::Set(mode) => inherited
+                    .set(&*s.fs, &ctx, ino, name, value, mode)
+                    .map_err(vfs),
+                XattrAction::Remove => match inherited.remove(&*s.fs, ino, name) {
                     Ok(()) | Err(VfsError::NoAttribute) => Ok(()),
                     Err(e) => Err(vfs(e)),
                 },
@@ -873,8 +874,7 @@ unsafe extern "C" fn ck_removexattr(
         let (ctx, name) = unsafe { (ctx_in(ctx)?, bytes(name, name_len)?) };
         if s.inherited_xattrs.covers(name) {
             // S4: only this mount's own value can be removed.
-            s.fs.getattr(Ino(ino), None).map_err(vfs)?;
-            return s.inherited_xattrs.remove(ino, name).map_err(vfs);
+            return s.inherited_xattrs.remove(&*s.fs, ino, name).map_err(vfs);
         }
         s.fs.removexattr(&ctx, Ino(ino), name).map_err(vfs)
     })

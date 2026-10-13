@@ -8,10 +8,16 @@
 //! rows under that name are never read (the image's author controls them,
 //! so honouring one, or failing on a damaged one, would let a crafted image
 //! pick or hide the quarantine Gatekeeper sees); only a missing or
-//! unreadable inode is an error. Sets and removals of the name go to
-//! an in-memory table that lives as long as the mount and is never written to
-//! the image, so Gatekeeper's own updates (e.g. after "Open Anyway") still
-//! work for this mount. With no inherited attributes (an image that isn't
+//! unreadable inode is an error.
+//!
+//! Sets of the name go to an in-memory table that lives as long as the mount
+//! and is what this mount reports, so Gatekeeper's own updates (e.g. after
+//! "Open Anyway") work for this mount. They are also written to the image
+//! (security review S6), where they are ignored while it stays quarantined
+//! and honoured once its owner trusts it, so a download saved into the
+//! volume keeps its own quarantine then, as on APFS. Removals only drop this
+//! mount's value (the item reports the inherited one again) and leave the
+//! image alone. With no inherited attributes (an image that isn't
 //! quarantined) nothing here applies and every call goes to the volume.
 //!
 //! Nothing here is unsafe or needs libfuse, so it is tested in the stub build.
@@ -21,7 +27,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use chonkfs_vfs::{Filesystem, Ino, VfsError, XattrMode};
+use chonkfs_vfs::{Ctx, Filesystem, Ino, VfsError, XattrMode};
 use tracing::warn;
 
 /// Largest value accepted for an inherited name, as for stored attributes.
@@ -116,11 +122,15 @@ impl InheritedXattrs {
         Ok(names)
     }
 
-    /// `setxattr` of an inherited name on an inode the caller has checked
-    /// exists. `mode` is judged against the effective value, so
-    /// `XATTR_REPLACE` on an item that only inherits the name succeeds.
+    /// `setxattr` of an inherited name: this mount's value, also stored in
+    /// the image through `fs`. `mode` is judged against the effective value,
+    /// so `XATTR_REPLACE` on an item that only inherits the name succeeds;
+    /// the image is written with `Upsert` whatever it holds. If the image
+    /// write fails, nothing changes.
     pub(crate) fn set(
         &self,
+        fs: &dyn Filesystem,
+        ctx: &Ctx,
         ino: u64,
         name: &[u8],
         value: &[u8],
@@ -132,25 +142,33 @@ impl InheritedXattrs {
         if value.len() > MAX_VALUE {
             return Err(VfsError::AttributeTooLarge);
         }
+        fs.getattr(Ino(ino), None)?;
         let exists = self.effective(ino, name).is_some();
         match mode {
             XattrMode::CreateOnly if exists => return Err(VfsError::Exists),
             XattrMode::ReplaceOnly if !exists => return Err(VfsError::NoAttribute),
             _ => {}
         }
+        fs.setxattr(ctx, Ino(ino), name, value, XattrMode::Upsert)?;
         self.table().insert((ino, name.to_vec()), value.to_vec());
         Ok(())
     }
 
-    /// `removexattr` of an inherited name on an inode the caller has checked
-    /// exists: drops the value set through this mount, so the item reports
-    /// the inherited one again. The inherited value itself can't be removed
-    /// (`NoAttribute`), so nothing inside the volume can shed the image's
-    /// quarantine.
-    pub(crate) fn remove(&self, ino: u64, name: &[u8]) -> Result<(), VfsError> {
+    /// `removexattr` of an inherited name: drops the value set through this
+    /// mount, so the item reports the inherited one again. The inherited
+    /// value itself can't be removed (`NoAttribute`), so nothing inside the
+    /// volume can shed the image's quarantine. The image isn't touched: a
+    /// value stored there stays for when the image is trusted.
+    pub(crate) fn remove(
+        &self,
+        fs: &dyn Filesystem,
+        ino: u64,
+        name: &[u8],
+    ) -> Result<(), VfsError> {
         if self.read_only {
             return Err(VfsError::ReadOnly);
         }
+        fs.getattr(Ino(ino), None)?;
         match self.table().remove(&(ino, name.to_vec())) {
             Some(_) => Ok(()),
             None => Err(VfsError::NoAttribute),
@@ -162,7 +180,7 @@ impl InheritedXattrs {
 mod tests {
     use chonkfs_core::testing::{Fixture, fixture, set_xattr_row};
     use chonkfs_format::{XattrValue, xattr_key};
-    use chonkfs_vfs::{Ctx, OpenFlags};
+    use chonkfs_vfs::OpenFlags;
 
     use super::*;
 
@@ -270,36 +288,68 @@ mod tests {
         let fs: &dyn Filesystem = &fx.vol;
         let o = quarantined();
         // Gatekeeper-style update: REPLACE on an item that only inherits.
-        o.set(a, Q, b"00c1;2;gk;", XattrMode::ReplaceOnly).unwrap();
+        o.set(fs, &CTX, a, Q, b"00c1;2;gk;", XattrMode::ReplaceOnly)
+            .unwrap();
         assert_eq!(o.getxattr(fs, a, Q), Ok(b"00c1;2;gk;".to_vec()));
         assert_eq!(o.getxattr(fs, b, Q), Ok(INHERITED.to_vec()));
         assert_eq!(
-            o.set(b, Q, b"x", XattrMode::CreateOnly),
+            o.set(fs, &CTX, b, Q, b"x", XattrMode::CreateOnly),
             Err(VfsError::Exists),
             "the inherited value exists"
         );
-        o.set(b, Q, b"y", XattrMode::Upsert).unwrap();
+        o.set(fs, &CTX, b, Q, b"y", XattrMode::Upsert).unwrap();
         assert_eq!(o.getxattr(fs, b, Q), Ok(b"y".to_vec()));
         // Removing reverts to the inherited value; it can't remove that.
-        o.remove(a, Q).unwrap();
+        o.remove(fs, a, Q).unwrap();
         assert_eq!(o.getxattr(fs, a, Q), Ok(INHERITED.to_vec()));
-        assert_eq!(o.remove(a, Q), Err(VfsError::NoAttribute));
+        assert_eq!(o.remove(fs, a, Q), Err(VfsError::NoAttribute));
         assert_eq!(
-            o.set(a, Q, &vec![0; MAX_VALUE + 1], XattrMode::Upsert),
+            o.set(fs, &CTX, a, Q, &vec![0; MAX_VALUE + 1], XattrMode::Upsert),
             Err(VfsError::AttributeTooLarge)
         );
+        assert_eq!(
+            o.set(fs, &CTX, MISSING, Q, b"x", XattrMode::Upsert),
+            Err(VfsError::NotFound)
+        );
+        assert_eq!(o.remove(fs, MISSING, Q), Err(VfsError::NotFound));
+    }
+
+    /// S6: a set through a quarantined mount is stored in the image too
+    /// (honoured once the image is trusted); a removal leaves the image alone.
+    #[test]
+    fn sets_are_stored_in_the_image_and_removals_are_not() {
+        let (fx, a, b) = volume();
+        let fs: &dyn Filesystem = &fx.vol;
+        let o = quarantined();
+        o.set(fs, &CTX, a, Q, b"0083;2;Safari;", XattrMode::Upsert)
+            .unwrap();
+        o.set(fs, &CTX, b, Q, b"00c1;2;gk;", XattrMode::ReplaceOnly)
+            .unwrap();
+        assert_eq!(fs.getxattr(Ino(a), Q), Ok(b"0083;2;Safari;".to_vec()));
+        assert_eq!(fs.getxattr(Ino(b), Q), Ok(b"00c1;2;gk;".to_vec()));
+        o.remove(fs, a, Q).unwrap();
+        assert_eq!(o.getxattr(fs, a, Q), Ok(INHERITED.to_vec()));
+        assert_eq!(fs.getxattr(Ino(a), Q), Ok(b"0083;2;Safari;".to_vec()));
+        // A refused set stores nothing.
+        assert_eq!(
+            o.set(fs, &CTX, b, Q, b"x", XattrMode::CreateOnly),
+            Err(VfsError::Exists)
+        );
+        assert_eq!(fs.getxattr(Ino(b), Q), Ok(b"00c1;2;gk;".to_vec()));
     }
 
     #[test]
     fn a_read_only_mount_refuses_changes() {
         let (fx, a, _) = volume();
+        let fs: &dyn Filesystem = &fx.vol;
         let o = InheritedXattrs::new(vec![(Q.to_vec(), INHERITED.to_vec())], true);
         assert_eq!(
-            o.set(a, Q, b"x", XattrMode::Upsert),
+            o.set(fs, &CTX, a, Q, b"x", XattrMode::Upsert),
             Err(VfsError::ReadOnly)
         );
-        assert_eq!(o.remove(a, Q), Err(VfsError::ReadOnly));
-        assert_eq!(o.getxattr(&fx.vol, a, Q), Ok(INHERITED.to_vec()));
+        assert_eq!(o.remove(fs, a, Q), Err(VfsError::ReadOnly));
+        assert_eq!(o.getxattr(fs, a, Q), Ok(INHERITED.to_vec()));
+        assert_eq!(fs.getxattr(Ino(a), Q), Err(VfsError::NoAttribute));
     }
 
     #[test]
