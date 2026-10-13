@@ -222,7 +222,9 @@ fn wait_released_at(path: &Path, deadline: Instant, poll: std::time::Duration) -
             }
             Ok(file) => file,
         };
-        match file.try_lock() {
+        // Shared, like `liveness`: concurrent probes never contend with each
+        // other, only with the daemon's exclusive lock.
+        match file.try_lock_shared() {
             Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                 drop(file);
                 std::thread::sleep(poll);
@@ -318,9 +320,10 @@ fn liveness(entry: &Entry, file: &fs::File, path: &Path) -> Liveness {
     if !pid_exists(entry.pid) {
         return Liveness::Gone;
     }
-    match file.try_lock() {
-        // Released again when `file` is dropped; only ever contended with a
-        // daemon that took its lock before the entry got this name.
+    // A shared probe: other CLIs probing the same entry at the same moment
+    // hold shared locks too, so `WouldBlock` comes only from the daemon's
+    // exclusive lock (F5). Released again when `file` is dropped.
+    match file.try_lock_shared() {
         Ok(()) => Liveness::Gone,
         Err(fs::TryLockError::WouldBlock) => Liveness::Alive,
         // Unexpected on a file this process just read. Gone is the safe
@@ -433,6 +436,12 @@ mod tests {
         // its pid (this process) still exists: pid reuse can't revive it.
         drop(reg);
         assert_eq!(only(dir.path())?.1, Liveness::Gone);
+        // F5: another CLI probing the same gone entry at the same moment
+        // (holding its shared probe lock) doesn't make it look alive.
+        let entry = only(dir.path())?.0;
+        let other_probe = fs::File::open(entry.path(dir.path()))?;
+        other_probe.try_lock_shared().map_err(io::Error::from)?;
+        assert_eq!(only(dir.path())?.1, Liveness::Gone);
         Ok(())
     }
 
@@ -486,6 +495,11 @@ mod tests {
             Release::NotConfirmed,
             "released without removing: the close failed or the daemon died"
         );
+        // F5: a concurrent probe's shared lock isn't mistaken for the daemon.
+        let other_probe = fs::File::open(&path)?;
+        other_probe.try_lock_shared().map_err(io::Error::from)?;
+        assert_eq!(wait_released_at(&path, now(), poll), Release::NotConfirmed);
+        drop(other_probe);
 
         // A daemon that closes while eject waits.
         let reg = own_entry("/z").register_in(dir.path())?;
