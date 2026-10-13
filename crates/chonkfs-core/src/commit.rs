@@ -241,7 +241,9 @@ impl Shared {
     /// Fails instead of deadlocking if this thread already holds it.
     pub(crate) fn enter_epoch(&self) -> Result<EpochGuard<'_>> {
         not_in_epoch("nested epoch section")?;
-        let lock = self.epoch.read().unwrap_or_else(PoisonError::into_inner);
+        let lock = tracing::trace_span!("core.epoch_wait")
+            .in_scope(|| self.epoch.read())
+            .unwrap_or_else(PoisonError::into_inner);
         IN_EPOCH.with(|f| f.set(true));
         Ok(EpochGuard { _lock: lock })
     }
@@ -359,11 +361,14 @@ impl Shared {
     /// One commit under the epoch write lock: purge orphans if asked, then a
     /// store commit if anything changed (I-IDLE). Caller holds `commit_mutex`.
     fn commit_exclusive(&self) -> Result<()> {
-        let _exclusive = self.epoch.write().unwrap_or_else(PoisonError::into_inner);
+        let _span = tracing::trace_span!("core.commit").entered();
+        let _exclusive = tracing::trace_span!("core.commit_lock_wait")
+            .in_scope(|| self.epoch.write())
+            .unwrap_or_else(PoisonError::into_inner);
         self.window.reset();
         if self.purge_pending.swap(false, Ordering::AcqRel) {
             // Marks the volume dirty if it purged anything.
-            self.purge_orphans()?;
+            tracing::trace_span!("core.purge_orphans").in_scope(|| self.purge_orphans())?;
         }
         if self.dirty.swap(false, Ordering::AcqRel) {
             self.meta.commit()?;

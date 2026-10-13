@@ -1,0 +1,31 @@
+# chonkfs profile: 85.967 s mounted, 446433 FUSE requests, 9.020 s inside them
+# spans nest: a row's total includes the rows it calls; p50/p99 are log2-bucket upper bounds
+span                              count    total_ms    mean_us     p50_us     p99_us     max_us
+core.write_txn                    45386      6005.4      132.3      262.1      262.1      808.0
+fuse unlink                       37554      5475.2      145.8      262.1      262.1    39662.3
+redb.commit                       41471      4584.9      110.6      131.1      262.1      586.0
+fuse lookup                      145990      1484.3       10.2        8.2       32.8    37045.7
+fuse rmdir                         7832       688.3       87.9      131.1      262.1      431.8
+fuse statfs                       86855       673.2        7.8        8.2       32.8      437.9
+core.epoch_wait                  199206       586.9        2.9        0.3        1.0    39304.2
+core.commit                          17       515.5    30323.8    33554.4    39468.2    39468.2
+redb.backend_write               727604       435.9        0.6        0.5        2.0      121.5
+store.commit                         18       310.6    17255.5    21944.6    21944.6    21944.6
+store.full_fsync                     38       297.8     7836.1     8388.6    13883.8    13883.8
+redb.begin_read                  393215       266.1        0.7        1.0        4.1       78.0
+fuse forget                       82980       224.0        2.7        4.1       16.4      108.5
+fuse getattr                      53879       221.6        4.1        4.1       16.4       89.4
+fuse opendir                       7830       130.6       16.7        8.2       16.4    31810.5
+fuse readdir                      15667       115.2        7.4        8.2       65.5     1344.6
+meta.block_load                    5756       114.0       19.8       16.4       65.5      120.2
+core.purge_orphans                   17       112.8     6636.5     8388.6     8803.2     8803.2
+store.read_extent                  5758       110.3       19.2       16.4       65.5      119.2
+store.write_extent                 6942       108.9       15.7       16.4       65.5     5433.0
+meta.flush                           17       106.1     6238.8     8388.6     9225.7     9225.7
+redb.begin_write                  45386        94.8        2.1        2.0        8.2       42.2
+redb.backend_read                  2968        44.7       15.1       16.4       65.5       76.9
+fuse releasedir                    7830         7.5        1.0        1.0        4.1       49.3
+core.commit_lock_wait                17         0.1        7.7        0.3      126.8      126.8
+fuse getxattr                        14         0.1        7.8        8.2       19.0       19.0
+fuse init                             1         0.1       70.2       70.2       70.2       70.2
+fuse case_insensitive                 1         0.0        2.8        2.8        2.8        2.8

@@ -132,7 +132,7 @@ impl Meta {
         // Holding redb's single writer slot keeps it from writing pages while
         // they are flushed, so the flush captures a transaction boundary.
         let quiesce = self.db.begin_write().map_err(db_err)?;
-        let root = self.backend.pages()?.flush()?;
+        let root = tracing::trace_span!("meta.flush").in_scope(|| self.backend.pages()?.flush())?;
         let seq = self.store.commit(Some(root))?;
         quiesce.abort().map_err(db_err)?;
         Ok(seq)

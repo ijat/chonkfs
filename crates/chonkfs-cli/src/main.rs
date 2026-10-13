@@ -4,6 +4,7 @@ mod check;
 mod create;
 mod eject;
 mod mount;
+mod profile;
 mod registry;
 
 use std::path::PathBuf;
@@ -11,6 +12,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -82,6 +87,10 @@ enum Command {
         /// Longest time between commits while busy, in milliseconds.
         #[arg(long, hide = true)]
         commit_interval_ms: Option<u64>,
+        /// Time every request and write a latency table to this file when
+        /// the mount ends (for performance work; adds overhead).
+        #[arg(long, value_name = "FILE")]
+        profile: Option<PathBuf>,
         /// Internal: the serving child of a background mount.
         #[arg(long, hide = true, requires = "foreground")]
         detached_child: bool,
@@ -126,13 +135,33 @@ fn main() -> ExitCode {
         } => "info",
         _ => "warn",
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(
+    // Only the serving process profiles; a background mount's parent passes
+    // `--profile` on to its child.
+    let profile = match &cli.command {
+        Command::Mount {
+            profile: Some(_),
+            foreground: true,
+            ..
+        } => Some(profile::Profile::new()),
+        _ => None,
+    };
+    let log = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_filter(
             tracing_subscriber::EnvFilter::try_from_env("CHONKFS_LOG")
                 .unwrap_or_else(|_| default_filter.into()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+        );
+    let timing = profile.as_ref().map(|p| {
+        let crates = [
+            "chonkfs_mount_fuse",
+            "chonkfs_core",
+            "chonkfs_meta",
+            "chonkfs_store",
+        ];
+        p.layer()
+            .with_filter(Targets::new().with_targets(crates.map(|c| (c, tracing::Level::TRACE))))
+    });
+    tracing_subscriber::registry().with(log).with(timing).init();
 
     let res = match cli.command {
         Command::Create {
@@ -160,6 +189,7 @@ fn main() -> ExitCode {
             sync,
             settle_ms,
             commit_interval_ms,
+            profile: profile_path,
             detached_child,
         } => mount::run(&mount::Args {
             image,
@@ -170,6 +200,8 @@ fn main() -> ExitCode {
             sync,
             settle_ms,
             commit_interval_ms,
+            profile_file: profile_path,
+            profile,
             detached_child,
         }),
         Command::Eject {

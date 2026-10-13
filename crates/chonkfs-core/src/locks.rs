@@ -42,6 +42,7 @@ impl InodeLocks {
     /// Waits for the stripe of `ino`. The guard protects no data, so a lock
     /// poisoned by a panicking holder is still usable.
     pub fn lock(&self, ino: u64) -> MutexGuard<'_, ()> {
+        let _span = tracing::trace_span!("core.inode_lock_wait").entered();
         self.stripes[Self::index(ino)]
             .lock()
             .unwrap_or_else(|e| e.into_inner())

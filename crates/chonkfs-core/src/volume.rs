@@ -107,6 +107,7 @@ impl Shared {
     }
 
     pub fn read_txn(&self) -> Result<ReadTransaction> {
+        let _span = tracing::trace_span!("redb.begin_read").entered();
         Ok(self.meta.db().begin_read()?)
     }
 
@@ -153,14 +154,15 @@ impl Shared {
     /// The one write transaction of an operation; see [`mutate_if`](Self::mutate_if).
     /// Must run inside [`epoch_section`](Self::epoch_section).
     pub fn run_txn<T>(&self, op: impl FnOnce(&mut Tables<'_>) -> Result<Outcome<T>>) -> Result<T> {
-        let txn = self.meta.begin_write()?;
+        let _span = tracing::trace_span!("core.write_txn").entered();
+        let txn = tracing::trace_span!("redb.begin_write").in_scope(|| self.meta.begin_write())?;
         let outcome = {
             let mut tables = Tables::open(&txn)?;
             op(&mut tables)
         };
         match outcome {
             Ok(Outcome::Changed(v)) => {
-                txn.commit()?;
+                tracing::trace_span!("redb.commit").in_scope(|| txn.commit())?;
                 // Inside the epoch section, so a commit can't slip in between
                 // and miss this change.
                 self.note_change();

@@ -31,6 +31,7 @@ use chonkfs_vfs::{Filesystem, MountBackend, MountOptions};
 use rustix::process::{Pid, Signal, kill_process};
 use tracing::{error, info, warn};
 
+use crate::profile::Profile;
 use crate::registry::{self, Entry, Liveness, Registration};
 
 /// How long a background parent waits for its child's `READY`.
@@ -55,6 +56,10 @@ pub(crate) struct Args {
     pub sync: bool,
     pub settle_ms: Option<u64>,
     pub commit_interval_ms: Option<u64>,
+    /// Where `--profile` writes its report.
+    pub profile_file: Option<PathBuf>,
+    /// The profile being collected; set only in the serving process.
+    pub profile: Option<Profile>,
     pub detached_child: bool,
 }
 
@@ -143,6 +148,9 @@ fn background(args: &Args) -> Result<u8> {
     }
     if let Some(ms) = args.settle_ms {
         cmd.arg(format!("--settle-ms={ms}"));
+    }
+    if let Some(path) = &args.profile_file {
+        cmd.arg("--profile").arg(std::path::absolute(path)?);
     }
     if let Some(ms) = args.commit_interval_ms {
         cmd.arg(format!("--commit-interval-ms={ms}"));
@@ -340,6 +348,8 @@ fn serve(args: &Args, detached: bool) -> Result<u8> {
         Phase::Mounting | Phase::Done => false,
     };
 
+    write_profile(args);
+
     match served {
         Err(e) if was_ready => {
             error!("{e}");
@@ -348,6 +358,17 @@ fn serve(args: &Args, detached: bool) -> Result<u8> {
         Err(e) => Err(e.into()),
         Ok(()) if !was_ready => Err(anyhow!("the volume was unmounted before it was ready")),
         Ok(()) => closed.map(|()| 0),
+    }
+}
+
+/// Writes the `--profile` report, if one was asked for. A failure is logged:
+/// it must not turn a clean unmount into an error.
+fn write_profile(args: &Args) {
+    if let (Some(path), Some(profile)) = (&args.profile_file, &args.profile) {
+        match fs::write(path, profile.report()) {
+            Ok(()) => info!(file = %path.display(), "wrote the profile"),
+            Err(e) => warn!(file = %path.display(), "can't write the profile: {e}"),
+        }
     }
 }
 

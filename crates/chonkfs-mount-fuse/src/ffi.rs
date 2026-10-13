@@ -22,7 +22,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use chonkfs_vfs::{Ctx, DirEntry, Fh, Ino, VfsError};
 use rustix::io::Errno;
-use tracing::{error, info, warn};
+use tracing::{error, info, trace_span, warn};
 
 use crate::abi::{
     self, CkAttrReply, CkCtx, CkEntry, CkSetAttr, CkStatfs, XattrAction, attr_out, entry_out,
@@ -62,7 +62,10 @@ type CkResult = Result<(), Errno>;
 
 /// Runs a callback body: catches panics (→ `EIO`), refuses requests once the
 /// session has failed to start, and turns the outcome into a C return value.
-fn guard(ud: *mut c_void, body: impl FnOnce(&Session) -> CkResult) -> c_int {
+/// `op` names the request in its `fuse` trace span (per-request latency
+/// profiles, `chonkfs mount --profile`).
+fn guard(ud: *mut c_void, op: &'static str, body: impl FnOnce(&Session) -> CkResult) -> c_int {
+    let _span = trace_span!("fuse", op).entered();
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: `ud` is `Arc::as_ptr` of the `Session` that `session::run`
         // passed to `chonkfs_fuse_new`; libfuse hands it back unchanged. `run`
@@ -90,8 +93,8 @@ fn guard(ud: *mut c_void, body: impl FnOnce(&Session) -> CkResult) -> c_int {
 }
 
 /// Like [`guard`] for callbacks that reply nothing (`forget`, `release`, …).
-fn guard_void(ud: *mut c_void, body: impl FnOnce(&Session)) {
-    let _ = guard(ud, |s| {
+fn guard_void(ud: *mut c_void, op: &'static str, body: impl FnOnce(&Session)) {
+    let _ = guard(ud, op, |s| {
         body(s);
         Ok(())
     });
@@ -217,7 +220,7 @@ unsafe fn reply_bytes(data: &[u8], buf: *mut u8, cap: usize, len: *mut usize) ->
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ck_case_insensitive(ud: *mut c_void) -> c_int {
     let mut yes = false;
-    guard_void(ud, |s| yes = s.case_insensitive);
+    guard_void(ud, "case_insensitive", |s| yes = s.case_insensitive);
     c_int::from(yes)
 }
 
@@ -233,7 +236,7 @@ unsafe extern "C" fn ck_init(
     reply_buf_cleared: c_int,
     case_ok: c_int,
 ) {
-    guard_void(ud, |s| {
+    guard_void(ud, "init", |s| {
         info!(
             capable_darwin = format_args!("{capable_darwin:#x}"),
             want_darwin = format_args!("{want_darwin:#x}"),
@@ -273,7 +276,7 @@ unsafe extern "C" fn ck_lookup(
     len: usize,
     out: *mut CkEntry,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "lookup", |s| {
         // SAFETY: module contract: `name` is readable for `len` bytes.
         let name = unsafe { bytes(name, len) }?;
         let e = s.fs.lookup(Ino(parent), name).map_err(vfs)?;
@@ -286,6 +289,7 @@ unsafe extern "C" fn ck_lookup(
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ck_forget(ud: *mut c_void, ino: u64, count: u64) {
     // Not through `guard`: references must balance even on a refusing session.
+    let _span = trace_span!("fuse", op = "forget").entered();
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: as in `guard`.
         if let Some(s) = unsafe { ud.cast::<Session>().as_ref() } {
@@ -306,7 +310,7 @@ unsafe extern "C" fn ck_getattr(
     fh_raw: u64,
     out: *mut CkAttrReply,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "getattr", |s| {
         let a = s.fs.getattr(Ino(ino), fh(fh_raw)).map_err(vfs)?;
         attr_reply(s, &a, out)
     })
@@ -323,7 +327,7 @@ unsafe extern "C" fn ck_setattr(
     set: *const CkSetAttr,
     out: *mut CkAttrReply,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "setattr", |s| {
         // SAFETY: module contract: `ctx` points to the caller's `struct ck_ctx`.
         let ctx = unsafe { ctx_in(ctx) }?;
         // SAFETY: module contract: `set` points to the caller's `struct ck_setattr`.
@@ -346,7 +350,7 @@ unsafe extern "C" fn ck_readlink(
     cap: usize,
     len: *mut usize,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "readlink", |s| {
         let target = s.fs.readlink(Ino(ino)).map_err(vfs)?;
         if target.len() > cap {
             warn!(
@@ -377,7 +381,7 @@ unsafe extern "C" fn ck_mknod(
     rdev: u64,
     out: *mut CkEntry,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "mknod", |s| {
         // SAFETY: module contract (context and name).
         let (ctx, name) = unsafe { (ctx_in(ctx)?, bytes(name, len)?) };
         let kind = abi::kind_of(mode).ok_or(Errno::INVAL)?;
@@ -400,7 +404,7 @@ unsafe extern "C" fn ck_mkdir(
     mode: u32,
     out: *mut CkEntry,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "mkdir", |s| {
         // SAFETY: module contract (context and name).
         let (ctx, name) = unsafe { (ctx_in(ctx)?, bytes(name, len)?) };
         let e =
@@ -420,7 +424,7 @@ unsafe extern "C" fn ck_unlink(
     name: *const u8,
     len: usize,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "unlink", |s| {
         // SAFETY: module contract (context and name).
         let (ctx, name) = unsafe { (ctx_in(ctx)?, bytes(name, len)?) };
         s.fs.unlink(&ctx, Ino(parent), name)
@@ -438,7 +442,7 @@ unsafe extern "C" fn ck_rmdir(
     name: *const u8,
     len: usize,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "rmdir", |s| {
         // SAFETY: module contract (context and name).
         let (ctx, name) = unsafe { (ctx_in(ctx)?, bytes(name, len)?) };
         s.fs.rmdir(&ctx, Ino(parent), name).map_err(vfs)
@@ -458,7 +462,7 @@ unsafe extern "C" fn ck_symlink(
     target_len: usize,
     out: *mut CkEntry,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "symlink", |s| {
         // SAFETY: module contract (context, name and target).
         let (ctx, name, target) =
             unsafe { (ctx_in(ctx)?, bytes(name, len)?, bytes(target, target_len)?) };
@@ -481,7 +485,7 @@ unsafe extern "C" fn ck_rename(
     new_len: usize,
     flags: u32,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "rename", |s| {
         // SAFETY: module contract (context and both names).
         let (ctx, name, new_name) =
             unsafe { (ctx_in(ctx)?, bytes(name, len)?, bytes(new_name, new_len)?) };
@@ -503,7 +507,7 @@ unsafe extern "C" fn ck_link(
     new_len: usize,
     out: *mut CkEntry,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "link", |s| {
         // SAFETY: module contract (context and name).
         let (ctx, new_name) = unsafe { (ctx_in(ctx)?, bytes(new_name, new_len)?) };
         let e =
@@ -525,7 +529,7 @@ unsafe extern "C" fn ck_open(
     flags: i32,
     fh_out: *mut u64,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "open", |s| {
         // SAFETY: module contract (context).
         let ctx = unsafe { ctx_in(ctx) }?;
         let handle =
@@ -554,7 +558,7 @@ unsafe extern "C" fn ck_create(
     out: *mut CkEntry,
     fh_out: *mut u64,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "create", |s| {
         // SAFETY: module contract (context and name).
         let (ctx, name) = unsafe { (ctx_in(ctx)?, bytes(name, len)?) };
         let (e, handle) =
@@ -589,7 +593,7 @@ unsafe extern "C" fn ck_read(
     cap: usize,
     len: *mut usize,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "read", |s| {
         let size = u32::try_from(cap).map_err(|_| Errno::INVAL)?;
         let data =
             s.fs.read(Ino(ino), fh(fh_raw), offset(off)?, size)
@@ -623,7 +627,7 @@ unsafe extern "C" fn ck_write(
     len: usize,
     written: *mut usize,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "write", |s| {
         // SAFETY: module contract: `data` is readable for `len` bytes.
         let data = unsafe { bytes(data, len) }?;
         let n =
@@ -639,14 +643,16 @@ unsafe extern "C" fn ck_write(
 /// See the module docs.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ck_flush(ud: *mut c_void, ino: u64, fh_raw: u64) -> c_int {
-    guard(ud, |s| s.fs.flush(Ino(ino), fh(fh_raw)).map_err(vfs))
+    guard(ud, "flush", |s| {
+        s.fs.flush(Ino(ino), fh(fh_raw)).map_err(vfs)
+    })
 }
 
 /// # Safety
 /// See the module docs.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ck_release(ud: *mut c_void, ino: u64, fh_raw: u64) {
-    release_like(ud, |s| {
+    release_like(ud, "release", |s| {
         if let Some(h) = fh(fh_raw) {
             s.fs.release(Ino(ino), h);
         }
@@ -657,7 +663,7 @@ unsafe extern "C" fn ck_release(ud: *mut c_void, ino: u64, fh_raw: u64) {
 /// See the module docs.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ck_fsync(ud: *mut c_void, ino: u64, fh_raw: u64, datasync: c_int) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "fsync", |s| {
         s.fs.fsync(Ino(ino), fh(fh_raw), datasync != 0).map_err(vfs)
     })
 }
@@ -673,7 +679,7 @@ unsafe extern "C" fn ck_opendir(
     ino: u64,
     fh_out: *mut u64,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "opendir", |s| {
         // SAFETY: module contract (context).
         let ctx = unsafe { ctx_in(ctx) }?;
         let handle = s.fs.opendir(&ctx, Ino(ino)).map_err(vfs)?;
@@ -698,7 +704,7 @@ unsafe extern "C" fn ck_readdir(
     add: Option<DirAddFn>,
     cookie: *mut c_void,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "readdir", |s| {
         let add = add.ok_or(Errno::INVAL)?;
         let mut sink = |e: &DirEntry| -> bool {
             let mode = abi::type_bits(e.kind);
@@ -716,7 +722,7 @@ unsafe extern "C" fn ck_readdir(
 /// See the module docs.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ck_releasedir(ud: *mut c_void, ino: u64, fh_raw: u64) {
-    release_like(ud, |s| {
+    release_like(ud, "releasedir", |s| {
         if let Some(h) = fh(fh_raw) {
             s.fs.releasedir(Ino(ino), h);
         }
@@ -727,14 +733,15 @@ unsafe extern "C" fn ck_releasedir(ud: *mut c_void, ino: u64, fh_raw: u64) {
 /// See the module docs.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ck_fsyncdir(ud: *mut c_void, ino: u64, fh_raw: u64, datasync: c_int) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "fsyncdir", |s| {
         s.fs.fsyncdir(Ino(ino), fh(fh_raw), datasync != 0)
             .map_err(vfs)
     })
 }
 
 /// Handle bookkeeping that must happen even on a refusing session.
-fn release_like(ud: *mut c_void, body: impl FnOnce(&Session)) {
+fn release_like(ud: *mut c_void, op: &'static str, body: impl FnOnce(&Session)) {
+    let _span = trace_span!("fuse", op).entered();
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: as in `guard`.
         if let Some(s) = unsafe { ud.cast::<Session>().as_ref() } {
@@ -752,7 +759,7 @@ fn release_like(ud: *mut c_void, body: impl FnOnce(&Session)) {
 /// See the module docs.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ck_statfs(ud: *mut c_void, out: *mut CkStatfs) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "statfs", |s| {
         let st = s.fs.statfs().map_err(vfs)?;
         // SAFETY: module contract: `out` is the caller's writable `struct ck_statfs`.
         unsafe { put(out, abi::statfs_out(&st)) }
@@ -775,7 +782,7 @@ unsafe extern "C" fn ck_setxattr(
     flags: i32,
     position: u32,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "setxattr", |s| {
         // SAFETY: module contract (context, name and value).
         let (ctx, name, value) = unsafe {
             (
@@ -825,7 +832,7 @@ unsafe extern "C" fn ck_getxattr(
     cap: usize,
     len: *mut usize,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "getxattr", |s| {
         if position != 0 {
             return Err(vfs(VfsError::Unsupported));
         }
@@ -851,7 +858,7 @@ unsafe extern "C" fn ck_listxattr(
     cap: usize,
     len: *mut usize,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "listxattr", |s| {
         let names = s.inherited_xattrs.listxattr(&*s.fs, ino).map_err(vfs)?;
         // SAFETY: module contract: `buf` is writable for `cap` bytes, `len`
         // is the caller's writable `size_t`.
@@ -869,7 +876,7 @@ unsafe extern "C" fn ck_removexattr(
     name: *const u8,
     name_len: usize,
 ) -> c_int {
-    guard(ud, |s| {
+    guard(ud, "removexattr", |s| {
         // SAFETY: module contract (context and name).
         let (ctx, name) = unsafe { (ctx_in(ctx)?, bytes(name, name_len)?) };
         if s.inherited_xattrs.covers(name) {

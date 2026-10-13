@@ -125,6 +125,7 @@ impl Backing for FileBacking {
     }
 
     fn sync(&self) -> io::Result<()> {
+        let _span = tracing::trace_span!("store.full_fsync").entered();
         // Spelled out rather than relying on std's `sync_all` (which does the
         // same today) because crash safety depends on it.
         #[cfg(target_vendor = "apple")]

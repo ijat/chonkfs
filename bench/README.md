@@ -50,3 +50,7 @@ After copy-in and the steps, before `rm-rf`: file, directory, symlink counts and
 - Spotlight was not disabled and not inspected: whether it indexes the APFS scratch directory or the FSKit mount during a run is unknown (UNVERIFIED), so it is a possible source of noise on either side.
 - Three runs per kind (one for `chonkfs-sync`) in one session, one machine, no other load deliberately started. The medians are reported; the spread is in the TSVs.
 - Throughput comparisons are against a warm local SSD; M3 has no compression (milestone 4), so image size is about the data size plus metadata.
+
+## Profiling (`profile.sh`)
+
+`bench/profile.sh <tree> <out-dir>` copies the tree into a fresh image and runs copy-in, `find`, `du -sk`, `tar`, `git status` and `rm -rf`, each in its own `chonkfs mount --profile <out-dir>/<step>.txt`. Each report lists every trace span (`fuse <op>` per request, `core.*`, `redb.*`, `meta.*`, `store.*`) with count, total, mean, p50/p99 (log2 buckets) and max, plus the mount's wall time and the time spent inside FUSE callbacks. Profiling adds overhead and each step starts from a fresh mount, so these are not benchmark numbers. Results and analysis: `results/2026-10-13-profile/`, DECISIONS.md → "Pre-M4 profile".

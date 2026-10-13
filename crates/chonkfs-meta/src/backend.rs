@@ -123,6 +123,7 @@ impl Pages {
         }
         match self.blocks.get(idx as usize).copied().flatten() {
             Some(m) => {
+                let _span = tracing::trace_span!("meta.block_load").entered();
                 let mut data = self.store.read_mirrored(&m)?;
                 data.resize(BLOCK_SIZE as usize, 0);
                 Ok(data)
@@ -263,6 +264,7 @@ impl redb::StorageBackend for Backend {
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
+        let _span = tracing::trace_span!("redb.backend_read").entered();
         self.with(|p| {
             if offset + out.len() as u64 > p.len {
                 return Err(MetaError::PageTable(format!(
@@ -286,6 +288,7 @@ impl redb::StorageBackend for Backend {
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        let _span = tracing::trace_span!("redb.backend_write").entered();
         self.with(|p| p.write(offset, data))
     }
 }

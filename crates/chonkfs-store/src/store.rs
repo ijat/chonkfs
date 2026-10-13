@@ -294,6 +294,7 @@ impl Store {
 
     /// Reads and verifies one extent.
     pub fn read_extent(&self, r: &ExtentRef) -> Result<Vec<u8>> {
+        let _span = tracing::trace_span!("store.read_extent").entered();
         let corrupt = |problem| StoreError::CorruptExtent {
             slice_id: r.slice_id,
             offset: r.offset,
@@ -352,6 +353,7 @@ impl Store {
     /// If the write fails the space goes straight back to the allocator: no
     /// root references it, so it needs no deferral and must not leak.
     pub fn write_extent(&self, data: &[u8]) -> Result<ExtentRef> {
+        let _span = tracing::trace_span!("store.write_extent").entered();
         let len = extent_len(data)?;
         let offset = {
             let mut g = self.lock_writable()?;
@@ -403,6 +405,7 @@ impl Store {
     /// Makes everything written so far durable and `meta` the new metadata
     /// root. Returns the commit's sequence number.
     pub fn commit(&self, meta: Option<MirrorRef>) -> Result<u64> {
+        let _span = tracing::trace_span!("store.commit").entered();
         let mut g = self.lock_writable()?;
         let res = self.commit_locked(&mut g, meta);
         if res.is_err() {
