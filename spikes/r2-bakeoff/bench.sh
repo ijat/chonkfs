@@ -25,17 +25,18 @@ bounded() {
   wait "$pid"
 }
 step() { # step <name> <cmd...>
-  local t0 t1 rc; t0=$(now); "${@:2}" >/dev/null 2>"$HERE/last-step.err"; rc=$?; t1=$(now)
+  local t0 t1 rc; t0=$(now); bounded 1200 "${@:2}" >/dev/null 2>"$HERE/last-step.err"; rc=$?; t1=$(now)
   printf "%s\t%s\t%s\t%.2f\t%s\n" "$KIND" "$RUN" "$1" "$(echo "$t1 - $t0" | bc)" "$rc"
+  [ "$rc" != 142 ] || [ "$KIND" = apfs ] || { echo "WEDGED: step $1 didn't finish within 1200 s; not unmounting or retrying" >&2; exit 3; }
 }
 mount_it() {
   case $KIND in
     apfs) MNT=$HERE/bench-apfs; rm -rf "$MNT"; mkdir -p "$MNT" ;;
     nfs)  MNT=$HERE/mnt-nfs; mkdir -p "$MNT"
           "$BIN" nfs 11111 >/dev/null 2>&1 & SRV=$!; sleep 1
-          mount_nfs -o nolocks,vers=3,tcp,rsize=1048576,wsize=1048576,actimeo=120,port=11111,mountport=11111 localhost:/ "$MNT" ;;
+          bounded 20 mount_nfs -o nolocks,vers=3,tcp,rsize=1048576,wsize=1048576,actimeo=120,port=11111,mountport=11111 localhost:/ "$MNT" ;;
     fuse) MNT=$HERE/mnt-fuse; mkdir -p "$MNT"
-          "$BIN" fuse "$MNT" -o backend=fskit,entry_timeout=120,attr_timeout=120,negative_timeout=120,volname=bakeoff; sleep 2 ;;
+          bounded 20 "$BIN" fuse "$MNT" -o backend=fskit,entry_timeout=120,attr_timeout=120,negative_timeout=120,volname=bakeoff; sleep 2 ;;
   esac
   [ "$KIND" = apfs ] || { bounded 10 /sbin/mount >"$HERE/mount-table.txt" && grep -q "$MNT" "$HERE/mount-table.txt"; } || { echo "mount failed" >&2; exit 1; }
 }

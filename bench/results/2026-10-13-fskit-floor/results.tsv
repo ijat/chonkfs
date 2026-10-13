@@ -1,0 +1,10 @@
+statloop	apfs	1.5
+mount	/dev/disk12s1 on /private/tmp/claude-501/-Users-ijat-Projects-chonkfs/a21ca1ce-0afd-4e84-a261-cc5d49323b93/scratchpad/floor.QWXH/exmnt (exfat, local, nodev, nosuid, noowners, noatime, nobrowse, fskit, mounted by ijat)
+statloop	exfat-fskit	1.3
+step	exfat	copy-in	53.60	0
+step	exfat	find-1	0.87	0
+step	exfat	find-2	0.66	0
+step	exfat	stat-all	0.87	0
+step	exfat	read-all	11.17	0
+step	exfat	rm-rf	13.75	0
+statloop	chonkfs-macfuse	138.1

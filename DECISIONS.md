@@ -59,6 +59,7 @@ Compressed, file-backed, mountable volume (VeraCrypt-like UX, heavy smart compre
 - **macFUSE 5.4 FSKit backend works with no kernel extension and no reboot**: mounted with `-o backend=fskit` (mount shows `fskit`). Its kernel-extension backend reports "not available".
 - System Settings quirk (macOS 27.0.1): enabling an FSKit extension **from the "By App" list doesn't stick; the "By Category" → File System Extensions list works**. (Not re-tested for ChonkFS, which is still blocked by Personal Team signing.)
 - **NFS loopback** (Rust `nfsserve`) mounts as a normal user with nothing installed.
+- **Retry (2026-10-13): ad-hoc signing is ruled out for good, independent of System Settings.** R1's build carried no entitlements at all (Xcode had dropped them), which alone explains "Module … is disabled". Rebuilt unsigned and ad-hoc signed by hand with `com.apple.developer.fskit.fsmodule` + app sandbox (`codesign -s - --entitlements`); registered with `pluginkit -a`, enabled via By Category → File System Extensions (stuck). `mount -F -t chonk test/demo.chonk <dir>` → "Probing resource: … com.apple.extensionKit.errorDomain error 2". Log: amfid "Adhoc signed app with restricted entitlements detected", kernel "AMFI: bailing out because of restricted entitlements", xpcproxy killed. Without the entitlement FSKit refuses the module; with it, AMFI refuses an ad-hoc signature (needs an Apple certificate + provisioning profile; the Personal Team is refused the capability). Only way around is disabling AMFI (SIP off + reboot), which is out. **A native FSKit adapter needs the paid Apple Developer Program.** Checked against Apple's "Supported capabilities (macOS)" table (developer.apple.com/help/account/reference/supported-capabilities-macos, read 2026-10-13 from the page HTML): FSKit Module is available to ADP and Developer ID, not to the free "Apple Developer" tier (App groups, the control row, is available to all three). Whether a new ADP member gets it without a request: UNVERIFIED. Xcode also refuses to sign the target without a profile ("requires a provisioning profile").
 - Bake-off results: see spikes/r2-bakeoff/results-*.tsv.
 
 ## Mount layer — decided (2026-10-12)
@@ -346,3 +347,24 @@ Where multiple cores do pay (candidates, all UNVERIFIED until measured):
 2. **Batch mutations into shared redb transactions** (group commit across FUSE threads: one leader commits the queued operations of all waiting threads in one transaction). This attacks the single-writer limit at 16 threads and the 94 µs per mutation at 1 thread. It needs care with I-ATOMIC (an operation's error must not abort the others').
 3. **M4: keep compression off the request path and spread it over cores.** A request already costs 140–260 µs in FSKit, and chonkfs's handlers 5–130 µs; inline compression of every 64 KiB write would add that much again per request. The M4 plan's background squeeze (DESIGN §5) should run in a worker pool (one pack per core, zstd's own multithreading for large packs), with a cheap path or plain extents on the write itself.
 4. Fewer requests per file (pre-M4 profile: 12.8 `statfs`, 8.6 `setattr` per copied file) helps one-at-a-time and parallel clients alike.
+
+## Mount-layer re-check: FUSE vs NFS vs native FSKit (2026-10-13)
+Question (user): would NFS, or an own FSKit extension (needs the paid program, see Spike R1 retry), be faster than macFUSE's FSKit backend? One run each, same tree as the M3 benchmark, warm host cache.
+
+| step (s) | APFS (M3 median) | chonkfs / macFUSE (M3 median) | memfs / macFUSE (r2) | memfs / NFS (r2) | exFAT image, Apple's FSKit module |
+|---|---|---|---|---|---|
+| copy-in | 8.55 | 281.0 | 221.2 | 224.7 | 53.6 |
+| find-1 | 0.29 | 13.76 | 12.18 | 4.10 | 0.87 |
+| find-2 | 0.27 | 13.69 | 11.61 | 0.33 | 0.66 |
+| du (stat-all) | 0.20 | 18.96 | 17.44 | 0.23 | 0.87 |
+| read-all (tar) | 4.43 | 139.95 | 138.95 | 236.14 | 11.17 |
+| rg | 0.71 | 8.33 | 8.84 | 30.60 | – |
+| git status | 0.04 | 0.46 | 0.54 | 0.22 | – |
+| rm -rf | 2.43 | 71.81 | 61.43 (rc 1) | 199.98 | 13.75 |
+| one-file `stat` loop, µs/call | 1.5 | 138.1 | – | – | 1.3 |
+
+Instruments: `spikes/r2-bakeoff/bench.sh` (steps now bounded) with the spike's in-memory file system behind libfuse2's high-level API on macFUSE's FSKit backend and behind `nfsserve` 0.11 (`mount_nfs … vers=3,tcp,actimeo=120`), raw rows in `spikes/r2-bakeoff/results-{fuse,nfs}-2026-10-13.tsv`; `bench/results/2026-10-13-fskit-floor/` (script + rows): a 2 GB `hdiutil` exFAT image, `mount` shows `(exfat, …, fskit, …)`, the `stat` loop is 20,000 `os.stat` of one file after one warm-up call. APFS's 1.5 µs matches P19's 1.4 µs.
+
+- **macFUSE's FSKit backend is the bottleneck, not FSKit.** chonkfs and the in-memory spike are about equally slow through macFUSE (copy-in 281 vs 221 s, find 13.8 vs 12.2 s), so chonkfs's own code isn't what makes M3 slow (confirms the pre-M4 profile). Apple's own FSKit module answers a repeated `stat` in 1.3 µs (as fast as APFS: the kernel serves it without a round trip) where macFUSE takes 138 µs, and runs the tree steps 3–30× faster than macFUSE (find 0.87 vs 12.2 s; tar 11.2 vs 139 s; copy-in 53.6 vs 221 s).
+- **Caveats on the FSKit number (all UNVERIFIED):** exFAT is a block-device module; FSKit may give block-device modules paths (kernel-side caching or I/O) that a module over a path URL resource (a `.chonk` file, like spike R1) does not get, so this is an upper bound for an own extension, not a prediction. exFAT has no ownership, a different on-disk structure and fewer attributes, and chonkfs's own work (≈ 3–17 % of today's time) comes on top.
+- **NFS is not uniformly better:** the client's attribute cache makes repeated metadata walks nearly free (find-2 0.33 s, du 0.23 s, git status 0.22 s), but data reads and deletes got slower than macFUSE (tar 236 vs 139 s, rg 30.6 vs 8.8 s, rm -rf 200 vs 61 s), and copy-in ties (225 vs 221 s). How much of that is the naive spike server (nfsserve's readdir scans for its cookie; no read-ahead tuning) is unknown. NFSv3 also has no xattrs (AppleDouble `._` files, so no quarantine handling as built in M3), and Windows ships an NFS client only on Pro/Enterprise.

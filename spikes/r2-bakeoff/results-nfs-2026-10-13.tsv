@@ -1,0 +1,10 @@
+nfs	1	copy-in	224.72	0
+nfs	1	find-1	4.10	0
+nfs	1	find-2	0.33	0
+nfs	1	stat-all	0.23	0
+nfs	1	read-all	236.14	0
+nfs	1	rg	30.60	0
+nfs	1	git-status	0.22	0
+nfs	1	typecheck	0.65	0
+nfs	1	vite-build	6.03	0
+nfs	1	rm-rf	199.98	0

@@ -1,0 +1,10 @@
+fuse	1	copy-in	221.21	0
+fuse	1	find-1	12.18	0
+fuse	1	find-2	11.61	0
+fuse	1	stat-all	17.44	0
+fuse	1	read-all	138.95	0
+fuse	1	rg	8.84	0
+fuse	1	git-status	0.54	0
+fuse	1	typecheck	1.62	0
+fuse	1	vite-build	6.59	0
+fuse	1	rm-rf	61.43	1
