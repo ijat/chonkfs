@@ -1,0 +1,99 @@
+//! Serves a chonkfs volume through libfuse3's low-level API on macFUSE's
+//! FSKit backend: [`FuseBackend`] implements [`MountBackend`] for any
+//! [`Filesystem`](chonkfs_vfs::Filesystem).
+//!
+//! All libfuse calls live in a small C shim (`csrc/chonkfs_fuse.c`); Rust and
+//! C talk through a chonkfs-defined ABI of plain structs (`abi`), and every
+//! `unsafe` block of the workspace is in this crate. When libfuse3 isn't
+//! available at build time (CI runners, Linux), the crate builds a stub whose
+//! backend reports [`MountError::Unavailable`].
+//!
+//! The adapter serves in the calling process and never forks or daemonizes;
+//! detaching is the caller's job (`chonkfs mount` re-executes itself).
+
+mod abi;
+mod errno;
+#[cfg(chonkfs_fuse)]
+mod ffi;
+#[cfg(chonkfs_fuse)]
+mod session;
+#[cfg(not(chonkfs_fuse))]
+mod stub;
+
+use std::sync::Arc;
+
+use chonkfs_vfs::{Filesystem, MountBackend, MountError, MountOptions};
+
+/// libfuse3 through macFUSE's FSKit backend.
+///
+/// One mount per process at a time: the backend installs process-wide
+/// SIGINT/SIGTERM/SIGHUP handlers while it serves, which turn the signal into
+/// an unmount of its own mount point (the process exits only after the kernel
+/// unmounted the volume).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FuseBackend;
+
+impl FuseBackend {
+    /// Whether this build can mount at all (`Unavailable` in the stub build),
+    /// so callers can fail before opening anything.
+    pub fn check_available() -> Result<(), MountError> {
+        #[cfg(chonkfs_fuse)]
+        return Ok(());
+        #[cfg(not(chonkfs_fuse))]
+        return Err(stub::unavailable());
+    }
+}
+
+impl MountBackend for FuseBackend {
+    fn name(&self) -> &'static str {
+        "fuse"
+    }
+
+    fn mount(&self, fs: Arc<dyn Filesystem>, opts: &MountOptions) -> Result<(), MountError> {
+        #[cfg(chonkfs_fuse)]
+        return session::run(fs, opts);
+        #[cfg(not(chonkfs_fuse))]
+        {
+            let _ = (fs, opts);
+            Err(stub::unavailable())
+        }
+    }
+}
+
+/// Whether chonkfs's signal handler is the current SIGTERM disposition, i.e.
+/// whether a SIGTERM now unmounts instead of killing the process. Tests check
+/// this before signalling an in-process daemon: killing it would leave the
+/// mount wedged.
+#[doc(hidden)]
+pub fn signal_handlers_active() -> bool {
+    #[cfg(chonkfs_fuse)]
+    return session::signal_handlers_active();
+    #[cfg(not(chonkfs_fuse))]
+    return false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_is_named_fuse() {
+        assert_eq!(FuseBackend.name(), "fuse");
+    }
+
+    #[cfg(not(chonkfs_fuse))]
+    #[test]
+    fn stub_build_is_unavailable() {
+        assert!(matches!(
+            FuseBackend::check_available(),
+            Err(MountError::Unavailable { .. })
+        ));
+        assert!(!signal_handlers_active());
+    }
+
+    #[cfg(chonkfs_fuse)]
+    #[test]
+    fn fuse_build_is_available() {
+        assert_eq!(FuseBackend::check_available(), Ok(()));
+    }
+}

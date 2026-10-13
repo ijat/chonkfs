@@ -244,6 +244,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "chonkfs-mount-fuse"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "chonkfs-core",
+ "chonkfs-format",
+ "chonkfs-meta",
+ "chonkfs-store",
+ "chonkfs-vfs",
+ "rustix",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "chonkfs-store"
 version = "0.1.0"
 dependencies = [
