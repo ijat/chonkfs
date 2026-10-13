@@ -6,10 +6,11 @@
 //! the format's limits (each covers at most `MAX_MAPPING_LEN` bytes from an
 //! extent of at most `MAX_MAPPED_EXTENT_LEN`, starts `MIN_MAPPING_SPACING`
 //! apart) and treats gaps as zeros (a hole), so later layouts (chunks, packs)
-//! need no new reader. Those limits bound what one read loads and hashes by
-//! a function of the requested length, whatever an image claims; a read that
-//! would exceed them fails as corrupt (EIO) before loading anything more. The
-//! writer is deliberately narrower: it only produces mappings that
+//! need no new reader. Those limits alone bound what one read loads and
+//! hashes by a function of the requested length, whatever an image claims
+//! (see `Shared::read_in`): a read that meets more mappings than the spacing
+//! allows fails as corrupt (EIO) before loading anything more, and every image
+//! within the limits reads. The writer is deliberately narrower: it only produces mappings that
 //! start on a multiple of [`FILE_BLOCK`] and cover at most one block, and
 //! refuses (`Unsupported`) to rewrite a block whose mapping is anything else.
 //!
@@ -36,8 +37,8 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use chonkfs_format::{
-    ExtentMapping, ExtentRef, FileKind, MAX_MAPPED_EXTENT_LEN, MAX_MAPPING_LEN,
-    MIN_MAPPING_SPACING, Timestamp, decode_extmap_key, extmap_key, inode_range,
+    ExtentMapping, ExtentRef, FileKind, MAX_MAPPING_LEN, MIN_MAPPING_SPACING, Timestamp,
+    decode_extmap_key, extmap_key, inode_range,
 };
 use chonkfs_store::{Store, StoreError};
 use chonkfs_vfs::{Attr, Fh, Ino, VfsError};
@@ -110,13 +111,6 @@ fn mappings_in<T: Rows>(t: &T, ino: u64, from: u64, to: u64) -> Result<Vec<Mappe
         out.push(decode_row(ino, k.value(), v.value())?);
     }
     Ok(out)
-}
-
-/// The most stored bytes a read of `len` file bytes may load: every mapping
-/// it overlaps, whole. Valid files stay under it: with mappings at least a
-/// block apart they load about `len` plus one partly used extent at each end.
-fn stored_budget(len: u64) -> u64 {
-    2 * len + 4 * u64::from(MAX_MAPPED_EXTENT_LEN)
 }
 
 /// The mapping of `ino` with the greatest start offset that is `<= at`.
@@ -236,6 +230,17 @@ impl Shared {
         }
     }
 
+    /// Reads `[offset, offset + size)` in one snapshot.
+    ///
+    /// Bound (S1, F4), from the format's limits alone: a read of `L` bytes
+    /// meets at most `1 + ⌈(L − 1) / MIN_MAPPING_SPACING⌉` mappings (the one
+    /// at or before `offset`, then `mappings_in`'s count limit), and loads each
+    /// one's extent (at most `MAX_MAPPED_EXTENT_LEN` stored bytes) one at a
+    /// time. So it reads and hashes at most `(L / 4096 + 2) × 69,632` bytes,
+    /// about 17 × `L` (≈ 17.9 MB for a 1 MiB read), and holds the output plus
+    /// one extent in memory; the stale-extent retry in `read` doubles the
+    /// work at most. Images within the limits always read, so `check` and the
+    /// reader agree.
     fn read_in(&self, txn: &ReadTransaction, ino: Ino, offset: u64, size: u32) -> Result<Vec<u8>> {
         if size as usize > MAX_IO {
             return vfs(VfsError::InvalidArgument);
@@ -254,21 +259,11 @@ impl Shared {
         mapped.extend(mappings_in(&extmap, ino.0, offset + 1, end)?);
         let store = self.meta.store();
         let mut out = vec![0u8; (end - offset) as usize];
-        let budget = stored_budget(end - offset);
-        let mut loaded = 0u64;
         for (start, m) in mapped {
             let lo = start.max(offset);
             let hi = (start + u64::from(m.logical_len)).min(end);
             if lo >= hi {
                 continue;
-            }
-            loaded += u64::from(m.extent.len);
-            if loaded > budget {
-                return Err(CoreError::Corrupt(format!(
-                    "inode {}: reading {} bytes at {offset} needs more than {budget} stored bytes",
-                    ino.0,
-                    end - offset
-                )));
             }
             let bytes = pipeline::load(store, &m)?;
             let dst = out.get_mut((lo - offset) as usize..(hi - offset) as usize);

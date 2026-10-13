@@ -12,11 +12,12 @@
 
 use std::sync::Arc;
 
-use chonkfs_core::testing::{START, fixture, reopen};
+use chonkfs_core::testing::{START, fixture, reopen, verify_image};
 use chonkfs_core::{ManualClock, Volume};
 use chonkfs_format::{
     DATA_START, DIRENT_TABLE, DirentRecord, EXTMAP_TABLE, ExtentMapping, ExtentRef, FileKind,
-    INODE_TABLE, InodeRecord, MAX_INO, ROOT_INO, dirent_key, extmap_key, inode_key, name_key,
+    INODE_TABLE, InodeRecord, MAX_INO, MAX_MAPPED_EXTENT_LEN, MIN_MAPPING_SPACING, ROOT_INO,
+    dirent_key, extmap_key, inode_key, name_key,
 };
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
@@ -169,15 +170,81 @@ fn many_mappings_in_a_small_read_fail_without_loading_them() {
     let (disk, vol) = open(img);
     let (r, n) = read_during(&disk, || vol.read(Ino(b.ino), None, 0, 4096));
     assert!(is_io(&r), "{r:?}");
-    // Refused on the mapping count, before loading even one extent (without
-    // that check the stored-bytes budget would still allow four).
+    // Refused on the mapping count, before loading even one extent.
     assert!(n < 64 * KIB, "a 4 KiB read read {n} bytes");
 }
 
-/// Mappings far enough apart, but each pointing at a whole 64 KiB extent for
-/// one byte: the stored-bytes budget stops the read.
+/// The most bytes a read of `len` file bytes may ask the disk for: the
+/// format's limits alone allow `1 + ⌈(len − 1) / 4096⌉` mappings, each with
+/// an extent of at most 69,632 bytes (about 17 × `len`), plus `slack` for
+/// metadata pages.
+fn read_bound(len: u64, slack: u64) -> u64 {
+    (1 + (len - 1).div_ceil(MIN_MAPPING_SPACING)) * u64::from(MAX_MAPPED_EXTENT_LEN) + slack
+}
+
+/// Review F4, the reviewer's example: mappings 4096 bytes apart, each over its
+/// own 64 KiB extent. Every limit holds and `check` passes, so the read must
+/// succeed; it is also the costliest layout the limits allow, and stays
+/// within the count-derived bound.
 #[test]
-fn a_read_that_needs_far_more_stored_bytes_than_it_returns_fails() {
+fn a_check_clean_layout_of_dense_mappings_reads_within_the_bound() {
+    let f = fixture(true);
+    let flags = OpenFlags {
+        read: true,
+        write: true,
+        ..OpenFlags::default()
+    };
+    let (e, fh) = f
+        .vol
+        .create(&CTX, Ino::ROOT, b"dense", 0o644, flags, false)
+        .unwrap();
+    let ino = e.attr.ino;
+    // 256 blocks of 64 KiB, block `i` filled with byte `i`: one extent each.
+    for chunk in 0..16u64 {
+        let data: Vec<u8> = (0..16u64)
+            .flat_map(|j| vec![(chunk * 16 + j) as u8; 65536])
+            .collect();
+        f.vol.write(ino, Some(fh), chunk * MIB, &data).unwrap();
+    }
+    f.vol.release(ino, fh);
+    let blocks = chonkfs_core::testing::mappings(&f.vol, ino.0);
+    assert_eq!(blocks.len(), 256);
+    f.vol.close().unwrap();
+    let img = edit(&f.disk.image(), |t| {
+        let mut x = t.open_table(EXTMAP).unwrap();
+        for (i, (off, m)) in (0u64..).zip(&blocks) {
+            assert_eq!(m.extent.len, 65536);
+            x.remove(extmap_key(ino.0, *off).as_slice()).unwrap();
+            let dense = ExtentMapping {
+                logical_len: 4096,
+                ..*m
+            };
+            x.insert(
+                extmap_key(ino.0, i * 4096).as_slice(),
+                dense.encode().as_slice(),
+            )
+            .unwrap();
+        }
+        drop(x);
+        set_inode(t, ino.0, |r| r.size = MIB);
+    });
+    let report = verify_image(img.clone());
+    assert!(report.is_ok(), "{:#?}", report.problems);
+
+    let (disk, vol) = open(img);
+    let (r, n) = read_during(&disk, || vol.read(ino, None, 0, MIB as u32));
+    let want: Vec<u8> = (0..256u64).flat_map(|i| vec![i as u8; 4096]).collect();
+    assert!(r.unwrap() == want, "content differs");
+    assert!(n >= 256 * 64 * KIB, "loads every extent whole: {n}");
+    assert!(n <= read_bound(MIB, MIB), "a 1 MiB read read {n} bytes");
+}
+
+/// Mappings far enough apart, all pointing at one 64 KiB extent for one byte
+/// each (`check` would refuse the sharing; the reader doesn't need to): each
+/// allowed mapping costs one extent load, so the read stays within the
+/// count-derived bound, where an unbounded count would load without limit.
+#[test]
+fn a_read_loads_at_most_one_extent_per_allowed_mapping() {
     let b = base();
     let img = edit(&b.image, |t| {
         let mut x = t.open_table(EXTMAP).unwrap();
@@ -197,10 +264,9 @@ fn a_read_that_needs_far_more_stored_bytes_than_it_returns_fails() {
     });
     let (disk, vol) = open(img);
     let (r, n) = read_during(&disk, || vol.read(Ino(b.ino), None, 0, MIB as u32));
-    assert!(is_io(&r), "{r:?}");
-    // Unbounded: 256 × 64 KiB = 16 MiB loaded. Bounded: at most
-    // 2 MiB + 272 KiB of extents, plus metadata pages.
-    assert!(n < 3 * MIB, "a 1 MiB read read {n} bytes");
+    let got = r.unwrap();
+    assert!((0..256).all(|i| got[i * 4096] == 0xab && got[i * 4096 + 1] == 0));
+    assert!(n <= read_bound(MIB, MIB), "a 1 MiB read read {n} bytes");
 }
 
 #[test]

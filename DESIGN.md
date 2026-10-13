@@ -98,7 +98,7 @@ later: chonkfs-fuse (Linux), chonkfs-winfsp (Windows) on the same vfs trait
 - Tables (exact keys and records in FORMAT.md → File system). **Exist now (M3):** `fs.super`, `fs.inode`, `fs.dirent`, `fs.extmap`, `fs.xattr`, `fs.symlink`, `fs.orphan`, and the allocator's `free` record (stored in the root ring, not in redb; DECISIONS.md → Milestone 2). **Come with M4:** `chunk`, `pack`, `dict`.
   - `inode`: id → kind, mode, owner, link count, size, times, flags (extended attributes live in `xattr`).
   - `dirent`: (parent, name-key) → inode. The name key is NFD-normalized, and case-folded as well on case-insensitive images; the original name is stored alongside.
-  - `extmap`: (inode, file offset) → mapping (codec, transform, logical length, extent). M3 maps 64 KiB blocks straight to raw extents; M4's chunk and pack references join as new mapping kinds. Mappings are capped (64 KiB logical, 68 KiB stored per direct mapping, starts ≥ 4 KiB apart) so a crafted image can't make one read load and hash gigabytes; new kinds bring their own caps (FORMAT.md → Extent mapping).
+  - `extmap`: (inode, file offset) → mapping (codec, transform, logical length, extent). M3 maps 64 KiB blocks straight to raw extents; M4's chunk and pack references join as new mapping kinds. Mappings are capped (64 KiB logical, 68 KiB stored per direct mapping, starts ≥ 4 KiB apart) so a crafted image can't make one read load and hash gigabytes (at most ≈ 17 × the requested length, from these caps alone); new kinds bring their own caps (FORMAT.md → Extent mapping).
   - `xattr`, `symlink`, `orphan` (unlinked files still open): as named.
   - `chunk`: hash → (pack, offset, len, refcount).
   - `pack`: id → (extent, codec, live bytes, recovery-data ref).
