@@ -91,7 +91,12 @@ pub fn try_within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 
 /// Waits (bounded, polling) for a child to exit.
 pub fn wait_child(child: &mut Child) -> Option<ExitStatus> {
-    let deadline = Instant::now() + BOUND;
+    wait_child_for(child, BOUND)
+}
+
+/// [`wait_child`] with a caller-chosen bound.
+pub fn wait_child_for(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + limit;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Some(status),
@@ -101,8 +106,15 @@ pub fn wait_child(child: &mut Child) -> Option<ExitStatus> {
     }
 }
 
-/// Runs a command to completion with a bounded wait.
+/// Runs a command to completion with a bounded wait ([`BOUND`]).
 pub fn run_bounded(cmd: &mut Command) -> Output {
+    run_for(cmd, BOUND)
+}
+
+/// Runs a command to completion, waiting at most `limit`; on timeout this
+/// panics and leaves the process alone (it may be stuck in the kernel on a
+/// wedged mount, where a kill can't help and must not be attempted blindly).
+pub fn run_for(cmd: &mut Command, limit: Duration) -> Output {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -111,9 +123,9 @@ pub fn run_bounded(cmd: &mut Command) -> Output {
         .unwrap();
     let out = drain(child.stdout.take().unwrap());
     let err = drain(child.stderr.take().unwrap());
-    let Some(status) = wait_child(&mut child) else {
+    let Some(status) = wait_child_for(&mut child, limit) else {
         panic!(
-            "command {cmd:?} (pid {}) didn't finish within {BOUND:?}",
+            "command {cmd:?} (pid {}) didn't finish within {limit:?}",
             child.id()
         );
     };
@@ -213,6 +225,12 @@ impl Env {
 
     pub fn chonkfs<S: AsRef<std::ffi::OsStr>>(&self, args: &[S]) -> Output {
         run_bounded(self.command().args(args))
+    }
+
+    /// [`chonkfs`](Self::chonkfs) with a longer bound, for volumes holding
+    /// gigabytes (the closing commit and the checks take a while).
+    pub fn chonkfs_for<S: AsRef<std::ffi::OsStr>>(&self, args: &[S], limit: Duration) -> Output {
+        run_for(self.command().args(args), limit)
     }
 
     /// A new image `<stem>.chonk` in the temp dir.

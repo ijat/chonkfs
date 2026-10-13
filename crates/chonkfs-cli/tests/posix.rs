@@ -654,12 +654,11 @@ fn hard_links() {
         pause();
         fs::remove_file(&a).unwrap();
         assert_eq!(read_all(&b), b"changed");
-        // FSKit refreshes the item named by an unlink, not its other links
-        // (I-COHERENT): a stale nlink of the *other* name is a recorded
-        // limitation, so report it and only require the data and the name.
+        // The surviving names see the new link count (measured: FSKit
+        // re-fetches them; a stale value here would be an I-COHERENT
+        // limitation to record).
         let nlink_b = fs::metadata(&b).unwrap().nlink();
-        eprintln!("nlink of surviving link after unlink of another: {nlink_b} (want 2 of 3 left)");
-        assert!(nlink_b == 2, "nlink after unlink: {nlink_b}");
+        assert_eq!(nlink_b, 2, "nlink of a surviving link after an unlink");
         assert!(ctime(&b) >= ctime_before);
         fs::remove_file(&b).unwrap();
         assert_eq!(fs::metadata(&c).unwrap().nlink(), 1);
