@@ -34,7 +34,8 @@ enum Command {
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u8).range(0..=50))]
         recovery: u8,
     },
-    /// Verify an image: header copies, every metadata copy, allocator, redb.
+    /// Verify an image: header copies, every metadata copy, allocator, redb, and
+    /// the file system (directory tree, link counts, file data and space).
     Check {
         /// Image to check (opened read-only; never modified).
         path: PathBuf,

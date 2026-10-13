@@ -70,7 +70,7 @@ Tables (v1):
 ## File system
 The file system is a set of redb tables in the metadata store (so it is mirrored, checksummed and committed like all metadata). Keys are `&[u8]` and sort bytewise, so **every integer inside a key is big-endian** (byte order = numeric order); values are little-endian like the rest of the format. Decoders ignore trailing bytes of a value (records may grow) and reject everything else that is malformed. `chonkfs-format` (`fs.rs`, `keys.rs`, `names.rs`) is the reference.
 
-An image without the `fs.*` tables is a bare metadata image (the 0.1.0 `basic.chonk` fixture is one); the file-system layer refuses to mount it ("created before the file system existed; recreate it").
+An image without the `fs.*` tables is a bare metadata image (the 0.1.0 `basic.chonk` fixture is one; `fs-basic.chonk` is the file-system fixture: nested directories, files from 0 bytes to 200 KiB, a sparse file, a symlink, a hard link, extended attributes, a FIFO, a mixed-case name and an NFC name); the file-system layer refuses to mount it ("created before the file system existed; recreate it").
 
 ### Tables
 | Table | Key | Value |
@@ -144,14 +144,15 @@ The algorithm is defined by two crates, pinned exactly: `unicode-normalization 0
 A valid image satisfies these (`chonkfs check` verifies them):
 - **Namespace.**
   - Every directory entry's inode exists and has the entry's kind.
-  - Non-directories have `nlink` = the number of entries naming them.
-  - Each non-root directory is named by exactly one entry, its `parent` is that entry's directory, and its `nlink` = 2 + its child directories. The root has `parent` 1 and no entry; its `nlink` is computed the same way.
+  - Non-directories have `nlink` = the number of entries naming them, and `parent` 0.
+  - Each non-root directory is named by exactly one entry, its `parent` is that entry's directory, and its `nlink` = 2 + its child directories. The root has `parent` 1 and no entry; its `nlink` is computed the same way. A directory with `nlink` 0 (removed while still open) has no entry and no children.
   - Every inode is reachable from the root or listed in `fs.orphan`, and `fs.orphan` lists exactly the inodes with `nlink` 0.
   - Each entry's key equals `dirent_key(parent, name_key(original name))`.
   - Symlinks, and only symlinks, have an `fs.symlink` row, and its length equals `size`.
   - `next_ino` is greater than every inode number.
   - A directory's `size` is its number of entries.
-- **Data.** Mappings exist only for regular files; per file they are sorted by offset and don't overlap; they lie inside `[0, size)`; `logical_len ≥ 1`; codec and transform ids are known (to the reader that wants the data); a raw mapping has `logical_len ≤ extent.len`; every extent passes its checksum.
+  - Every `fs.xattr` row belongs to an existing inode, has a name of 1 to 255 bytes and a decodable value.
+- **Data.** Mappings exist only for regular files; per file they are sorted by offset and don't overlap; they lie inside `[0, size)`; `logical_len ≥ 1`; codec and transform ids are known (to the reader that wants the data); a raw mapping has `logical_len ≤ extent.len`; every extent is in slice 0, block-aligned, inside the extent area (`offset + len ≤ data_end`) and passes its checksum. The reader accepts any sorted, non-overlapping layout, not just the writer's block-aligned one.
 - **Space.** Every extent referenced by a mapping is referenced once, lies in allocated space, and overlaps no other live extent and no free or pending range; allocated space is exactly the live extents plus pending frees.
 
 ## Commit protocol

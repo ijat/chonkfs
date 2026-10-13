@@ -14,7 +14,7 @@ DESIGN.md      design doc
 FORMAT.md      on-disk format spec (keep in sync with crates/chonkfs-format)
 STATE.md       resume point for the next agent
 crates/        product code (Cargo workspace; layout below)
-tests/fixtures/images/<version>/   golden images, read by crates/chonkfs-meta/tests/golden.rs
+tests/fixtures/images/<version>/   golden images, read by crates/chonkfs-meta/tests/golden.rs and crates/chonkfs-core/tests/golden.rs
 spikes/        throwaway experiments, not product code (see spikes/CLAUDE.md)
 ```
 

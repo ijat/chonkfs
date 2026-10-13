@@ -5,13 +5,14 @@ use std::sync::Arc;
 use chonkfs_format::{
     ExtentMapping, InodeRecord, Settings, decode_extmap_key, extmap_key, inode_key, inode_range,
 };
-use chonkfs_meta::{Meta, VerifyReport};
+use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{CreateOptions, OpenOptions, Store};
 use chonkfs_vfs::Timestamp;
-use redb::{ReadableDatabase, ReadableTable};
+use redb::ReadableDatabase;
 
 use crate::clock::ManualClock;
+use crate::fsck::{FsckReport, fsck};
 use crate::schema::{EXTMAP, INODE, ORPHAN, SUPER, bounds, list_orphans};
 use crate::volume::{Owner, Volume, VolumeOptions};
 
@@ -241,15 +242,15 @@ pub fn force_commit(vol: &Volume) {
     vol.shared.meta.commit().expect("commit");
 }
 
-/// Opens the image bytes read-only and runs the full metadata check with every
-/// file data extent counted as live: checksums, overlaps between live,
-/// free and pending ranges, and leaked space.
+/// Opens the image bytes read-only and runs [`fsck`](crate::fsck): every
+/// invariant of the namespace and the data mappings, every checksum, no overlaps,
+/// no leaked space.
 ///
 /// # Panics
 ///
-/// If the image doesn't open or a mapping row doesn't decode.
+/// If the image doesn't open or the check can't run.
 #[allow(clippy::expect_used)]
-pub fn verify_image(image: Vec<u8>) -> VerifyReport {
+pub fn verify_image(image: Vec<u8>) -> FsckReport {
     let (store, _) = Store::open(
         SimDisk::from_image(image),
         OpenOptions {
@@ -259,21 +260,7 @@ pub fn verify_image(image: Vec<u8>) -> VerifyReport {
     )
     .expect("open store");
     let mut meta = Meta::open(Arc::new(store)).expect("open meta");
-    let extents: Vec<(&'static str, _)> = {
-        let txn = meta.db().begin_read().expect("read txn");
-        let t = txn.open_table(EXTMAP).expect("extmap table");
-        t.iter()
-            .expect("iter")
-            .map(|row| {
-                let (_, v) = row.expect("row");
-                (
-                    "file data",
-                    ExtentMapping::decode(v.value()).expect("mapping").extent,
-                )
-            })
-            .collect()
-    };
-    meta.verify_with(&extents).expect("verify")
+    fsck(&mut meta).expect("fsck")
 }
 
 /// How many waits the volume's committer thread has finished: lets a test

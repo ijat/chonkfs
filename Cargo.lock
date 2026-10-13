@@ -214,6 +214,8 @@ dependencies = [
  "chonkfs-vfs",
  "proptest",
  "redb",
+ "rustix",
+ "tempfile",
  "thiserror",
  "tracing",
 ]

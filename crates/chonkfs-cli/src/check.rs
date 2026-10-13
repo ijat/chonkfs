@@ -1,10 +1,12 @@
-//! `chonkfs check`: read-only verification. Exit status 0 = clean,
+//! `chonkfs check`: read-only verification of the container, the metadata and
+//! the file system on top. Exit status 0 = clean,
 //! 1 = problems found, 2 = couldn't check at all.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use chonkfs_core::{FsStats, fsck};
 use chonkfs_format::{Level, VolumeState};
 use chonkfs_meta::{Meta, MetaError};
 use chonkfs_store::{FileBacking, OpenOptions, Store};
@@ -84,12 +86,16 @@ pub(crate) fn run(path: &Path, rollback: usize) -> Result<bool> {
             if meta.repaired_on_open() {
                 problems.push("metadata needed repair on open".into());
             }
-            let v = meta.verify()?;
+            let fs = fsck(&mut meta)?;
+            let v = &fs.metadata;
             println!(
                 "metadata  {} bytes in {} blocks, {} extent copies verified",
                 v.logical_len, v.blocks, v.copies_checked
             );
-            problems.extend(v.problems);
+            if fs.stats.has_file_system {
+                print_stats(&fs.stats);
+            }
+            problems.extend(fs.problems);
         }
         Err(MetaError::Missing) => problems.push("image has no metadata store".into()),
         Err(e) => problems.push(format!("metadata: {e}")),
@@ -115,6 +121,17 @@ pub(crate) fn run(path: &Path, rollback: usize) -> Result<bool> {
         }
         Ok(false)
     }
+}
+
+fn print_stats(s: &FsStats) {
+    println!(
+        "files     {} files, {} directories, {} symlinks, {} other",
+        s.files, s.dirs, s.symlinks, s.specials
+    );
+    println!(
+        "data      {} bytes in {} extents ({} bytes stored), {} extended attributes, {} unlinked",
+        s.file_bytes, s.extents, s.stored_bytes, s.xattrs, s.orphans
+    );
 }
 
 fn hex(bytes: &[u8]) -> String {

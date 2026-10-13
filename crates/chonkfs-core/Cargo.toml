@@ -23,6 +23,8 @@ tracing.workspace = true
 [dev-dependencies]
 chonkfs-core = { path = ".", features = ["testing"] }
 proptest.workspace = true
+rustix.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

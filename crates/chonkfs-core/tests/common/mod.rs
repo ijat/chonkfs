@@ -122,3 +122,205 @@ pub fn assert_image_clean(f: &Fixture, what: &str) {
     let report = chonkfs_core::testing::verify_image(f.disk.image());
     assert!(report.is_ok(), "{what}: {:?}", report.problems);
 }
+
+// ---- whole-tree snapshots and the golden tree (fsck, crash and golden tests) ----
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use chonkfs_core::VolumeOptions;
+use chonkfs_meta::Meta;
+use chonkfs_store::testing::SimDisk;
+use chonkfs_store::{OpenOptions, Store};
+use chonkfs_vfs::{FileKind, XattrMode};
+
+/// What a test compares about one file-system object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Node {
+    pub ino: u64,
+    pub kind: FileKind,
+    pub perm: u16,
+    pub nlink: u32,
+    pub size: u64,
+    /// File bytes, or a symlink's target; empty for everything else.
+    pub content: Vec<u8>,
+    pub xattrs: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+/// Every object of a volume by absolute path (the root is `/`).
+pub type Tree = BTreeMap<String, Node>;
+
+/// Opens an image read-only, as `chonkfs check` and a recovery would.
+pub fn open_read_only(image: Vec<u8>) -> Volume {
+    let (store, _) = Store::open(
+        SimDisk::from_image(image),
+        OpenOptions {
+            writable: false,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let meta = Meta::open(Arc::new(store)).unwrap();
+    Volume::open(meta, VolumeOptions::default()).unwrap()
+}
+
+/// All bytes of a regular file.
+pub fn read_all(v: &Volume, ino: Ino, size: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    while (out.len() as u64) < size {
+        let chunk = v
+            .read(ino, None, out.len() as u64, chonkfs_core::MAX_IO as u32)
+            .unwrap();
+        assert!(!chunk.is_empty(), "short read at {}", out.len());
+        out.extend_from_slice(&chunk);
+    }
+    out.truncate(size as usize);
+    out
+}
+
+/// Walks the whole volume through the `Filesystem` API.
+pub fn snapshot(v: &Volume) -> Tree {
+    let mut tree = Tree::new();
+    let root = v.getattr(ROOT, None).unwrap();
+    tree.insert("/".into(), node(v, &root));
+    walk(v, ROOT, "", &mut tree);
+    tree
+}
+
+fn node(v: &Volume, a: &Attr) -> Node {
+    let content = match a.kind {
+        FileKind::File => read_all(v, a.ino, a.size),
+        FileKind::Symlink => v.readlink(a.ino).unwrap(),
+        _ => Vec::new(),
+    };
+    let xattrs = v
+        .listxattr(a.ino)
+        .unwrap()
+        .into_iter()
+        .map(|n| {
+            let value = v.getxattr(a.ino, &n).unwrap();
+            (n, value)
+        })
+        .collect();
+    Node {
+        ino: a.ino.0,
+        kind: a.kind,
+        perm: a.perm,
+        nlink: a.nlink,
+        size: a.size,
+        content,
+        xattrs,
+    }
+}
+
+fn walk(v: &Volume, dir: Ino, prefix: &str, tree: &mut Tree) {
+    let mut entries = Vec::new();
+    v.readdir(dir, None, 0, &mut |e| {
+        if e.name != b"." && e.name != b".." {
+            entries.push((e.ino, String::from_utf8(e.name.clone()).unwrap()));
+        }
+        true
+    })
+    .unwrap();
+    for (ino, name) in entries {
+        let path = format!("{prefix}/{name}");
+        let attr = v.getattr(ino, None).unwrap();
+        tree.insert(path.clone(), node(v, &attr));
+        if attr.kind == FileKind::Dir {
+            walk(v, ino, &path, tree);
+        }
+    }
+}
+
+/// Writes `data` at `offset` through a fresh handle-less call.
+pub fn put(v: &Volume, ino: Ino, offset: u64, data: &[u8]) {
+    assert_eq!(
+        v.write(ino, None, offset, data).unwrap() as usize,
+        data.len()
+    );
+}
+
+/// Creates `name` in `parent` with `data` and returns its inode (the
+/// lookup reference is dropped).
+pub fn file_with(v: &Volume, parent: Ino, name: &str, data: &[u8]) -> Ino {
+    let ino = touch(v, parent, name);
+    if !data.is_empty() {
+        put(v, ino, 0, data);
+    }
+    ino
+}
+
+pub fn set_xattr(v: &Volume, ino: Ino, name: &str, value: &[u8]) {
+    v.setxattr(&CTX, ino, name.as_bytes(), value, XattrMode::Upsert)
+        .unwrap();
+}
+
+/// The inodes of the objects in [`golden_tree`] that tests want to find again.
+#[derive(Debug, Clone, Copy)]
+pub struct Golden {
+    pub docs: Ino,
+    pub guide: Ino,
+    pub data: Ino,
+    pub one_byte: Ino,
+    pub sparse: Ino,
+    pub sym: Ino,
+    pub fifo: Ino,
+}
+
+pub const SPARSE_TAIL: u64 = 1 << 20;
+
+/// Fills a fresh volume with the tree of the golden fixture: nested
+/// directories, files of every interesting size (empty, 1 byte, one block,
+/// one block + 1, 200 KiB), a sparse file, a symlink, a hard link, extended
+/// attributes (one empty), a FIFO, `Readme.md` and an NFC `café`.
+pub fn golden_tree(v: &Volume) -> Golden {
+    let docs = mkdir(v, ROOT, "docs");
+    let guide = mkdir(v, docs, "guide");
+    let data = mkdir(v, ROOT, "data");
+    let links = mkdir(v, ROOT, "links");
+    file_with(
+        v,
+        docs,
+        "Readme.md",
+        b"# chonkfs\n\nA compressing volume.\n",
+    );
+    file_with(
+        v,
+        guide,
+        "caf\u{e9}",
+        "coffee, d\u{e9}j\u{e0} vu\n".as_bytes(),
+    );
+    file_with(v, data, "empty", b"");
+    let one_byte = file_with(v, data, "one-byte", b"x");
+    file_with(v, data, "block-64k", &pattern(1, 65536));
+    file_with(v, data, "block-64k-plus-1", &pattern(2, 65537));
+    file_with(v, data, "file-200k", &pattern(3, 200 * 1024));
+    let sparse = file_with(v, data, "sparse", &pattern(4, 100));
+    put(v, sparse, SPARSE_TAIL, &pattern(5, 100));
+    let sym = {
+        let e = v.symlink(&CTX, links, b"sym", b"../data/one-byte").unwrap();
+        v.forget(e.attr.ino, 1);
+        e.attr.ino
+    };
+    let e = v.link(&CTX, one_byte, links, b"hard").unwrap();
+    v.forget(e.attr.ino, 1);
+    let fifo = {
+        let e = v
+            .mknod(&CTX, ROOT, b"pipe", FileKind::Fifo, 0o600, 0)
+            .unwrap();
+        v.forget(e.attr.ino, 1);
+        e.attr.ino
+    };
+    set_xattr(v, one_byte, "user.note", b"hello");
+    set_xattr(v, one_byte, "user.empty", b"");
+    set_xattr(v, docs, "user.kind", b"directory");
+    Golden {
+        docs,
+        guide,
+        data,
+        one_byte,
+        sparse,
+        sym,
+        fifo,
+    }
+}

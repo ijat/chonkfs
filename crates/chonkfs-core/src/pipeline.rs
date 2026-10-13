@@ -30,7 +30,7 @@ pub(crate) fn encode(data: &[u8]) -> Encoded<'_> {
 }
 
 /// Fails unless this build can decode `m`.
-fn check_ids(m: &ExtentMapping) -> Result<()> {
+pub(crate) fn check_ids(m: &ExtentMapping) -> Result<()> {
     if m.transform != TransformId::NONE {
         return Err(CoreError::UnsupportedTransform(m.transform.0));
     }
