@@ -359,6 +359,13 @@ const QUARANTINE: &str = "com.apple.quarantine";
 /// 1 KiB).
 const MAX_QUARANTINE_LEN: usize = 64 * 1024;
 
+/// "No such attribute": `ENOATTR` on the BSDs, `ENODATA` on Linux.
+#[cfg(target_vendor = "apple")]
+const NO_ATTRIBUTE: rustix::io::Errno = rustix::io::Errno::NOATTR;
+/// "No such attribute": `ENOATTR` on the BSDs, `ENODATA` on Linux.
+#[cfg(not(target_vendor = "apple"))]
+const NO_ATTRIBUTE: rustix::io::Errno = rustix::io::Errno::NODATA;
+
 /// The image file's own `com.apple.quarantine` value, if it has one.
 ///
 /// A downloaded image is quarantined, but the attacker controls every
@@ -376,7 +383,7 @@ fn quarantine_of(image: &Path) -> Result<Option<Vec<u8>>> {
     ) {
         Ok(_) => Ok(Some(value)),
         // No attribute, or a file system without attributes: not quarantined.
-        Err(rustix::io::Errno::NOATTR | rustix::io::Errno::NOTSUP) => Ok(None),
+        Err(e) if e == NO_ATTRIBUTE || e == rustix::io::Errno::NOTSUP => Ok(None),
         Err(e) => Err(anyhow!(
             "can't check whether {} is quarantined: {e}",
             image.display()
