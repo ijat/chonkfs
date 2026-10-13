@@ -19,7 +19,10 @@ pub use crate::cache::PackCacheStats;
 use crate::clock::ManualClock;
 use crate::data::MAX_IO;
 use crate::fsck::{FsckReport, fsck};
-use crate::schema::{CHUNK, EXTMAP, INODE, ORPHAN, PACK, SUPER, XATTR, bounds, list_orphans};
+use crate::release::release;
+use crate::schema::{
+    CHUNK, EXTMAP, INODE, ORPHAN, PACK, PackedTables, SUPER, Tables, XATTR, bounds, list_orphans,
+};
 use crate::volume::{Owner, Volume, VolumeOptions};
 
 /// The owner of the root directory in test volumes.
@@ -357,15 +360,14 @@ pub fn tickets_taken(vol: &Volume) -> u64 {
 /// Turns the whole content of regular file `ino` into kind-2 form on the
 /// 1 MiB grid: one chunk and one pack per cell, each pack compressed as the
 /// policy picks (zstd, or raw if that doesn't shrink it), chunks shared with
-/// identical cells already present (I-REF kept), the old direct extents freed.
-/// A stand-in for squeeze (which doesn't exist yet) that makes well-formed
-/// packed files; it bypasses the epoch lock, so call it on an idle volume,
-/// and commit afterwards (`force_commit`).
+/// identical cells already present (I-REF kept), the old mappings released
+/// (`release`). A stand-in for squeeze (which doesn't exist yet) that makes
+/// well-formed packed files; it bypasses the epoch lock, so call it on an idle
+/// volume, and commit afterwards (`force_commit`).
 ///
 /// # Panics
 ///
-/// If the volume isn't packed, the file has kind-2 mappings already, or any
-/// database or store call fails.
+/// If the volume isn't packed, or any database or store call fails.
 pub fn pack_file(vol: &Volume, ino: u64) {
     pack_file_as(vol, ino, None);
 }
@@ -392,18 +394,21 @@ pub fn pack_file_as(vol: &Volume, ino: u64, codec: Option<CodecId>) {
     let registry = CodecRegistry::builtin();
     let store = vol.shared.meta.store();
     let txn = vol.shared.meta.begin_write().expect("write txn");
-    let mut dropped = Vec::new();
+    let mut freed = Vec::new();
     {
-        let mut extmap = txn.open_table(EXTMAP).expect("extmap table");
-        let mut chunk = txn.open_table(CHUNK).expect("chunk table");
-        let mut pack = txn.open_table(PACK).expect("pack table");
-        let mut sup = txn.open_table(SUPER).expect("super table");
-        extmap
+        let mut t = Tables::open(&txn, true).expect("tables");
+        let mut dropped = Vec::new();
+        t.extmap
             .retain_in::<&[u8], _>(bounds(&inode_range(ino)), |_, v| {
                 dropped.push(Mapping::decode(v).expect("mapping"));
                 false
             })
             .expect("drop the old mappings");
+        for m in &dropped {
+            release(&mut t, m, &mut freed).expect("release an old mapping");
+        }
+        let PackedTables { chunk, pack } = t.packed.as_mut().expect("packed tables");
+        let (extmap, sup) = (&mut t.extmap, &mut t.sup);
         let mut next = sup
             .get(NEXT_PACK_KEY)
             .expect("get next_pack")
@@ -472,10 +477,6 @@ pub fn pack_file_as(vol: &Volume, ino: u64, codec: Option<CodecId>) {
         sup.insert(NEXT_PACK_KEY, next).expect("set next_pack");
     }
     txn.commit().expect("commit");
-    let freed: Vec<ExtentRef> = dropped
-        .iter()
-        .map(|m| m.direct().expect("a file with only direct mappings").extent)
-        .collect();
     vol.shared.free_extents(&freed);
 }
 
@@ -519,6 +520,56 @@ pub fn chunk_rows(vol: &Volume) -> Vec<(ChunkId, ChunkRecord)> {
             )
         })
         .collect()
+}
+
+/// I-REF recounted on the volume's current rows (committed transactions,
+/// whether or not the store has committed them yet): every chunk's refcount
+/// equals the kind-2 rows naming it, every pack's `live_bytes` the sum of its
+/// chunks' lengths, and no pack is without chunks. One line per mismatch.
+///
+/// # Panics
+///
+/// If the database can't be read or a row doesn't decode.
+#[allow(clippy::expect_used)]
+pub fn ref_problems(vol: &Volume) -> Vec<String> {
+    use std::collections::BTreeMap;
+    let txn = vol.shared.meta.db().begin_read().expect("read txn");
+    let extmap = txn.open_table(EXTMAP).expect("extmap table");
+    let mut refs: BTreeMap<ChunkId, u64> = BTreeMap::new();
+    for row in extmap.iter().expect("iter") {
+        let (_, v) = row.expect("row");
+        if let Mapping::Chunk(c) = Mapping::decode(v.value()).expect("mapping") {
+            *refs.entry(c.chunk).or_default() += 1;
+        }
+    }
+    let mut problems = Vec::new();
+    let mut live: BTreeMap<u64, u64> = BTreeMap::new();
+    for (id, rec) in chunk_rows(vol) {
+        let named = refs.remove(&id).unwrap_or(0);
+        if named != rec.refcount {
+            problems.push(format!(
+                "chunk {id:?}: refcount {} but {named} rows",
+                rec.refcount
+            ));
+        }
+        *live.entry(rec.pack).or_default() += u64::from(rec.len);
+    }
+    for (id, named) in refs {
+        problems.push(format!("{named} rows name missing chunk {id:?}"));
+    }
+    for (id, rec) in pack_rows(vol) {
+        let held = live.remove(&id).unwrap_or(0);
+        if held != u64::from(rec.live_bytes) {
+            problems.push(format!(
+                "pack {id}: live_bytes {} but its chunks hold {held}",
+                rec.live_bytes
+            ));
+        }
+    }
+    for (id, _) in live {
+        problems.push(format!("chunks name missing pack {id}"));
+    }
+    problems
 }
 
 /// The `next_pack` row of `fs.super`, if there is one.

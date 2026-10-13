@@ -808,3 +808,62 @@ fn inconsistent_pack_records_fail_before_any_pack_io() {
         );
     }
 }
+
+/// A write of `L` bytes decodes at most `2 + ⌈L / 262,144⌉` packs: the kind-2
+/// mapping reaching into its first block from before, plus those starting in
+/// the blocks it touches (at most one per 256 KiB, as for reads). Measured on
+/// the densest layout `check` accepts (kind-2 mappings every 256 KiB, each over
+/// its own distinct pack, cache off), for writes starting on and off the
+/// mappings' boundaries; each write must also leave the image clean.
+#[test]
+fn a_write_into_dense_kind_2_data_decodes_within_the_bound() {
+    let step = MIN_CHUNK_MAPPING_SPACING;
+    for (offset, len) in [
+        (0, 1),
+        (1, MIB),
+        (step - 1, 2),
+        (step + 64 * KIB + 7, MIB),
+        (3 * step + 1, 300 * KIB),
+        (5 * step - 10, 20),
+    ] {
+        let f = uncached();
+        let ino = empty_file(&f.vol, b"dense");
+        let count = 9u64;
+        let mut model = Vec::new();
+        for i in 0..count {
+            let raw = noise(40 + i, MIB as usize);
+            let chunk = plant_raw_pack(&f.vol, i + 1, &raw, 1);
+            put_mapping_row(&f.vol, ino, i * step, &chunk_mapping(chunk, 0, step as u32));
+            model.extend_from_slice(&raw[..step as usize]);
+        }
+        set_next_pack(&f.vol, Some(count + 1));
+        edit_inode(&f.vol, ino, |r| r.size = count * step);
+        force_commit(&f.vol);
+
+        let data = noise(99, len as usize);
+        let decoded = pack_cache_stats(&f.vol).decode_bytes;
+        f.vol.write(Ino(ino), None, offset, &data).unwrap();
+        let packs = (pack_cache_stats(&f.vol).decode_bytes - decoded) / MIB;
+        let bound = 2 + len.div_ceil(step);
+        assert!(
+            packs >= 1 && packs <= bound,
+            "{offset}+{len}: {packs} > {bound}"
+        );
+
+        let end = (offset + len) as usize;
+        model.resize(model.len().max(end), 0);
+        model[offset as usize..end].copy_from_slice(&data);
+        let mut got = Vec::new();
+        while got.len() < model.len() {
+            let part = f
+                .vol
+                .read(Ino(ino), None, got.len() as u64, MIB as u32)
+                .unwrap();
+            got.extend(part);
+        }
+        assert!(got == model, "{offset}+{len}: content differs");
+        force_commit(&f.vol);
+        let report = verify_image(f.disk.image());
+        assert!(report.is_ok(), "{offset}+{len}: {:#?}", report.problems);
+    }
+}

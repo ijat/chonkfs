@@ -25,6 +25,7 @@ mod open;
 mod orphan;
 mod pipeline;
 mod refs;
+mod release;
 mod schema;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

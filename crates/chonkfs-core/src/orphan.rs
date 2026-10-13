@@ -2,13 +2,15 @@
 //!
 //! An inode whose link count reached 0 is listed in `fs.orphan` and keeps all
 //! its rows until the kernel has forgotten it and no handle is open. Purging
-//! deletes the rows in one transaction and only then frees the data extents
-//! (I-DEFER): freed before the transaction commits, a crash could leave a
-//! committed inode pointing at reusable space.
+//! deletes the rows in one transaction, releasing every mapping (see
+//! `release.rs`: kind-1 extents, and chunk references that may free packs),
+//! and only then frees the space (I-DEFER): freed before the transaction
+//! commits, a crash could leave a committed inode pointing at reusable space.
 
-use chonkfs_format::{ExtentMapping, ExtentRef, inode_key, inode_range};
+use chonkfs_format::{ExtentRef, Mapping, inode_key, inode_range};
 
 use crate::error::{CoreError, Result};
+use crate::release::release;
 use crate::schema::{Tables, bounds, list_orphans};
 use crate::volume::Shared;
 
@@ -52,20 +54,21 @@ impl Shared {
     }
 }
 
-/// Removes every row of `ino` and collects its data extents.
+/// Removes every row of `ino` and releases its mappings; the space that frees
+/// is appended to `extents`.
 fn purge_one(t: &mut Tables<'_>, ino: u64, extents: &mut Vec<ExtentRef>) -> Result<()> {
     let key = inode_key(ino);
     t.inode.remove(key.as_slice())?;
     t.symlink.remove(key.as_slice())?;
     t.orphan.remove(key.as_slice())?;
     let range = inode_range(ino);
-    let mut mappings: Vec<Result<ExtentMapping>> = Vec::new();
+    let mut mappings: Vec<Result<Mapping>> = Vec::new();
     t.extmap.retain_in::<&[u8], _>(bounds(&range), |_, v| {
-        mappings.push(ExtentMapping::decode(v).map_err(CoreError::from));
+        mappings.push(Mapping::decode(v).map_err(CoreError::from));
         false
     })?;
     for m in mappings {
-        extents.push(m?.extent);
+        release(t, &m?, extents)?;
     }
     t.xattr
         .retain_in::<&[u8], _>(bounds(&range), |_, _| false)?;

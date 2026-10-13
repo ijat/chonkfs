@@ -9,9 +9,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chonkfs_core::testing::{
-    chunk_rows, committed_sequence, extmap_row, fixture_with, force_commit, mappings,
-    pack_cache_stats, pack_file, pack_file_as, pack_rows, put_chunk_row, put_mapping_row,
-    put_pack_row, remove_chunk_row, reopen, set_extmap_row, verify_image, write_extent,
+    chunk_rows, committed_sequence, edit_inode, extmap_row, fixture_with, force_commit, has_failed,
+    mappings, pack_cache_stats, pack_file, pack_file_as, pack_rows, put_chunk_row, put_mapping_row,
+    put_pack_row, ref_problems, remove_chunk_row, remove_pack_row, reopen, set_extmap_row,
+    set_next_pack, verify_image, write_extent,
 };
 use chonkfs_core::{Clock, FILE_BLOCK, MAX_FILE_SIZE, MAX_IO, Volume};
 use chonkfs_format::{
@@ -821,11 +822,25 @@ fn a_mapping_longer_than_its_extent_is_damage() {
 
 const MIB: usize = 1 << 20;
 
-/// A file of `len` bytes of `pattern(seed)` made into raw packs on the grid.
+/// Bytes that don't repeat (xorshift), so no two 1 MiB cells are equal
+/// unless they come from the same seed and offset.
+fn noise(seed: u8, len: usize) -> Vec<u8> {
+    let mut x = (u64::from(seed) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// A file of `len` bytes of `noise(seed)` made into raw packs on the grid.
 fn packed_raw(f: &Fixture, name: &str, seed: u8, len: usize) -> (Ino, Vec<u8>) {
     let (ino, fh) = create_file(&f.vol, ROOT, name);
     f.vol.release(ino, fh);
-    let data = pattern(seed, len);
+    let data = noise(seed, len);
     for (i, part) in data.chunks(MIB).enumerate() {
         write(f, ino, (i * MIB) as u64, part);
     }
@@ -1114,18 +1129,426 @@ mod model {
     }
 }
 
-/// Until kind-2 data can be rewritten, a write or a shrinking truncate that
-/// reaches it fails without changing anything.
+// ---- changing kind-2 data: the mapping-release class (C-RELEASE, I-REF) ----
+
+/// I-REF on the live rows, then the committed image with exact space
+/// accounting (fsck recounts refcounts and live bytes too).
+fn assert_refs_clean(f: &Fixture, what: &str) {
+    let problems = ref_problems(&f.vol);
+    assert!(problems.is_empty(), "{what}: {problems:#?}");
+    assert_image_clean(f, what);
+}
+
+/// `(offset, logical_len, is kind 2)` of every mapping of `ino`.
+fn layout(f: &Fixture, ino: Ino) -> Vec<(u64, u32, bool)> {
+    mappings(&f.vol, ino.0)
+        .into_iter()
+        .map(|(o, m)| (o, m.logical_len(), matches!(m, Mapping::Chunk(_))))
+        .collect()
+}
+
+/// The layout of `len` bytes of kind-1 blocks from `from`.
+fn blocks(from: u64, len: usize) -> Vec<(u64, u32, bool)> {
+    (0..len.div_ceil(B))
+        .map(|i| {
+            let n = (len - i * B).min(B);
+            (from + (i * B) as u64, n as u32, false)
+        })
+        .collect()
+}
+
+fn overwrite(model: &mut Vec<u8>, off: usize, data: &[u8]) {
+    let end = off + data.len();
+    if model.len() < end {
+        model.resize(end, 0);
+    }
+    model[off..end].copy_from_slice(data);
+}
+
 #[test]
-fn changing_packed_data_fails_safe() {
+fn a_write_into_packed_data_rewrites_only_the_chunks_it_touches() {
     let f = fixture(false);
-    let (ino, data) = packed_raw(&f, "f", 6, 2 * MIB);
+    let (ino, mut model) = packed_raw(&f, "f", 6, 2 * MIB + 777);
     force_commit(&f.vol);
-    let before = mappings(&f.vol, ino.0);
-    assert!(f.vol.write(ino, None, 100, b"xyz").is_err());
-    assert!(truncate(&f, ino, 10).is_err());
-    assert!(truncate(&f, ino, MIB as u64).is_err());
-    assert_eq!(mappings(&f.vol, ino.0), before);
-    assert_eq!(attr(&f.vol, ino).size, 2 * MIB as u64);
-    assert!(read_all_of(&f, ino, 2 * MIB) == data);
+    let m = MIB as u64;
+
+    // Inside the middle chunk: that chunk becomes 16 blocks, the others stay.
+    write(&f, ino, m + 100, b"xyz");
+    overwrite(&mut model, MIB + 100, b"xyz");
+    let mut want = vec![(0, MIB as u32, true)];
+    want.extend(blocks(m, MIB));
+    want.push((2 * m, 777, true));
+    assert_eq!(layout(&f, ino), want);
+    assert_eq!(pack_rows(&f.vol).len(), 2, "the middle pack is gone");
+    assert!(read_all_of(&f, ino, model.len()) == model);
+    assert_refs_clean(&f, "inside a chunk");
+
+    // Across the first grid line, from blocks into a chunk and back.
+    write(&f, ino, m - 10, &pattern(1, 20));
+    overwrite(&mut model, MIB - 10, &pattern(1, 20));
+    let mut want = blocks(0, 2 * MIB);
+    want.push((2 * m, 777, true));
+    assert_eq!(layout(&f, ino), want);
+
+    // Into the short last chunk and past the end of the file.
+    write(&f, ino, 2 * m + 770, &pattern(2, 100));
+    overwrite(&mut model, 2 * MIB + 770, &pattern(2, 100));
+    assert_eq!(layout(&f, ino), blocks(0, 2 * MIB + 870));
+    assert!(pack_rows(&f.vol).is_empty() && chunk_rows(&f.vol).is_empty());
+    assert_eq!(attr(&f.vol, ino).size, model.len() as u64);
+    assert!(read_all_of(&f, ino, model.len()) == model);
+    assert_refs_clean(&f, "every chunk rewritten");
+}
+
+#[test]
+fn a_write_beside_packed_data_leaves_the_chunk_alone() {
+    let f = fixture(false);
+    let (ino, mut model) = packed_raw(&f, "f", 3, 3000);
+    // Past the chunk's block: a hole, then a new block; the chunk stays.
+    write(&f, ino, 3 * B as u64, b"far");
+    overwrite(&mut model, 3 * B, b"far");
+    assert_eq!(
+        layout(&f, ino),
+        vec![(0, 3000, true), (3 * B as u64, 3, false)]
+    );
+    assert!(read_all_of(&f, ino, model.len()) == model);
+    assert_refs_clean(&f, "beside");
+}
+
+#[test]
+fn truncating_packed_data_shortens_or_releases_chunks() {
+    let f = fixture(false);
+    let (ino, mut model) = packed_raw(&f, "f", 4, 3 * MIB);
+    let m = MIB as u64;
+
+    // The straddling chunk keeps its reference with a shorter length; the
+    // chunk past the end goes, and so does its pack.
+    truncate(&f, ino, m + 5000).unwrap();
+    model.truncate(MIB + 5000);
+    assert_eq!(
+        layout(&f, ino),
+        vec![(0, MIB as u32, true), (m, 5000, true)]
+    );
+    assert_eq!((chunk_rows(&f.vol).len(), pack_rows(&f.vol).len()), (2, 2));
+    assert_refs_clean(&f, "shrunk");
+
+    // Bytes cut off stay cut off: growing reads zeros, and a write into the
+    // shortened chunk rebuilds its block from the 5000 bytes only.
+    truncate(&f, ino, 2 * m).unwrap();
+    model.resize(2 * MIB, 0);
+    write(&f, ino, m + 6000, b"!");
+    overwrite(&mut model, MIB + 6000, b"!");
+    assert_eq!(
+        layout(&f, ino),
+        vec![(0, MIB as u32, true), (m, 6001, false)]
+    );
+    assert!(read_all_of(&f, ino, model.len()) == model);
+    assert_refs_clean(&f, "regrown and written");
+
+    // Shrinking inside the first chunk, then to zero.
+    truncate(&f, ino, 10).unwrap();
+    assert_eq!(layout(&f, ino), vec![(0, 10, true)]);
+    assert_eq!(read(&f, ino, 0, 100), model[..10]);
+    assert_refs_clean(&f, "inside the first chunk");
+    truncate(&f, ino, 0).unwrap();
+    assert!(layout(&f, ino).is_empty());
+    assert!(pack_rows(&f.vol).is_empty() && chunk_rows(&f.vol).is_empty());
+    assert_refs_clean(&f, "to zero");
+}
+
+#[test]
+fn open_with_truncate_releases_every_chunk() {
+    let f = fixture(false);
+    let (ino, _) = packed_raw(&f, "f", 5, MIB + 1);
+    let trunc = OpenFlags {
+        read: true,
+        write: true,
+        truncate: true,
+        ..OpenFlags::default()
+    };
+    let fh = f.vol.open(&CTX, ino, trunc).unwrap();
+    f.vol.release(ino, fh);
+    assert!(layout(&f, ino).is_empty());
+    assert!(pack_rows(&f.vol).is_empty() && chunk_rows(&f.vol).is_empty());
+    assert_refs_clean(&f, "open truncate");
+}
+
+/// Two files on the same chunks: changing or deleting one never touches the
+/// other's bytes, and the packs go only with the last reference.
+#[test]
+fn files_sharing_chunks_keep_each_others_bytes() {
+    let f = fixture(false);
+    let (a, data) = packed_raw(&f, "a", 8, MIB + 100);
+    let (b, same) = packed_raw(&f, "b", 8, MIB + 100);
+    assert_eq!(data, same);
+    let refs: Vec<u64> = chunk_rows(&f.vol).iter().map(|(_, r)| r.refcount).collect();
+    assert_eq!(refs, vec![2, 2], "deduplicated");
+    assert_eq!(pack_rows(&f.vol).len(), 2);
+
+    write(&f, a, 10, b"mine");
+    let refs: Vec<u64> = chunk_rows(&f.vol).iter().map(|(_, r)| r.refcount).collect();
+    assert_eq!(refs.iter().sum::<u64>(), 3, "one chunk lost a reference");
+    assert!(refs.contains(&1));
+    assert!(read_all_of(&f, b, data.len()) == data);
+    assert_refs_clean(&f, "one written");
+
+    truncate(&f, b, 0).unwrap();
+    let refs: Vec<u64> = chunk_rows(&f.vol).iter().map(|(_, r)| r.refcount).collect();
+    assert_eq!(refs, vec![1], "a still names the tail chunk");
+    assert_eq!(read(&f, a, MIB as u64, 200), data[MIB..]);
+    assert_refs_clean(&f, "other emptied");
+
+    f.vol.unlink(&CTX, ROOT, b"a").unwrap();
+    f.vol.forget(a, 1);
+    f.vol.commit_now().unwrap();
+    assert!(pack_rows(&f.vol).is_empty() && chunk_rows(&f.vol).is_empty());
+    assert_refs_clean(&f, "both gone");
+}
+
+/// Every path that deletes an inode's mappings for good releases its chunks:
+/// unlink of the last link, rename over a file, and the purge at open of
+/// files a crashed session unlinked.
+#[test]
+fn deleting_packed_files_frees_their_packs() {
+    // Unlink, while another packed file keeps its own pack.
+    let f = fixture(false);
+    let (gone, _) = packed_raw(&f, "gone", 1, 3000);
+    let (kept, data) = packed_raw(&f, "kept", 2, 5000);
+    f.vol.unlink(&CTX, ROOT, b"gone").unwrap();
+    f.vol.forget(gone, 1);
+    f.vol.commit_now().unwrap();
+    assert_eq!(pack_rows(&f.vol).len(), 1);
+    assert_eq!(read(&f, kept, 0, 5000), data);
+    assert_refs_clean(&f, "unlink");
+
+    // Rename over a packed file.
+    let f = fixture(false);
+    let (target, _) = packed_raw(&f, "target", 3, 2 * MIB);
+    let (src, fh) = create_file(&f.vol, ROOT, "src");
+    f.vol.release(src, fh);
+    write(&f, src, 0, b"new");
+    rename(&f.vol, ROOT, "src", ROOT, "target").unwrap();
+    f.vol.forget(target, 1);
+    f.vol.commit_now().unwrap();
+    assert!(pack_rows(&f.vol).is_empty() && chunk_rows(&f.vol).is_empty());
+    assert_refs_clean(&f, "rename over");
+
+    // Unlinked while still referenced, then the session ends without a
+    // purge: the next open purges it.
+    let f = fixture(false);
+    let (ino, _) = packed_raw(&f, "f", 4, MIB);
+    f.vol.unlink(&CTX, ROOT, b"f").unwrap();
+    f.vol.commit_now().unwrap();
+    assert_eq!(pack_rows(&f.vol).len(), 1, "still looked up");
+    assert_eq!(attr(&f.vol, ino).nlink, 0);
+    let (disk, vol) = reopen(f.disk.image(), &f.clock);
+    vol.close().unwrap();
+    let report = verify_image(disk.image());
+    assert!(report.is_ok(), "{:#?}", report.problems);
+    assert_eq!(report.stats.chunks, 0);
+}
+
+/// A kind-2 mapping off the 64 KiB grid can't be rewritten block by block:
+/// the write is refused before anything is written, and changes nothing.
+#[test]
+fn a_kind_2_mapping_off_the_block_grid_is_refused_and_nothing_changes() {
+    let f = fixture(false);
+    let (ino, fh) = create_file(&f.vol, ROOT, "f");
+    f.vol.release(ino, fh);
+    let raw = pattern(9, 100_000);
+    let chunk = ChunkId::of(&raw);
+    put_pack_row(
+        &f.vol,
+        1,
+        &PackRecord {
+            extent: write_extent(&f.vol, &raw),
+            codec: CodecId::RAW,
+            transform: chonkfs_format::TransformId::NONE,
+            raw_len: raw.len() as u32,
+            live_bytes: raw.len() as u32,
+        },
+    );
+    put_chunk_row(
+        &f.vol,
+        &chunk,
+        &ChunkRecord {
+            pack: 1,
+            skip: 0,
+            len: raw.len() as u32,
+            refcount: 1,
+        },
+    );
+    put_mapping_row(
+        &f.vol,
+        ino.0,
+        4096,
+        &Mapping::Chunk(ChunkMapping {
+            chunk,
+            skip: 0,
+            logical_len: raw.len() as u32,
+        }),
+    );
+    set_next_pack(&f.vol, Some(2));
+    edit_inode(&f.vol, ino.0, |r| r.size = 4096 + raw.len() as u64);
+    assert_refs_clean(&f, "planted");
+    f.vol.commit_now().unwrap();
+    let before = (layout(&f, ino), attr(&f.vol, ino));
+    let seq = committed_sequence(&f.vol);
+
+    // In the mapping, in the block it starts in, and in the next block it
+    // reaches into from before.
+    for off in [5000u64, 0, B as u64 + 10] {
+        assert_eq!(
+            err(f.vol.write(ino, None, off, b"zz")),
+            VfsError::Unsupported,
+            "{off}"
+        );
+        assert_eq!((layout(&f, ino), attr(&f.vol, ino)), before, "{off}");
+    }
+    f.vol.commit_now().unwrap();
+    assert_eq!(committed_sequence(&f.vol), seq, "nothing to commit");
+    assert_eq!(read(&f, ino, 4096, 100), raw[..100]);
+    assert_refs_clean(&f, "refused writes");
+}
+
+#[test]
+fn a_failed_write_over_packed_data_releases_nothing_and_leaks_nothing() {
+    for skip in [0u64, 7, 15] {
+        let f = fixture(false);
+        let (ino, data) = packed_raw(&f, "f", 2, 2 * MIB);
+        force_commit(&f.vol);
+        let before = layout(&f, ino);
+        // The rewrite of the first chunk writes 16 blocks; one fails.
+        f.disk.fail_write(skip, ErrorKind::Other);
+        assert!(matches!(
+            err(f.vol.write(ino, None, 100, b"x")),
+            VfsError::Io(_)
+        ));
+        assert_eq!(layout(&f, ino), before, "skip {skip}");
+        assert!(read_all_of(&f, ino, data.len()) == data);
+        assert_refs_clean(&f, &format!("failed write, skip {skip}"));
+        write(&f, ino, 100, b"x");
+        assert_refs_clean(&f, &format!("retried, skip {skip}"));
+    }
+}
+
+/// A release that meets inconsistent rows fails inside the transaction: the
+/// write's new extents are returned, the truncate frees nothing, and every
+/// row stays as it was.
+#[test]
+fn a_release_that_fails_aborts_the_operation_and_frees_nothing() {
+    let f = fixture(false);
+    let (ino, data) = packed_raw(&f, "f", 7, 2 * MIB);
+    force_commit(&f.vol);
+    let (id, good) = pack_rows(&f.vol)[0];
+    // Fewer live bytes than its chunk: dropping the chunk would underflow.
+    put_pack_row(
+        &f.vol,
+        id,
+        &PackRecord {
+            live_bytes: good.live_bytes - 1,
+            ..good
+        },
+    );
+    let before = (layout(&f, ino), chunk_rows(&f.vol));
+    assert!(matches!(
+        err(f.vol.write(ino, None, 100, b"x")),
+        VfsError::Io(_)
+    ));
+    assert!(matches!(err(truncate(&f, ino, 0)), VfsError::Io(_)));
+    assert_eq!((layout(&f, ino), chunk_rows(&f.vol)), before);
+    put_pack_row(&f.vol, id, &good);
+    assert!(read_all_of(&f, ino, data.len()) == data);
+    assert_refs_clean(&f, "after the failed release");
+}
+
+/// Purge runs inside a commit: a corrupt pack row there fails the commit and
+/// the volume (read-only until reopened), as other corrupt rows do; it never
+/// frees space a row still names.
+#[test]
+fn a_purge_that_meets_a_missing_pack_fails_the_volume() {
+    let f = fixture(false);
+    let (ino, _) = packed_raw(&f, "f", 7, 3000);
+    force_commit(&f.vol);
+    let (id, _) = pack_rows(&f.vol)[0];
+    remove_pack_row(&f.vol, id);
+    f.vol.unlink(&CTX, ROOT, b"f").unwrap();
+    f.vol.forget(ino, 1);
+    assert!(f.vol.commit_now().is_err());
+    assert!(has_failed(&f.vol));
+}
+
+/// Writers and truncators of different files that share chunks, racing each
+/// other and commits (which purge): each release reads the current chunk and
+/// pack rows inside its own transaction, so refcounts stay exact whatever the
+/// interleaving, and no file sees another's change.
+#[test]
+fn concurrent_changes_to_files_sharing_chunks_keep_refcounts_exact() {
+    const FILES: usize = 6;
+    for iteration in 0..10u64 {
+        let f = fixture(false);
+        let data = noise(11, 2 * MIB + 300);
+        let inos: Vec<Ino> = (0..FILES)
+            .map(|i| packed_raw(&f, &format!("f{i}"), 11, data.len()).0)
+            .collect();
+        force_commit(&f.vol);
+        assert_eq!(pack_rows(&f.vol).len(), 3);
+        let vol = &f.vol;
+        let models: Vec<Vec<u8>> = std::thread::scope(|s| {
+            let workers: Vec<_> = inos
+                .iter()
+                .enumerate()
+                .map(|(i, &ino)| {
+                    let mut model = data.clone();
+                    s.spawn(move || {
+                        for round in 0..6u64 {
+                            let off = ((iteration + round) * 700_001 + i as u64 * 91) as usize
+                                % (2 * MIB);
+                            let bytes = pattern(i as u8, 300);
+                            vol.write(ino, None, off as u64, &bytes).unwrap();
+                            overwrite(&mut model, off, &bytes);
+                            if round == 3 {
+                                let size = (i * 333_333) as u64;
+                                vol.setattr(
+                                    &CTX,
+                                    ino,
+                                    None,
+                                    &SetAttr {
+                                        size: Some(size),
+                                        ..Default::default()
+                                    },
+                                )
+                                .unwrap();
+                                model.resize(size as usize, 0);
+                            }
+                        }
+                        model
+                    })
+                })
+                .collect();
+            s.spawn(move || {
+                for _ in 0..4 {
+                    vol.commit_now().unwrap();
+                }
+            });
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        for (ino, model) in inos.iter().zip(&models) {
+            assert!(
+                read_all_of(&f, *ino, model.len()) == *model,
+                "iteration {iteration}"
+            );
+        }
+        assert_refs_clean(&f, &format!("iteration {iteration}"));
+        // Deleting every file then frees every pack.
+        for (i, ino) in inos.iter().enumerate() {
+            f.vol
+                .unlink(&CTX, ROOT, format!("f{i}").as_bytes())
+                .unwrap();
+            f.vol.forget(*ino, 1);
+        }
+        f.vol.commit_now().unwrap();
+        assert!(pack_rows(&f.vol).is_empty() && chunk_rows(&f.vol).is_empty());
+        assert_refs_clean(&f, &format!("iteration {iteration}, all deleted"));
+    }
 }

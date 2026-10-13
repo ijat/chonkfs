@@ -47,18 +47,31 @@ pub(crate) struct Tables<'t> {
     pub xattr: Table<'t, Bytes, Bytes>,
     pub symlink: Table<'t, Bytes, Bytes>,
     pub orphan: Table<'t, Bytes, Bytes>,
+    /// `fs.chunk` and `fs.pack`; `None` on an image without the `packed`
+    /// feature.
+    pub packed: Option<PackedTables<'t>>,
+}
+
+/// The tables of the `packed` feature in one write transaction.
+pub(crate) struct PackedTables<'t> {
+    pub chunk: Table<'t, Bytes, Bytes>,
+    pub pack: Table<'t, Bytes, Bytes>,
 }
 
 impl<'t> Tables<'t> {
-    /// Opens (creating on first use) all tables. On a `packed` image it also
-    /// makes sure `fs.chunk` and `fs.pack` exist (an upgraded image has none
-    /// until its first write); an image without the feature never gets them
+    /// Opens (creating on first use) all tables. On a `packed` image that
+    /// includes `fs.chunk` and `fs.pack` (an upgraded image gets them with its
+    /// first write); an image without the feature never gets them
     /// (I-NOUPGRADE).
     pub fn open(txn: &'t WriteTransaction, packed: bool) -> Result<Self> {
-        if packed {
-            txn.open_table(CHUNK)?;
-            txn.open_table(PACK)?;
-        }
+        let packed = if packed {
+            Some(PackedTables {
+                chunk: txn.open_table(CHUNK)?,
+                pack: txn.open_table(PACK)?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             sup: txn.open_table(SUPER)?,
             inode: txn.open_table(INODE)?,
@@ -67,6 +80,7 @@ impl<'t> Tables<'t> {
             xattr: txn.open_table(XATTR)?,
             symlink: txn.open_table(SYMLINK)?,
             orphan: txn.open_table(ORPHAN)?,
+            packed,
         })
     }
 }

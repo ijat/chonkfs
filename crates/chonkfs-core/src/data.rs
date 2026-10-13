@@ -11,21 +11,29 @@
 //! loads, hashes and decodes by a function of the requested length, whatever
 //! an image claims (see `Shared::read_in`): a read that meets more mappings of
 //! a kind than its spacing allows fails as corrupt (EIO) before loading
-//! anything more, and every image within the limits reads. The writer is
-//! deliberately narrower: it only produces mappings that start on a multiple
-//! of [`FILE_BLOCK`] and cover at most one block, and refuses (`Unsupported`)
-//! to rewrite a block whose mapping is anything else.
+//! anything more, and every image within the limits reads.
+//!
+//! The writer is deliberately narrower: it only produces kind-1 mappings that
+//! start on a multiple of [`FILE_BLOCK`] and cover at most one block. A write
+//! that touches a kind-2 mapping (which starts on the block grid and covers up
+//! to 1 MiB) rewrites that mapping's whole range as such blocks, so a chunk
+//! reference is never cut in two; any other layout the write would have to
+//! split is refused (`Unsupported`) before anything is written.
 //!
 //! Data is copy-on-write. A write stores new extents, then one transaction
 //! swaps the mappings and the inode's size and times, and only after that
-//! commits are the replaced extents freed (I-DEFER): freed earlier, a failed
-//! transaction would leave a mapping pointing at reusable space. Every extent
-//! a failed operation wrote is returned before the error propagates (C-LEAK).
+//! commits is the space of the replaced mappings freed (I-DEFER): freed
+//! earlier, a failed transaction would leave a mapping pointing at reusable
+//! space. Every extent a failed operation wrote is returned before the error
+//! propagates (C-LEAK). Every replaced or deleted mapping goes through
+//! `release` (C-RELEASE, `release.rs`), which also keeps chunk refcounts and
+//! pack live bytes exact (I-REF).
 //!
 //! Truncating never rewrites data. It deletes the mappings past the new size
-//! and shortens the one that straddles it; because a partial block is always
-//! rebuilt from the first `logical_len` bytes of the old one, bytes beyond a
-//! shortened mapping can never come back.
+//! and shortens the one that straddles it (a kind-2 one keeps its chunk
+//! reference); because a partial block is always rebuilt from the first
+//! `logical_len` bytes of the old mapping, bytes beyond a shortened mapping can
+//! never come back.
 //!
 //! Locks: writes and truncates hold the epoch read lock and, inside it, the
 //! file's stripe lock from before they read the old mappings until the
@@ -46,11 +54,12 @@ use chonkfs_format::{
 };
 use chonkfs_store::{Store, StoreError};
 use chonkfs_vfs::{Attr, Fh, Ino, VfsError};
-use redb::{ReadOnlyTable, ReadTransaction, ReadableTable};
+use redb::{ReadOnlyTable, ReadTransaction};
 
 use crate::error::{CoreError, Result, vfs};
 use crate::inode::{Working, attr_of};
 use crate::pipeline;
+use crate::release::release;
 use crate::schema::{
     CHUNK, EXTMAP, INODE, PACK, Rows, Tables, find_chunk, find_pack, get_inode, open_optional,
 };
@@ -148,6 +157,37 @@ fn mapping_at_or_before<T: Rows>(t: &T, ino: u64, at: u64) -> Result<Option<Mapp
     }
 }
 
+/// Which of `old` (the mappings a write replaces, in offset order) holds each
+/// block's current bytes, by block offset.
+///
+/// Refuses, before anything is decoded or written, what the writer can't
+/// rewrite whole (`Unsupported`: a mapping off the block grid, or a kind-1
+/// mapping longer than a block) and mappings that overlap or reach past the
+/// planned range `hi` (corrupt).
+fn block_sources(old: &[Mapped], hi: u64) -> Result<BTreeMap<u64, usize>> {
+    let mut sources = BTreeMap::new();
+    for (i, (start, m)) in old.iter().enumerate() {
+        let len = u64::from(m.logical_len());
+        if start % BLOCK != 0 || (matches!(m, Mapping::Direct(_)) && len > BLOCK) {
+            return vfs(VfsError::Unsupported);
+        }
+        let covered_end = (start + len).next_multiple_of(BLOCK);
+        if covered_end > hi {
+            return Err(CoreError::Corrupt(format!(
+                "mapping at {start} reaches past the write's range ({hi})"
+            )));
+        }
+        for at in (*start..covered_end).step_by(FILE_BLOCK as usize) {
+            if sources.insert(at, i).is_some() {
+                return Err(CoreError::Corrupt(format!(
+                    "mappings overlap in the block at {at}"
+                )));
+            }
+        }
+    }
+    Ok(sources)
+}
+
 /// Only regular files have data.
 fn require_regular(kind: FileKind) -> Result<()> {
     match kind {
@@ -205,12 +245,10 @@ impl PackedView {
     }
 }
 
-/// One block a write replaces.
+/// One block a write stores.
 struct Planned<'a> {
     /// File offset of the block (a multiple of [`FILE_BLOCK`]).
     at: u64,
-    /// Its current mapping, if any.
-    old: Option<ExtentMapping>,
     /// The block's new content.
     bytes: Cow<'a, [u8]>,
 }
@@ -219,13 +257,18 @@ struct Planned<'a> {
 struct Plan<'a> {
     /// One past the last byte written.
     end: u64,
+    /// The block-aligned range the write rewrites: the blocks it touches,
+    /// widened to the whole range of every kind-2 mapping among them.
+    lo: u64,
+    hi: u64,
+    /// Every mapping that starts in `[lo, hi)`: all of them are replaced.
+    old: Vec<Mapped>,
     blocks: Vec<Planned<'a>>,
 }
 
 /// A block whose new extent is written but not yet recorded.
 struct Staged {
     at: u64,
-    old: Option<ExtentMapping>,
     new: ExtentMapping,
 }
 
@@ -420,26 +463,28 @@ impl Shared {
             for block in plan.blocks {
                 let new = pipeline::store_block(store, &block.bytes)?;
                 fresh.extents.push(new.extent);
-                staged.push(Staged {
-                    at: block.at,
-                    old: block.old,
-                    new,
-                });
+                staged.push(Staged { at: block.at, new });
             }
+            let mut freed = Vec::new();
             self.run_txn(|t| {
+                // The stripe lock makes this hold; checked, not trusted,
+                // because releasing rows that aren't there would corrupt
+                // refcounts.
+                if mappings_in(&t.extmap, ino.0, plan.lo, plan.hi)? != plan.old {
+                    return Err(CoreError::Corrupt(
+                        "extent map changed under the inode lock".into(),
+                    ));
+                }
+                for (start, _) in &plan.old {
+                    t.extmap.remove(extmap_key(ino.0, *start).as_slice())?;
+                }
                 for s in &staged {
                     let key = extmap_key(ino.0, s.at);
-                    let current = t
-                        .extmap
-                        .get(key.as_slice())?
-                        .map(|v| ExtentMapping::decode(v.value()))
-                        .transpose()?;
-                    if current != s.old {
-                        return Err(CoreError::Corrupt(
-                            "extent map changed under the inode lock".into(),
-                        ));
-                    }
                     t.extmap.insert(key.as_slice(), s.new.encode().as_slice())?;
+                }
+                // Every old row, including those a new row's key overwrote.
+                for (_, m) in &plan.old {
+                    release(t, m, &mut freed)?;
                 }
                 let mut w = Working::default();
                 let r = w.edit(&t.inode, ino.0)?;
@@ -451,12 +496,8 @@ impl Shared {
             })?;
             fresh.keep();
             // The transaction is committed and the epoch lock still held: the
-            // replaced extents can go (I-DEFER).
-            let replaced: Vec<ExtentRef> = staged
-                .iter()
-                .filter_map(|s| s.old.map(|m| m.extent))
-                .collect();
-            self.free_extents(&replaced);
+            // replaced space can go (I-DEFER).
+            self.free_extents(&freed);
             Ok(written)
         })
     }
@@ -482,61 +523,118 @@ impl Shared {
             .checked_add(data.len() as u64)
             .filter(|end| *end <= MAX_FILE_SIZE)
             .ok_or(CoreError::Vfs(VfsError::FileTooLarge))?;
+        // The blocks the bytes land in.
         let first = offset - offset % BLOCK;
-        let last = (end - 1) - (end - 1) % BLOCK;
+        let touched_end = (end - 1) - (end - 1) % BLOCK + BLOCK;
 
         let extmap = txn.open_table(EXTMAP)?;
-        // A mapping that starts before the first block but reaches into it, or
-        // one that isn't exactly one block, can't be rewritten block by block.
+        let mut lo = first;
+        let mut old: Vec<Mapped> = Vec::new();
+        // A mapping that starts before the first block but reaches into it:
+        // a kind-2 one is rewritten whole, a kind-1 one would have to be split.
         if let Some(before) = first.checked_sub(1)
             && let Some((start, m)) = mapping_at_or_before(&extmap, ino, before)?
             && start + u64::from(m.logical_len()) > first
         {
-            return vfs(VfsError::Unsupported);
-        }
-        let mut old: BTreeMap<u64, ExtentMapping> = BTreeMap::new();
-        for (start, m) in mappings_in(&extmap, ino, first, last + BLOCK)? {
-            // Kind-2 data can't be rewritten block by block (yet).
-            let Mapping::Direct(m) = m else {
-                return vfs(VfsError::Unsupported);
-            };
-            if start % BLOCK != 0 || u64::from(m.logical_len) > BLOCK {
+            if matches!(m, Mapping::Direct(_)) {
                 return vfs(VfsError::Unsupported);
             }
-            old.insert(start, m);
+            lo = start;
+            old.push((start, m));
+        }
+        old.extend(mappings_in(&extmap, ino, first, touched_end)?);
+        let hi = old
+            .iter()
+            .filter(|(_, m)| matches!(m, Mapping::Chunk(_)))
+            .map(|(start, m)| (start + u64::from(m.logical_len())).next_multiple_of(BLOCK))
+            .fold(touched_end, u64::max);
+        // Rows in the widened tail can only overlap the kind-2 mapping that
+        // widened it (or be off the grid); `block_sources` refuses both.
+        old.extend(mappings_in(&extmap, ino, touched_end, hi)?);
+        let sources = block_sources(&old, hi)?;
+
+        // Every check is done: only now decode, once per kind-2 mapping.
+        let mut decoded: Vec<Option<(Arc<Vec<u8>>, usize)>> = Vec::with_capacity(old.len());
+        let mut packed: Option<PackedView> = None;
+        for (_, m) in &old {
+            decoded.push(match m {
+                Mapping::Direct(_) => None,
+                Mapping::Chunk(c) => {
+                    if packed.is_none() {
+                        packed = Some(PackedView::open(&txn)?);
+                    }
+                    let Some(view) = packed.as_ref() else {
+                        return Err(CoreError::Corrupt("packed tables unavailable".into()));
+                    };
+                    Some(self.load_chunk(view, c)?)
+                }
+            });
         }
 
         let mut blocks = Vec::new();
-        for at in (first..=last).step_by(FILE_BLOCK as usize) {
-            let lo = offset.max(at) - at;
-            let hi = end.min(at + BLOCK) - at;
-            let piece = data
-                .get((at + lo - offset) as usize..(at + hi - offset) as usize)
-                .ok_or_else(|| CoreError::Corrupt("write plan outside its data".into()))?;
-            let old_mapping = old.get(&at).copied();
-            let bytes = if lo == 0 && hi == BLOCK {
+        for at in (lo..hi).step_by(FILE_BLOCK as usize) {
+            // The part of this block the write covers; empty for a block only
+            // a kind-2 mapping brought in.
+            let w_lo = offset.clamp(at, at + BLOCK) - at;
+            let w_hi = end.clamp(at, at + BLOCK) - at;
+            let touched = w_lo < w_hi;
+            let piece = if touched {
+                data.get((at + w_lo - offset) as usize..(at + w_hi - offset) as usize)
+                    .ok_or_else(|| CoreError::Corrupt("write plan outside its data".into()))?
+            } else {
+                &[]
+            };
+            let bytes = if w_lo == 0 && w_hi == BLOCK {
                 Cow::Borrowed(piece)
             } else {
-                // Start from the old block's logical bytes only: whatever the
-                // extent holds beyond them was cut off by a truncate.
-                let mut block = match &old_mapping {
-                    Some(m) => pipeline::load(store, m)?,
+                // Start from the old mapping's logical bytes only: whatever
+                // its extent or chunk holds beyond them was cut off by a
+                // truncate.
+                let mut block = match sources.get(&at) {
                     None => Vec::new(),
+                    Some(&i) => match (&old[i], &decoded[i]) {
+                        ((_, Mapping::Direct(m)), _) => pipeline::load(store, m)?,
+                        ((start, Mapping::Chunk(c)), Some((raw, skip))) => {
+                            let from = skip + (at - start) as usize;
+                            let to = skip
+                                + ((at + BLOCK).min(start + u64::from(c.logical_len)) - start)
+                                    as usize;
+                            raw.get(from..to)
+                                .ok_or_else(|| {
+                                    CoreError::Corrupt(format!(
+                                        "inode {ino} mapping at {start} doesn't fit its pack"
+                                    ))
+                                })?
+                                .to_vec()
+                        }
+                        ((_, Mapping::Chunk(_)), None) => {
+                            return Err(CoreError::Corrupt("kind-2 mapping not decoded".into()));
+                        }
+                    },
                 };
-                block.resize(block.len().max(hi as usize), 0);
-                match block.get_mut(lo as usize..hi as usize) {
-                    Some(dst) => dst.copy_from_slice(piece),
-                    None => return Err(CoreError::Corrupt("write plan outside its block".into())),
+                if touched {
+                    block.resize(block.len().max(w_hi as usize), 0);
+                    match block.get_mut(w_lo as usize..w_hi as usize) {
+                        Some(dst) => dst.copy_from_slice(piece),
+                        None => {
+                            return Err(CoreError::Corrupt("write plan outside its block".into()));
+                        }
+                    }
+                } else if block.is_empty() {
+                    // Neither old bytes nor new ones: the hole stays a hole.
+                    continue;
                 }
                 Cow::Owned(block)
             };
-            blocks.push(Planned {
-                at,
-                old: old_mapping,
-                bytes,
-            });
+            blocks.push(Planned { at, bytes });
         }
-        Ok(Some(Plan { end, blocks }))
+        Ok(Some(Plan {
+            end,
+            lo,
+            hi,
+            old,
+            blocks,
+        }))
     }
 
     /// Empties a regular file (`open` and `create` with the truncate flag).
@@ -580,10 +678,10 @@ impl Shared {
 /// Resizes the regular file `ino` to `new_size` inside a transaction, and
 /// reports whether the size changed. Times change only if it did.
 ///
-/// Shrinking deletes the mappings that start at or after `new_size` (their
-/// extents are appended to `freed`, to be released after the commit) and
-/// shortens the one that straddles it. Growing only changes the size: the new
-/// range is a hole.
+/// Shrinking deletes the mappings that start at or after `new_size` (each goes
+/// through `release`; the space that frees is appended to `freed`, to be
+/// freed after the commit) and shortens the one that straddles it. Growing
+/// only changes the size: the new range is a hole.
 pub(crate) fn truncate_rows(
     t: &mut Tables<'_>,
     w: &mut Working,
@@ -610,24 +708,34 @@ pub(crate) fn truncate_rows(
         let mut dropped = Vec::new();
         t.extmap
             .retain_in::<&[u8], _>((Bound::Included(from.as_slice()), to), |_, v| {
-                dropped.push(ExtentMapping::decode(v).map_err(CoreError::from));
+                dropped.push(Mapping::decode(v).map_err(CoreError::from));
                 false
             })?;
         for m in dropped {
-            freed.push(m?.extent);
+            release(t, &m?, freed)?;
         }
         if let Some(before) = new_size.checked_sub(1)
             && let Some((start, m)) = mapping_at_or_before(&t.extmap, ino, before)?
             && start + u64::from(m.logical_len()) > new_size
         {
-            // Kind-2 data can't be shortened (yet): the transaction aborts.
-            let Mapping::Direct(mut m) = m else {
-                return vfs(VfsError::Unsupported);
-            };
-            m.logical_len = u32::try_from(new_size - start)
+            let len = u32::try_from(new_size - start)
                 .map_err(|_| CoreError::Corrupt("mapping longer than 4 GiB".into()))?;
-            t.extmap
-                .insert(extmap_key(ino, start).as_slice(), m.encode().as_slice())?;
+            // The row stays, so whatever it references stays too: a shorter
+            // kind-2 mapping still names its chunk (no release).
+            let shorter = match m {
+                Mapping::Direct(mut d) => {
+                    d.logical_len = len;
+                    Mapping::Direct(d)
+                }
+                Mapping::Chunk(mut c) => {
+                    c.logical_len = len;
+                    Mapping::Chunk(c)
+                }
+            };
+            t.extmap.insert(
+                extmap_key(ino, start).as_slice(),
+                shorter.encode().as_slice(),
+            )?;
         }
     }
     let r = w.edit(&t.inode, ino)?;
