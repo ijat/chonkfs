@@ -5,6 +5,7 @@
 //! (or one directory) are adjacent and sorted by offset (or name key).
 
 use crate::error::{FormatError, Result};
+use crate::packed::ChunkId;
 
 const INO_LEN: usize = 8;
 
@@ -37,6 +38,27 @@ pub fn decode_extmap_key(key: &[u8]) -> Result<(u64, u64)> {
         .map_err(|_| bad_len("extent map key", key.len(), "16"))?;
     let (ino, offset) = key.split_at(INO_LEN);
     Ok((be(ino), be(offset)))
+}
+
+/// Key of an `fs.pack` row: the pack id.
+pub fn pack_key(id: u64) -> [u8; INO_LEN] {
+    id.to_be_bytes()
+}
+
+/// Parses a [`pack_key`].
+pub fn decode_pack_key(key: &[u8]) -> Result<u64> {
+    let key: [u8; INO_LEN] = key
+        .try_into()
+        .map_err(|_| bad_len("pack key", key.len(), "8"))?;
+    Ok(u64::from_be_bytes(key))
+}
+
+/// Parses an `fs.chunk` key, which is the chunk's [`ChunkId`] as it is.
+pub fn decode_chunk_key(key: &[u8]) -> Result<ChunkId> {
+    let key: [u8; 32] = key
+        .try_into()
+        .map_err(|_| bad_len("chunk key", key.len(), "32"))?;
+    Ok(ChunkId(key))
 }
 
 /// Key of an `fs.dirent` row: the parent directory's inode, then the entry's
@@ -124,12 +146,16 @@ mod tests {
         assert_eq!(decode_dirent_key(&k), Ok((2, &b"abc"[..])));
         let k = xattr_key(9, b"user.x");
         assert_eq!(decode_xattr_key(&k), Ok((9, &b"user.x"[..])));
+        assert_eq!(decode_pack_key(&pack_key(11)), Ok(11));
+        let id = ChunkId::of(b"x");
+        assert_eq!(decode_chunk_key(&id.0), Ok(id));
     }
 
     #[test]
     fn integers_are_big_endian() {
         assert_eq!(inode_key(1), [0, 0, 0, 0, 0, 0, 0, 1]);
         assert_eq!(&extmap_key(1, 0x0102)[8..], &[0, 0, 0, 0, 0, 0, 1, 2]);
+        assert_eq!(pack_key(0x0102), [0, 0, 0, 0, 0, 0, 1, 2]);
     }
 
     #[test]
@@ -142,6 +168,11 @@ mod tests {
         assert!(decode_dirent_key(&[0; 3]).is_err());
         assert!(decode_xattr_key(&[0; 8]).is_err());
         assert!(decode_dirent_key(&[0; 9]).is_ok());
+        assert!(decode_pack_key(&[0; 7]).is_err());
+        assert!(decode_pack_key(&[0; 9]).is_err());
+        for len in (0..64).filter(|&l| l != 32) {
+            assert!(decode_chunk_key(&vec![0; len]).is_err(), "{len}");
+        }
     }
 
     #[test]
@@ -208,7 +239,14 @@ mod tests {
         }
 
         #[test]
+        fn pack_order_is_numeric_order(a in any::<u64>(), b in any::<u64>()) {
+            prop_assert_eq!(pack_key(a).cmp(&pack_key(b)), a.cmp(&b));
+        }
+
+        #[test]
         fn key_decoders_never_panic(buf in proptest::collection::vec(any::<u8>(), 0..40)) {
+            let _ = decode_pack_key(&buf);
+            let _ = decode_chunk_key(&buf);
             let _ = decode_inode_key(&buf);
             let _ = decode_extmap_key(&buf);
             let _ = decode_dirent_key(&buf);

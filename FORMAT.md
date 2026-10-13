@@ -1,6 +1,6 @@
 # chonkfs on-disk format
 
-Spec for format **v1** (chonkfs 0.1.0, milestones 2–3: container, metadata store and the file system on top of it). Nothing has been released, so v1 grew in place: the file-system tables below are part of v1, with no feature bit and no schema bump. The code in `crates/chonkfs-format` is the reference; any change to either updates both in the same commit, adds a feature bit (DECISIONS.md → Versioning & upgrades) and a golden fixture under `tests/fixtures/images/<version>/`.
+Spec for format **v1** (chonkfs 0.1.0, milestones 2–3: container, metadata store and the file system on top of it) plus the feature bit `packed` (chonkfs 0.2.0, milestone 4). Nothing has been released, so v1 grew in place: the file-system tables below are part of v1, with no feature bit and no schema bump. Everything `packed` adds is in [Feature `packed`](#feature-packed-chonkfs-020); an image without the bit never has any of it. The code in `crates/chonkfs-format` is the reference; any change to either updates both in the same commit, adds a feature bit (DECISIONS.md → Versioning & upgrades) and a golden fixture under `tests/fixtures/images/<version>/`.
 
 ## Conventions
 - All integers little-endian. Offsets and lengths in bytes.
@@ -48,7 +48,13 @@ Slice id 0 is the image file itself. Split images (DESIGN.md §4.4) will add a s
 | 3 | last writer version | UTF-8, diagnostics only |
 
 ### Feature bits
-None are defined in v1. A reader refuses an image with unknown `incompat` bits, opens it read-only only with unknown `ro_compat` bits, and ignores unknown `compat` bits. Writers never set new bits on their own (no silent upgrades).
+A reader refuses an image with unknown `incompat` bits, opens it read-only only with unknown `ro_compat` bits, and ignores unknown `compat` bits. Writers never set new bits on their own: opening or mounting an image never changes its feature bits (no silent upgrades); only `chonkfs create` (new images) and an explicit `chonkfs upgrade` set them.
+
+| Set | Bit | Name | Meaning |
+|---|---|---|---|
+| `incompat` | 0 (`1 << 0`) | `packed` | The image may hold kind-2 extent mappings, the `fs.chunk` and `fs.pack` tables, `next_pack`, and compressed packs (see [Feature `packed`](#feature-packed-chonkfs-020)). An older build can't read that data, can't keep its reference counts, and must refuse the image. |
+
+`compat` and `ro_compat` have no bits yet. Bits are assigned once and never reused. chonkfs 0.2.0 sets `packed` on every image it creates; a 0.1.0 image has no bits.
 
 ## Structural records (inside extents)
 Envelope (8 bytes): `kind u16`, `flags u16` (reserved, zero), `len u32` = payload length; then the payload; anything after it in the extent is padding.
@@ -109,21 +115,24 @@ Readers ignore the reserved bytes.
 ### Extent mapping (57 bytes)
 `kind u8`, `codec u16`, `transform u16`, `logical_len u32` (1 to 65,536 = `MAX_MAPPING_LEN`), then one `ExtentRef` (48) whose `len` is at most 69,632 bytes (`MAX_MAPPED_EXTENT_LEN`: 64 KiB plus 4 KiB of room for a block transform's overhead). A mapping outside these limits is invalid. It says that file bytes `[offset, offset + logical_len)` (the offset is in the key) are stored in that extent, compressed with `codec`, then transformed by `transform`. An unknown mapping **kind** is an error (the reader can't tell how to find the bytes).
 
-**Limits that bound a read.** Within one file, consecutive mappings start at least 4096 bytes apart (`MIN_MAPPING_SPACING`). Together with the length limits this bounds what a reader has to load and hash per requested byte, whatever an image claims (a crafted image must not make a 4 KiB read touch gigabytes). These three limits are the whole contract: a read of `L` bytes meets at most `1 + ⌈(L − 1) / 4096⌉` mappings and loads each one's extent (≤ 69,632 bytes) once, so at most about `17 × L` stored bytes (≈ 17.9 MB for a 1 MiB read). The reference reader refuses (as damaged, `EIO`) a read that meets more mappings than the spacing allows, before loading anything more, and reads every image within the limits (so `chonkfs check` and the reader agree). Writers stay within all three limits; a larger chunk or a denser layout needs an `incompat` feature bit. A later mapping kind (pack references) defines its own bounded limits.
+**Limits that bound a read.** Within one file, consecutive mappings start at least 4096 bytes apart (`MIN_MAPPING_SPACING`). Together with the length limits this bounds what a reader has to load and hash per requested byte, whatever an image claims (a crafted image must not make a 4 KiB read touch gigabytes). These three limits are the whole contract: a read of `L` bytes meets at most `1 + ⌈(L − 1) / 4096⌉` mappings and loads each one's extent (≤ 69,632 bytes) once, so at most about `17 × L` stored bytes (≈ 17.9 MB for a 1 MiB read). The reference reader refuses (as damaged, `EIO`) a read that meets more mappings than the spacing allows, before loading anything more, and reads every image within the limits (so `chonkfs check` and the reader agree). Writers stay within all three limits; a larger chunk or a denser layout needs an `incompat` feature bit. Kind 2 (pack references, feature `packed`) has its own bounded limits, below.
 
 | Mapping kind | Meaning |
 |---|---|
 | 1 | direct: one checksummed extent holds the bytes |
+| 2 | chunk: bytes inside a chunk of a pack (feature `packed`; [below](#feature-packed-chonkfs-020)) |
 
 | Codec id | Meaning |
 |---|---|
 | 0 | raw: the extent holds the bytes as they are (`logical_len ≤ extent.len`; bytes past `logical_len` are ignored) |
+| 1 | zstd (feature `packed`): one or more zstd frames, no dictionary. Packs only |
+| 2 | xz (feature `packed`): one xz stream. Packs only |
 
 | Transform id | Meaning |
 |---|---|
 | 0 | none |
 
-Codec and transform ids are assigned once and never reused. Unknown ids decode fine; a reader rejects them only when it has to read the data ("needs a newer chonkfs"). File bytes not covered by any mapping read as zeros (holes). The reader accepts any sorted, non-overlapping mappings within the limits above; the version-1 writer makes one mapping per 64 KiB block, block-aligned, which is writer policy, not format.
+Kind-1 (direct) mappings are raw-only: codec 0. Codec and transform ids are assigned once and never reused. Unknown ids decode fine; a reader rejects them only when it has to read the data ("needs a newer chonkfs"). File bytes not covered by any mapping read as zeros (holes). The reader accepts any sorted, non-overlapping mappings within the limits above; the version-1 writer makes one mapping per 64 KiB block, block-aligned, which is writer policy, not format.
 
 ### Xattr value
 `kind u8` then the payload. Kind 1 = inline: the payload (possibly empty) is the attribute's value, running to the end of the row. Any other kind is an error. Names are the attribute's bytes as the OS gave them; the writer caps values at 64 KiB.
@@ -156,6 +165,52 @@ A valid image satisfies these (`chonkfs check` verifies them):
   - Every `fs.xattr` row belongs to an existing inode, has a name of 1 to 255 bytes and a decodable value.
 - **Data.** Mappings exist only for regular files; per file they are sorted by offset, don't overlap, and start at least 4096 bytes apart; they lie inside `[0, size)`; `logical_len` and `extent.len` are within the mapping limits; codec and transform ids are known (to the reader that wants the data); a raw mapping has `logical_len ≤ extent.len`; every extent is in slice 0, block-aligned, inside the extent area (`offset + len ≤ data_end`) and passes its checksum. The reader accepts any sorted, non-overlapping layout, not just the writer's block-aligned one.
 - **Space.** Every extent referenced by a mapping is referenced once, lies in allocated space, and overlaps no other live extent and no free or pending range; allocated space is exactly the live extents plus pending frees.
+
+## Feature `packed` (chonkfs 0.2.0)
+Incompat bit 0. Only images with the bit may contain anything in this section; a reader without the bit treats a kind-2 mapping, `fs.chunk`, `fs.pack` or `next_pack` as corruption. Data flows **kind-2 mapping → chunk → pack → extent**: a mapping names a chunk by the BLAKE3 of the chunk's bytes, the chunk row says where inside which pack those bytes sit (and how many mappings name it), the pack row points at one extent that holds one compressed frame. Moving or repacking data therefore rewrites only pack or chunk rows, never the mappings that reference them, and identical chunks are stored once.
+
+### Tables and rows
+| Table / row | Key | Value |
+|---|---|---|
+| `fs.extmap` kind 2 | `ino` (8) ‖ `file offset` (8), as for kind 1 | chunk mapping (41 bytes) |
+| `fs.chunk` | BLAKE3-256 of the chunk's bytes (32) | chunk record (24 bytes) |
+| `fs.pack` | pack id (8, big-endian) | pack record (60 bytes) |
+| `fs.super` row `"next_pack"` | | `u64`: the next pack id to hand out. Starts at 1; monotonic; ids are never reused |
+
+**Chunk mapping (41 bytes):** `kind u8 = 2`, `chunk [32]`, `skip u32`, `logical_len u32`. File bytes `[offset, offset + logical_len)` are the `logical_len` bytes at `skip` in the chunk's bytes. Limits: `logical_len` in 1 to 1,048,576 (`MAX_PACK_RAW_LEN`) and `skip + logical_len ≤ 1,048,576` (the sum is checked without overflow).
+
+**Chunk record (24 bytes):** `pack u64` (≥ 1), `skip u32`, `len u32` (≥ 1), `refcount u64` (≥ 1). The chunk is the `len` bytes at `skip` inside the pack's raw bytes. Limit: `skip + len ≤ 1,048,576`.
+
+**Pack record (60 bytes):** `extent ExtentRef` (48; `len` in 1 to 1,052,672 = `MAX_PACK_STORED_LEN`, a pack's raw maximum plus 4 KiB for a transform's overhead), `codec u16`, `transform u16`, `raw_len u32` (1 to 1,048,576), `live_bytes u32` (1 to `raw_len`). The extent holds `transform(codec(raw))`, where `raw` is `raw_len` bytes: the live chunks back to back, plus the bytes of chunks that died until the pack is repacked. Codec and transform ids decode whatever they are and are refused at use, as for direct mappings.
+
+A record outside any limit here is invalid (decoders refuse it); trailing bytes after a record's known fields are ignored, as everywhere.
+
+### Codecs and decoding contract
+Pack codecs are 0 raw, 1 zstd, 2 xz (ids above). A decoder must produce **exactly `raw_len` bytes and consume the whole stored input**; anything shorter, longer or followed by trailing bytes is corruption. Decoders never allocate more than `raw_len` plus codec state: zstd decodes into a buffer of `raw_len` bytes and errors if the output would be larger; xz decodes with a memory limit of 4 MiB (`MAX_XZ_DECODER_MEMORY`), so writers cap the xz dictionary at 1 MiB. Kind-1 mappings stay raw-only. The extent's checksum is verified before any decoder sees its bytes.
+
+### Limits that bound a read
+All mapping kinds: consecutive starts at least 4096 apart. Kind 2 additionally: consecutive kind-2 starts at least 262,144 apart (`MIN_CHUNK_MAPPING_SPACING`). A read of `L` bytes therefore meets at most `N = 1 + ⌈(L − 1) / 4096⌉` mappings, at most `N₂ = 1 + ⌈(L − 1) / 262,144⌉` of them kind 2. Stored bytes loaded are at most `N × 69,632 + N₂ × 1,052,672`; bytes decoded are at most `N₂ × 1,048,576`.
+
+| Read `L` | N | N₂ | Stored bytes loaded | Bytes decoded |
+|---|---|---|---|---|
+| 4 KiB | 2 | 2 | 2 × 69,632 + 2 × 1,052,672 = 2,244,608 (≈ 2.2 MB) | 2 MiB |
+| 1 MiB | 257 | 5 | 257 × 69,632 + 5 × 1,052,672 = 23,158,784 (≈ 23.2 MB) | 5 MiB |
+
+(The bound counts the mapping that begins before the read and reaches into it, which is why a 4 KiB read can meet two.)
+
+The reference reader, `chonkfs check` and the decoders agree on these limits; nothing the reader refuses is accepted by `check`.
+
+### Consistency rules
+In addition to those above, an image with `packed` satisfies (`chonkfs check` verifies them):
+- **Feature bit.** `fs.chunk`, `fs.pack`, `next_pack` and kind-2 mappings exist only when bit 0 is set.
+- **Reference counts.** Every chunk's `refcount` equals the number of kind-2 mappings naming it; there is no chunk with refcount 0 and no mapping naming a missing chunk.
+- **Packs.** Every chunk's pack exists and the chunk lies inside it (`skip + len ≤ raw_len`); every pack's `live_bytes` equals the sum of `len` over its chunks; no pack has `live_bytes` 0 (it would have been freed); every pack extent is referenced by exactly one pack, lies in allocated space and overlaps nothing else live.
+- **Ids.** `next_pack` is greater than every pack id.
+- **Hash.** A chunk's key is the BLAKE3 of the `len` bytes at `skip` of its pack's decoded bytes.
+- **Spacing.** Consecutive kind-2 mappings of a file start at least 262,144 apart; kind-2 mappings follow the same sorted, non-overlapping, inside-`[0, size)` rules as kind 1.
+
+### Upgrade
+`chonkfs create` (0.2.0 and later) sets `packed`. Mounting or opening never changes feature bits: an image without `packed` never gains the new tables, rows or mappings, and an older build keeps reading and writing it. `chonkfs upgrade IMAGE` sets the bit with one header-only commit and says that chonkfs older than 0.2.0 will no longer open the image. There is no downgrade in 0.2.0.
 
 ## Commit protocol
 1. New extents go to free gaps or `data_end`; nothing referenced by any root in the ring is overwritten.

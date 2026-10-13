@@ -16,11 +16,24 @@ pub struct FeatureSet {
     pub incompat: u64,
 }
 
-/// What this build understands. Format v1 defines no bits yet.
+/// `incompat` bit 0, `packed` (chonkfs 0.2.0): the image may hold kind-2
+/// extent mappings, chunk and pack tables and compressed packs. An older
+/// build can't read that data or keep its reference counts, so it must refuse.
+pub const INCOMPAT_PACKED: u64 = 1 << 0;
+
+/// What this build understands.
 pub const KNOWN: FeatureSet = FeatureSet {
     compat: 0,
     ro_compat: 0,
-    incompat: 0,
+    incompat: INCOMPAT_PACKED,
+};
+
+/// The bits `chonkfs create` sets on a new image (0.2.0 and later). Existing
+/// images only gain them through an explicit upgrade, never by being opened.
+pub const CREATE_FEATURES: FeatureSet = FeatureSet {
+    compat: 0,
+    ro_compat: 0,
+    incompat: INCOMPAT_PACKED,
 };
 
 /// How a reader may use an image, given its feature bits.
@@ -59,6 +72,36 @@ impl FeatureSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feature_bits_are_pinned_forever() {
+        assert_eq!(INCOMPAT_PACKED, 1);
+        assert_eq!(KNOWN.incompat, 1);
+        assert_eq!((KNOWN.compat, KNOWN.ro_compat), (0, 0));
+        assert_eq!(CREATE_FEATURES, KNOWN);
+    }
+
+    #[test]
+    fn packed_images_are_read_write_and_other_incompat_bits_are_refused() {
+        let packed = FeatureSet {
+            incompat: INCOMPAT_PACKED,
+            ..FeatureSet::default()
+        };
+        assert_eq!(packed.access(&KNOWN), Access::ReadWrite);
+        // Every incompat bit but 0 is unknown to this build.
+        for bit in 1..64 {
+            let image = FeatureSet {
+                incompat: INCOMPAT_PACKED | (1 << bit),
+                ..FeatureSet::default()
+            };
+            assert_eq!(
+                image.access(&KNOWN),
+                Access::Refuse {
+                    unknown_incompat: 1 << bit
+                }
+            );
+        }
+    }
 
     #[test]
     fn unknown_compat_bits_are_ignored() {

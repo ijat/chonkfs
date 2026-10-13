@@ -8,6 +8,7 @@
 use crate::error::{FormatError, Result};
 use crate::extent::ExtentRef;
 use crate::names::{NameError, validate_name};
+use crate::packed::{ChunkId, MAX_PACK_RAW_LEN, within_pack};
 use crate::wire::{Reader, Writer};
 
 /// `&str → u64`; row [`NEXT_INO_KEY`] holds the next inode number to hand out.
@@ -294,6 +295,11 @@ pub struct CodecId(pub u16);
 impl CodecId {
     /// Stored as-is.
     pub const RAW: Self = Self(0);
+    /// One or more zstd frames, no dictionary. Only in packs of images with the
+    /// `packed` feature.
+    pub const ZSTD: Self = Self(1);
+    /// One xz stream. Only in packs of images with the `packed` feature.
+    pub const XZ: Self = Self(2);
 }
 
 /// Identifies a block transform applied after the codec (encryption later).
@@ -307,12 +313,13 @@ impl TransformId {
     pub const NONE: Self = Self(0);
 }
 
-/// The value of an `fs.extmap` row: where file bytes `[offset, offset +
-/// logical_len)` are stored (the offset is in the key).
+/// Kind 1 of an `fs.extmap` row: where file bytes `[offset, offset +
+/// logical_len)` are stored (the offset is in the key), in one checksummed
+/// extent.
 ///
-/// Only kind 1, "direct" (one checksummed extent), exists. Later kinds (chunk
-/// and pack references) get new tags, and a reader that meets one fails with
-/// [`FormatError::UnknownKind`] instead of misreading it.
+/// [`Mapping`] dispatches over all kinds. This type's own decoder still
+/// refuses every kind but 1 with [`FormatError::UnknownKind`], so code that
+/// only understands direct mappings can't misread a chunk reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExtentMapping {
     /// How the extent's bytes are compressed.
@@ -371,6 +378,109 @@ impl ExtentMapping {
             logical_len,
             extent,
         })
+    }
+}
+
+/// Kind 2 of an `fs.extmap` row (images with the `packed` feature): file bytes
+/// `[offset, offset + logical_len)` are `logical_len` bytes at `skip` inside
+/// the chunk named `chunk`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkMapping {
+    /// The chunk holding the bytes.
+    pub chunk: ChunkId,
+    /// Offset of the first byte inside the chunk's bytes.
+    pub skip: u32,
+    /// Bytes of file data covered, `1..=MAX_PACK_RAW_LEN`;
+    /// `skip + logical_len ≤ MAX_PACK_RAW_LEN`.
+    pub logical_len: u32,
+}
+
+impl ChunkMapping {
+    /// Encoded size in bytes.
+    pub const ENCODED_LEN: usize = 1 + 32 + 4 + 4;
+
+    const KIND_CHUNK: u8 = 2;
+
+    /// Serialises the record.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.u8(Self::KIND_CHUNK);
+        w.bytes(&self.chunk.0);
+        w.u32(self.skip);
+        w.u32(self.logical_len);
+        w.into_inner()
+    }
+
+    /// Parses a record; bytes after it are ignored.
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        const WHAT: &str = "chunk mapping";
+        let mut r = Reader::new(buf, WHAT);
+        let kind = r.u8()?;
+        if kind != Self::KIND_CHUNK {
+            return Err(FormatError::UnknownKind { what: WHAT, kind });
+        }
+        let chunk = ChunkId(r.array()?);
+        let skip = r.u32()?;
+        let logical_len = r.u32()?;
+        if !(1..=MAX_PACK_RAW_LEN).contains(&logical_len) {
+            return Err(r.invalid(format!(
+                "logical length {logical_len} outside 1..={MAX_PACK_RAW_LEN}"
+            )));
+        }
+        if !within_pack(skip, logical_len) {
+            return Err(r.invalid(format!(
+                "bytes {skip}+{logical_len} beyond the pack limit {MAX_PACK_RAW_LEN}"
+            )));
+        }
+        Ok(Self {
+            chunk,
+            skip,
+            logical_len,
+        })
+    }
+}
+
+/// The value of an `fs.extmap` row, whatever its kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mapping {
+    /// Kind 1: one checksummed extent holds the bytes.
+    Direct(ExtentMapping),
+    /// Kind 2: the bytes are inside a chunk of a pack.
+    Chunk(ChunkMapping),
+}
+
+impl Mapping {
+    /// Serialises the record.
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Direct(m) => m.encode(),
+            Self::Chunk(m) => m.encode(),
+        }
+    }
+
+    /// Parses a record by its kind byte; an unknown kind is
+    /// [`FormatError::UnknownKind`], an empty buffer is truncated.
+    pub fn decode(buf: &[u8]) -> Result<Self> {
+        match buf.first() {
+            None => Err(FormatError::Truncated {
+                what: "extent mapping",
+                needed: 1,
+            }),
+            Some(&ExtentMapping::KIND_DIRECT) => ExtentMapping::decode(buf).map(Self::Direct),
+            Some(&ChunkMapping::KIND_CHUNK) => ChunkMapping::decode(buf).map(Self::Chunk),
+            Some(&kind) => Err(FormatError::UnknownKind {
+                what: "extent mapping",
+                kind,
+            }),
+        }
+    }
+
+    /// Bytes of file data the mapping covers.
+    pub fn logical_len(&self) -> u32 {
+        match self {
+            Self::Direct(m) => m.logical_len,
+            Self::Chunk(m) => m.logical_len,
+        }
     }
 }
 
@@ -738,6 +848,137 @@ mod tests {
         }
     }
 
+    fn sample_chunk_mapping() -> ChunkMapping {
+        ChunkMapping {
+            chunk: ChunkId::of(b"chunk"),
+            skip: 100,
+            logical_len: 5000,
+        }
+    }
+
+    fn is_invalid<T: std::fmt::Debug>(r: Result<T>) -> bool {
+        matches!(r, Err(FormatError::Invalid { .. }))
+    }
+
+    #[test]
+    fn codec_ids_are_pinned_forever() {
+        assert_eq!([CodecId::RAW.0, CodecId::ZSTD.0, CodecId::XZ.0], [0, 1, 2]);
+        assert_eq!(ChunkMapping::KIND_CHUNK, 2);
+        assert_eq!(ExtentMapping::KIND_DIRECT, 1);
+    }
+
+    #[test]
+    fn chunk_mapping_layout() {
+        let m = sample_chunk_mapping();
+        let b = m.encode();
+        assert_eq!(b.len(), ChunkMapping::ENCODED_LEN);
+        assert_eq!(ChunkMapping::ENCODED_LEN, 41);
+        assert_eq!(b[0], 2);
+        assert_eq!(&b[1..33], &m.chunk.0);
+        assert_eq!(&b[33..37], &100u32.to_le_bytes());
+        assert_eq!(&b[37..41], &5000u32.to_le_bytes());
+        assert_eq!(ChunkMapping::decode(&b).unwrap(), m);
+        let mut longer = b.clone();
+        longer.extend_from_slice(b"future");
+        assert_eq!(ChunkMapping::decode(&longer).unwrap(), m);
+    }
+
+    #[test]
+    fn chunk_mapping_limits() {
+        let at = |skip: u32, logical_len: u32| ChunkMapping {
+            skip,
+            logical_len,
+            ..sample_chunk_mapping()
+        };
+        for ok in [
+            at(0, 1),
+            at(0, MAX_PACK_RAW_LEN),
+            at(MAX_PACK_RAW_LEN - 1, 1),
+        ] {
+            assert_eq!(ChunkMapping::decode(&ok.encode()).unwrap(), ok);
+        }
+        for bad in [
+            at(0, 0),
+            at(0, MAX_PACK_RAW_LEN + 1),
+            at(1, MAX_PACK_RAW_LEN),
+            at(MAX_PACK_RAW_LEN, 1),
+            at(u32::MAX, u32::MAX),
+            at(u32::MAX, 1),
+            at(0, u32::MAX),
+        ] {
+            assert!(is_invalid(ChunkMapping::decode(&bad.encode())), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn chunk_mapping_rejects_truncation_and_other_kinds() {
+        let good = sample_chunk_mapping().encode();
+        for len in 0..good.len() {
+            assert!(matches!(
+                ChunkMapping::decode(&good[..len]),
+                Err(FormatError::Truncated { .. })
+            ));
+        }
+        let mut b = good;
+        for kind in [0u8, 1, 3, 255] {
+            b[0] = kind;
+            assert_eq!(
+                ChunkMapping::decode(&b),
+                Err(FormatError::UnknownKind {
+                    what: "chunk mapping",
+                    kind
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn mapping_dispatches_on_the_kind_byte() {
+        let direct = Mapping::Direct(sample_mapping());
+        let chunk = Mapping::Chunk(sample_chunk_mapping());
+        assert_eq!(Mapping::decode(&direct.encode()).unwrap(), direct);
+        assert_eq!(Mapping::decode(&chunk.encode()).unwrap(), chunk);
+        assert_eq!(
+            Mapping::decode(&sample_mapping().encode()).unwrap(),
+            Mapping::Direct(ExtentMapping::decode(&sample_mapping().encode()).unwrap())
+        );
+        assert_eq!(direct.logical_len(), 65536);
+        assert_eq!(chunk.logical_len(), 5000);
+        // Every kind byte but 1 and 2 is unknown, whatever follows.
+        let mut b = sample_mapping().encode();
+        for kind in (0..=255u8).filter(|k| !matches!(k, 1 | 2)) {
+            b[0] = kind;
+            assert_eq!(
+                Mapping::decode(&b),
+                Err(FormatError::UnknownKind {
+                    what: "extent mapping",
+                    kind
+                })
+            );
+        }
+        assert!(matches!(
+            Mapping::decode(&[]),
+            Err(FormatError::Truncated { .. })
+        ));
+    }
+
+    /// The per-kind caps apply through the dispatcher too.
+    #[test]
+    fn mapping_applies_each_kinds_caps() {
+        let mut direct = sample_mapping().encode();
+        direct[5..9].copy_from_slice(&(MAX_MAPPING_LEN + 1).to_le_bytes());
+        assert!(is_invalid(Mapping::decode(&direct)));
+        let mut chunk = sample_chunk_mapping().encode();
+        chunk[37..41].copy_from_slice(&(MAX_PACK_RAW_LEN + 1).to_le_bytes());
+        assert!(is_invalid(Mapping::decode(&chunk)));
+        for len in 0..ExtentMapping::ENCODED_LEN {
+            assert!(Mapping::decode(&sample_mapping().encode()[..len]).is_err());
+        }
+        for len in 0..ChunkMapping::ENCODED_LEN {
+            assert!(Mapping::decode(&sample_chunk_mapping().encode()[..len]).is_err());
+        }
+    }
+
     #[test]
     fn xattr_values() {
         for v in [vec![], b"x".to_vec(), vec![0; 1000]] {
@@ -791,6 +1032,20 @@ mod tests {
         }
 
         #[test]
+        fn chunk_mappings_round_trip(
+            sum in any::<[u8; 32]>(),
+            (skip, logical_len) in (0..MAX_PACK_RAW_LEN)
+                .prop_flat_map(|s| (Just(s), 1..=MAX_PACK_RAW_LEN - s)),
+        ) {
+            let m = ChunkMapping { chunk: ChunkId(sum), skip, logical_len };
+            prop_assert_eq!(ChunkMapping::decode(&m.encode()).unwrap(), m);
+            prop_assert_eq!(
+                Mapping::decode(&m.encode()).unwrap(),
+                Mapping::Chunk(m)
+            );
+        }
+
+        #[test]
         fn xattr_values_round_trip(v in proptest::collection::vec(any::<u8>(), 0..300)) {
             let x = XattrValue::Inline(v);
             prop_assert_eq!(XattrValue::decode(&x.encode()).unwrap(), x);
@@ -801,6 +1056,8 @@ mod tests {
             let _ = InodeRecord::decode(&buf);
             let _ = DirentRecord::decode(&buf);
             let _ = ExtentMapping::decode(&buf);
+            let _ = ChunkMapping::decode(&buf);
+            let _ = Mapping::decode(&buf);
             let _ = XattrValue::decode(&buf);
         }
     }
