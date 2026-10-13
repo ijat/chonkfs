@@ -1,10 +1,14 @@
-//! `chonkfs`: create, inspect and (later) mount chonkfs images.
+//! `chonkfs`: create, check, mount and eject chonkfs images.
 
 mod check;
 mod create;
+mod eject;
+mod mount;
+mod registry;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -43,6 +47,57 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         rollback: usize,
     },
+    /// Mount an image as a folder. Runs in the background unless
+    /// `--foreground` is given.
+    ///
+    /// Changes are committed about 1 s after activity stops, at least every
+    /// 5 s while busy, and on eject. A crash or power loss rolls the volume
+    /// back to its last commit: consistent and in order, but later changes are
+    /// lost. `fsync` doesn't force a commit (macOS's FSKit backend doesn't
+    /// pass it on); use `chonkfs eject`, or mount with `--sync`, when data
+    /// must be on disk now.
+    Mount {
+        /// Image to mount.
+        image: PathBuf,
+        /// Existing directory to mount on (default: /Volumes/<image name>).
+        mountpoint: Option<PathBuf>,
+        /// Refuse all changes.
+        #[arg(long)]
+        readonly: bool,
+        /// Serve in this process until unmounted (Ctrl-C unmounts), logging to
+        /// stderr.
+        #[arg(long)]
+        foreground: bool,
+        /// Log file of a background mount (default:
+        /// ~/Library/Logs/chonkfs/<image name>.log).
+        #[arg(long, conflicts_with = "foreground")]
+        log_file: Option<PathBuf>,
+        /// Commit before every change returns: durable when the call returns,
+        /// but much slower.
+        #[arg(long, conflicts_with = "readonly")]
+        sync: bool,
+        /// Quiet time after a change before committing, in milliseconds.
+        #[arg(long, hide = true)]
+        settle_ms: Option<u64>,
+        /// Longest time between commits while busy, in milliseconds.
+        #[arg(long, hide = true)]
+        commit_interval_ms: Option<u64>,
+        /// Internal: the serving child of a background mount.
+        #[arg(long, hide = true, requires = "foreground")]
+        detached_child: bool,
+    },
+    /// Unmount a mounted image and wait until the image is closed. Exit
+    /// status 1 means files on it are still open.
+    Eject {
+        /// Mount point or image file of the mount.
+        target: PathBuf,
+        /// Unmount even if files are open (their programs lose access).
+        #[arg(long)]
+        force: bool,
+        /// Seconds to wait for the image to be closed after unmounting.
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -63,15 +118,22 @@ impl From<Level> for chonkfs_format::Level {
 }
 
 fn main() -> ExitCode {
+    let cli = Cli::parse();
+    // A serving process logs mounts and unmounts; other commands stay quiet.
+    let default_filter = match cli.command {
+        Command::Mount {
+            foreground: true, ..
+        } => "info",
+        _ => "warn",
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("CHONKFS_LOG")
-                .unwrap_or_else(|_| "warn".into()),
+                .unwrap_or_else(|_| default_filter.into()),
         )
         .with_writer(std::io::stderr)
         .init();
 
-    let cli = Cli::parse();
     let res = match cli.command {
         Command::Create {
             path,
@@ -87,12 +149,37 @@ fn main() -> ExitCode {
                 max_size: None,
             },
         )
-        .map(|()| true),
-        Command::Check { path, rollback } => check::run(&path, rollback),
+        .map(|()| 0),
+        Command::Check { path, rollback } => check::run(&path, rollback).map(|ok| u8::from(!ok)),
+        Command::Mount {
+            image,
+            mountpoint,
+            readonly,
+            foreground,
+            log_file,
+            sync,
+            settle_ms,
+            commit_interval_ms,
+            detached_child,
+        } => mount::run(&mount::Args {
+            image,
+            mountpoint,
+            read_only: readonly,
+            foreground,
+            log_file,
+            sync,
+            settle_ms,
+            commit_interval_ms,
+            detached_child,
+        }),
+        Command::Eject {
+            target,
+            force,
+            timeout,
+        } => eject::run(&target, force, Duration::from_secs(timeout)),
     };
     match res {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::from(1),
+        Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("chonkfs: {e:#}");
             ExitCode::from(2)

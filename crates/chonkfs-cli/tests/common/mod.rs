@@ -1,0 +1,324 @@
+//! Harness for tests that mount real volumes through the `chonkfs` binary.
+//!
+//! Safety rules (plan D21): mount points are unique temp dirs
+//! (`$TMPDIR/chonkfs-t-<pid>-<n>`, plus one `/Volumes/<stem>` case); every
+//! command and every file-system access that could reach a mount runs with a
+//! bounded wait; cleanup is `chonkfs eject` (which unmounts only a verifiably
+//! live daemon) with `--force` as the fallback. Nothing here kills a serving
+//! process, runs `diskutil` or lists the mount table. Each [`Env`] has its
+//! own `HOME`, so registry entries and logs stay inside the test's temp dir.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
+
+use std::cell::RefCell;
+use std::fs;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chonkfs_format::{HEADER_SIZE, Header};
+use tempfile::TempDir;
+
+/// Longest wait for a command, a file-system call or a process exit.
+pub const BOUND: Duration = Duration::from_secs(20);
+pub const POLL: Duration = Duration::from_millis(50);
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether mount tests are enabled (`CHONKFS_MOUNT_TESTS=1`); with the
+/// variable set, a build without FUSE support is a failure, not a skip.
+pub fn enabled() -> bool {
+    if std::env::var("CHONKFS_MOUNT_TESTS").as_deref() != Ok("1") {
+        eprintln!("skipped: set CHONKFS_MOUNT_TESTS=1 to run mount tests");
+        return false;
+    }
+    chonkfs_mount_fuse::FuseBackend::check_available()
+        .expect("CHONKFS_MOUNT_TESTS=1 needs a build with libfuse3");
+    true
+}
+
+/// A unique name for this process: `chonkfs-t-<pid>-<n>`.
+pub fn unique_name() -> String {
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("chonkfs-t-{}-{n}", std::process::id())
+}
+
+/// Runs `f` on its own thread and panics if it doesn't finish within
+/// [`BOUND`]: a file-system call into a mount whose daemon died can block
+/// forever (plan F-R8), and the test must report that instead of hanging.
+pub fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    match try_within(f) {
+        Some(v) => v,
+        None => panic!("WEDGED? {what} didn't return within {BOUND:?}; stop and report"),
+    }
+}
+
+/// [`within`] without the panic (for `Drop`): `None` on timeout.
+pub fn try_within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(BOUND).ok()
+}
+
+/// Waits (bounded, polling) for a child to exit.
+pub fn wait_child(child: &mut Child) -> Option<ExitStatus> {
+    let deadline = Instant::now() + BOUND;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
+            _ => return None,
+        }
+    }
+}
+
+/// Runs a command to completion with a bounded wait.
+pub fn run_bounded(cmd: &mut Command) -> Output {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = drain(child.stdout.take().unwrap());
+    let err = drain(child.stderr.take().unwrap());
+    let Some(status) = wait_child(&mut child) else {
+        panic!(
+            "command {cmd:?} (pid {}) didn't finish within {BOUND:?}",
+            child.id()
+        );
+    };
+    Output {
+        status,
+        stdout: out.join().unwrap(),
+        stderr: err.join().unwrap(),
+    }
+}
+
+fn drain(mut r: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = r.read_to_end(&mut v);
+        v
+    })
+}
+
+pub fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Highest commit sequence among the image's two start header slots, read
+/// raw without taking the image lock (the daemon holds it).
+pub fn header_sequence(image: &Path) -> u64 {
+    let bytes = fs::read(image).unwrap();
+    [0, HEADER_SIZE]
+        .iter()
+        .filter_map(|&at| bytes.get(at..at + HEADER_SIZE))
+        .filter_map(|slot| Header::decode(slot).ok())
+        .map(|h| h.sequence)
+        .max()
+        .expect("no valid header slot")
+}
+
+/// One test's world: its own `HOME`, images and mount points. Dropping it
+/// ejects everything it mounted.
+pub struct Env {
+    dir: TempDir,
+    home: PathBuf,
+    mountpoints: RefCell<Vec<PathBuf>>,
+    children: RefCell<Vec<Child>>,
+}
+
+impl Env {
+    pub fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir(&home).unwrap();
+        Self {
+            dir,
+            home,
+            mountpoints: RefCell::new(Vec::new()),
+            children: RefCell::new(Vec::new()),
+        }
+    }
+
+    pub fn registry_dir(&self) -> PathBuf {
+        self.home.join("Library/Application Support/chonkfs/mounts")
+    }
+
+    pub fn registry_entries(&self) -> Vec<PathBuf> {
+        match fs::read_dir(self.registry_dir()) {
+            Ok(rd) => rd
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|e| e == "mount"))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn log(&self, stem: &str) -> String {
+        fs::read_to_string(self.home.join(format!("Library/Logs/chonkfs/{stem}.log")))
+            .unwrap_or_default()
+    }
+
+    /// The binary with this env's `HOME`.
+    pub fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chonkfs"));
+        cmd.env("HOME", &self.home).env_remove("CHONKFS_LOG");
+        cmd
+    }
+
+    pub fn chonkfs<S: AsRef<std::ffi::OsStr>>(&self, args: &[S]) -> Output {
+        run_bounded(self.command().args(args))
+    }
+
+    /// A new image `<stem>.chonk` in the temp dir.
+    pub fn image(&self, stem: &str) -> PathBuf {
+        let path = self.dir.path().join(format!("{stem}.chonk"));
+        let o = self.chonkfs(&[Path::new("create"), &path]);
+        assert!(o.status.success(), "create: {o:?}");
+        path
+    }
+
+    /// A new, unique, empty mount point directory under `$TMPDIR`.
+    pub fn mountpoint(&self) -> PathBuf {
+        let mp = std::env::temp_dir().join(unique_name());
+        fs::create_dir(&mp).unwrap();
+        self.track(&mp);
+        mp
+    }
+
+    /// Remembers a mount point so drop ejects it.
+    pub fn track(&self, mp: &Path) {
+        self.mountpoints.borrow_mut().push(mp.to_owned());
+    }
+
+    /// `chonkfs mount <image> <mp> [extra…]` in the background; asserts
+    /// success.
+    pub fn mount_bg(&self, image: &Path, mp: &Path, extra: &[&str]) -> Output {
+        let mut args: Vec<&std::ffi::OsStr> = vec!["mount".as_ref(), image.as_ref(), mp.as_ref()];
+        args.extend(extra.iter().map(std::ffi::OsStr::new));
+        let o = self.chonkfs(&args);
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "mount failed: {o:?}\nlog:\n{}",
+            self.log(&stem(image))
+        );
+        assert!(text(&o.stdout).starts_with("mounted "), "{o:?}");
+        o
+    }
+
+    /// `chonkfs mount --foreground <image> <mp>`; returns its pid and the
+    /// first line it printed, once it printed `mounted …` (panics if it
+    /// doesn't within [`BOUND`]). The env keeps the child; see
+    /// [`wait_exit`](Self::wait_exit).
+    pub fn mount_fg(&self, image: &Path, mp: &Path) -> (u32, String) {
+        let mut child = self
+            .command()
+            .args([Path::new("mount"), Path::new("--foreground"), image, mp])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        // Unread, the stderr pipe could fill up and block the daemon's logging.
+        let _stderr = drain(child.stderr.take().unwrap());
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut line = String::new();
+            let _ = BufReader::new(stdout).read_line(&mut line);
+            let _ = tx.send(line);
+        });
+        let first_line = rx.recv_timeout(BOUND).unwrap_or_default();
+        let pid = child.id();
+        self.children.borrow_mut().push(child);
+        assert!(
+            first_line.starts_with("mounted "),
+            "foreground mount (pid {pid}) printed {first_line:?}"
+        );
+        (pid, first_line.trim_end().to_owned())
+    }
+
+    /// Waits (bounded) for a foreground child to exit.
+    pub fn wait_exit(&self, pid: u32) -> ExitStatus {
+        let mut children = self.children.borrow_mut();
+        let i = children.iter().position(|c| c.id() == pid).unwrap();
+        let status = wait_child(&mut children[i])
+            .unwrap_or_else(|| panic!("foreground daemon pid {pid} didn't exit within {BOUND:?}"));
+        // Reaped by `wait_child` above.
+        #[allow(clippy::zombie_processes)]
+        children.remove(i);
+        status
+    }
+
+    pub fn eject(&self, target: &Path) -> Output {
+        self.chonkfs(&[Path::new("eject"), target])
+    }
+
+    pub fn check(&self, image: &Path) -> Output {
+        self.chonkfs(&[Path::new("check"), image])
+    }
+
+    pub fn assert_check_clean(&self, image: &Path) {
+        let o = self.check(image);
+        let out = text(&o.stdout);
+        assert_eq!(o.status.code(), Some(0), "check: {out}{}", text(&o.stderr));
+        assert!(out.contains("state     closed cleanly"), "{out}");
+        assert!(out.ends_with("OK\n"), "{out}");
+    }
+}
+
+pub fn stem(image: &Path) -> String {
+    image.file_stem().unwrap().to_string_lossy().into_owned()
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        for mp in self.mountpoints.borrow().iter() {
+            // `eject` checks the daemon is alive before unmounting and says
+            // "no chonkfs mount registered" if it's gone already.
+            let o = self.eject(mp);
+            if o.status.code() == Some(1) {
+                let o = self.chonkfs(&[Path::new("eject"), Path::new("--force"), mp]);
+                if !o.status.success() {
+                    eprintln!("cleanup: forced eject of {} failed: {o:?}", mp.display());
+                }
+            }
+        }
+        for child in self.children.borrow_mut().iter_mut() {
+            if wait_child(child).is_none() {
+                eprintln!(
+                    "WEDGED? foreground daemon pid {} still running after eject; stop and report",
+                    child.id()
+                );
+            }
+        }
+        if thread::panicking() {
+            for entry in fs::read_dir(self.home.join("Library/Logs/chonkfs"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                eprintln!(
+                    "--- {}\n{}",
+                    entry.path().display(),
+                    fs::read_to_string(entry.path()).unwrap_or_default()
+                );
+            }
+        }
+        for mp in self.mountpoints.borrow().iter() {
+            if mp.starts_with(std::env::temp_dir()) {
+                let mp = mp.clone();
+                let _ = try_within(move || fs::remove_dir(mp));
+            }
+        }
+    }
+}

@@ -1,0 +1,499 @@
+//! `chonkfs mount`: serve an image through the FUSE backend.
+//!
+//! Background mounts (the default) never fork (plan D11, I-NOFORK): this
+//! process re-executes itself as `chonkfs mount --foreground --detached-child`
+//! with stdout piped and stderr going to a log file. The child detaches with
+//! `setsid`, opens and mounts the image, and reports exactly one line on
+//! stdout: `READY` once the mount is live and registered, or `ERROR: <why>`.
+//! The parent turns that into `mounted …` (exit 0) or the error (exit 2).
+//!
+//! The serving process exits only after the kernel unmounted the volume
+//! (I-EXIT): the backend handles SIGINT/SIGTERM/SIGHUP by unmounting, so this
+//! module installs no signal handlers of its own.
+
+use std::fs::{self, OpenOptions as FileOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use chonkfs_core::{Volume, VolumeOptions};
+use chonkfs_meta::Meta;
+use chonkfs_mount_fuse::FuseBackend;
+use chonkfs_store::{FileBacking, OpenOptions, Store};
+use chonkfs_vfs::{Filesystem, MountBackend, MountOptions};
+use rustix::process::{Pid, Signal, kill_process};
+use tracing::{error, info, warn};
+
+use crate::registry::{self, Entry, Liveness};
+
+/// How long a background parent waits for its child's `READY`.
+const READY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a parent waits for a child to exit after an error or SIGTERM.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the serving process checks whether its mount has appeared.
+const POLL: Duration = Duration::from_millis(20);
+/// The child's success line on its stdout.
+const READY: &str = "READY";
+/// Prefix of the child's failure line.
+const ERROR_PREFIX: &str = "ERROR: ";
+
+/// Parsed `chonkfs mount` arguments.
+#[derive(Debug, Clone)]
+pub(crate) struct Args {
+    pub image: PathBuf,
+    pub mountpoint: Option<PathBuf>,
+    pub read_only: bool,
+    pub foreground: bool,
+    pub log_file: Option<PathBuf>,
+    pub sync: bool,
+    pub settle_ms: Option<u64>,
+    pub commit_interval_ms: Option<u64>,
+    pub detached_child: bool,
+}
+
+pub(crate) fn run(args: &Args) -> Result<u8> {
+    if args.detached_child {
+        // Our own session: the terminal's SIGINT/SIGHUP no longer reach us.
+        if let Err(e) = rustix::process::setsid() {
+            return Err(report_child_error(anyhow!("setsid failed: {e}")));
+        }
+        serve(args, true).map_err(report_child_error)
+    } else if args.foreground {
+        serve(args, false)
+    } else {
+        background(args)
+    }
+}
+
+/// Set once the serving process has written its one status line (`READY`,
+/// `ERROR: …` or `mounted …`); nothing is written to stdout after that.
+static REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// The child's `ERROR:` line, unless it already reported (an error after
+/// `READY` goes only to the log).
+fn report_child_error(e: anyhow::Error) -> anyhow::Error {
+    if !REPORTED.swap(true, Ordering::SeqCst) {
+        let line = format!("{e:#}").replace('\n', " ");
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{ERROR_PREFIX}{line}");
+        let _ = out.flush();
+    }
+    e
+}
+
+/// Resolved paths of a mount request.
+struct Target {
+    image: PathBuf,
+    mountpoint: PathBuf,
+    /// Image file name without extension: volume name and default names.
+    stem: String,
+}
+
+fn resolve(args: &Args) -> Result<Target> {
+    let image = registry::normalize(&args.image)?;
+    let stem = image
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("can't derive a name from {}", image.display()))?;
+    let mountpoint = match &args.mountpoint {
+        Some(mp) => registry::normalize(mp)?,
+        None => Path::new("/Volumes").join(&stem),
+    };
+    Ok(Target {
+        image,
+        mountpoint,
+        stem,
+    })
+}
+
+/// Starts the serving child and waits for its verdict.
+fn background(args: &Args) -> Result<u8> {
+    let target = resolve(args)?;
+    let log = match &args.log_file {
+        Some(path) => std::path::absolute(path)?,
+        None => registry::logs_dir()?.join(format!("{}.log", target.stem)),
+    };
+    if let Some(dir) = log.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("can't create {}", dir.display()))?;
+    }
+    let log_file = FileOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .with_context(|| format!("can't open log file {}", log.display()))?;
+
+    let mut cmd = Command::new(std::env::current_exe().context("can't find own executable")?);
+    cmd.arg("mount")
+        .arg(&target.image)
+        .arg(&target.mountpoint)
+        .args(["--foreground", "--detached-child"]);
+    if args.read_only {
+        cmd.arg("--readonly");
+    }
+    if args.sync {
+        cmd.arg("--sync");
+    }
+    if let Some(ms) = args.settle_ms {
+        cmd.arg(format!("--settle-ms={ms}"));
+    }
+    if let Some(ms) = args.commit_interval_ms {
+        cmd.arg(format!("--commit-interval-ms={ms}"));
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(log_file)
+        .spawn()
+        .context("can't start the mount process")?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("mount process has no stdout"))?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + READY_TIMEOUT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(Ok(line)) if line == READY => {
+                println!(
+                    "mounted {} at {}",
+                    target.image.display(),
+                    target.mountpoint.display()
+                );
+                // The child keeps serving on its own; dropping `child`
+                // neither waits for nor signals it.
+                return Ok(0);
+            }
+            Ok(Ok(line)) => {
+                if let Some(msg) = line.strip_prefix(ERROR_PREFIX) {
+                    reap(&mut child);
+                    bail!("{msg}");
+                }
+                // Anything else (e.g. from the system's mount helper, which
+                // inherits stdout) isn't part of the protocol.
+            }
+            Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
+                reap(&mut child);
+                bail!("mount failed, see {}", log.display());
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let note = terminate(&mut child);
+                bail!(
+                    "the volume wasn't ready within {} s{note}; see {}",
+                    READY_TIMEOUT.as_secs(),
+                    log.display()
+                );
+            }
+        }
+    }
+}
+
+/// Waits (bounded) for a child that reported failure to exit.
+fn reap(child: &mut Child) {
+    if !wait_exit(child, EXIT_TIMEOUT) {
+        warn!(
+            pid = child.id(),
+            "mount process still running after an error"
+        );
+    }
+}
+
+/// SIGTERM, never SIGKILL (plan D11 rev1, T1): if the child mounted in the
+/// meantime, SIGTERM makes it unmount first. A child that outlives the wait is
+/// left alone. Returns a note for the error message.
+fn terminate(child: &mut Child) -> String {
+    let pid = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
+    if let Some(pid) = pid {
+        let _ = kill_process(pid, Signal::TERM);
+    }
+    if wait_exit(child, EXIT_TIMEOUT) {
+        String::new()
+    } else {
+        format!(
+            " (the mount process, pid {}, is still running and was left alone)",
+            child.id()
+        )
+    }
+}
+
+fn wait_exit(child: &mut Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
+            _ => return false,
+        }
+    }
+}
+
+/// Where the serving process is in its life; guards the `READY` line against
+/// racing the end of the mount.
+enum Phase {
+    /// Mounting; not reported yet.
+    Mounting,
+    /// Reported live; the registry entry exists.
+    Ready(Entry),
+    /// `mount()` returned.
+    Done,
+}
+
+/// Opens the image and serves it in this process until it's unmounted.
+/// `detached`: report on stdout with `READY` (D11's child) instead of
+/// `mounted …`.
+fn serve(args: &Args, detached: bool) -> Result<u8> {
+    FuseBackend::check_available()?;
+    let target = resolve(args)?;
+    refuse_registered(&target.mountpoint)?;
+
+    let parent_dev = check_mountpoint(&target.mountpoint)?;
+    let (volume, uuid) = open_volume(&target.image, args)?;
+    let volume = Arc::new(volume);
+    let entry = Entry::new(
+        target.image.clone(),
+        target.mountpoint.clone(),
+        uuid,
+        args.read_only,
+    );
+    let phase = Arc::new(Mutex::new(Phase::Mounting));
+    let watcher = {
+        let phase = phase.clone();
+        let mountpoint = target.mountpoint.clone();
+        let image = target.image.clone();
+        thread::spawn(move || {
+            announce_when_mounted(&mountpoint, parent_dev, &image, entry, &phase, detached)
+        })
+    };
+
+    let opts = MountOptions {
+        mountpoint: target.mountpoint.clone(),
+        volume_name: target.stem.clone(),
+        read_only: args.read_only,
+        attr_timeout: Duration::from_secs(1),
+        entry_timeout: Duration::from_secs(1),
+    };
+    info!(image = %target.image.display(), mountpoint = %target.mountpoint.display(), "mounting");
+    let fs: Arc<dyn Filesystem> = volume.clone();
+    let served = FuseBackend.mount(fs, &opts);
+    let ended = std::mem::replace(
+        &mut *phase.lock().unwrap_or_else(PoisonError::into_inner),
+        Phase::Done,
+    );
+    let _ = watcher.join();
+
+    // The mount is gone (or never was); close even if serving failed, so the
+    // image is marked clean whenever its last commit succeeds.
+    let closed = match Arc::try_unwrap(volume) {
+        Ok(volume) => volume.close().context("closing the image failed"),
+        Err(_) => Err(anyhow!("the volume is still in use after unmounting")),
+    };
+    match &closed {
+        Ok(()) => info!(image = %target.image.display(), "closed cleanly"),
+        Err(e) => error!(
+            image = %target.image.display(),
+            "{e:#}; the image is consistent as of its last commit"
+        ),
+    }
+    let was_ready = match ended {
+        Phase::Ready(entry) => {
+            if let Err(e) = entry.remove() {
+                warn!("{e:#}");
+            }
+            true
+        }
+        Phase::Mounting | Phase::Done => false,
+    };
+
+    match served {
+        Err(e) if was_ready => {
+            error!("{e}");
+            Err(e.into())
+        }
+        Err(e) => Err(e.into()),
+        Ok(()) if !was_ready => Err(anyhow!("the volume was unmounted before it was ready")),
+        Ok(()) => closed.map(|()| 0),
+    }
+}
+
+/// Opens image → store → metadata → volume, before anything is mounted.
+/// Returns the volume and the image uuid (hex).
+///
+/// A writable store marks the image open as soon as it opens, so a failure
+/// after that closes the store again: refusing to mount must not leave the
+/// image looking crashed.
+fn open_volume(image: &Path, args: &Args) -> Result<(Volume, String)> {
+    let writable = !args.read_only;
+    let backing = FileBacking::open(image, writable)
+        .with_context(|| format!("can't open {}", image.display()))?;
+    let (store, _) = Store::open(
+        backing,
+        OpenOptions {
+            writable,
+            rollback: 0,
+        },
+    )
+    .with_context(|| format!("can't open {}", image.display()))?;
+    let store = Arc::new(store);
+    let opened = (|| {
+        let uuid = hex(&store.header()?.image_uuid);
+        let meta = Meta::open(store.clone())?;
+        let defaults = VolumeOptions::default();
+        let volume = Volume::open(
+            meta,
+            VolumeOptions {
+                settle: args
+                    .settle_ms
+                    .map_or(defaults.settle, Duration::from_millis),
+                sync: args.sync,
+                commit_interval: args
+                    .commit_interval_ms
+                    .map_or(defaults.commit_interval, Duration::from_millis),
+                ..defaults
+            },
+        )?;
+        anyhow::Ok((volume, uuid))
+    })();
+    if opened.is_err() {
+        // Nothing else holds the store now (meta and volume were dropped).
+        if let Some(store) = Arc::into_inner(store) {
+            let _ = store.close();
+        }
+    }
+    opened
+}
+
+/// Refuses a mount point that already has a registered mount, live or not,
+/// without touching the path (plan D22).
+fn refuse_registered(mountpoint: &Path) -> Result<()> {
+    for entry in registry::list()? {
+        if entry.mountpoint != mountpoint {
+            continue;
+        }
+        match entry.liveness() {
+            Ok(Liveness::Alive) => bail!(
+                "{} already has a chonkfs mount ({}); eject it first",
+                mountpoint.display(),
+                entry.image.display()
+            ),
+            Ok(Liveness::Gone) | Err(_) => bail!(
+                "a previous chonkfs mount at {} ended abnormally and may be stuck; \
+                 run `chonkfs eject {}` or pick another mount point",
+                mountpoint.display(),
+                mountpoint.display()
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Checks the mount point before mounting and returns its parent's device,
+/// against which [`announce_when_mounted`] detects the mount.
+///
+/// Any existing directory works; a missing one only directly under
+/// `/Volumes`, where macFUSE creates it (plan D14 rev1).
+fn check_mountpoint(mountpoint: &Path) -> Result<u64> {
+    let parent = mountpoint
+        .parent()
+        .ok_or_else(|| anyhow!("can't mount on {}", mountpoint.display()))?;
+    let parent_dev = fs::metadata(parent)
+        .with_context(|| format!("can't use {}", parent.display()))?
+        .dev();
+    match fs::metadata(mountpoint) {
+        Ok(m) if !m.is_dir() => bail!("{} is not a directory", mountpoint.display()),
+        Ok(m) if m.dev() != parent_dev => {
+            bail!("{} is already a mount point", mountpoint.display())
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && parent == Path::new("/Volumes") => {}
+        Err(e) => return Err(e).with_context(|| format!("can't use {}", mountpoint.display())),
+    }
+    Ok(parent_dev)
+}
+
+/// Waits until the mount point is on its own device (the kernel finished
+/// mounting, which happens only after FUSE `init` was answered), then
+/// registers the mount and reports it. Stops once `mount()` has returned.
+fn announce_when_mounted(
+    mountpoint: &Path,
+    parent_dev: u64,
+    image: &Path,
+    entry: Entry,
+    phase: &Mutex<Phase>,
+    detached: bool,
+) {
+    loop {
+        let mounted = fs::metadata(mountpoint).is_ok_and(|m| m.dev() != parent_dev);
+        let mut phase = phase.lock().unwrap_or_else(PoisonError::into_inner);
+        if !matches!(*phase, Phase::Mounting) {
+            return;
+        }
+        if mounted {
+            if let Err(e) = entry.write() {
+                // Without an entry `eject` can't find this mount: unmount
+                // again instead of serving it.
+                error!("{e:#}; unmounting");
+                if detached {
+                    let _ = report_child_error(e);
+                }
+                drop(phase);
+                unmount_self();
+                return;
+            }
+            announce(image, mountpoint, detached);
+            *phase = Phase::Ready(entry);
+            return;
+        }
+        drop(phase);
+        thread::sleep(POLL);
+    }
+}
+
+fn announce(image: &Path, mountpoint: &Path, detached: bool) {
+    info!(image = %image.display(), mountpoint = %mountpoint.display(), "mounted");
+    if REPORTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let mut out = std::io::stdout().lock();
+    let _ = if detached {
+        writeln!(out, "{READY}")
+    } else {
+        writeln!(
+            out,
+            "mounted {} at {}",
+            image.display(),
+            mountpoint.display()
+        )
+    };
+    let _ = out.flush();
+}
+
+/// Asks the backend to unmount through its own SIGTERM path. Only while its
+/// handler is installed: otherwise SIGTERM would kill this serving process
+/// and leave the mount wedged (plan D21 T1).
+fn unmount_self() {
+    if chonkfs_mount_fuse::signal_handlers_active() {
+        let _ = kill_process(rustix::process::getpid(), Signal::TERM);
+    } else {
+        error!("can't unmount: the backend's signal handler isn't installed");
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}

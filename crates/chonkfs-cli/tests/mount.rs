@@ -1,0 +1,462 @@
+//! `chonkfs mount` / `chonkfs eject` against real mounts (macFUSE, FSKit).
+//!
+//! Gated: `#[ignore]` and `CHONKFS_MOUNT_TESTS=1`; run with
+//! `cargo test -p chonkfs-cli --test mount -- --ignored --test-threads=1`.
+//! Safety rules are in `common/mod.rs`.
+
+#![cfg(target_vendor = "apple")]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use chonkfs_store::FileBacking;
+use common::{BOUND, Env, POLL, enabled, header_sequence, run_bounded, text, unique_name, within};
+use rustix::process::{Pid, Signal, kill_process};
+
+fn pattern(len: usize, seed: usize) -> Vec<u8> {
+    (0..len).map(|i| ((i * 31 + seed) % 251) as u8).collect()
+}
+
+fn write_file(path: PathBuf, data: Vec<u8>) {
+    within("write", move || fs::write(&path, data)).unwrap();
+}
+
+fn read_file(path: PathBuf) -> Vec<u8> {
+    within("read", move || fs::read(&path)).unwrap()
+}
+
+fn sigterm(pid: u32) {
+    kill_process(Pid::from_raw(pid as i32).unwrap(), Signal::TERM).unwrap();
+}
+
+/// Whether any process's command line mentions `needle` (bounded `pgrep`).
+fn process_mentions(needle: &Path) -> bool {
+    let o = run_bounded(Command::new("/usr/bin/pgrep").arg("-f").arg(needle));
+    o.status.success()
+}
+
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn background_mount_round_trip_survives_remount() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.image("bg");
+    let mp = env.mountpoint();
+
+    // The parent has exited once `chonkfs mount` returned; the volume keeps
+    // working (A9).
+    let o = env.mount_bg(&img, &mp, &[]);
+    assert!(text(&o.stdout).contains(" at "), "{o:?}");
+    assert_eq!(env.registry_entries().len(), 1);
+    write_file(mp.join("a.txt"), b"hello".to_vec());
+    let d = mp.join("d");
+    within("mkdir", move || fs::create_dir(d)).unwrap();
+    write_file(mp.join("d/b.bin"), pattern(300_000, 1));
+    assert_eq!(read_file(mp.join("a.txt")), b"hello");
+    // Uncommitted data right before eject makes the daemon's closing commit
+    // take a while, which eject must wait out.
+    write_file(mp.join("big.bin"), pattern(32 << 20, 5));
+    let big = mp.join("big.bin");
+    within("unlink", move || fs::remove_file(big)).unwrap();
+    write_file(mp.join("big2.bin"), pattern(32 << 20, 6));
+    let big = mp.join("big2.bin");
+    within("unlink", move || fs::remove_file(big)).unwrap();
+
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(text(&o.stdout).starts_with("ejected "), "{o:?}");
+    // Once eject returned, the image is free and marked closed cleanly.
+    let (_, report) = chonkfs_store::Store::open(
+        FileBacking::open(&img, true).expect("image still locked after eject"),
+        chonkfs_store::OpenOptions {
+            writable: false,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    assert!(report.was_clean, "image not closed cleanly after eject");
+    assert!(env.registry_entries().is_empty());
+    env.assert_check_clean(&img);
+    // The data went into the image, not into the directory underneath.
+    let check = text(&env.check(&img).stdout);
+    assert!(check.contains("2 files, 2 directories"), "{check}");
+    assert!(
+        within("list", {
+            let mp = mp.clone();
+            move || fs::read_dir(mp).map(|d| d.count())
+        })
+        .unwrap()
+            == 0,
+        "unmounted mount point is empty"
+    );
+
+    env.mount_bg(&img, &mp, &[]);
+    assert_eq!(read_file(mp.join("a.txt")), b"hello");
+    assert_eq!(read_file(mp.join("d/b.bin")), pattern(300_000, 1));
+    // Eject by image path works too.
+    let o = env.eject(&img);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    env.assert_check_clean(&img);
+}
+
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn foreground_mount_serves_until_ejected() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.image("fg");
+    let mp = env.mountpoint();
+    let (pid, line) = env.mount_fg(&img, &mp);
+    assert!(line.contains(" at "), "{line}");
+    assert_eq!(
+        env.registry_entries().len(),
+        1,
+        "foreground mounts register too"
+    );
+    write_file(mp.join("f.txt"), pattern(70_000, 2));
+    assert_eq!(read_file(mp.join("f.txt")), pattern(70_000, 2));
+
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(env.wait_exit(pid).success());
+    assert!(env.registry_entries().is_empty());
+    env.assert_check_clean(&img);
+}
+
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn sigterm_to_a_foreground_daemon_closes_cleanly() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.image("term");
+    let mp = env.mountpoint();
+
+    // Idle. `mounted …` is printed after the mount is live, and the
+    // backend's handlers are installed before mounting, so SIGTERM unmounts.
+    let (pid, _) = env.mount_fg(&img, &mp);
+    write_file(mp.join("kept.txt"), b"kept".to_vec());
+    sigterm(pid);
+    assert!(env.wait_exit(pid).success());
+    assert!(env.registry_entries().is_empty());
+    env.assert_check_clean(&img);
+
+    // With a file held open: the plain unmount is busy, the daemon forces it.
+    let (pid, _) = env.mount_fg(&img, &mp);
+    assert_eq!(read_file(mp.join("kept.txt")), b"kept");
+    let path = mp.join("open.txt");
+    let held = within("open", move || {
+        let mut f = File::create(path)?;
+        f.write_all(b"open")?;
+        std::io::Result::Ok(f)
+    })
+    .unwrap();
+    sigterm(pid);
+    assert!(env.wait_exit(pid).success());
+    within("close", move || drop(held));
+    assert!(env.registry_entries().is_empty());
+    env.assert_check_clean(&img);
+}
+
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn a_locked_image_fails_cleanly_and_leaves_no_process() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.image("locked");
+    let mp = env.mountpoint();
+    let before = fs::read(&img).unwrap();
+    let lock = FileBacking::open(&img, true).unwrap();
+
+    let o = env.chonkfs(&[Path::new("mount"), &img, &mp]);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(
+        text(&o.stderr).contains("in use by another process"),
+        "error on the terminal: {o:?}"
+    );
+    assert!(text(&o.stdout).is_empty(), "{o:?}");
+    assert!(
+        !process_mentions(&mp),
+        "no mount process may be left behind"
+    );
+
+    let o = env.chonkfs(&[Path::new("mount"), Path::new("--foreground"), &img, &mp]);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(
+        text(&o.stderr).contains("in use by another process"),
+        "{o:?}"
+    );
+
+    assert!(env.registry_entries().is_empty());
+    drop(lock);
+    assert_eq!(fs::read(&img).unwrap(), before, "image untouched");
+}
+
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn eject_with_an_open_file_is_busy_until_it_is_closed() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.image("busy");
+    let mp = env.mountpoint();
+    env.mount_bg(&img, &mp, &[]);
+    let path = mp.join("held.txt");
+    let held = within("open", move || {
+        let mut f = File::create(path)?;
+        f.write_all(b"held")?;
+        std::io::Result::Ok(f)
+    })
+    .unwrap();
+
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(text(&o.stderr).contains("busy"), "{o:?}");
+    assert!(!text(&o.stderr).contains("diskutil"), "{o:?}");
+    assert_eq!(env.registry_entries().len(), 1, "still mounted");
+
+    within("close", move || drop(held));
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    env.assert_check_clean(&img);
+}
+
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn read_only_mount_rejects_writes_and_leaves_the_image_identical() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.image("ro");
+    let mp = env.mountpoint();
+    env.mount_bg(&img, &mp, &[]);
+    write_file(mp.join("r.txt"), b"read me".to_vec());
+    assert_eq!(env.eject(&mp).status.code(), Some(0));
+
+    let before = fs::read(&img).unwrap();
+    env.mount_bg(&img, &mp, &["--readonly"]);
+    assert_eq!(read_file(mp.join("r.txt")), b"read me");
+    let target = mp.join("new.txt");
+    let err = within("write", move || fs::write(target, b"no")).unwrap_err();
+    assert_eq!(
+        err.raw_os_error(),
+        Some(rustix::io::Errno::ROFS.raw_os_error()),
+        "{err}"
+    );
+    let target = mp.join("r.txt");
+    let err = within("append", move || {
+        fs::OpenOptions::new().append(true).open(target).map(drop)
+    })
+    .unwrap_err();
+    assert_eq!(
+        err.raw_os_error(),
+        Some(rustix::io::Errno::ROFS.raw_os_error()),
+        "{err}"
+    );
+
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert_eq!(
+        fs::read(&img).unwrap(),
+        before,
+        "read-only mount changed the image"
+    );
+    env.assert_check_clean(&img);
+}
+
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn default_mount_point_is_under_volumes() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    // A unique stem, so /Volumes/<stem> can't be anyone else's.
+    let stem = unique_name();
+    let img = env.image(&stem);
+    let mp = Path::new("/Volumes").join(&stem);
+    assert!(
+        !within("stat", {
+            let mp = mp.clone();
+            move || mp.exists()
+        }),
+        "{} exists already",
+        mp.display()
+    );
+    env.track(&mp);
+
+    let o = env.chonkfs(&[Path::new("mount"), &img]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}\n{}", env.log(&stem));
+    assert!(
+        text(&o.stdout).contains(&format!(" at {}", mp.display())),
+        "{o:?}"
+    );
+    write_file(mp.join("v.txt"), b"volumes".to_vec());
+    assert_eq!(read_file(mp.join("v.txt")), b"volumes");
+
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    env.assert_check_clean(&img);
+    // macFUSE removes the directory it created.
+    let deadline = Instant::now() + BOUND;
+    while within("stat", {
+        let mp = mp.clone();
+        move || mp.exists()
+    }) {
+        assert!(Instant::now() < deadline, "{} left behind", mp.display());
+        std::thread::sleep(POLL);
+    }
+}
+
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn a_write_is_committed_within_the_settle_window() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.image("window");
+    let mp = env.mountpoint();
+    // Default schedule: settle 1 s, interval 5 s.
+    env.mount_bg(&img, &mp, &[]);
+    let base = header_sequence(&img);
+    write_file(mp.join("w.txt"), pattern(10_000, 3));
+    let written = Instant::now();
+    let limit = Duration::from_secs(1) + Duration::from_secs(2);
+    while header_sequence(&img) <= base {
+        assert!(
+            written.elapsed() <= limit,
+            "no commit within {limit:?} of the last write"
+        );
+        std::thread::sleep(POLL);
+    }
+    assert_eq!(env.eject(&mp).status.code(), Some(0));
+    env.assert_check_clean(&img);
+}
+
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn sync_mount_commits_before_the_write_returns() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.image("sync");
+    let mp = env.mountpoint();
+    // A long settle and interval: only `--sync` can explain a commit.
+    env.mount_bg(
+        &img,
+        &mp,
+        &[
+            "--sync",
+            "--settle-ms=600000",
+            "--commit-interval-ms=600000",
+        ],
+    );
+    let base = header_sequence(&img);
+    write_file(mp.join("s.txt"), pattern(5_000, 4));
+    assert!(
+        header_sequence(&img) > base,
+        "--sync write returned before a commit"
+    );
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    env.assert_check_clean(&img);
+}
+
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn a_stale_entry_is_reported_and_blocks_its_mount_point() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.image("stale");
+    let mp = env.mountpoint();
+    let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+    let dead_pid = child.id();
+    child.wait().unwrap();
+
+    let canon = |p: &Path| {
+        p.parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .join(p.file_name().unwrap())
+    };
+    let entry = env.registry_dir().join("stale-1.mount");
+    let write_entry_for = |pid: u32| {
+        fs::create_dir_all(env.registry_dir()).unwrap();
+        fs::write(
+            &entry,
+            format!(
+                "pid={pid}\nimage={}\nmountpoint={}\nuuid=00\nreadonly=0\n",
+                canon(&img).display(),
+                canon(&mp).display()
+            ),
+        )
+        .unwrap();
+    };
+    let write_entry = || write_entry_for(dead_pid);
+
+    // Alive needs both a live pid and a held image lock (D22): a live pid
+    // (this test) with a free lock is gone, and so is a dead pid while
+    // something else holds the lock.
+    for (pid, hold_lock) in [(std::process::id(), false), (dead_pid, true)] {
+        write_entry_for(pid);
+        let lock = hold_lock.then(|| FileBacking::open(&img, false).unwrap());
+        let o = env.eject(&mp);
+        drop(lock);
+        assert_eq!(
+            o.status.code(),
+            Some(2),
+            "pid {pid}, lock {hold_lock}: {o:?}"
+        );
+        assert!(
+            text(&o.stderr).contains(&format!("is gone (pid {pid})")),
+            "{o:?}"
+        );
+        assert!(!entry.exists());
+    }
+
+    write_entry();
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(
+        text(&o.stderr).contains(&format!("is gone (pid {dead_pid})")),
+        "{o:?}"
+    );
+    assert!(!entry.exists(), "eject removes the stale entry");
+
+    write_entry();
+    let o = env.chonkfs(&[Path::new("mount"), &img, &mp]);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(text(&o.stderr).contains("ended abnormally"), "{o:?}");
+    assert!(entry.exists(), "stale entries aren't cleaned silently");
+    assert!(!process_mentions(&mp));
+    env.assert_check_clean(&img);
+
+    // No entry at all.
+    fs::remove_file(&entry).unwrap();
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(
+        text(&o.stderr).contains("no chonkfs mount registered"),
+        "{o:?}"
+    );
+}

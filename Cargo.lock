@@ -194,6 +194,7 @@ dependencies = [
  "chonkfs-core",
  "chonkfs-format",
  "chonkfs-meta",
+ "chonkfs-mount-fuse",
  "chonkfs-store",
  "chonkfs-vfs",
  "clap",
