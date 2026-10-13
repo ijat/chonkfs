@@ -79,6 +79,7 @@ fn check_mappings(vol: &chonkfs_core::Volume, ino: Ino, size: u64) {
     let block = u64::from(FILE_BLOCK);
     let mut previous_end = 0;
     for (start, m) in mappings(vol, ino.0) {
+        let m = m.direct().unwrap();
         let len = u64::from(m.logical_len);
         assert!(len >= 1 && len <= block, "logical_len {len}");
         assert_eq!(start % block, 0, "unaligned mapping at {start}");

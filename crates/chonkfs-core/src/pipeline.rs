@@ -1,15 +1,20 @@
-//! The seam between file bytes and stored extents: where a codec and a block
-//! transform (encryption) will plug in.
+//! The seam between file bytes and stored extents: where codecs and block
+//! transforms (encryption) plug in.
 //!
-//! Only "raw" (codec 0) and "no transform" (transform 0) exist in M3. Every
-//! mapping still records both ids, so images written now stay readable once
-//! codecs arrive, and an image written by a newer chonkfs is refused with a
-//! typed error instead of being misread.
+//! Kind-1 (direct) mappings are raw only: the free functions below store and
+//! load one block per extent, and refuse any other codec or transform with a
+//! typed error. Packs (feature `packed`) go through [`Pipeline`], which owns
+//! the codec and transform registries: extent bytes, checksum verified, then
+//! the transform undone, then the codec decoded to exactly `raw_len` bytes.
+//! An id this build doesn't know is refused before any I/O, so an image
+//! written by a newer chonkfs is never misread.
 
 use std::borrow::Cow;
 
+use chonkfs_codec::{CodecRegistry, TransformRegistry};
 use chonkfs_format::{
-    CodecId, ExtentMapping, ExtentRef, MAX_MAPPED_EXTENT_LEN, MAX_MAPPING_LEN, TransformId,
+    CodecId, ExtentMapping, ExtentRef, MAX_MAPPED_EXTENT_LEN, MAX_MAPPING_LEN, MAX_PACK_STORED_LEN,
+    PackRecord, TransformId,
 };
 use chonkfs_store::Store;
 
@@ -57,6 +62,48 @@ pub(crate) fn decode(m: &ExtentMapping, mut stored: Vec<u8>) -> Result<Vec<u8>> 
     }
     stored.truncate(want);
     Ok(stored)
+}
+
+/// The codecs and transforms this build can decode packs with.
+#[derive(Debug, Clone)]
+pub(crate) struct Pipeline {
+    codecs: CodecRegistry,
+    transforms: TransformRegistry,
+}
+
+impl Pipeline {
+    /// The built-in registries: raw, zstd, xz and the identity transform.
+    pub(crate) fn builtin() -> Self {
+        Self::new(CodecRegistry::builtin(), TransformRegistry::builtin())
+    }
+
+    pub(crate) fn new(codecs: CodecRegistry, transforms: TransformRegistry) -> Self {
+        Self { codecs, transforms }
+    }
+
+    /// Fails with a typed error unless this build knows the pack's codec and
+    /// transform. Touches no extent.
+    pub(crate) fn check_pack_ids(&self, pack: &PackRecord) -> Result<()> {
+        self.transforms.get(pack.transform)?;
+        self.codecs.get(pack.codec)?;
+        Ok(())
+    }
+
+    /// The `raw_len` bytes a pack holds: extent (checksum verified), transform
+    /// undone, codec decoded.
+    ///
+    /// Reads at most `MAX_PACK_STORED_LEN` bytes and decodes at most
+    /// `raw_len` ≤ `MAX_PACK_RAW_LEN` (both caps are enforced by the record
+    /// decoder and again by the codecs), whatever the image claims.
+    pub(crate) fn decode_pack(&self, store: &Store, pack: &PackRecord) -> Result<Vec<u8>> {
+        // Before any I/O: an unknown id says nothing about the extent.
+        self.check_pack_ids(pack)?;
+        let transform = self.transforms.get(pack.transform)?;
+        let codec = self.codecs.get(pack.codec)?;
+        let stored = store.read_extent(&pack.extent)?;
+        let compressed = transform.undo(&stored, MAX_PACK_STORED_LEN as usize)?;
+        Ok(codec.decompress(&compressed, pack.raw_len as usize)?)
+    }
 }
 
 /// Reads the file bytes `m` covers.
@@ -121,6 +168,161 @@ mod tests {
     fn extent_shorter_than_mapping_is_corrupt() {
         let m = mapping(0, 0, 6);
         assert!(matches!(decode(&m, vec![0; 5]), Err(CoreError::Corrupt(_))));
+    }
+
+    mod packs {
+        use std::sync::Arc;
+
+        use chonkfs_codec::{Codec, CodecError, Transform};
+        use chonkfs_format::Level;
+        use chonkfs_store::testing::SimDisk;
+        use chonkfs_store::{CreateOptions, Store};
+
+        use super::*;
+
+        fn store() -> Store {
+            Store::create(SimDisk::new(), CreateOptions::default()).unwrap()
+        }
+
+        /// A pack record for `raw` stored through `codec` and no transform.
+        fn pack(store: &Store, id: CodecId, raw: &[u8]) -> PackRecord {
+            let codec = CodecRegistry::builtin();
+            let stored = codec
+                .get(id)
+                .unwrap()
+                .compress(raw, Level::Balanced, chonkfs_codec::Class::Binary)
+                .unwrap();
+            PackRecord {
+                extent: store.write_extent(&stored).unwrap(),
+                codec: id,
+                transform: TransformId::NONE,
+                raw_len: raw.len() as u32,
+                live_bytes: raw.len() as u32,
+            }
+        }
+
+        #[test]
+        fn a_pack_decodes_through_every_builtin_codec() {
+            let store = store();
+            let raw: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+            for id in [CodecId::RAW, CodecId::ZSTD, CodecId::XZ] {
+                let rec = pack(&store, id, &raw);
+                assert_eq!(Pipeline::builtin().decode_pack(&store, &rec).unwrap(), raw);
+            }
+        }
+
+        #[test]
+        fn unknown_ids_are_refused_before_any_io() {
+            let (disk, store) = {
+                let disk = SimDisk::new();
+                (
+                    disk.clone(),
+                    Store::create(disk, CreateOptions::default()).unwrap(),
+                )
+            };
+            let rec = pack(&store, CodecId::ZSTD, &[7; 5000]);
+            let before = disk.read_bytes();
+            for (bad, want_codec) in [
+                (
+                    PackRecord {
+                        codec: CodecId(9),
+                        ..rec
+                    },
+                    true,
+                ),
+                (
+                    PackRecord {
+                        transform: TransformId(4),
+                        ..rec
+                    },
+                    false,
+                ),
+            ] {
+                let err = Pipeline::builtin().decode_pack(&store, &bad).unwrap_err();
+                match (err, want_codec) {
+                    (CoreError::UnsupportedCodec(9), true)
+                    | (CoreError::UnsupportedTransform(4), false) => {}
+                    (other, _) => panic!("{other:?}"),
+                }
+            }
+            assert_eq!(disk.read_bytes(), before, "no extent byte read");
+        }
+
+        #[test]
+        fn a_wrong_raw_len_and_a_flipped_byte_are_corrupt() {
+            let store = store();
+            let rec = pack(&store, CodecId::ZSTD, &[7; 5000]);
+            let short = PackRecord {
+                raw_len: 4999,
+                ..rec
+            };
+            let long = PackRecord {
+                raw_len: 5001,
+                ..rec
+            };
+            for bad in [short, long] {
+                assert!(matches!(
+                    Pipeline::builtin().decode_pack(&store, &bad),
+                    Err(CoreError::Corrupt(_))
+                ));
+            }
+            let mut wrong_sum = rec;
+            wrong_sum.extent.checksum.0[0] ^= 1;
+            assert!(matches!(
+                Pipeline::builtin().decode_pack(&store, &wrong_sum),
+                Err(CoreError::Store(_))
+            ));
+        }
+
+        /// A transform that adds one byte, to see the stage run in order.
+        struct Plus1;
+
+        impl Transform for Plus1 {
+            fn id(&self) -> TransformId {
+                TransformId(7)
+            }
+
+            fn apply(&self, data: Vec<u8>) -> chonkfs_codec::Result<Vec<u8>> {
+                Ok(data.into_iter().map(|b| b.wrapping_add(1)).collect())
+            }
+
+            fn undo(&self, stored: &[u8], max_len: usize) -> chonkfs_codec::Result<Vec<u8>> {
+                if stored.len() > max_len {
+                    return Err(CodecError::TooLarge);
+                }
+                Ok(stored.iter().map(|b| b.wrapping_sub(1)).collect())
+            }
+
+            fn overhead(&self) -> usize {
+                0
+            }
+        }
+
+        #[test]
+        fn a_registered_transform_is_undone_before_the_codec_runs() {
+            let store = store();
+            let raw = vec![42u8; 3000];
+            let compressed = Arc::new(chonkfs_codec::Zstd)
+                .compress(&raw, Level::Balanced, chonkfs_codec::Class::Binary)
+                .unwrap();
+            let stored = Plus1.apply(compressed).unwrap();
+            let rec = PackRecord {
+                extent: store.write_extent(&stored).unwrap(),
+                codec: CodecId::ZSTD,
+                transform: TransformId(7),
+                raw_len: 3000,
+                live_bytes: 3000,
+            };
+            let with = Pipeline::new(
+                CodecRegistry::builtin(),
+                TransformRegistry::builtin().with(Arc::new(Plus1)),
+            );
+            assert_eq!(with.decode_pack(&store, &rec).unwrap(), raw);
+            assert!(matches!(
+                Pipeline::builtin().decode_pack(&store, &rec),
+                Err(CoreError::UnsupportedTransform(7))
+            ));
+        }
     }
 
     #[test]

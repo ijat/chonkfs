@@ -25,6 +25,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+chonkfs-core = { workspace = true, features = ["testing"] }
 redb.workspace = true
 tempfile.workspace = true
 

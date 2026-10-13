@@ -2,6 +2,7 @@
 
 use std::io::ErrorKind;
 
+use chonkfs_codec::CodecError;
 use chonkfs_format::FormatError;
 use chonkfs_meta::MetaError;
 use chonkfs_store::StoreError;
@@ -60,6 +61,18 @@ pub enum CoreError {
     /// The committer thread could not be started.
     #[error("starting the committer thread failed")]
     Thread(#[source] std::io::Error),
+}
+
+impl From<CodecError> for CoreError {
+    /// An unknown id is a typed "needs a newer chonkfs"; every other failure
+    /// means the stored bytes aren't what the record claims.
+    fn from(e: CodecError) -> Self {
+        match e {
+            CodecError::UnknownCodec(id) => Self::UnsupportedCodec(id),
+            CodecError::UnknownTransform(id) => Self::UnsupportedTransform(id),
+            other => Self::Corrupt(format!("pack: {other}")),
+        }
+    }
 }
 
 /// Result alias for this crate.
@@ -152,6 +165,25 @@ mod tests {
             VfsError::from(CoreError::Meta(MetaError::Store(StoreError::ReadOnly))),
             VfsError::ReadOnly
         );
+    }
+
+    #[test]
+    fn codec_errors_keep_unknown_ids_typed() {
+        assert!(matches!(
+            CoreError::from(CodecError::UnknownCodec(9)),
+            CoreError::UnsupportedCodec(9)
+        ));
+        assert!(matches!(
+            CoreError::from(CodecError::UnknownTransform(4)),
+            CoreError::UnsupportedTransform(4)
+        ));
+        for e in [
+            CodecError::TooLarge,
+            CodecError::Corrupt("x".into()),
+            CodecError::VerifyFailed,
+        ] {
+            assert!(matches!(CoreError::from(e), CoreError::Corrupt(_)));
+        }
     }
 
     #[test]

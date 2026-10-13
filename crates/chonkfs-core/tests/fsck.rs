@@ -8,12 +8,18 @@ mod common;
 
 use std::sync::Arc;
 
-use chonkfs_core::testing::{fixture, verify_image};
-use chonkfs_core::{FsckReport, fsck};
+use chonkfs_core::testing::{
+    START, chunk_rows, fixture, fixture_v1, force_commit, mappings, next_pack, pack_file,
+    pack_rows, put_chunk_row, put_mapping_row, put_pack_row, remove_chunk_row, remove_pack_row,
+    reopen, set_next_pack, verify_image, write_extent,
+};
+use chonkfs_core::{FsckReport, ManualClock, Volume, fsck};
 use chonkfs_format::{
-    CodecId, DIRENT_TABLE, DirentRecord, EXTMAP_TABLE, ExtentMapping, FileKind, INODE_TABLE,
-    InodeRecord, NEXT_INO_KEY, ORPHAN_TABLE, SUPER_TABLE, SYMLINK_TABLE, TransformId, XATTR_TABLE,
-    dirent_key, extmap_key, inode_key, name_key, xattr_key,
+    Checksum, ChunkId, ChunkMapping, ChunkRecord, CodecId, DIRENT_TABLE, DirentRecord,
+    EXTMAP_TABLE, ExtentMapping, FileKind, INODE_TABLE, InodeRecord, MAX_PACK_RAW_LEN,
+    MAX_PACK_STORED_LEN, Mapping, NEXT_INO_KEY, ORPHAN_TABLE, PackRecord, SUPER_TABLE,
+    SYMLINK_TABLE, TransformId, XATTR_TABLE, dirent_key, extmap_key, inode_key, name_key,
+    xattr_key,
 };
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
@@ -540,7 +546,12 @@ fn a_flipped_data_byte_is_a_checksum_problem() {
     let b = base();
     let offset = {
         let v = open_read_only(b.image.clone());
-        chonkfs_core::testing::mappings(&v, b.g)[0].1.extent.offset
+        chonkfs_core::testing::mappings(&v, b.g)[0]
+            .1
+            .direct()
+            .unwrap()
+            .extent
+            .offset
     };
     let mut img = b.image.clone();
     img[offset as usize + 5] ^= 0x40;
@@ -695,4 +706,572 @@ fn the_problem_list_is_capped() {
     let r = report(&img);
     assert_eq!(r.problems.len(), 101);
     assert!(r.problems[100].contains("more problems"));
+}
+
+// ---- packed data: kind-2 mapping -> chunk -> pack (I-REF) ----
+
+const MIB: usize = 1 << 20;
+
+/// An image with the `packed` feature and kind-2 data: `/one` and `/dup` hold
+/// the same 3000 bytes (one shared chunk), `/big` is three grid cells.
+struct PackedBase {
+    image: Vec<u8>,
+    one: u64,
+    dup: u64,
+    big: u64,
+}
+
+fn packed_base() -> PackedBase {
+    let f = fixture(false);
+    let v = &f.vol;
+    let small = pattern(2, 3000);
+    let one = file_with(v, ROOT, "one", &small);
+    let dup = file_with(v, ROOT, "dup", &small);
+    let big = touch(v, ROOT, "big");
+    put(v, big, 0, &pattern(3, MIB));
+    put(v, big, MIB as u64, &pattern(4, MIB));
+    put(v, big, 2 * MIB as u64, &pattern(5, 5000));
+    for ino in [one, dup, big] {
+        pack_file(v, ino.0);
+    }
+    force_commit(v);
+    let chonkfs_core::testing::Fixture { disk, vol, .. } = f;
+    vol.close().unwrap();
+    let b = PackedBase {
+        image: disk.image(),
+        one: one.0,
+        dup: dup.0,
+        big: big.0,
+    };
+    let r = report(&b.image);
+    assert!(
+        r.is_ok(),
+        "the control image must be clean: {:#?}",
+        r.problems
+    );
+    b
+}
+
+/// Reopens the control image, lets `f` plant rows, commits and returns the image.
+fn mutate(b: &PackedBase, f: impl FnOnce(&Volume)) -> Vec<u8> {
+    let clock = Arc::new(ManualClock::new(START));
+    let (disk, vol) = reopen(b.image.clone(), &clock);
+    f(&vol);
+    force_commit(&vol);
+    disk.image()
+}
+
+#[track_caller]
+fn packed_problem(b: &PackedBase, needle: &str, f: impl FnOnce(&Volume)) {
+    expect_problem(&mutate(b, f), needle);
+}
+
+fn chunk_of(vol: &Volume, ino: u64, offset: u64) -> ChunkMapping {
+    match mappings(vol, ino).into_iter().find(|(o, _)| *o == offset) {
+        Some((_, Mapping::Chunk(c))) => c,
+        other => panic!("no kind-2 mapping at {offset} of {ino}: {other:?}"),
+    }
+}
+
+fn chunk_row(vol: &Volume, id: &ChunkId) -> ChunkRecord {
+    chunk_rows(vol)
+        .into_iter()
+        .find(|(k, _)| k == id)
+        .unwrap()
+        .1
+}
+
+fn pack_row(vol: &Volume, id: u64) -> PackRecord {
+    pack_rows(vol)
+        .into_iter()
+        .find(|(k, _)| *k == id)
+        .unwrap()
+        .1
+}
+
+#[test]
+fn a_packed_image_passes_and_is_counted() {
+    let b = packed_base();
+    let r = report(&b.image);
+    assert!(r.is_ok(), "{:#?}", r.problems);
+    let s = &r.stats;
+    assert_eq!(s.files, 3);
+    assert_eq!(s.extents, 0, "no kind-1 mapping is left");
+    assert_eq!(s.chunk_mappings, 5);
+    assert_eq!((s.chunks, s.packs), (4, 4));
+    assert_eq!(s.chunk_refs, 5, "the shared chunk is named twice");
+    assert_eq!(s.dedup_saved_bytes, 3000);
+    assert_eq!(s.pack_raw_bytes, 3000 + 2 * MIB as u64 + 5000);
+    assert_eq!(s.pack_live_bytes, s.pack_raw_bytes);
+    assert!(
+        s.pack_stored_bytes < s.pack_raw_bytes / 10,
+        "patterned data compresses: {s:?}"
+    );
+    assert_eq!(s.file_bytes, 2 * 3000 + 2 * MIB as u64 + 5000);
+}
+
+#[test]
+fn an_image_with_both_kinds_of_data_passes() {
+    let f = fixture(false);
+    let v = &f.vol;
+    let packed = file_with(v, ROOT, "packed", &pattern(1, 100_000));
+    let direct = file_with(v, ROOT, "direct", &pattern(2, 100_000));
+    pack_file(v, packed.0);
+    force_commit(v);
+    let r = verify_image(f.disk.image());
+    assert!(r.is_ok(), "{:#?}", r.problems);
+    assert_eq!((r.stats.extents, r.stats.chunk_mappings), (2, 1));
+    assert!(
+        mappings(v, direct.0)
+            .iter()
+            .all(|(_, m)| m.direct().is_some())
+    );
+}
+
+#[test]
+fn a_kind_2_row_naming_a_missing_chunk_is_found() {
+    let b = packed_base();
+    packed_problem(&b, "which doesn't exist", |v| {
+        remove_chunk_row(v, &chunk_of(v, b.big, 0).chunk);
+    });
+}
+
+#[test]
+fn a_chunk_naming_a_missing_pack_is_found() {
+    let b = packed_base();
+    packed_problem(&b, "pack 1 doesn't exist", |v| remove_pack_row(v, 1));
+}
+
+#[test]
+fn a_mapping_reaching_past_its_chunk_is_found() {
+    let b = packed_base();
+    packed_problem(&b, "lie beyond its chunk", |v| {
+        let c = chunk_of(v, b.one, 0);
+        let m = ChunkMapping {
+            skip: 1,
+            logical_len: 3000,
+            ..c
+        };
+        put_mapping_row(v, b.one, 0, &Mapping::Chunk(m));
+    });
+}
+
+#[test]
+fn a_chunk_reaching_past_its_pack_is_found() {
+    let b = packed_base();
+    packed_problem(&b, "lie beyond pack", |v| {
+        let id = chunk_of(v, b.one, 0).chunk;
+        let rec = chunk_row(v, &id);
+        let raw_len = pack_row(v, rec.pack).raw_len;
+        put_chunk_row(
+            v,
+            &id,
+            &ChunkRecord {
+                skip: raw_len - 1,
+                ..rec
+            },
+        );
+    });
+}
+
+#[test]
+fn a_reference_count_that_is_too_high_or_too_low_is_found() {
+    let b = packed_base();
+    for (id_of, delta, up) in [(b.big, 1i64, true), (b.one, -1, false)] {
+        let img = mutate(&b, |v| {
+            let id = chunk_of(v, id_of, 0).chunk;
+            let rec = chunk_row(v, &id);
+            let refcount = rec.refcount.checked_add_signed(delta).unwrap();
+            put_chunk_row(v, &id, &ChunkRecord { refcount, ..rec });
+        });
+        let r = report(&img);
+        let want = if up {
+            "reference count 2 but 1 mappings"
+        } else {
+            "reference count 1 but 2 mappings"
+        };
+        assert!(
+            r.problems.iter().any(|p| p.contains(want)),
+            "{want}: {:#?}",
+            r.problems
+        );
+    }
+}
+
+#[test]
+fn a_chunk_with_reference_count_zero_is_found() {
+    let b = packed_base();
+    packed_problem(&b, "reference count 0", |v| {
+        let id = chunk_of(v, b.big, 0).chunk;
+        let rec = chunk_row(v, &id);
+        put_chunk_row(v, &id, &ChunkRecord { refcount: 0, ..rec });
+    });
+}
+
+#[test]
+fn a_pack_with_live_bytes_that_disagree_with_its_chunks_is_found() {
+    let b = packed_base();
+    packed_problem(&b, "live bytes 2999 but its chunks hold 3000", |v| {
+        let pack = chunk_row(v, &chunk_of(v, b.one, 0).chunk).pack;
+        let rec = pack_row(v, pack);
+        put_pack_row(
+            v,
+            pack,
+            &PackRecord {
+                live_bytes: rec.live_bytes - 1,
+                ..rec
+            },
+        );
+    });
+}
+
+#[test]
+fn a_pack_with_no_live_bytes_is_found() {
+    let b = packed_base();
+    packed_problem(&b, "live bytes 0 outside", |v| {
+        let pack = chunk_row(v, &chunk_of(v, b.one, 0).chunk).pack;
+        let rec = pack_row(v, pack);
+        put_pack_row(
+            v,
+            pack,
+            &PackRecord {
+                live_bytes: 0,
+                ..rec
+            },
+        );
+    });
+}
+
+#[test]
+fn a_pack_extent_outside_the_extent_area_is_found() {
+    let b = packed_base();
+    packed_problem(&b, "outside the extent area", |v| {
+        let rec = pack_row(v, 1);
+        let mut extent = rec.extent;
+        extent.offset += 1 << 40;
+        put_pack_row(v, 1, &PackRecord { extent, ..rec });
+    });
+}
+
+#[test]
+fn two_packs_sharing_an_extent_are_found() {
+    let b = packed_base();
+    packed_problem(&b, "both start at", |v| {
+        let first = pack_row(v, 1);
+        let second = pack_row(v, 2);
+        put_pack_row(
+            v,
+            2,
+            &PackRecord {
+                extent: first.extent,
+                ..second
+            },
+        );
+    });
+}
+
+#[test]
+fn a_pack_extent_shared_with_a_direct_extent_is_found() {
+    let b = packed_base();
+    packed_problem(&b, "both start at", |v| {
+        // A new file's kind-1 extent, which pack 1 then also claims.
+        let ino = file_with(v, ROOT, "direct", b"x");
+        let direct = mappings(v, ino.0)[0].1.direct().unwrap();
+        let rec = pack_row(v, 1);
+        put_pack_row(
+            v,
+            1,
+            &PackRecord {
+                extent: direct.extent,
+                ..rec
+            },
+        );
+    });
+}
+
+/// A pack whose extent holds `body` (checksum valid), replacing pack `id`'s.
+fn repoint(v: &Volume, id: u64, body: &[u8], edit: impl FnOnce(&mut PackRecord)) {
+    let mut rec = pack_row(v, id);
+    rec.extent = write_extent(v, body);
+    edit(&mut rec);
+    put_pack_row(v, id, &rec);
+}
+
+#[test]
+fn a_chunk_whose_bytes_hash_to_another_id_is_found() {
+    let b = packed_base();
+    packed_problem(&b, "hash to a different id", |v| {
+        // Chunk `one` now points at the first 3000 bytes of /big's first pack.
+        let id = chunk_of(v, b.one, 0).chunk;
+        let big_pack = chunk_row(v, &chunk_of(v, b.big, 0).chunk).pack;
+        let rec = chunk_row(v, &id);
+        put_chunk_row(
+            v,
+            &id,
+            &ChunkRecord {
+                pack: big_pack,
+                ..rec
+            },
+        );
+    });
+}
+
+#[test]
+fn a_pack_that_does_not_decode_is_found() {
+    let b = packed_base();
+    for body in [vec![0x5a; 777], vec![0u8; 10]] {
+        let img = mutate(&b, |v| repoint(v, 1, &body, |_| {}));
+        expect_problem(&img, "pack 1: file system is damaged: pack: corrupt data");
+    }
+}
+
+#[test]
+fn a_pack_with_the_wrong_raw_length_is_found() {
+    let b = packed_base();
+    for delta in [-1i64, 1] {
+        let img = mutate(&b, |v| {
+            let rec = pack_row(v, 1);
+            let raw_len = rec.raw_len.checked_add_signed(delta as i32).unwrap();
+            put_pack_row(
+                v,
+                1,
+                &PackRecord {
+                    raw_len,
+                    live_bytes: rec.live_bytes.min(raw_len),
+                    ..rec
+                },
+            );
+        });
+        expect_problem(&img, "pack 1: file system is damaged: pack: corrupt data");
+    }
+}
+
+#[test]
+fn a_pack_with_an_unknown_codec_or_transform_is_found() {
+    let b = packed_base();
+    packed_problem(&b, "codec 9", |v| {
+        let rec = pack_row(v, 1);
+        put_pack_row(
+            v,
+            1,
+            &PackRecord {
+                codec: CodecId(9),
+                ..rec
+            },
+        );
+    });
+    packed_problem(&b, "transform 4", |v| {
+        let rec = pack_row(v, 1);
+        put_pack_row(
+            v,
+            1,
+            &PackRecord {
+                transform: TransformId(4),
+                ..rec
+            },
+        );
+    });
+}
+
+#[test]
+fn a_flipped_byte_in_a_pack_is_a_checksum_problem() {
+    let b = packed_base();
+    let offset = {
+        let clock = Arc::new(ManualClock::new(START));
+        let (_, v) = reopen(b.image.clone(), &clock);
+        pack_row(&v, 1).extent.offset
+    };
+    let mut img = b.image.clone();
+    img[offset as usize + 3] ^= 0x10;
+    expect_problem(&img, "checksum mismatch");
+}
+
+#[test]
+fn a_pack_extent_over_the_stored_cap_is_found() {
+    let b = packed_base();
+    packed_problem(&b, "outside 1..=1052672", |v| {
+        let mut rec = pack_row(v, 1);
+        rec.extent.len = MAX_PACK_STORED_LEN + 1;
+        put_pack_row(v, 1, &rec);
+    });
+}
+
+#[test]
+fn a_raw_pack_of_the_wrong_length_is_found() {
+    let b = packed_base();
+    packed_problem(&b, "raw pack holds", |v| {
+        let rec = pack_row(v, 1);
+        let body = vec![1u8; rec.raw_len as usize + 1];
+        repoint(v, 1, &body, |r| r.codec = CodecId::RAW);
+    });
+}
+
+#[test]
+fn kind_2_mappings_too_close_together_are_found() {
+    let b = packed_base();
+    packed_problem(&b, "previous kind-2 mapping", |v| {
+        let c = chunk_of(v, b.one, 0);
+        // Two kind-2 mappings 4096 apart: spacing rule 1 (4096) holds, rule 2 doesn't.
+        let first = ChunkMapping {
+            skip: 0,
+            logical_len: 3000,
+            ..c
+        };
+        put_mapping_row(v, b.dup, 0, &Mapping::Chunk(first));
+        put_mapping_row(v, b.dup, 4096, &Mapping::Chunk(first));
+    });
+    // The control for the same shape: exactly 262,144 apart is fine.
+    let img = mutate(&b, |v| {
+        let c = chunk_of(v, b.one, 0);
+        put_mapping_row(v, b.dup, 262_144, &Mapping::Chunk(c));
+        chonkfs_core::testing::edit_inode(v, b.dup, |r| r.size = 262_144 + 3000);
+        let id = c.chunk;
+        let rec = chunk_row(v, &id);
+        put_chunk_row(
+            v,
+            &id,
+            &ChunkRecord {
+                refcount: rec.refcount + 1,
+                ..rec
+            },
+        );
+    });
+    let r = report(&img);
+    assert!(r.is_ok(), "{:#?}", r.problems);
+}
+
+#[test]
+fn next_pack_must_exceed_every_pack_id() {
+    let b = packed_base();
+    let highest = {
+        let clock = Arc::new(ManualClock::new(START));
+        let (_, v) = reopen(b.image.clone(), &clock);
+        assert_eq!(next_pack(&v), Some(5));
+        pack_rows(&v).last().unwrap().0
+    };
+    assert_eq!(highest, 4);
+    packed_problem(&b, "next_pack is 4 but pack 4 exists", |v| {
+        set_next_pack(v, Some(4))
+    });
+    packed_problem(&b, "next_pack is 1 but pack 4 exists", |v| {
+        set_next_pack(v, Some(1))
+    });
+    packed_problem(&b, "no next_pack row", |v| set_next_pack(v, None));
+}
+
+#[test]
+fn a_chunk_row_that_does_not_decode_is_one_problem() {
+    let b = packed_base();
+    let img = mutate(&b, |v| {
+        // 24 bytes, but a pack id of 0.
+        let id = chunk_of(v, b.one, 0).chunk;
+        put_chunk_row(
+            v,
+            &id,
+            &ChunkRecord {
+                pack: 0,
+                skip: 0,
+                len: 3000,
+                refcount: 2,
+            },
+        );
+    });
+    let r = report(&img);
+    let about = |needle: &str| r.problems.iter().filter(|p| p.contains(needle)).count();
+    assert_eq!(about("pack id 0 below 1"), 1, "{:#?}", r.problems);
+    assert_eq!(
+        about("doesn't exist"),
+        0,
+        "no second report for the broken row: {:#?}",
+        r.problems
+    );
+}
+
+// ---- packed data on an image without the feature (I-NOUPGRADE) ----
+
+#[test]
+fn packed_state_on_an_image_without_the_bit_is_found() {
+    // A 0.1.0-style image: no bit, no packed tables.
+    let f = fixture_v1(false);
+    let ino = file_with(&f.vol, ROOT, "f", &pattern(1, 5000));
+    force_commit(&f.vol);
+    assert!(verify_image(f.disk.image()).is_ok());
+
+    // A kind-2 mapping row.
+    let id = ChunkId::of(b"x");
+    put_mapping_row(
+        &f.vol,
+        ino.0,
+        0,
+        &Mapping::Chunk(ChunkMapping {
+            chunk: id,
+            skip: 0,
+            logical_len: 5000,
+        }),
+    );
+    force_commit(&f.vol);
+    expect_problem(
+        &f.disk.image(),
+        "kind-2 mapping on an image without the packed feature",
+    );
+
+    // The tables, and the next_pack row.
+    put_chunk_row(
+        &f.vol,
+        &id,
+        &ChunkRecord {
+            pack: 1,
+            skip: 0,
+            len: 1,
+            refcount: 1,
+        },
+    );
+    put_pack_row(
+        &f.vol,
+        1,
+        &PackRecord {
+            extent: chonkfs_format::ExtentRef {
+                slice_id: 0,
+                len: 1,
+                offset: 8192,
+                checksum: Checksum([0; 32]),
+            },
+            codec: CodecId::RAW,
+            transform: TransformId::NONE,
+            raw_len: 1,
+            live_bytes: 1,
+        },
+    );
+    set_next_pack(&f.vol, Some(2));
+    force_commit(&f.vol);
+    let r = verify_image(f.disk.image());
+    for needle in [
+        "fs.chunk exists but the image lacks the packed feature",
+        "fs.pack exists but the image lacks the packed feature",
+        "next_pack row but the image lacks the packed feature",
+    ] {
+        assert!(
+            r.problems.iter().any(|p| p.contains(needle)),
+            "{needle}: {:#?}",
+            r.problems
+        );
+    }
+}
+
+#[test]
+fn a_chunk_mapping_larger_than_the_pack_cap_never_reaches_a_decoder() {
+    // The record caps live in the decoders; fsck reports a row they refuse
+    // and decodes nothing it can't bound.
+    let b = packed_base();
+    packed_problem(&b, "raw length", |v| {
+        let rec = pack_row(v, 1);
+        put_pack_row(
+            v,
+            1,
+            &PackRecord {
+                raw_len: MAX_PACK_RAW_LEN + 1,
+                ..rec
+            },
+        );
+    });
 }

@@ -22,7 +22,7 @@ impl Shared {
         let txn = self.meta.begin_write()?;
         let mut extents: Vec<ExtentRef> = Vec::new();
         let purged = {
-            let mut t = Tables::open(&txn)?;
+            let mut t = Tables::open(&txn, self.packed)?;
             let candidates: Vec<u64> = list_orphans(&t.orphan)?
                 .into_iter()
                 .filter(|ino| !self.refs.is_referenced(*ino))

@@ -8,21 +8,36 @@
 //! The checks are the on-disk invariants of the plan: I-NS (namespace), I-DATA
 //! (mappings) and, through [`Meta::verify_with`], I-SPACE (every extent
 //! checksummed, none shared, none overlapping a free range, no leaked space).
-//! Memory is O(inodes + directories); each table is scanned once.
+//! Memory is O(inodes + directories + chunks + packs); each table is scanned
+//! once and each pack is decoded once, one at a time.
+//!
+//! On images with the `packed` feature it also checks the kind-2 chain
+//! mapping → chunk → pack: reference counts, live bytes, pack ids, both
+//! spacing rules, that every pack decodes to exactly its `raw_len`, and that
+//! every chunk's bytes hash to its key. Anything the reader refuses is a
+//! problem here (FORMAT.md → Limits that bound a read).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use chonkfs_format::{
-    BLOCK_SIZE, DATA_START, DirentRecord, ExtentMapping, ExtentRef, FileKind, InodeRecord,
-    MAX_NAME_LEN, MIN_MAPPING_SPACING, NEXT_INO_KEY, ROOT_INO, XattrValue, decode_dirent_key,
-    decode_extmap_key, decode_inode_key, decode_xattr_key, dirent_key, name_key,
+    BLOCK_SIZE, ChunkId, ChunkMapping, ChunkRecord, DATA_START, DirentRecord, ExtentMapping,
+    ExtentRef, FIRST_PACK_ID, FileKind, InodeRecord, MAX_NAME_LEN, MIN_CHUNK_MAPPING_SPACING,
+    MIN_MAPPING_SPACING, Mapping, NEXT_INO_KEY, NEXT_PACK_KEY, PackRecord, ROOT_INO, XattrValue,
+    decode_chunk_key, decode_dirent_key, decode_extmap_key, decode_inode_key, decode_pack_key,
+    decode_xattr_key, dirent_key, name_key,
 };
 use chonkfs_meta::{Meta, VerifyReport};
-use redb::{ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable, TableError};
+use chonkfs_store::Store;
+use redb::{
+    ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, TableError,
+};
 
 use crate::error::Result;
-use crate::pipeline::check_ids;
-use crate::schema::{DIRENT, EXTMAP, INODE, ORPHAN, SUPER, SYMLINK, XATTR};
+use crate::pipeline::{Pipeline, check_ids};
+use crate::schema::{
+    CHUNK, DIRENT, EXTMAP, INODE, ORPHAN, PACK, SUPER, SYMLINK, XATTR, open_optional,
+};
 
 /// The only extent slice a single-file image has (the store's `SLICE_ID`).
 const SLICE: u32 = 0;
@@ -51,12 +66,29 @@ pub struct FsStats {
     pub orphans: u64,
     /// Extended attributes.
     pub xattrs: u64,
-    /// Extent mappings (file data extents).
+    /// Kind-1 extent mappings (file data extents).
     pub extents: u64,
     /// Sum of the sizes of the regular files.
     pub file_bytes: u64,
-    /// Sum of the lengths of the data extents.
+    /// Sum of the lengths of the kind-1 data extents.
     pub stored_bytes: u64,
+    /// Kind-2 mappings (file data inside chunks of packs).
+    pub chunk_mappings: u64,
+    /// Rows of `fs.chunk`.
+    pub chunks: u64,
+    /// Sum of the chunks' stored reference counts.
+    pub chunk_refs: u64,
+    /// Rows of `fs.pack`.
+    pub packs: u64,
+    /// Sum of the packs' stored (compressed) extent lengths.
+    pub pack_stored_bytes: u64,
+    /// Sum of the packs' decompressed lengths.
+    pub pack_raw_bytes: u64,
+    /// Sum of the packs' recorded live bytes.
+    pub pack_live_bytes: u64,
+    /// Bytes chunks shared by several mappings save: the sum over chunks of
+    /// `(mappings naming it - 1) × len`.
+    pub dedup_saved_bytes: u64,
 }
 
 /// What [`fsck`] found. Problems are listed, not returned as errors, so one
@@ -89,7 +121,8 @@ impl FsckReport {
 pub fn fsck(meta: &mut Meta) -> Result<FsckReport> {
     let case_sensitive = meta.store().header()?.settings.case_sensitive;
     let data_end = meta.store().data_end()?;
-    let mut scan = Scan::new(case_sensitive, data_end);
+    let packed = meta.store().features()?.is_packed();
+    let mut scan = Scan::new(case_sensitive, data_end, packed, meta.store().clone());
     {
         let txn = meta.db().begin_read()?;
         scan.run(&txn);
@@ -150,9 +183,25 @@ struct DirTally {
     subdirs: u64,
 }
 
+/// A pack row that decoded.
+struct PackInfo {
+    rec: PackRecord,
+    /// Its extent passed the bounds checks, so it may be read.
+    readable: bool,
+}
+
+/// A chunk row that decoded, and how many kind-2 mappings name it.
+struct ChunkInfo {
+    rec: ChunkRecord,
+    refs: u64,
+}
+
 struct Scan {
     case_sensitive: bool,
     data_end: u64,
+    packed: bool,
+    store: Arc<Store>,
+    pipeline: Pipeline,
     problems: Problems,
     stats: FsStats,
     /// Data extents that passed the bounds checks, for the space accounting.
@@ -168,13 +217,24 @@ struct Scan {
     subdirs: BTreeMap<u64, Vec<u64>>,
     symlinks_seen: BTreeSet<u64>,
     next_ino: Option<u64>,
+    next_pack: Option<u64>,
+    packs: BTreeMap<u64, PackInfo>,
+    /// Pack rows that exist but don't decode (reported once).
+    broken_packs: BTreeSet<u64>,
+    chunks: BTreeMap<ChunkId, ChunkInfo>,
+    /// Chunk rows that exist but don't decode (reported once).
+    broken_chunks: BTreeSet<ChunkId>,
+    chunks_by_pack: BTreeMap<u64, Vec<ChunkId>>,
 }
 
 impl Scan {
-    fn new(case_sensitive: bool, data_end: u64) -> Self {
+    fn new(case_sensitive: bool, data_end: u64, packed: bool, store: Arc<Store>) -> Self {
         Self {
             case_sensitive,
             data_end,
+            packed,
+            store,
+            pipeline: Pipeline::builtin(),
             problems: Problems::default(),
             stats: FsStats::default(),
             extents: Vec::new(),
@@ -186,6 +246,12 @@ impl Scan {
             subdirs: BTreeMap::new(),
             symlinks_seen: BTreeSet::new(),
             next_ino: None,
+            next_pack: None,
+            packs: BTreeMap::new(),
+            broken_packs: BTreeSet::new(),
+            chunks: BTreeMap::new(),
+            broken_chunks: BTreeSet::new(),
+            chunks_by_pack: BTreeMap::new(),
         }
     }
 
@@ -205,6 +271,7 @@ impl Scan {
             return;
         };
         self.read_super(txn);
+        self.scan_packed_tables(txn);
         self.scan_inodes(&tables.inode);
         self.scan_orphans(&tables.orphan);
         self.scan_dirents(&tables.dirent);
@@ -213,17 +280,132 @@ impl Scan {
         self.scan_extmap(&tables.extmap);
         self.check_inodes();
         self.check_reachable();
+        self.check_packed();
     }
 
     fn read_super(&mut self, txn: &ReadTransaction) {
-        let value = txn
-            .open_table(SUPER)
-            .map_err(|e| e.to_string())
-            .and_then(|t| t.get(NEXT_INO_KEY).map_err(|e| e.to_string()));
-        match value {
+        let table = match txn.open_table(SUPER) {
+            Ok(t) => t,
+            Err(e) => return self.problems.add(format!("fs.super: {e}")),
+        };
+        match table.get(NEXT_INO_KEY) {
             Ok(Some(v)) => self.next_ino = Some(v.value()),
             Ok(None) => self.problems.add("fs.super has no next_ino row"),
             Err(e) => self.problems.add(format!("fs.super: {e}")),
+        }
+        match table.get(NEXT_PACK_KEY) {
+            Ok(Some(v)) => {
+                self.next_pack = Some(v.value());
+                if !self.packed {
+                    self.problems
+                        .add("fs.super has a next_pack row but the image lacks the packed feature");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => self.problems.add(format!("fs.super: {e}")),
+        }
+    }
+
+    /// Opens `fs.chunk` or `fs.pack`: a missing one is empty, and one on an
+    /// image without the `packed` feature is a problem (and isn't scanned).
+    fn open_packed(
+        &mut self,
+        txn: &ReadTransaction,
+        def: TableDefinition<'static, Bytes, Bytes>,
+        name: &str,
+    ) -> Option<Rows> {
+        match open_optional(txn, def) {
+            Ok(Some(_)) if !self.packed => {
+                self.problems.add(format!(
+                    "{name} exists but the image lacks the packed feature"
+                ));
+                None
+            }
+            Ok(table) => table,
+            Err(e) => {
+                self.problems.add(format!("{name}: {e}"));
+                None
+            }
+        }
+    }
+
+    fn scan_packed_tables(&mut self, txn: &ReadTransaction) {
+        let pack = self.open_packed(txn, PACK, "fs.pack");
+        let chunk = self.open_packed(txn, CHUNK, "fs.chunk");
+        if let Some(table) = pack {
+            self.scan_packs(&table);
+        }
+        if let Some(table) = chunk {
+            self.scan_chunks(&table);
+        }
+    }
+
+    fn scan_packs(&mut self, table: &Rows) {
+        let mut rows: Vec<(u64, std::result::Result<PackRecord, String>)> = Vec::new();
+        self.each_row(table, "fs.pack", |s, k, v| match decode_pack_key(k) {
+            Ok(id) => rows.push((id, PackRecord::decode(v).map_err(|e| e.to_string()))),
+            Err(e) => s.problems.add(format!("fs.pack: bad key: {e}")),
+        });
+        for (id, rec) in rows {
+            if id < FIRST_PACK_ID {
+                self.problems.add(format!("fs.pack: row for pack id {id}"));
+                continue;
+            }
+            let rec = match rec {
+                Ok(rec) => rec,
+                Err(e) => {
+                    self.problems.add(format!("pack {id}: {e}"));
+                    self.broken_packs.insert(id);
+                    continue;
+                }
+            };
+            let s = &mut self.stats;
+            s.packs += 1;
+            s.pack_stored_bytes = s
+                .pack_stored_bytes
+                .saturating_add(u64::from(rec.extent.len));
+            s.pack_raw_bytes = s.pack_raw_bytes.saturating_add(u64::from(rec.raw_len));
+            s.pack_live_bytes = s.pack_live_bytes.saturating_add(u64::from(rec.live_bytes));
+            let readable = self.extent_in_bounds(&format!("pack {id}"), &rec.extent);
+            if readable {
+                self.extents.push(("pack", rec.extent));
+            }
+            self.packs.insert(id, PackInfo { rec, readable });
+        }
+    }
+
+    fn scan_chunks(&mut self, table: &Rows) {
+        let mut rows: Vec<(ChunkId, std::result::Result<ChunkRecord, String>)> = Vec::new();
+        self.each_row(table, "fs.chunk", |s, k, v| match decode_chunk_key(k) {
+            Ok(id) => rows.push((id, ChunkRecord::decode(v).map_err(|e| e.to_string()))),
+            Err(e) => s.problems.add(format!("fs.chunk: bad key: {e}")),
+        });
+        for (id, rec) in rows {
+            let rec = match rec {
+                Ok(rec) => rec,
+                Err(e) => {
+                    self.problems.add(format!("chunk {id:?}: {e}"));
+                    self.broken_chunks.insert(id);
+                    continue;
+                }
+            };
+            self.stats.chunks += 1;
+            self.stats.chunk_refs = self.stats.chunk_refs.saturating_add(rec.refcount);
+            match self.packs.get(&rec.pack) {
+                Some(p) if u64::from(rec.skip) + u64::from(rec.len) > u64::from(p.rec.raw_len) => {
+                    self.problems.add(format!(
+                        "chunk {id:?}: bytes {}+{} lie beyond pack {} ({} raw bytes)",
+                        rec.skip, rec.len, rec.pack, p.rec.raw_len
+                    ));
+                }
+                Some(_) => {}
+                None if !self.broken_packs.contains(&rec.pack) => self
+                    .problems
+                    .add(format!("chunk {id:?}: pack {} doesn't exist", rec.pack)),
+                None => {}
+            }
+            self.chunks_by_pack.entry(rec.pack).or_default().push(id);
+            self.chunks.insert(id, ChunkInfo { rec, refs: 0 });
         }
     }
 
@@ -396,24 +578,27 @@ impl Scan {
     }
 
     fn scan_extmap(&mut self, table: &Rows) {
-        let mut found: Vec<(u64, u64, std::result::Result<ExtentMapping, String>)> = Vec::new();
+        let mut found: Vec<(u64, u64, std::result::Result<Mapping, String>)> = Vec::new();
         self.each_row(table, "fs.extmap", |s, k, v| {
             match decode_extmap_key(k) {
-                Ok((ino, offset)) => found.push((
-                    ino,
-                    offset,
-                    ExtentMapping::decode(v).map_err(|e| e.to_string()),
-                )),
+                Ok((ino, offset)) => {
+                    found.push((ino, offset, Mapping::decode(v).map_err(|e| e.to_string())))
+                }
                 Err(e) => s.problems.add(format!("fs.extmap: bad key: {e}")),
             };
         });
         // Rows come in key order: by inode, then offset.
-        // (ino, start, end) of the previous mapping.
+        // (ino, start, end) of the previous mapping, and (ino, start) of the
+        // previous kind-2 mapping.
         let mut prev: Option<(u64, u64, u64)> = None;
+        let mut prev_chunk: Option<(u64, u64)> = None;
         for (ino, offset, mapping) in found {
             let before = prev
                 .filter(|(p, _, _)| *p == ino)
                 .map(|(_, start, end)| (start, end));
+            let before_chunk = prev_chunk
+                .filter(|(p, _)| *p == ino)
+                .map(|(_, start)| start);
             let mapping = match mapping {
                 Ok(m) => m,
                 Err(e) => {
@@ -422,19 +607,24 @@ impl Scan {
                     continue;
                 }
             };
-            let end = self.check_mapping(ino, offset, &mapping, before);
+            if matches!(mapping, Mapping::Chunk(_)) {
+                prev_chunk = Some((ino, offset));
+            }
+            let end = self.check_mapping(ino, offset, &mapping, before, before_chunk);
             prev = Some((ino, offset, end.unwrap_or(offset)));
         }
     }
 
     /// Checks one mapping against the previous one of the same file (its
-    /// start and end); returns where it ends if that is well defined.
+    /// start and end) and, for kind 2, the previous kind-2 start; returns
+    /// where it ends if that is well defined.
     fn check_mapping(
         &mut self,
         ino: u64,
         offset: u64,
-        m: &ExtentMapping,
+        m: &Mapping,
         before: Option<(u64, u64)>,
+        before_chunk: Option<u64>,
     ) -> Option<u64> {
         let what = format!("inode {ino}: mapping at {offset}");
         match self.inodes.get(&ino) {
@@ -447,15 +637,11 @@ impl Scan {
             }
             _ => {}
         }
-        if let Err(e) = check_ids(m) {
-            self.problems.add(format!("{what}: {e}"));
-        } else if u64::from(m.logical_len) > u64::from(m.extent.len) {
-            self.problems.add(format!(
-                "{what}: covers {} bytes but its extent holds {}",
-                m.logical_len, m.extent.len
-            ));
+        match m {
+            Mapping::Direct(d) => self.check_direct(&what, d),
+            Mapping::Chunk(c) => self.check_chunk_mapping(&what, offset, c, before_chunk),
         }
-        let end = offset.checked_add(u64::from(m.logical_len));
+        let end = offset.checked_add(u64::from(m.logical_len()));
         match (end, self.inodes.get(&ino)) {
             (None, _) => self.problems.add(format!("{what}: runs past 2^64")),
             (Some(end), Some(rec)) if end > rec.size => self.problems.add(format!(
@@ -477,15 +663,67 @@ impl Scan {
                 ));
             }
         }
+        end
+    }
+
+    fn check_direct(&mut self, what: &str, m: &ExtentMapping) {
+        if let Err(e) = check_ids(m) {
+            self.problems.add(format!("{what}: {e}"));
+        } else if u64::from(m.logical_len) > u64::from(m.extent.len) {
+            self.problems.add(format!(
+                "{what}: covers {} bytes but its extent holds {}",
+                m.logical_len, m.extent.len
+            ));
+        }
         self.stats.extents += 1;
         self.stats.stored_bytes = self
             .stats
             .stored_bytes
             .saturating_add(u64::from(m.extent.len));
-        if self.extent_in_bounds(&what, &m.extent) {
+        if self.extent_in_bounds(what, &m.extent) {
             self.extents.push(("file data", m.extent));
         }
-        end
+    }
+
+    fn check_chunk_mapping(
+        &mut self,
+        what: &str,
+        offset: u64,
+        c: &ChunkMapping,
+        before_chunk: Option<u64>,
+    ) {
+        self.stats.chunk_mappings += 1;
+        if let Some(prev) = before_chunk
+            && offset - prev < MIN_CHUNK_MAPPING_SPACING
+        {
+            self.problems.add(format!(
+                "{what}: starts {} bytes after the previous kind-2 mapping (at least \
+                 {MIN_CHUNK_MAPPING_SPACING} required)",
+                offset - prev
+            ));
+        }
+        if !self.packed {
+            self.problems.add(format!(
+                "{what}: kind-2 mapping on an image without the packed feature"
+            ));
+            return;
+        }
+        match self.chunks.get_mut(&c.chunk) {
+            Some(info) => {
+                info.refs = info.refs.saturating_add(1);
+                if u64::from(c.skip) + u64::from(c.logical_len) > u64::from(info.rec.len) {
+                    self.problems.add(format!(
+                        "{what}: bytes {}+{} lie beyond its chunk ({} bytes)",
+                        c.skip, c.logical_len, info.rec.len
+                    ));
+                }
+            }
+            None if !self.broken_chunks.contains(&c.chunk) => self.problems.add(format!(
+                "{what}: names chunk {:?}, which doesn't exist",
+                c.chunk
+            )),
+            None => {}
+        }
     }
 
     /// Whether `e` can safely be handed to the checksum reader: a garbage
@@ -627,6 +865,89 @@ impl Scan {
         for ino in lost {
             self.problems
                 .add(format!("directory {ino} is not reachable from the root"));
+        }
+    }
+
+    /// The reference counts, live bytes and ids of the pack tables, then every
+    /// pack decoded once (one at a time) with each chunk's hash checked.
+    fn check_packed(&mut self) {
+        if !self.packed {
+            return;
+        }
+        let chunks = std::mem::take(&mut self.chunks);
+        let packs = std::mem::take(&mut self.packs);
+        let mut live: BTreeMap<u64, u64> = BTreeMap::new();
+        for (id, info) in &chunks {
+            if info.refs != info.rec.refcount {
+                self.problems.add(format!(
+                    "chunk {id:?}: reference count {} but {} mappings name it",
+                    info.rec.refcount, info.refs
+                ));
+            }
+            let held = live.entry(info.rec.pack).or_default();
+            *held = held.saturating_add(u64::from(info.rec.len));
+            let saved = info.refs.saturating_sub(1);
+            self.stats.dedup_saved_bytes = self
+                .stats
+                .dedup_saved_bytes
+                .saturating_add(saved.saturating_mul(u64::from(info.rec.len)));
+        }
+        for (id, p) in &packs {
+            let held = live.get(id).copied().unwrap_or(0);
+            if held != u64::from(p.rec.live_bytes) {
+                self.problems.add(format!(
+                    "pack {id}: live bytes {} but its chunks hold {held}",
+                    p.rec.live_bytes
+                ));
+            }
+        }
+        if let Some(&highest) = packs.keys().next_back() {
+            match self.next_pack {
+                None => self.problems.add(format!(
+                    "fs.super has no next_pack row, but pack {highest} exists"
+                )),
+                Some(next) if next <= highest => self
+                    .problems
+                    .add(format!("next_pack is {next} but pack {highest} exists")),
+                Some(_) => {}
+            }
+        }
+        for (id, p) in &packs {
+            if p.readable {
+                self.check_pack_contents(*id, &p.rec, &chunks);
+            }
+        }
+        self.chunks = chunks;
+        self.packs = packs;
+    }
+
+    /// Decodes pack `id` and checks that each of its chunks hashes to its key.
+    fn check_pack_contents(
+        &mut self,
+        id: u64,
+        rec: &PackRecord,
+        chunks: &BTreeMap<ChunkId, ChunkInfo>,
+    ) {
+        let raw = match self.pipeline.decode_pack(&self.store, rec) {
+            Ok(raw) => raw,
+            Err(e) => return self.problems.add(format!("pack {id}: {e}")),
+        };
+        for key in self.chunks_by_pack.get(&id).map_or(&[][..], Vec::as_slice) {
+            let Some(info) = chunks.get(key) else {
+                continue;
+            };
+            let from = info.rec.skip as usize;
+            match raw.get(from..from + info.rec.len as usize) {
+                Some(bytes) if ChunkId::of(bytes) == *key => {}
+                Some(_) => self.problems.add(format!(
+                    "chunk {key:?}: its {} bytes at {} of pack {id} hash to a different id",
+                    info.rec.len, info.rec.skip
+                )),
+                None => self.problems.add(format!(
+                    "chunk {key:?}: bytes {}+{} lie beyond the decoded pack {id}",
+                    info.rec.skip, info.rec.len
+                )),
+            }
         }
     }
 

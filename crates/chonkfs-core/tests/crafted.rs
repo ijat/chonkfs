@@ -67,7 +67,10 @@ fn base() -> Base {
     let ino = e.attr.ino;
     f.vol.write(ino, Some(fh), 0, &vec![0xab; 65536]).unwrap();
     f.vol.release(ino, fh);
-    let mapping = chonkfs_core::testing::mappings(&f.vol, ino.0)[0].1;
+    let mapping = chonkfs_core::testing::mappings(&f.vol, ino.0)[0]
+        .1
+        .direct()
+        .unwrap();
     f.vol.close().unwrap();
     Base {
         image: f.disk.image(),
@@ -207,7 +210,10 @@ fn a_check_clean_layout_of_dense_mappings_reads_within_the_bound() {
         f.vol.write(ino, Some(fh), chunk * MIB, &data).unwrap();
     }
     f.vol.release(ino, fh);
-    let blocks = chonkfs_core::testing::mappings(&f.vol, ino.0);
+    let blocks: Vec<(u64, ExtentMapping)> = chonkfs_core::testing::mappings(&f.vol, ino.0)
+        .into_iter()
+        .map(|(off, m)| (off, m.direct().unwrap()))
+        .collect();
     assert_eq!(blocks.len(), 256);
     f.vol.close().unwrap();
     let img = edit(&f.disk.image(), |t| {

@@ -8,12 +8,14 @@
 use std::ops::Bound;
 
 use chonkfs_format::{
-    DIRENT_TABLE, DirentRecord, EXTMAP_TABLE, INODE_TABLE, InodeRange, InodeRecord, ORPHAN_TABLE,
-    SUPER_TABLE, SYMLINK_TABLE, XATTR_TABLE, decode_inode_key, inode_key, inode_range,
+    CHUNK_TABLE, DIRENT_TABLE, DirentRecord, EXTMAP_TABLE, INODE_TABLE, InodeRange, InodeRecord,
+    ORPHAN_TABLE, PACK_TABLE, SUPER_TABLE, SYMLINK_TABLE, XATTR_TABLE, decode_inode_key, inode_key,
+    inode_range,
 };
 use chonkfs_vfs::VfsError;
 use redb::{
-    ReadOnlyTable, ReadTransaction, ReadableTable, Table, TableDefinition, WriteTransaction,
+    ReadOnlyTable, ReadTransaction, ReadableTable, Table, TableDefinition, TableError,
+    WriteTransaction,
 };
 
 use crate::error::{CoreError, Result, vfs};
@@ -25,6 +27,10 @@ pub(crate) const EXTMAP: TableDefinition<&[u8], &[u8]> = TableDefinition::new(EX
 pub(crate) const XATTR: TableDefinition<&[u8], &[u8]> = TableDefinition::new(XATTR_TABLE);
 pub(crate) const SYMLINK: TableDefinition<&[u8], &[u8]> = TableDefinition::new(SYMLINK_TABLE);
 pub(crate) const ORPHAN: TableDefinition<&[u8], &[u8]> = TableDefinition::new(ORPHAN_TABLE);
+/// Exists only on images with the `packed` feature.
+pub(crate) const CHUNK: TableDefinition<&[u8], &[u8]> = TableDefinition::new(CHUNK_TABLE);
+/// Exists only on images with the `packed` feature.
+pub(crate) const PACK: TableDefinition<&[u8], &[u8]> = TableDefinition::new(PACK_TABLE);
 
 /// A table with byte keys and byte values (all but `fs.super`).
 pub(crate) trait Rows: ReadableTable<&'static [u8], &'static [u8]> {}
@@ -44,8 +50,15 @@ pub(crate) struct Tables<'t> {
 }
 
 impl<'t> Tables<'t> {
-    /// Opens (creating on first use) all tables.
-    pub fn open(txn: &'t WriteTransaction) -> Result<Self> {
+    /// Opens (creating on first use) all tables. On a `packed` image it also
+    /// makes sure `fs.chunk` and `fs.pack` exist (an upgraded image has none
+    /// until its first write); an image without the feature never gets them
+    /// (I-NOUPGRADE).
+    pub fn open(txn: &'t WriteTransaction, packed: bool) -> Result<Self> {
+        if packed {
+            txn.open_table(CHUNK)?;
+            txn.open_table(PACK)?;
+        }
         Ok(Self {
             sup: txn.open_table(SUPER)?,
             inode: txn.open_table(INODE)?,
@@ -75,6 +88,19 @@ impl View {
             xattr: txn.open_table(XATTR)?,
             symlink: txn.open_table(SYMLINK)?,
         })
+    }
+}
+
+/// Opens a table that exists only on `packed` images; `None` if this image
+/// doesn't have it (yet), which readers treat as empty.
+pub(crate) fn open_optional(
+    txn: &ReadTransaction,
+    def: TableDefinition<'static, Bytes, Bytes>,
+) -> Result<Option<ReadOnlyTable<Bytes, Bytes>>> {
+    match txn.open_table(def) {
+        Ok(t) => Ok(Some(t)),
+        Err(TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(e) => Err(e.into()),
     }
 }
 

@@ -2,19 +2,23 @@
 
 use std::sync::Arc;
 
+use chonkfs_codec::{CodecRegistry, detect};
 use chonkfs_format::{
-    CREATE_FEATURES, ExtentMapping, FeatureSet, InodeRecord, Settings, decode_extmap_key,
-    extmap_key, inode_key, inode_range,
+    CREATE_FEATURES, ChunkId, ChunkMapping, ChunkRecord, CodecId, ExtentRef, FIRST_PACK_ID,
+    FeatureSet, InodeRecord, Level, MAX_PACK_RAW_LEN, Mapping, NEXT_PACK_KEY, PackRecord, Settings,
+    TransformId, decode_chunk_key, decode_extmap_key, decode_pack_key, extmap_key, inode_key,
+    inode_range, pack_key,
 };
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{CreateOptions, OpenOptions, Store};
-use chonkfs_vfs::Timestamp;
-use redb::ReadableDatabase;
+use chonkfs_vfs::{Ino, Timestamp};
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::clock::ManualClock;
+use crate::data::MAX_IO;
 use crate::fsck::{FsckReport, fsck};
-use crate::schema::{EXTMAP, INODE, ORPHAN, SUPER, XATTR, bounds, list_orphans};
+use crate::schema::{CHUNK, EXTMAP, INODE, ORPHAN, PACK, SUPER, XATTR, bounds, list_orphans};
 use crate::volume::{Owner, Volume, VolumeOptions};
 
 /// The owner of the root directory in test volumes.
@@ -208,7 +212,7 @@ pub fn has_listing(vol: &Volume, fh: chonkfs_vfs::Fh) -> bool {
 ///
 /// If the database can't be read or a row doesn't decode.
 #[allow(clippy::expect_used)]
-pub fn mappings(vol: &Volume, ino: u64) -> Vec<(u64, ExtentMapping)> {
+pub fn mappings(vol: &Volume, ino: u64) -> Vec<(u64, Mapping)> {
     let txn = vol.shared.meta.db().begin_read().expect("read txn");
     let t = txn.open_table(EXTMAP).expect("extmap table");
     let range = inode_range(ino);
@@ -217,7 +221,7 @@ pub fn mappings(vol: &Volume, ino: u64) -> Vec<(u64, ExtentMapping)> {
         .map(|row| {
             let (k, v) = row.expect("row");
             let (_, offset) = decode_extmap_key(k.value()).expect("key");
-            (offset, ExtentMapping::decode(v.value()).expect("mapping"))
+            (offset, Mapping::decode(v.value()).expect("mapping"))
         })
         .collect()
 }
@@ -336,4 +340,290 @@ pub fn tickets_taken(vol: &Volume) -> u64 {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .begin()
+}
+
+/// Turns the whole content of regular file `ino` into kind-2 form on the
+/// 1 MiB grid: one chunk and one pack per cell, each pack compressed as the
+/// policy picks (zstd, or raw if that doesn't shrink it), chunks shared with
+/// identical cells already present (I-REF kept), the old direct extents freed.
+/// A stand-in for squeeze (which doesn't exist yet) that makes well-formed
+/// packed files; it bypasses the epoch lock, so call it on an idle volume,
+/// and commit afterwards (`force_commit`).
+///
+/// # Panics
+///
+/// If the volume isn't packed, the file has kind-2 mappings already, or any
+/// database or store call fails.
+pub fn pack_file(vol: &Volume, ino: u64) {
+    pack_file_as(vol, ino, None);
+}
+
+/// Like [`pack_file`], with every pack made by `codec` instead of the policy's
+/// choice (raw is the fast one for tests that only need the structure).
+///
+/// # Panics
+///
+/// As [`pack_file`], and if `codec` isn't a built-in codec.
+#[allow(clippy::expect_used)]
+pub fn pack_file_as(vol: &Volume, ino: u64, codec: Option<CodecId>) {
+    assert!(vol.shared.packed, "pack_file needs a packed image");
+    let size = stored_inode(vol, ino).expect("inode exists").size;
+    let mut data = Vec::new();
+    while (data.len() as u64) < size {
+        let part = vol
+            .shared
+            .read(Ino(ino), data.len() as u64, MAX_IO as u32)
+            .expect("read the file");
+        assert!(!part.is_empty(), "short read of inode {ino}");
+        data.extend(part);
+    }
+    let registry = CodecRegistry::builtin();
+    let store = vol.shared.meta.store();
+    let txn = vol.shared.meta.begin_write().expect("write txn");
+    let mut dropped = Vec::new();
+    {
+        let mut extmap = txn.open_table(EXTMAP).expect("extmap table");
+        let mut chunk = txn.open_table(CHUNK).expect("chunk table");
+        let mut pack = txn.open_table(PACK).expect("pack table");
+        let mut sup = txn.open_table(SUPER).expect("super table");
+        extmap
+            .retain_in::<&[u8], _>(bounds(&inode_range(ino)), |_, v| {
+                dropped.push(Mapping::decode(v).expect("mapping"));
+                false
+            })
+            .expect("drop the old mappings");
+        let mut next = sup
+            .get(NEXT_PACK_KEY)
+            .expect("get next_pack")
+            .map_or(FIRST_PACK_ID, |v| v.value());
+        for (cell, raw) in data.chunks(MAX_PACK_RAW_LEN as usize).enumerate() {
+            let id = ChunkId::of(raw);
+            let existing = chunk
+                .get(id.0.as_slice())
+                .expect("get chunk")
+                .map(|v| ChunkRecord::decode(v.value()).expect("chunk record"));
+            let record = match existing {
+                Some(mut rec) => {
+                    rec.refcount += 1;
+                    rec
+                }
+                None => {
+                    let class = detect(raw);
+                    let (codec, stored) = match codec {
+                        Some(id) => {
+                            let c = registry.get(id).expect("built-in codec");
+                            (
+                                id,
+                                c.compress(raw, Level::Balanced, class).expect("compress"),
+                            )
+                        }
+                        None => {
+                            let e = chonkfs_codec::encode(&registry, raw, class, Level::Balanced)
+                                .expect("encode");
+                            (e.codec, e.bytes)
+                        }
+                    };
+                    let rec = PackRecord {
+                        extent: store.write_extent(&stored).expect("write the pack"),
+                        codec,
+                        transform: TransformId::NONE,
+                        raw_len: raw.len() as u32,
+                        live_bytes: raw.len() as u32,
+                    };
+                    pack.insert(pack_key(next).as_slice(), rec.encode().as_slice())
+                        .expect("insert pack");
+                    next += 1;
+                    ChunkRecord {
+                        pack: next - 1,
+                        skip: 0,
+                        len: raw.len() as u32,
+                        refcount: 1,
+                    }
+                }
+            };
+            chunk
+                .insert(id.0.as_slice(), record.encode().as_slice())
+                .expect("insert chunk");
+            let mapping = Mapping::Chunk(ChunkMapping {
+                chunk: id,
+                skip: 0,
+                logical_len: raw.len() as u32,
+            });
+            let offset = (cell as u64) * u64::from(MAX_PACK_RAW_LEN);
+            extmap
+                .insert(
+                    extmap_key(ino, offset).as_slice(),
+                    mapping.encode().as_slice(),
+                )
+                .expect("insert mapping");
+        }
+        sup.insert(NEXT_PACK_KEY, next).expect("set next_pack");
+    }
+    txn.commit().expect("commit");
+    let freed: Vec<ExtentRef> = dropped
+        .iter()
+        .map(|m| m.direct().expect("a file with only direct mappings").extent)
+        .collect();
+    vol.shared.free_extents(&freed);
+}
+
+/// Every `fs.pack` row as `(pack id, record)`, in id order.
+///
+/// # Panics
+///
+/// If the database can't be read or a row doesn't decode.
+#[allow(clippy::expect_used)]
+pub fn pack_rows(vol: &Volume) -> Vec<(u64, PackRecord)> {
+    let txn = vol.shared.meta.db().begin_read().expect("read txn");
+    let t = txn.open_table(PACK).expect("pack table");
+    t.iter()
+        .expect("iter")
+        .map(|row| {
+            let (k, v) = row.expect("row");
+            (
+                decode_pack_key(k.value()).expect("key"),
+                PackRecord::decode(v.value()).expect("pack record"),
+            )
+        })
+        .collect()
+}
+
+/// Every `fs.chunk` row as `(chunk id, record)`, in key order.
+///
+/// # Panics
+///
+/// If the database can't be read or a row doesn't decode.
+#[allow(clippy::expect_used)]
+pub fn chunk_rows(vol: &Volume) -> Vec<(ChunkId, ChunkRecord)> {
+    let txn = vol.shared.meta.db().begin_read().expect("read txn");
+    let t = txn.open_table(CHUNK).expect("chunk table");
+    t.iter()
+        .expect("iter")
+        .map(|row| {
+            let (k, v) = row.expect("row");
+            (
+                decode_chunk_key(k.value()).expect("key"),
+                ChunkRecord::decode(v.value()).expect("chunk record"),
+            )
+        })
+        .collect()
+}
+
+/// The `next_pack` row of `fs.super`, if there is one.
+///
+/// # Panics
+///
+/// If the database can't be read.
+#[allow(clippy::expect_used)]
+pub fn next_pack(vol: &Volume) -> Option<u64> {
+    let txn = vol.shared.meta.db().begin_read().expect("read txn");
+    let t = txn.open_table(SUPER).expect("super table");
+    t.get(NEXT_PACK_KEY).expect("get").map(|v| v.value())
+}
+
+/// Writes `bytes` to a new extent of the store, as a crafted pack's body; it
+/// becomes durable with the next commit and counts as a leak until some row
+/// names it.
+///
+/// # Panics
+///
+/// If the store write fails.
+#[allow(clippy::expect_used)]
+pub fn write_extent(vol: &Volume, bytes: &[u8]) -> ExtentRef {
+    vol.shared
+        .meta
+        .store()
+        .write_extent(bytes)
+        .expect("write extent")
+}
+
+/// Writes the raw `fs.pack` row `id` → `rec`, bypassing every check (to plant
+/// a pack that is out of range, say).
+///
+/// # Panics
+///
+/// If the database can't be written.
+#[allow(clippy::expect_used)]
+pub fn put_pack_row(vol: &Volume, id: u64, rec: &PackRecord) {
+    let txn = vol.shared.meta.begin_write().expect("write txn");
+    {
+        let mut t = txn.open_table(PACK).expect("pack table");
+        t.insert(pack_key(id).as_slice(), rec.encode().as_slice())
+            .expect("insert");
+    }
+    txn.commit().expect("commit");
+}
+
+/// Writes the raw `fs.chunk` row `id` → `rec`, bypassing every check.
+///
+/// # Panics
+///
+/// If the database can't be written.
+#[allow(clippy::expect_used)]
+pub fn put_chunk_row(vol: &Volume, id: &ChunkId, rec: &ChunkRecord) {
+    let txn = vol.shared.meta.begin_write().expect("write txn");
+    {
+        let mut t = txn.open_table(CHUNK).expect("chunk table");
+        t.insert(id.0.as_slice(), rec.encode().as_slice())
+            .expect("insert");
+    }
+    txn.commit().expect("commit");
+}
+
+/// Writes the mapping row `(ino, offset)`, bypassing every check.
+///
+/// # Panics
+///
+/// If the database can't be written.
+pub fn put_mapping_row(vol: &Volume, ino: u64, offset: u64, m: &Mapping) {
+    set_extmap_row(vol, ino, offset, &m.encode());
+}
+
+/// Deletes the `fs.chunk` row `id`.
+///
+/// # Panics
+///
+/// If the database can't be written.
+#[allow(clippy::expect_used)]
+pub fn remove_chunk_row(vol: &Volume, id: &ChunkId) {
+    let txn = vol.shared.meta.begin_write().expect("write txn");
+    {
+        let mut t = txn.open_table(CHUNK).expect("chunk table");
+        t.remove(id.0.as_slice()).expect("remove");
+    }
+    txn.commit().expect("commit");
+}
+
+/// Deletes the `fs.pack` row `id`.
+///
+/// # Panics
+///
+/// If the database can't be written.
+#[allow(clippy::expect_used)]
+pub fn remove_pack_row(vol: &Volume, id: u64) {
+    let txn = vol.shared.meta.begin_write().expect("write txn");
+    {
+        let mut t = txn.open_table(PACK).expect("pack table");
+        t.remove(pack_key(id).as_slice()).expect("remove");
+    }
+    txn.commit().expect("commit");
+}
+
+/// Sets the `next_pack` row of `fs.super`, or removes it with `None`.
+///
+/// # Panics
+///
+/// If the database can't be written.
+#[allow(clippy::expect_used)]
+pub fn set_next_pack(vol: &Volume, next: Option<u64>) {
+    let txn = vol.shared.meta.begin_write().expect("write txn");
+    {
+        let mut t = txn.open_table(SUPER).expect("super table");
+        match next {
+            Some(n) => t.insert(NEXT_PACK_KEY, n).map(|_| ()),
+            None => t.remove(NEXT_PACK_KEY).map(|_| ()),
+        }
+        .expect("edit");
+    }
+    txn.commit().expect("commit");
 }

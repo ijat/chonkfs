@@ -86,6 +86,12 @@ impl FeatureSet {
         *self == Self::default()
     }
 
+    /// Whether the `packed` feature is set: kind-2 mappings, `fs.chunk` and
+    /// `fs.pack` may exist.
+    pub fn is_packed(&self) -> bool {
+        self.incompat & INCOMPAT_PACKED != 0
+    }
+
     /// The set in words for `check` and `upgrade`: feature names, bits this
     /// build doesn't name as `<set> 0x…`, or `none`.
     pub fn describe(&self) -> String {
@@ -173,6 +179,8 @@ mod tests {
         assert_eq!(both.difference(&packed), other);
         assert_eq!(both.difference(&both), FeatureSet::default());
         assert!(FeatureSet::default().is_empty() && !packed.is_empty());
+        assert!(packed.is_packed() && both.is_packed());
+        assert!(!other.is_packed() && !FeatureSet::default().is_packed());
         assert!(KNOWN.contains(&packed) && !KNOWN.contains(&other));
     }
 

@@ -75,6 +75,9 @@ pub(crate) struct Shared {
     pub clock: Arc<dyn Clock>,
     pub case_sensitive: bool,
     pub read_only: bool,
+    /// The image has the `packed` feature (read from the header at open; only
+    /// `chonkfs upgrade` changes it, on an unmounted image).
+    pub packed: bool,
     /// Read side: held by every mutation for its whole body. Write side: held
     /// by commits, so a commit never captures half an operation.
     pub epoch: RwLock<()>,
@@ -157,7 +160,7 @@ impl Shared {
         let _span = tracing::trace_span!("core.write_txn").entered();
         let txn = tracing::trace_span!("redb.begin_write").in_scope(|| self.meta.begin_write())?;
         let outcome = {
-            let mut tables = Tables::open(&txn)?;
+            let mut tables = Tables::open(&txn, self.packed)?;
             op(&mut tables)
         };
         match outcome {
@@ -246,7 +249,7 @@ impl Volume {
             return Err(CoreError::AlreadyFormatted);
         }
         {
-            let mut t = Tables::open(&txn)?;
+            let mut t = Tables::open(&txn, meta.store().features()?.is_packed())?;
             let root = InodeRecord {
                 kind: FileKind::Dir,
                 perm: 0o755,
@@ -285,11 +288,13 @@ impl Volume {
         }
         let case_sensitive = meta.store().header()?.settings.case_sensitive;
         let read_only = !meta.store().is_writable();
+        let packed = meta.store().features()?.is_packed();
         let shared = Arc::new(Shared {
             meta,
             clock: opts.clock,
             case_sensitive,
             read_only,
+            packed,
             epoch: RwLock::new(()),
             dirty: AtomicBool::new(false),
             window: Window::default(),

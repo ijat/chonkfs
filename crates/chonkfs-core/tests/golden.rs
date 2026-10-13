@@ -18,8 +18,9 @@ use chonkfs_core::{ManualClock, Volume, fsck};
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{OpenOptions, Store};
-use chonkfs_vfs::{FileKind, Filesystem, Ino};
+use chonkfs_vfs::{FileKind, Filesystem, Ino, SetAttr};
 use common::*;
+use redb::{ReadableDatabase, TableHandle};
 
 const UUID: [u8; 16] = [7; 16];
 
@@ -172,4 +173,92 @@ fn reads_0_1_0_fs_basic() {
     let r = chonkfs_core::testing::verify_image(disk.image());
     assert!(r.is_ok(), "{:#?}", r.problems);
     assert_eq!(r.stats.files, 9);
+}
+
+/// I-NOUPGRADE: a 0.1.0 image that is mounted, written, truncated, unlinked
+/// and closed by this build gains no feature bit, no packed table and no
+/// `next_pack` row.
+#[test]
+fn working_on_a_0_1_0_image_adds_nothing_packed() {
+    let img = std::fs::read(fixture_path()).unwrap();
+    let clock = Arc::new(ManualClock::new(chonkfs_core::testing::START));
+    let (disk, v) = reopen(img, &clock);
+    let data = lookup(&v, ROOT, "data");
+    let new = file_with(&v, data.ino, "added", &pattern(8, 70_000));
+    put(&v, new, 70_000, &pattern(9, 5000));
+    let big = lookup(&v, data.ino, "file-200k");
+    v.setattr(
+        &CTX,
+        big.ino,
+        None,
+        &SetAttr {
+            size: Some(1000),
+            ..SetAttr::default()
+        },
+    )
+    .unwrap();
+    let one = lookup(&v, data.ino, "one-byte");
+    v.unlink(&CTX, data.ino, b"one-byte").unwrap();
+    v.forget(one.ino, 1);
+    v.commit_now().unwrap();
+    v.close().unwrap();
+
+    let (store, _) = Store::open(
+        SimDisk::from_image(disk.image()),
+        OpenOptions {
+            writable: false,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    assert!(store.features().unwrap().is_empty());
+    let mut meta = Meta::open(Arc::new(store)).unwrap();
+    let tables: Vec<String> = meta
+        .db()
+        .begin_read()
+        .unwrap()
+        .list_tables()
+        .unwrap()
+        .map(|t| t.name().to_owned())
+        .collect();
+    assert!(tables.iter().any(|t| t == "fs.extmap"), "{tables:?}");
+    assert!(
+        !tables.iter().any(|t| t == "fs.chunk" || t == "fs.pack"),
+        "{tables:?}"
+    );
+    let r = fsck(&mut meta).unwrap();
+    assert!(r.is_ok(), "{:#?}", r.problems);
+    assert_eq!(
+        (r.stats.chunks, r.stats.packs, r.stats.chunk_mappings),
+        (0, 0, 0)
+    );
+}
+
+/// The same operations on a fresh (packed) image do create the tables, so the
+/// test above would notice a regression that creates them unconditionally.
+#[test]
+fn a_new_image_has_the_packed_tables() {
+    let f = fixture(false);
+    file_with(&f.vol, ROOT, "f", b"x");
+    f.vol.commit_now().unwrap();
+    let (store, _) = Store::open(
+        SimDisk::from_image(f.disk.image()),
+        OpenOptions {
+            writable: false,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    assert!(store.features().unwrap().is_packed());
+    let meta = Meta::open(Arc::new(store)).unwrap();
+    let tables: Vec<String> = meta
+        .db()
+        .begin_read()
+        .unwrap()
+        .list_tables()
+        .unwrap()
+        .map(|t| t.name().to_owned())
+        .collect();
+    assert!(tables.iter().any(|t| t == "fs.chunk"), "{tables:?}");
+    assert!(tables.iter().any(|t| t == "fs.pack"), "{tables:?}");
 }

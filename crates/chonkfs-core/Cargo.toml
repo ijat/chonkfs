@@ -12,6 +12,7 @@ repository.workspace = true
 testing = ["chonkfs-store/testing"]
 
 [dependencies]
+chonkfs-codec.workspace = true
 chonkfs-format.workspace = true
 chonkfs-meta.workspace = true
 chonkfs-store.workspace = true

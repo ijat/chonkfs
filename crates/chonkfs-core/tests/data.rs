@@ -64,7 +64,7 @@ fn filled(f: &Fixture, name: &str, len: usize) -> (Ino, Vec<u8>) {
 fn offsets(f: &Fixture, ino: Ino) -> Vec<(u64, u32)> {
     mappings(&f.vol, ino.0)
         .into_iter()
-        .map(|(o, m)| (o, m.logical_len))
+        .map(|(o, m)| (o, m.logical_len()))
         .collect()
 }
 

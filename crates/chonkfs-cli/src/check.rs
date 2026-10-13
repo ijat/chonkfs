@@ -95,6 +95,9 @@ pub(crate) fn run(path: &Path, rollback: usize) -> Result<bool> {
             );
             if fs.stats.has_file_system {
                 print_stats(&fs.stats);
+                if header.features.is_packed() {
+                    print_packed(&fs.stats);
+                }
             }
             problems.extend(fs.problems);
         }
@@ -132,6 +135,20 @@ fn print_stats(s: &FsStats) {
     println!(
         "data      {} bytes in {} extents ({} bytes stored), {} extended attributes, {} unlinked",
         s.file_bytes, s.extents, s.stored_bytes, s.xattrs, s.orphans
+    );
+}
+
+fn print_packed(s: &FsStats) {
+    println!(
+        "packed    {} packs ({} bytes stored, {} raw, {} live), {} chunks, {} references, \
+         {} bytes saved by sharing",
+        s.packs,
+        s.pack_stored_bytes,
+        s.pack_raw_bytes,
+        s.pack_live_bytes,
+        s.chunks,
+        s.chunk_refs,
+        s.dedup_saved_bytes
     );
 }
 

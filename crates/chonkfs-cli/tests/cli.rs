@@ -180,6 +180,82 @@ fn check_reads_the_file_system_and_reports_what_it_holds() {
     assert!(out.ends_with("OK\n"));
 }
 
+/// Turns `/data.bin` of `img` into kind-2 form (what squeeze will do), with
+/// raw packs when `raw`, so the marker stays findable in the image.
+fn pack_the_file(img: &Path, raw: bool) {
+    use std::sync::Arc;
+
+    use chonkfs_core::Volume;
+    use chonkfs_core::testing::{force_commit, pack_file_as};
+    use chonkfs_format::CodecId;
+    use chonkfs_meta::Meta;
+    use chonkfs_vfs::{Filesystem, Ino};
+
+    let (store, _) = Store::open(
+        FileBacking::open(img, true).unwrap(),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let volume = Volume::open(Meta::open(Arc::new(store)).unwrap(), Default::default()).unwrap();
+    let ino = volume.lookup(Ino::ROOT, b"data.bin").unwrap().attr.ino;
+    pack_file_as(&volume, ino.0, raw.then_some(CodecId::RAW));
+    force_commit(&volume);
+    volume.close().unwrap();
+}
+
+#[test]
+fn check_prints_the_packed_line_on_packed_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    assert!(chonkfs(&["create"], &img).status.success());
+    let o = chonkfs(&["check"], &img);
+    assert!(
+        stdout(&o).contains(
+            "\npacked    0 packs (0 bytes stored, 0 raw, 0 live), 0 chunks, 0 references, \
+             0 bytes saved by sharing\n"
+        ),
+        "{}",
+        stdout(&o)
+    );
+
+    write_a_file(&img);
+    pack_the_file(&img, false);
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains("\npacked    1 packs (")
+            && out.contains(" 20000 raw, 20000 live), 1 chunks, 1 references, 0 bytes saved"),
+        "{out}"
+    );
+    assert!(out.contains("data      20000 bytes in 0 extents"), "{out}");
+    assert!(out.ends_with("OK\n"));
+}
+
+#[test]
+fn check_reports_a_damaged_pack() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    assert!(chonkfs(&["create"], &img).status.success());
+    write_a_file(&img);
+    pack_the_file(&img, true);
+    let mut bytes = std::fs::read(&img).unwrap();
+    let marker = b"CHONKFS-GOLDEN-MARKER.";
+    let at = bytes
+        .windows(marker.len())
+        .rposition(|w| w == marker)
+        .expect("a raw pack holds the bytes as they are (the last copy; the freed direct extent is older)");
+    bytes[at + 3] ^= 0x01;
+    std::fs::write(&img, bytes).unwrap();
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(stdout(&o).contains("PROBLEM   pack: "), "{}", stdout(&o));
+    assert!(stdout(&o).contains("checksum mismatch"));
+}
+
 #[test]
 fn check_reports_damaged_file_data() {
     let dir = tempfile::tempdir().unwrap();

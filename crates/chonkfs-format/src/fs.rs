@@ -475,6 +475,14 @@ impl Mapping {
         }
     }
 
+    /// The mapping if it is kind 1.
+    pub fn direct(&self) -> Option<ExtentMapping> {
+        match self {
+            Self::Direct(m) => Some(*m),
+            Self::Chunk(_) => None,
+        }
+    }
+
     /// Bytes of file data the mapping covers.
     pub fn logical_len(&self) -> u32 {
         match self {
@@ -944,6 +952,8 @@ mod tests {
         );
         assert_eq!(direct.logical_len(), 65536);
         assert_eq!(chunk.logical_len(), 5000);
+        assert_eq!(direct.direct(), Some(sample_mapping()));
+        assert_eq!(chunk.direct(), None);
         // Every kind byte but 1 and 2 is unknown, whatever follows.
         let mut b = sample_mapping().encode();
         for kind in (0..=255u8).filter(|k| !matches!(k, 1 | 2)) {
