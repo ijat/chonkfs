@@ -40,8 +40,18 @@ pub struct Fixture {
 /// # Panics
 ///
 /// On any setup failure; this is test scaffolding.
-#[allow(clippy::expect_used)]
 pub fn fixture(case_sensitive: bool) -> Fixture {
+    fixture_with(case_sensitive, |_| {})
+}
+
+/// Like [`fixture`], with `tune` applied to the volume options (commit
+/// timing, `sync`); the clock stays the fixture's.
+///
+/// # Panics
+///
+/// On any setup failure; this is test scaffolding.
+#[allow(clippy::expect_used)]
+pub fn fixture_with(case_sensitive: bool, tune: impl FnOnce(&mut VolumeOptions)) -> Fixture {
     let disk = SimDisk::new();
     let clock = Arc::new(ManualClock::new(START));
     let store = Store::create(
@@ -57,7 +67,9 @@ pub fn fixture(case_sensitive: bool) -> Fixture {
     .expect("create store");
     let meta = Meta::create(Arc::new(store)).expect("create meta");
     Volume::format(&meta, OWNER, clock.as_ref()).expect("format");
-    let vol = open_meta(meta, &clock);
+    let mut opts = options(&clock);
+    tune(&mut opts);
+    let vol = Volume::open(meta, opts).expect("open volume");
     Fixture { disk, clock, vol }
 }
 
@@ -262,4 +274,42 @@ pub fn verify_image(image: Vec<u8>) -> VerifyReport {
             .collect()
     };
     meta.verify_with(&extents).expect("verify")
+}
+
+/// How many waits the volume's committer thread has finished: lets a test
+/// wait until the committer has looked at the volume n times, instead of
+/// sleeping and hoping.
+pub fn committer_wakeups(vol: &Volume) -> u64 {
+    vol.committer.wakeups()
+}
+
+/// Whether a commit has failed (the volume refuses changes from then on).
+pub fn has_failed(vol: &Volume) -> bool {
+    vol.shared.failed.get().is_some()
+}
+
+/// Whether the volume has changes no commit has captured yet.
+pub fn is_dirty(vol: &Volume) -> bool {
+    vol.shared.dirty.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Sets a callback the volume calls at named points inside race windows
+/// (`"lookup"`, `"open"`: after the read, before the reference is counted;
+/// `"commit:finish"`: after a commit, before its tickets are marked done).
+/// The callback runs on the calling thread, possibly holding the epoch read
+/// lock; it may start other operations on other threads.
+pub fn set_race_hook(vol: &Volume, hook: impl Fn(&'static str) + Send + Sync + 'static) {
+    *vol.shared
+        .race_hook
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(hook));
+}
+
+/// How many group-commit tickets have been taken so far.
+pub fn tickets_taken(vol: &Volume) -> u64 {
+    vol.shared
+        .tickets
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .begin()
 }

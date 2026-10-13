@@ -49,6 +49,17 @@ pub enum CoreError {
     /// The volume is still shared; it can only be closed by its last owner.
     #[error("the volume is still in use")]
     InUse,
+    /// A commit failed earlier: the volume accepts no more changes until it
+    /// is reopened, which rolls it back to its last good commit.
+    #[error("an earlier commit failed ({0}); remount to continue")]
+    Failed(String),
+    /// A bug: a lock was requested in an order that would deadlock (a nested
+    /// epoch section, or a commit from inside one). Refused instead.
+    #[error("internal lock-order violation: {0}")]
+    LockOrder(&'static str),
+    /// The committer thread could not be started.
+    #[error("starting the committer thread failed")]
+    Thread(#[source] std::io::Error),
 }
 
 /// Result alias for this crate.

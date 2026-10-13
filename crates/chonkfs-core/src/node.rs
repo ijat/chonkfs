@@ -205,7 +205,7 @@ impl Shared {
             match self.truncate_to_zero(entry.attr.ino.0) {
                 Ok(attr) => entry.attr = attr,
                 Err(e) => {
-                    self.refs.forget(entry.attr.ino.0, 1);
+                    self.forget(entry.attr.ino, 1);
                     return Err(e);
                 }
             }

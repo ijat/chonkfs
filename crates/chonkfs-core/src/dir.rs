@@ -20,7 +20,13 @@ const MAX_DEPTH: u32 = 1 << 20;
 const DOT_ENTRIES: u64 = 2;
 
 impl Shared {
+    /// Reads and counts the reference in one `ref_section`, so a purge can't
+    /// delete the inode between the read and the count (H1).
     pub(crate) fn lookup(&self, parent: Ino, name: &[u8]) -> Result<Entry> {
+        self.ref_section(|| self.lookup_counted(parent, name))
+    }
+
+    fn lookup_counted(&self, parent: Ino, name: &[u8]) -> Result<Entry> {
         let txn = self.read_txn()?;
         let v = View::open(&txn)?;
         let dir = get_inode(&v.inode, parent.0)?;
@@ -41,6 +47,7 @@ impl Shared {
                 (d.ino, get_inode(&v.inode, d.ino)?)
             }
         };
+        self.race_point("lookup");
         self.refs.add_lookup(ino);
         Ok(entry_of(ino, &rec))
     }
@@ -57,8 +64,17 @@ impl Shared {
         r.nlink = dec(r.nlink, "link count")?;
         r.ctime = now;
         if r.nlink == 0 {
-            t.orphan.insert(inode_key(ino).as_slice(), [].as_slice())?;
+            self.add_orphan(t, ino)?;
         }
+        Ok(())
+    }
+
+    /// Lists `ino` in `fs.orphan` and asks the next commit to look at it.
+    /// The hint may outlive an aborted transaction; a purge that finds
+    /// nothing is harmless.
+    fn add_orphan(&self, t: &mut Tables<'_>, ino: u64) -> Result<()> {
+        t.orphan.insert(inode_key(ino).as_slice(), [].as_slice())?;
+        self.hint_purge();
         Ok(())
     }
 
@@ -105,8 +121,7 @@ impl Shared {
             let dir = w.edit(&t.inode, d.ino)?;
             dir.nlink = 0;
             dir.ctime = now;
-            t.orphan
-                .insert(inode_key(d.ino).as_slice(), [].as_slice())?;
+            self.add_orphan(t, d.ino)?;
             let p = w.edit(&t.inode, parent.0)?;
             p.nlink = dec(p.nlink, "parent link count")?;
             p.size = dec64(p.size, "directory size")?;
@@ -253,8 +268,7 @@ impl Shared {
                 let gone = w.edit(&t.inode, d.ino)?;
                 gone.nlink = 0;
                 gone.ctime = s.now;
-                t.orphan
-                    .insert(inode_key(d.ino).as_slice(), [].as_slice())?;
+                self.add_orphan(t, d.ino)?;
                 let p = w.edit(&t.inode, s.new_parent)?;
                 p.nlink = dec(p.nlink, "parent link count")?;
             } else {

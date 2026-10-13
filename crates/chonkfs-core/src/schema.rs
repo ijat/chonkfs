@@ -146,3 +146,8 @@ pub(crate) fn list_orphans<T: Rows>(t: &T) -> Result<Vec<u64>> {
     }
     Ok(out)
 }
+
+/// Whether `ino` is listed in `fs.orphan`.
+pub(crate) fn is_orphan<T: Rows>(t: &T, ino: u64) -> Result<bool> {
+    Ok(t.get(inode_key(ino).as_slice())?.is_some())
+}

@@ -36,13 +36,18 @@ impl Refs {
         self.counts.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn update(&self, ino: u64, f: impl FnOnce(&mut Counts)) {
+    /// Applies `f` to the counts of `ino`; true if that left them at zero
+    /// after they weren't (the last reference went away).
+    fn update(&self, ino: u64, f: impl FnOnce(&mut Counts)) -> bool {
         let mut map = self.lock();
         let c = map.entry(ino).or_default();
+        let was_zero = c.is_zero();
         f(c);
         if c.is_zero() {
             map.remove(&ino);
+            return !was_zero;
         }
+        false
     }
 
     /// The kernel was handed a new reference to `ino`.
@@ -50,9 +55,10 @@ impl Refs {
         self.update(ino, |c| c.lookups = c.lookups.saturating_add(1));
     }
 
-    /// The kernel dropped `count` references; never goes below zero.
-    pub fn forget(&self, ino: u64, count: u64) {
-        self.update(ino, |c| c.lookups = c.lookups.saturating_sub(count));
+    /// The kernel dropped `count` references; never goes below zero. True if
+    /// nothing refers to `ino` any more.
+    pub fn forget(&self, ino: u64, count: u64) -> bool {
+        self.update(ino, |c| c.lookups = c.lookups.saturating_sub(count))
     }
 
     /// A handle on `ino` was opened.
@@ -60,9 +66,10 @@ impl Refs {
         self.update(ino, |c| c.opens = c.opens.saturating_add(1));
     }
 
-    /// A handle on `ino` was released.
-    pub fn drop_open(&self, ino: u64) {
-        self.update(ino, |c| c.opens = c.opens.saturating_sub(1));
+    /// A handle on `ino` was released. True if nothing refers to `ino` any
+    /// more.
+    pub fn drop_open(&self, ino: u64) -> bool {
+        self.update(ino, |c| c.opens = c.opens.saturating_sub(1))
     }
 
     /// Whether anything still refers to `ino`.
@@ -94,12 +101,13 @@ mod tests {
         r.add_lookup(5);
         r.add_open(5);
         assert_eq!(r.counts(5), (2, 1));
-        r.forget(5, 1);
-        r.drop_open(5);
+        assert!(!r.forget(5, 1));
+        assert!(!r.drop_open(5));
         assert_eq!(r.counts(5), (1, 0));
         assert!(r.is_referenced(5));
-        r.forget(5, 1);
+        assert!(r.forget(5, 1), "the last reference went away");
         assert!(!r.is_referenced(5));
+        assert!(!r.forget(5, 1), "nothing was left to go away");
     }
 
     #[test]

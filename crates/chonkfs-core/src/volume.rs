@@ -1,8 +1,8 @@
 //! The volume: ownership of the metadata store, the epoch lock every mutation
-//! runs under, and format/open/close.
+//! runs under, and format/open/init/destroy/close. Commits are in `commit.rs`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use chonkfs_format::{
@@ -14,6 +14,7 @@ use chonkfs_vfs::{StatFs, VfsError};
 use redb::{ReadTransaction, ReadableDatabase, ReadableTableMetadata, TableError};
 
 use crate::clock::{Clock, SystemClock};
+use crate::commit::{Committer, Tickets, Window};
 use crate::error::{CoreError, Result, vfs};
 use crate::handles::Handles;
 use crate::inode::ts_in;
@@ -35,8 +36,18 @@ pub struct Owner {
 pub struct VolumeOptions {
     /// Where timestamps come from.
     pub clock: Arc<dyn Clock>,
-    /// Longest time a changed volume goes without a commit while it is busy.
+    /// Longest time a changed volume goes without a commit while it is busy
+    /// (from its first uncommitted change). Used by the committer `init`
+    /// starts.
     pub commit_interval: Duration,
+    /// How long the volume must be quiet after a change before the committer
+    /// commits it: short enough that a saved file is durable soon after the
+    /// save, long enough that a burst of writes shares one commit.
+    pub settle: Duration,
+    /// Commit before every mutating call returns (`chonkfs mount --sync`):
+    /// durable on return, at the cost of one commit per mutation, shared by
+    /// concurrent callers.
+    pub sync: bool,
 }
 
 impl Default for VolumeOptions {
@@ -44,6 +55,8 @@ impl Default for VolumeOptions {
         Self {
             clock: Arc::new(SystemClock),
             commit_interval: Duration::from_secs(5),
+            settle: Duration::from_secs(1),
+            sync: false,
         }
     }
 }
@@ -65,12 +78,27 @@ pub(crate) struct Shared {
     /// Read side: held by every mutation for its whole body. Write side: held
     /// by commits, so a commit never captures half an operation.
     pub epoch: RwLock<()>,
-    /// Something changed since the last commit.
+    /// Something changed since the last commit. Set inside the epoch section
+    /// right after each transaction commits; cleared under the write lock.
     pub dirty: AtomicBool,
+    /// Change times since the last commit, for the committer's deadlines.
+    pub window: Window,
+    /// An orphan may have become purgeable since the last commit.
+    pub purge_pending: AtomicBool,
+    /// Serialises commits; see `commit_now`.
+    pub commit_mutex: Mutex<()>,
+    pub tickets: Mutex<Tickets>,
+    /// Set once a commit failed: the store is poisoned, mutations fail.
+    pub failed: OnceLock<String>,
+    pub settle: Duration,
+    pub interval: Duration,
+    pub sync: bool,
     pub refs: Refs,
     pub handles: Handles,
     /// Serialises writes and truncates per file (data path only).
     pub locks: InodeLocks,
+    #[cfg(any(test, feature = "testing"))]
+    pub race_hook: Mutex<Option<crate::commit::RaceHook>>,
 }
 
 impl Shared {
@@ -106,12 +134,19 @@ impl Shared {
     /// Operations that must do work before their transaction (the data path
     /// writes extents first, under an inode lock) use it directly and call
     /// [`run_txn`](Self::run_txn) once inside; everything else uses
-    /// [`mutate`](Self::mutate). `body` must not call back into either.
+    /// [`mutate`](Self::mutate). `body` must not call back into either, nor
+    /// commit; both return [`CoreError::LockOrder`] instead of deadlocking.
+    ///
+    /// Once a commit has failed, fails with [`CoreError::Failed`] without
+    /// waiting for anything.
     pub fn epoch_section<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
         if self.read_only {
             return vfs(VfsError::ReadOnly);
         }
-        let _epoch = self.epoch.read().unwrap_or_else(PoisonError::into_inner);
+        self.check_failed()?;
+        let _epoch = self.enter_epoch()?;
+        // The commit this call may have waited for can have failed.
+        self.check_failed()?;
         body()
     }
 
@@ -128,7 +163,7 @@ impl Shared {
                 txn.commit()?;
                 // Inside the epoch section, so a commit can't slip in between
                 // and miss this change.
-                self.dirty.store(true, Ordering::Release);
+                self.note_change();
                 Ok(v)
             }
             Ok(Outcome::Unchanged(v)) => {
@@ -170,25 +205,16 @@ impl Shared {
             read_only: self.read_only,
         })
     }
-
-    /// Makes everything applied so far durable, if anything changed.
-    pub fn commit_now(&self) -> Result<()> {
-        if self.read_only {
-            return Ok(());
-        }
-        let _exclusive = self.epoch.write().unwrap_or_else(PoisonError::into_inner);
-        if self.dirty.swap(false, Ordering::AcqRel)
-            && let Err(e) = self.meta.commit()
-        {
-            self.dirty.store(true, Ordering::Release);
-            return Err(e.into());
-        }
-        Ok(())
-    }
 }
 
 /// An open chonkfs file system. Implements [`chonkfs_vfs::Filesystem`].
+///
+/// Dropping a volume without [`close`](Self::close) stops its committer and
+/// commits nothing more, like a crash: the image keeps its last commit.
 pub struct Volume {
+    /// Declared first so it is dropped (and its thread, which holds a
+    /// reference to `shared`, joined) before `shared`.
+    pub(crate) committer: Committer,
     pub(crate) shared: Arc<Shared>,
 }
 
@@ -264,29 +290,69 @@ impl Volume {
             read_only,
             epoch: RwLock::new(()),
             dirty: AtomicBool::new(false),
+            window: Window::default(),
+            purge_pending: AtomicBool::new(false),
+            commit_mutex: Mutex::new(()),
+            tickets: Mutex::new(Tickets::default()),
+            failed: OnceLock::new(),
+            settle: opts.settle,
+            interval: opts.commit_interval,
+            sync: opts.sync,
             refs: Refs::default(),
             handles: Handles::default(),
             locks: InodeLocks::default(),
+            #[cfg(any(test, feature = "testing"))]
+            race_hook: Mutex::new(None),
         });
         if !read_only && shared.purge_orphans()? > 0 {
             shared.meta.commit()?;
         }
-        Ok(Self { shared })
+        Ok(Self {
+            committer: Committer::default(),
+            shared,
+        })
     }
 
-    /// Makes every change so far durable: one store commit, or nothing if the
-    /// volume is clean.
+    /// Makes every change so far durable: returns after a commit that began
+    /// after this call (or nothing, if the volume is clean). Concurrent
+    /// callers share commits.
     pub fn commit_now(&self) -> Result<()> {
         self.shared.commit_now()
     }
 
-    /// Closes the volume: releases every reference and handle, deletes the
-    /// unlinked inodes, commits and marks the image cleanly closed.
+    /// Starts the background committer (`Filesystem::init`). A read-only
+    /// volume needs none.
+    pub(crate) fn start(&self) -> Result<()> {
+        if self.shared.read_only {
+            return Ok(());
+        }
+        self.committer.start(self.shared.clone())
+    }
+
+    /// Ends the session (`Filesystem::destroy`): stops the committer and
+    /// forgets every reference and handle, since a forced unmount sends no
+    /// `release` (P11). The next commit or `close` purges every orphan.
+    pub(crate) fn end_session(&self) {
+        self.committer.stop();
+        self.shared.refs.clear();
+        self.shared.handles.clear();
+        if !self.shared.read_only {
+            self.shared.hint_purge();
+        }
+    }
+
+    /// Closes the volume: stops the committer, releases every reference and
+    /// handle, deletes the unlinked inodes, commits and marks the image
+    /// cleanly closed.
     ///
     /// Fails with [`CoreError::InUse`] while another owner (a running mount)
-    /// still holds the volume.
+    /// still holds the volume. After a failed commit it commits nothing and
+    /// returns that failure: the image keeps its last good commit.
     pub fn close(self) -> Result<()> {
-        let shared = Arc::try_unwrap(self.shared).map_err(|_| CoreError::InUse)?;
+        let Self { committer, shared } = self;
+        drop(committer);
+        let shared = Arc::try_unwrap(shared).map_err(|_| CoreError::InUse)?;
+        shared.check_failed()?;
         shared.refs.clear();
         shared.handles.clear();
         if !shared.read_only {

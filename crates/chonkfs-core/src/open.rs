@@ -26,40 +26,59 @@ impl Shared {
     }
 
     pub(crate) fn open(&self, _ctx: &Ctx, ino: Ino, flags: OpenFlags) -> Result<Fh> {
-        let txn = self.read_txn()?;
-        let v = View::open(&txn)?;
-        let rec = get_inode(&v.inode, ino.0)?;
-        self.check_openable(rec.kind)?;
-        if (flags.write || flags.truncate) && self.read_only {
-            return vfs(VfsError::ReadOnly);
-        }
+        // Check and register in one section, so a purge can't delete the
+        // inode in between (H1; see `ref_section`).
+        let fh = self.ref_section(|| {
+            let txn = self.read_txn()?;
+            let v = View::open(&txn)?;
+            let rec = get_inode(&v.inode, ino.0)?;
+            self.check_openable(rec.kind)?;
+            if (flags.write || flags.truncate) && self.read_only {
+                return vfs(VfsError::ReadOnly);
+            }
+            self.race_point("open");
+            Ok(self.open_file_handle(ino.0, flags))
+        })?;
         if flags.truncate {
-            self.truncate_to_zero(ino.0)?;
+            // Its own epoch section (it takes the inode lock first); the open
+            // handle keeps the inode from being purged meanwhile.
+            if let Err(e) = self.truncate_to_zero(ino.0) {
+                self.release_handle(ino, fh);
+                return Err(e);
+            }
         }
-        Ok(self.open_file_handle(ino.0, flags))
+        Ok(fh)
     }
 
     pub(crate) fn opendir(&self, _ctx: &Ctx, ino: Ino) -> Result<Fh> {
-        let txn = self.read_txn()?;
-        let v = View::open(&txn)?;
-        if get_inode(&v.inode, ino.0)?.kind != FileKind::Dir {
-            return vfs(VfsError::NotDir);
-        }
-        let fh = self.handles.open_dir(ino.0);
-        self.refs.add_open(ino.0);
-        Ok(fh)
+        self.ref_section(|| {
+            let txn = self.read_txn()?;
+            let v = View::open(&txn)?;
+            if get_inode(&v.inode, ino.0)?.kind != FileKind::Dir {
+                return vfs(VfsError::NotDir);
+            }
+            let fh = self.handles.open_dir(ino.0);
+            self.refs.add_open(ino.0);
+            Ok(fh)
+        })
     }
 
     /// Closes a file or directory handle. Unknown handles are ignored: a
     /// forced unmount may have discarded them already.
     pub(crate) fn release_handle(&self, ino: Ino, fh: Fh) {
         match self.handles.release(fh) {
-            Some(opened) => self.refs.drop_open(opened),
+            Some(opened) => {
+                if self.refs.drop_open(opened) {
+                    self.note_unreferenced(opened);
+                }
+            }
             None => tracing::debug!(ino = ino.0, fh = fh.0, "release of an unknown handle"),
         }
     }
 
     pub(crate) fn forget(&self, ino: Ino, count: u64) {
-        self.refs.forget(ino.0, count);
+        if self.refs.forget(ino.0, count) {
+            self.note_unreferenced(ino.0);
+        }
     }
 }

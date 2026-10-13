@@ -1,5 +1,9 @@
 //! `Filesystem` for [`Volume`]: each method forwards to the operation in
 //! `Shared` and converts the error once, at this boundary.
+//!
+//! The `sync` option lives here too (H6): a mutating method commits after its
+//! operation returned, outside every epoch section, through the same group
+//! commit `fsync` uses. Reads and handle bookkeeping never commit.
 
 use chonkfs_vfs::{
     Attr, Ctx, DirEntry, Entry, Fh, FileKind, Filesystem, FsProperties, Ino, OpenFlags,
@@ -7,6 +11,19 @@ use chonkfs_vfs::{
 };
 
 use crate::volume::Volume;
+
+impl Volume {
+    /// With the `sync` option, makes a successful mutation durable before it
+    /// is reported: a failed commit turns it into an error (and fails the
+    /// volume), since the caller was promised durability on success.
+    fn synced<T>(&self, done: crate::Result<T>) -> Result<T> {
+        let value = done?;
+        if self.shared.sync {
+            self.shared.commit_now()?;
+        }
+        Ok(value)
+    }
+}
 
 impl Filesystem for Volume {
     fn properties(&self) -> FsProperties {
@@ -17,12 +34,11 @@ impl Filesystem for Volume {
     }
 
     fn init(&self) -> Result<()> {
-        Ok(())
+        Ok(self.start()?)
     }
 
     fn destroy(&self) {
-        self.shared.refs.clear();
-        self.shared.handles.clear();
+        self.end_session();
     }
 
     fn statfs(&self) -> Result<StatFs> {
@@ -42,7 +58,7 @@ impl Filesystem for Volume {
     }
 
     fn setattr(&self, _ctx: &Ctx, ino: Ino, _fh: Option<Fh>, set: &SetAttr) -> Result<Attr> {
-        Ok(self.shared.setattr(ino, set)?)
+        self.synced(self.shared.setattr(ino, set))
     }
 
     fn readlink(&self, ino: Ino) -> Result<Vec<u8>> {
@@ -58,27 +74,27 @@ impl Filesystem for Volume {
         perm: u16,
         rdev: u64,
     ) -> Result<Entry> {
-        Ok(self.shared.mknod(ctx, parent, name, kind, perm, rdev)?)
+        self.synced(self.shared.mknod(ctx, parent, name, kind, perm, rdev))
     }
 
     fn mkdir(&self, ctx: &Ctx, parent: Ino, name: &[u8], perm: u16) -> Result<Entry> {
-        Ok(self.shared.mkdir(ctx, parent, name, perm)?)
+        self.synced(self.shared.mkdir(ctx, parent, name, perm))
     }
 
     fn symlink(&self, ctx: &Ctx, parent: Ino, name: &[u8], target: &[u8]) -> Result<Entry> {
-        Ok(self.shared.symlink(ctx, parent, name, target)?)
+        self.synced(self.shared.symlink(ctx, parent, name, target))
     }
 
     fn link(&self, ctx: &Ctx, ino: Ino, new_parent: Ino, new_name: &[u8]) -> Result<Entry> {
-        Ok(self.shared.link(ctx, ino, new_parent, new_name)?)
+        self.synced(self.shared.link(ctx, ino, new_parent, new_name))
     }
 
     fn unlink(&self, ctx: &Ctx, parent: Ino, name: &[u8]) -> Result<()> {
-        Ok(self.shared.unlink(ctx, parent, name)?)
+        self.synced(self.shared.unlink(ctx, parent, name))
     }
 
     fn rmdir(&self, ctx: &Ctx, parent: Ino, name: &[u8]) -> Result<()> {
-        Ok(self.shared.rmdir(ctx, parent, name)?)
+        self.synced(self.shared.rmdir(ctx, parent, name))
     }
 
     fn rename(
@@ -90,13 +106,20 @@ impl Filesystem for Volume {
         new_name: &[u8],
         flags: RenameFlags,
     ) -> Result<()> {
-        Ok(self
-            .shared
-            .rename(ctx, parent, name, new_parent, new_name, flags)?)
+        self.synced(
+            self.shared
+                .rename(ctx, parent, name, new_parent, new_name, flags),
+        )
     }
 
     fn open(&self, ctx: &Ctx, ino: Ino, flags: OpenFlags) -> Result<Fh> {
-        Ok(self.shared.open(ctx, ino, flags)?)
+        let opened = self.shared.open(ctx, ino, flags);
+        // Only a truncating open changes anything.
+        if flags.truncate {
+            self.synced(opened)
+        } else {
+            Ok(opened?)
+        }
     }
 
     fn create(
@@ -108,9 +131,10 @@ impl Filesystem for Volume {
         flags: OpenFlags,
         exclusive: bool,
     ) -> Result<(Entry, Fh)> {
-        Ok(self
-            .shared
-            .create(ctx, parent, name, perm, flags, exclusive)?)
+        self.synced(
+            self.shared
+                .create(ctx, parent, name, perm, flags, exclusive),
+        )
     }
 
     fn read(&self, ino: Ino, _fh: Option<Fh>, offset: u64, size: u32) -> Result<Vec<u8>> {
@@ -118,7 +142,7 @@ impl Filesystem for Volume {
     }
 
     fn write(&self, ino: Ino, fh: Option<Fh>, offset: u64, data: &[u8]) -> Result<u32> {
-        Ok(self.shared.write(ino, fh, offset, data)?)
+        self.synced(self.shared.write(ino, fh, offset, data))
     }
 
     fn flush(&self, _ino: Ino, _fh: Option<Fh>) -> Result<()> {
@@ -163,7 +187,7 @@ impl Filesystem for Volume {
         value: &[u8],
         mode: XattrMode,
     ) -> Result<()> {
-        Ok(self.shared.setxattr(ctx, ino, name, value, mode)?)
+        self.synced(self.shared.setxattr(ctx, ino, name, value, mode))
     }
 
     fn getxattr(&self, ino: Ino, name: &[u8]) -> Result<Vec<u8>> {
@@ -175,7 +199,7 @@ impl Filesystem for Volume {
     }
 
     fn removexattr(&self, ctx: &Ctx, ino: Ino, name: &[u8]) -> Result<()> {
-        Ok(self.shared.removexattr(ctx, ino, name)?)
+        self.synced(self.shared.removexattr(ctx, ino, name))
     }
 
     /// Permissions aren't enforced (FSKit ignores denials anyway), so any

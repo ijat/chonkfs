@@ -22,7 +22,9 @@
 //! Locks: writes and truncates hold the epoch read lock and, inside it, the
 //! file's stripe lock from before they read the old mappings until the
 //! transaction has committed. Reads take neither: they read one redb
-//! snapshot, and extents are never overwritten in place.
+//! snapshot, and extents are never overwritten in place (a snapshot that
+//! outlives the store's rollback ring is handled by one retry; see
+//! `read_retrying`).
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -31,9 +33,9 @@ use std::ops::Bound;
 use chonkfs_format::{
     ExtentMapping, ExtentRef, FileKind, Timestamp, decode_extmap_key, extmap_key, inode_range,
 };
-use chonkfs_store::Store;
+use chonkfs_store::{Store, StoreError};
 use chonkfs_vfs::{Attr, Fh, Ino, VfsError};
-use redb::ReadableTable;
+use redb::{ReadTransaction, ReadableTable};
 
 use crate::error::{CoreError, Result, vfs};
 use crate::inode::{Working, attr_of};
@@ -171,10 +173,43 @@ struct Staged {
 impl Shared {
     /// Reads up to `size` bytes at `offset`; fewer at the end of the file.
     pub(crate) fn read(&self, ino: Ino, offset: u64, size: u32) -> Result<Vec<u8>> {
+        self.read_retrying(self.read_txn()?, ino, offset, size)
+    }
+
+    /// Reads on `first`, and once more on a fresh snapshot if an extent
+    /// `first` maps fails its check (H4).
+    ///
+    /// Reads take no lock, so a read whose snapshot stays open across a full
+    /// rollback ring of commits (8; a few hundred milliseconds under `sync`)
+    /// can meet an extent that was replaced, freed and reused meanwhile. The
+    /// blake3 checksum in the mapping catches that, so the bytes are never
+    /// wrong, and a fresh snapshot maps only live extents. A second failure
+    /// is real damage and reaches the caller.
+    pub(crate) fn read_retrying(
+        &self,
+        first: ReadTransaction,
+        ino: Ino,
+        offset: u64,
+        size: u32,
+    ) -> Result<Vec<u8>> {
+        match self.read_in(&first, ino, offset, size) {
+            Err(CoreError::Store(StoreError::CorruptExtent { .. })) => {
+                drop(first);
+                tracing::debug!(
+                    ino = ino.0,
+                    offset,
+                    "stale extent; reading a fresh snapshot"
+                );
+                self.read_in(&self.read_txn()?, ino, offset, size)
+            }
+            done => done,
+        }
+    }
+
+    fn read_in(&self, txn: &ReadTransaction, ino: Ino, offset: u64, size: u32) -> Result<Vec<u8>> {
         if size as usize > MAX_IO {
             return vfs(VfsError::InvalidArgument);
         }
-        let txn = self.read_txn()?;
         let inode = get_inode(&txn.open_table(INODE)?, ino.0)?;
         require_regular(inode.kind)?;
         if offset >= inode.size || size == 0 {
@@ -441,4 +476,69 @@ pub(crate) fn truncate_rows(
     r.mtime = now;
     r.ctime = now;
     Ok(true)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use chonkfs_vfs::{Ctx, Filesystem, Ino, OpenFlags};
+
+    use super::*;
+    use crate::testing::fixture;
+
+    const CTX: Ctx = Ctx {
+        uid: 1,
+        gid: 1,
+        pid: 0,
+    };
+
+    fn file(vol: &crate::Volume, name: &[u8]) -> Ino {
+        let flags = OpenFlags {
+            read: true,
+            write: true,
+            ..OpenFlags::default()
+        };
+        let (e, fh) = vol
+            .create(&CTX, Ino::ROOT, name, 0o644, flags, true)
+            .unwrap();
+        vol.release(e.attr.ino, fh);
+        e.attr.ino
+    }
+
+    /// H4: a read whose snapshot outlives the rollback ring meets a reused
+    /// extent; the checksum catches it and one retry on a fresh snapshot
+    /// returns the current bytes.
+    #[test]
+    fn a_read_on_a_snapshot_older_than_the_rollback_ring_retries_on_a_fresh_one() {
+        let f = fixture(false);
+        let v = &f.vol;
+        let ino = file(v, b"f");
+        let block = FILE_BLOCK as usize;
+        v.write(ino, None, 0, &vec![1u8; block]).unwrap();
+        v.commit_now().unwrap();
+        let (stale, stale_too) = (v.shared.read_txn().unwrap(), v.shared.read_txn().unwrap());
+
+        // Replace the block, then push its old extent through the whole ring
+        // and refill the freed space with other bytes.
+        v.write(ino, None, 0, &vec![2u8; block]).unwrap();
+        let filler = file(v, b"filler");
+        for round in 0..12u8 {
+            v.write(filler, None, 0, &vec![100 + round; block]).unwrap();
+            v.commit_now().unwrap();
+        }
+
+        let control = v.shared.read_in(&stale, ino, 0, FILE_BLOCK);
+        assert!(
+            matches!(
+                control,
+                Err(CoreError::Store(StoreError::CorruptExtent { .. }))
+            ),
+            "the stale snapshot should map a reused extent: {control:?}"
+        );
+        let got = v
+            .shared
+            .read_retrying(stale_too, ino, 0, FILE_BLOCK)
+            .unwrap();
+        assert_eq!(got, vec![2u8; block]);
+    }
 }
