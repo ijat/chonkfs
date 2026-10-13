@@ -17,6 +17,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::error::{CoreError, Result, vfs};
 use crate::handles::Handles;
 use crate::inode::ts_in;
+use crate::locks::InodeLocks;
 use crate::refs::Refs;
 use crate::schema::{SUPER, Tables, View};
 
@@ -68,6 +69,8 @@ pub(crate) struct Shared {
     pub dirty: AtomicBool,
     pub refs: Refs,
     pub handles: Handles,
+    /// Serialises writes and truncates per file (data path only).
+    pub locks: InodeLocks,
 }
 
 impl Shared {
@@ -94,10 +97,27 @@ impl Shared {
         &self,
         op: impl FnOnce(&mut Tables<'_>) -> Result<Outcome<T>>,
     ) -> Result<T> {
+        self.epoch_section(|| self.run_txn(op))
+    }
+
+    /// Runs `body` holding the epoch read lock: no commit can start until it
+    /// returns. This is the only place the read lock is taken.
+    ///
+    /// Operations that must do work before their transaction (the data path
+    /// writes extents first, under an inode lock) use it directly and call
+    /// [`run_txn`](Self::run_txn) once inside; everything else uses
+    /// [`mutate`](Self::mutate). `body` must not call back into either.
+    pub fn epoch_section<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
         if self.read_only {
             return vfs(VfsError::ReadOnly);
         }
         let _epoch = self.epoch.read().unwrap_or_else(PoisonError::into_inner);
+        body()
+    }
+
+    /// The one write transaction of an operation; see [`mutate_if`](Self::mutate_if).
+    /// Must run inside [`epoch_section`](Self::epoch_section).
+    pub fn run_txn<T>(&self, op: impl FnOnce(&mut Tables<'_>) -> Result<Outcome<T>>) -> Result<T> {
         let txn = self.meta.begin_write()?;
         let outcome = {
             let mut tables = Tables::open(&txn)?;
@@ -246,6 +266,7 @@ impl Volume {
             dirty: AtomicBool::new(false),
             refs: Refs::default(),
             handles: Handles::default(),
+            locks: InodeLocks::default(),
         });
         if !read_only && shared.purge_orphans()? > 0 {
             shared.meta.commit()?;

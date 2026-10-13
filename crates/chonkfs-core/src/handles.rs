@@ -15,6 +15,8 @@ pub(crate) type Snapshot = Arc<Vec<DirEntry>>;
 #[derive(Debug)]
 struct Handle {
     ino: u64,
+    /// Every write on this handle goes to the end of the file.
+    append: bool,
     /// `Some` for directory handles.
     dir: Option<Option<Snapshot>>,
 }
@@ -57,14 +59,25 @@ impl Handles {
     }
 
     /// A handle on the file `ino`.
-    pub fn open_file(&self, ino: u64) -> Fh {
-        self.issue(Handle { ino, dir: None })
+    pub fn open_file(&self, ino: u64, append: bool) -> Fh {
+        self.issue(Handle {
+            ino,
+            append,
+            dir: None,
+        })
+    }
+
+    /// Whether `fh` is a handle opened for appending. Unknown handles (a late
+    /// call after a forced unmount) are not.
+    pub fn is_append(&self, fh: Fh) -> bool {
+        self.lock().map.get(&fh.0).is_some_and(|h| h.append)
     }
 
     /// A handle on the directory `ino`, with no listing yet.
     pub fn open_dir(&self, ino: u64) -> Fh {
         self.issue(Handle {
             ino,
+            append: false,
             dir: Some(None),
         })
     }
@@ -121,18 +134,18 @@ mod tests {
     #[test]
     fn handles_start_at_one_and_are_not_reused() {
         let h = Handles::default();
-        let a = h.open_file(10);
+        let a = h.open_file(10, false);
         let b = h.open_dir(11);
         assert_eq!((a, b), (Fh(1), Fh(2)));
         assert_eq!(h.release(a), Some(10));
         assert_eq!(h.release(a), None);
-        assert_eq!(h.open_file(10), Fh(3));
+        assert_eq!(h.open_file(10, false), Fh(3));
     }
 
     #[test]
     fn snapshots_belong_to_directory_handles() {
         let h = Handles::default();
-        let file = h.open_file(5);
+        let file = h.open_file(5, false);
         let dir = h.open_dir(6);
         assert!(h.is_dir_handle(dir, 6));
         assert!(!h.is_dir_handle(dir, 5));
@@ -144,6 +157,17 @@ mod tests {
         assert_eq!(h.snapshot(dir).map(|s| s.len()), Some(1));
         h.set_snapshot(dir, None);
         assert!(h.snapshot(dir).is_none());
+    }
+
+    #[test]
+    fn append_is_a_property_of_the_handle() {
+        let h = Handles::default();
+        let plain = h.open_file(3, false);
+        let append = h.open_file(3, true);
+        assert!(!h.is_append(plain));
+        assert!(h.is_append(append));
+        assert!(!h.is_append(h.open_dir(3)));
+        assert!(!h.is_append(Fh(99)));
     }
 
     #[test]

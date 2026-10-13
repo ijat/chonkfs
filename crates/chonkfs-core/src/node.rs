@@ -170,12 +170,12 @@ impl Shared {
         parent: Ino,
         name: &[u8],
         perm: u16,
-        _flags: OpenFlags,
+        flags: OpenFlags,
         exclusive: bool,
     ) -> Result<(Entry, Fh)> {
         let name = self.parse_name(name)?;
         let now = self.now()?;
-        let entry = self.mutate_if(|t| {
+        let (mut entry, existed) = self.mutate_if(|t| {
             let mut w = Working::default();
             w.live_dir(&t.inode, parent.0)?;
             if let Some(existing) = find_dirent(&t.dirent, parent.0, &name.key)? {
@@ -184,10 +184,8 @@ impl Shared {
                 }
                 let rec = w.peek(&t.inode, existing.ino)?;
                 self.check_openable(rec.kind)?;
-                // No data exists before the data path, so truncating on open
-                // has nothing to do yet.
                 self.refs.add_lookup(existing.ino);
-                return Ok(Outcome::Unchanged(entry_of(existing.ino, rec)));
+                return Ok(Outcome::Unchanged((entry_of(existing.ino, rec), true)));
             }
             let spec = NodeSpec {
                 kind: FileKind::File,
@@ -198,9 +196,21 @@ impl Shared {
             let (ino, rec) = self.insert_node(t, &mut w, ctx, parent.0, &name, &spec, now)?;
             w.flush(&mut t.inode)?;
             self.refs.add_lookup(ino);
-            Ok(Outcome::Changed(entry_of(ino, &rec)))
+            Ok(Outcome::Changed((entry_of(ino, &rec), false)))
         })?;
-        let fh = self.open_file_handle(entry.attr.ino.0);
+        if existed && flags.truncate {
+            // A separate section: truncating takes the inode lock, which must
+            // come before the transaction. The lookup reference is already
+            // counted, so give it back if the truncate fails.
+            match self.truncate_to_zero(entry.attr.ino.0) {
+                Ok(attr) => entry.attr = attr,
+                Err(e) => {
+                    self.refs.forget(entry.attr.ino.0, 1);
+                    return Err(e);
+                }
+            }
+        }
+        let fh = self.open_file_handle(entry.attr.ino.0, flags);
         Ok((entry, fh))
     }
 

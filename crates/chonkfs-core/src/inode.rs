@@ -8,9 +8,10 @@ use chonkfs_format::{self as format, InodeRecord, NEXT_INO_KEY, inode_key};
 use chonkfs_vfs::{Attr, Entry, Fh, FileKind, Ino, SetAttr, TimeSet, Timestamp, VfsError};
 use redb::{ReadableTable, Table};
 
+use crate::data::{MAX_FILE_SIZE, truncate_rows};
 use crate::error::{CoreError, Result, vfs};
 use crate::schema::{Rows, View, get_inode};
-use crate::volume::Shared;
+use crate::volume::{Outcome, Shared};
 
 /// Most hard links to a file, and most subdirectories (plus 2) of a directory.
 pub(crate) const MAX_LINKS: u32 = 32767;
@@ -66,7 +67,7 @@ pub(crate) fn ts_in(t: Timestamp) -> Result<format::Timestamp> {
 /// What `stat` reports for `rec`.
 ///
 /// `blocks` is the size rounded up to 4 KiB, in 512-byte units: an
-/// approximation (nothing is allocated per file until data exists), and FSKit
+/// approximation (holes and block rounding aren't reflected), and FSKit
 /// reports allocation as size anyway.
 pub(crate) fn attr_of(ino: u64, rec: &InodeRecord) -> Attr {
     Attr {
@@ -189,11 +190,9 @@ impl Shared {
         Ok(attr_of(ino.0, &get_inode(&v.inode, ino.0)?))
     }
 
-    /// Applies everything in `set` but `size`, which arrives with the data path.
+    /// Applies `set`. A size change truncates or extends a regular file (see
+    /// `data.rs`) in the same transaction as the other fields.
     pub(crate) fn setattr(&self, ino: Ino, set: &SetAttr) -> Result<Attr> {
-        if set.size.is_some() {
-            return vfs(VfsError::Unsupported);
-        }
         let explicit = [set.atime, set.mtime]
             .into_iter()
             .flatten()
@@ -209,41 +208,67 @@ impl Shared {
         if *set == SetAttr::default() {
             return self.getattr(ino, None);
         }
+        if set.size.is_some_and(|size| size > MAX_FILE_SIZE) {
+            return vfs(VfsError::FileTooLarge);
+        }
         let now = self.now()?;
-        self.mutate(|t| {
-            let mut w = Working::default();
-            let r = w.edit(&t.inode, ino.0)?;
-            if let Some(p) = set.perm {
-                r.perm = p & 0o7777;
-            }
-            if let Some(uid) = set.uid {
-                r.uid = uid;
-            }
-            if let Some(gid) = set.gid {
-                r.gid = gid;
-            }
-            if let Some(f) = set.flags {
-                r.flags = f;
-            }
-            let resolve = |t: TimeSet| match t {
-                TimeSet::Now => Ok(now),
-                TimeSet::At(at) => ts_in(at),
-            };
-            if let Some(a) = set.atime {
-                r.atime = resolve(a)?;
-            }
-            if let Some(m) = set.mtime {
-                r.mtime = resolve(m)?;
-            }
-            if let Some(b) = set.btime {
-                r.btime = ts_in(b)?;
-            }
-            r.ctime = match set.ctime {
-                Some(c) => ts_in(c)?,
-                None => now,
-            };
-            let attr = attr_of(ino.0, r);
-            w.flush(&mut t.inode)?;
+        let others = SetAttr { size: None, ..*set } != SetAttr::default();
+        let mut freed = Vec::new();
+        self.epoch_section(|| {
+            // Truncating rewrites mappings, so the file's lock is held from
+            // before the transaction (lock order: epoch, stripe, redb).
+            let _file = set.size.map(|_| self.locks.lock(ino.0));
+            let attr = self.run_txn(|t| {
+                let mut w = Working::default();
+                let mut resized = false;
+                if let Some(size) = set.size {
+                    resized = truncate_rows(t, &mut w, ino.0, size, now, &mut freed)?;
+                }
+                if !others {
+                    // Only a size: a truncate to the current size changes nothing.
+                    let attr = attr_of(ino.0, w.peek(&t.inode, ino.0)?);
+                    w.flush(&mut t.inode)?;
+                    return Ok(if resized {
+                        Outcome::Changed(attr)
+                    } else {
+                        Outcome::Unchanged(attr)
+                    });
+                }
+                let r = w.edit(&t.inode, ino.0)?;
+                if let Some(p) = set.perm {
+                    r.perm = p & 0o7777;
+                }
+                if let Some(uid) = set.uid {
+                    r.uid = uid;
+                }
+                if let Some(gid) = set.gid {
+                    r.gid = gid;
+                }
+                if let Some(f) = set.flags {
+                    r.flags = f;
+                }
+                let resolve = |t: TimeSet| match t {
+                    TimeSet::Now => Ok(now),
+                    TimeSet::At(at) => ts_in(at),
+                };
+                if let Some(a) = set.atime {
+                    r.atime = resolve(a)?;
+                }
+                if let Some(m) = set.mtime {
+                    r.mtime = resolve(m)?;
+                }
+                if let Some(b) = set.btime {
+                    r.btime = ts_in(b)?;
+                }
+                r.ctime = match set.ctime {
+                    Some(c) => ts_in(c)?,
+                    None => now,
+                };
+                let attr = attr_of(ino.0, r);
+                w.flush(&mut t.inode)?;
+                Ok(Outcome::Changed(attr))
+            })?;
+            self.free_extents(&freed);
             Ok(attr)
         })
     }

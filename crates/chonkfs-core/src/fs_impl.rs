@@ -1,12 +1,9 @@
 //! `Filesystem` for [`Volume`]: each method forwards to the operation in
 //! `Shared` and converts the error once, at this boundary.
-//!
-//! The data path (`read`, `write`, size changes) is not implemented yet and
-//! answers `Unsupported`.
 
 use chonkfs_vfs::{
     Attr, Ctx, DirEntry, Entry, Fh, FileKind, Filesystem, FsProperties, Ino, OpenFlags,
-    RenameFlags, Result, SetAttr, StatFs, VfsError, XattrMode,
+    RenameFlags, Result, SetAttr, StatFs, XattrMode,
 };
 
 use crate::volume::Volume;
@@ -116,12 +113,12 @@ impl Filesystem for Volume {
             .create(ctx, parent, name, perm, flags, exclusive)?)
     }
 
-    fn read(&self, _ino: Ino, _fh: Option<Fh>, _offset: u64, _size: u32) -> Result<Vec<u8>> {
-        Err(VfsError::Unsupported)
+    fn read(&self, ino: Ino, _fh: Option<Fh>, offset: u64, size: u32) -> Result<Vec<u8>> {
+        Ok(self.shared.read(ino, offset, size)?)
     }
 
-    fn write(&self, _ino: Ino, _fh: Option<Fh>, _offset: u64, _data: &[u8]) -> Result<u32> {
-        Err(VfsError::Unsupported)
+    fn write(&self, ino: Ino, fh: Option<Fh>, offset: u64, data: &[u8]) -> Result<u32> {
+        Ok(self.shared.write(ino, fh, offset, data)?)
     }
 
     fn flush(&self, _ino: Ino, _fh: Option<Fh>) -> Result<()> {

@@ -19,8 +19,8 @@ impl Shared {
     }
 
     /// Issues a file handle and counts the open.
-    pub(crate) fn open_file_handle(&self, ino: u64) -> Fh {
-        let fh = self.handles.open_file(ino);
+    pub(crate) fn open_file_handle(&self, ino: u64, flags: OpenFlags) -> Fh {
+        let fh = self.handles.open_file(ino, flags.append);
         self.refs.add_open(ino);
         fh
     }
@@ -30,10 +30,13 @@ impl Shared {
         let v = View::open(&txn)?;
         let rec = get_inode(&v.inode, ino.0)?;
         self.check_openable(rec.kind)?;
-        if flags.write && self.read_only {
+        if (flags.write || flags.truncate) && self.read_only {
             return vfs(VfsError::ReadOnly);
         }
-        Ok(self.open_file_handle(ino.0))
+        if flags.truncate {
+            self.truncate_to_zero(ino.0)?;
+        }
+        Ok(self.open_file_handle(ino.0, flags))
     }
 
     pub(crate) fn opendir(&self, _ctx: &Ctx, ino: Ino) -> Result<Fh> {

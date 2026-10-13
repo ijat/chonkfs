@@ -99,3 +99,26 @@ pub fn err<T: Debug>(r: Result<T, VfsError>) -> VfsError {
 pub fn entry_ino(e: &Entry) -> Ino {
     e.attr.ino
 }
+
+/// Creates an empty file and keeps its handle.
+pub fn create_file(v: &Volume, parent: Ino, name: &str) -> (Ino, chonkfs_vfs::Fh) {
+    let (e, fh) = v
+        .create(&CTX, parent, name.as_bytes(), 0o644, rw(), true)
+        .unwrap();
+    (e.attr.ino, fh)
+}
+
+/// Bytes that differ from position to position and from seed to seed.
+pub fn pattern(seed: u8, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
+
+/// Commits, then checks the committed image: every checksum, no overlaps, no
+/// leaked space, with the file data counted. `what` names the call site.
+pub fn assert_image_clean(f: &Fixture, what: &str) {
+    chonkfs_core::testing::force_commit(&f.vol);
+    let report = chonkfs_core::testing::verify_image(f.disk.image());
+    assert!(report.is_ok(), "{what}: {:?}", report.problems);
+}

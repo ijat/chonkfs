@@ -4,18 +4,22 @@
 //! The namespace (inodes, directory entries, links, extended attributes) lives
 //! in redb tables inside the image; see FORMAT.md → File system. Every
 //! mutation is exactly one redb write transaction run under a shared "epoch"
-//! lock, which lets a commit capture only whole operations.
+//! lock, which lets a commit capture only whole operations. File bytes live in
+//! extents of the container, located by `fs.extmap` mappings (see `data.rs`).
 
 mod clock;
+mod data;
 mod dir;
 mod error;
 mod fs_impl;
 mod handles;
 mod inode;
+mod locks;
 mod name;
 mod node;
 mod open;
 mod orphan;
+mod pipeline;
 mod refs;
 mod schema;
 #[cfg(any(test, feature = "testing"))]
@@ -24,5 +28,6 @@ mod volume;
 mod xattr;
 
 pub use clock::{Clock, ManualClock, SystemClock};
+pub use data::{FILE_BLOCK, MAX_FILE_SIZE, MAX_IO};
 pub use error::{CoreError, Result};
 pub use volume::{Owner, Volume, VolumeOptions};

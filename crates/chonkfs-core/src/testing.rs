@@ -2,15 +2,17 @@
 
 use std::sync::Arc;
 
-use chonkfs_format::{InodeRecord, Settings, inode_key};
-use chonkfs_meta::Meta;
+use chonkfs_format::{
+    ExtentMapping, InodeRecord, Settings, decode_extmap_key, extmap_key, inode_key, inode_range,
+};
+use chonkfs_meta::{Meta, VerifyReport};
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{CreateOptions, OpenOptions, Store};
 use chonkfs_vfs::Timestamp;
-use redb::ReadableDatabase;
+use redb::{ReadableDatabase, ReadableTable};
 
 use crate::clock::ManualClock;
-use crate::schema::{INODE, ORPHAN, SUPER, list_orphans};
+use crate::schema::{EXTMAP, INODE, ORPHAN, SUPER, bounds, list_orphans};
 use crate::volume::{Owner, Volume, VolumeOptions};
 
 /// The owner of the root directory in test volumes.
@@ -164,4 +166,100 @@ pub fn committed_sequence(vol: &Volume) -> u64 {
 /// Whether the volume still holds a directory listing for `fh`.
 pub fn has_listing(vol: &Volume, fh: chonkfs_vfs::Fh) -> bool {
     vol.shared.handles.snapshot(fh).is_some()
+}
+
+/// The mappings of `ino` as `(file offset, mapping)`, in offset order.
+///
+/// # Panics
+///
+/// If the database can't be read or a row doesn't decode.
+#[allow(clippy::expect_used)]
+pub fn mappings(vol: &Volume, ino: u64) -> Vec<(u64, ExtentMapping)> {
+    let txn = vol.shared.meta.db().begin_read().expect("read txn");
+    let t = txn.open_table(EXTMAP).expect("extmap table");
+    let range = inode_range(ino);
+    t.range::<&[u8]>(bounds(&range))
+        .expect("range")
+        .map(|row| {
+            let (k, v) = row.expect("row");
+            let (_, offset) = decode_extmap_key(k.value()).expect("key");
+            (offset, ExtentMapping::decode(v.value()).expect("mapping"))
+        })
+        .collect()
+}
+
+/// The raw bytes of the mapping row `(ino, offset)`, bypassing the VFS.
+///
+/// # Panics
+///
+/// If the database can't be read.
+#[allow(clippy::expect_used)]
+pub fn extmap_row(vol: &Volume, ino: u64, offset: u64) -> Option<Vec<u8>> {
+    let txn = vol.shared.meta.db().begin_read().expect("read txn");
+    let t = txn.open_table(EXTMAP).expect("extmap table");
+    let row = t.get(extmap_key(ino, offset).as_slice()).expect("get");
+    row.map(|v| v.value().to_vec())
+}
+
+/// Replaces the mapping row `(ino, offset)` with `bytes`, bypassing the VFS
+/// (to plant a row that fails to decode, say).
+///
+/// # Panics
+///
+/// If the database can't be written.
+#[allow(clippy::expect_used)]
+pub fn set_extmap_row(vol: &Volume, ino: u64, offset: u64, bytes: &[u8]) {
+    let txn = vol.shared.meta.begin_write().expect("write txn");
+    {
+        let mut t = txn.open_table(EXTMAP).expect("extmap table");
+        t.insert(extmap_key(ino, offset).as_slice(), bytes)
+            .expect("insert");
+    }
+    txn.commit().expect("commit");
+}
+
+/// Commits even if nothing changed, so the allocator state of a volume whose
+/// last operation failed reaches the image.
+///
+/// # Panics
+///
+/// If the commit fails.
+#[allow(clippy::expect_used)]
+pub fn force_commit(vol: &Volume) {
+    vol.shared.meta.commit().expect("commit");
+}
+
+/// Opens the image bytes read-only and runs the full metadata check with every
+/// file data extent counted as live: checksums, overlaps between live,
+/// free and pending ranges, and leaked space.
+///
+/// # Panics
+///
+/// If the image doesn't open or a mapping row doesn't decode.
+#[allow(clippy::expect_used)]
+pub fn verify_image(image: Vec<u8>) -> VerifyReport {
+    let (store, _) = Store::open(
+        SimDisk::from_image(image),
+        OpenOptions {
+            writable: false,
+            rollback: 0,
+        },
+    )
+    .expect("open store");
+    let mut meta = Meta::open(Arc::new(store)).expect("open meta");
+    let extents: Vec<(&'static str, _)> = {
+        let txn = meta.db().begin_read().expect("read txn");
+        let t = txn.open_table(EXTMAP).expect("extmap table");
+        t.iter()
+            .expect("iter")
+            .map(|row| {
+                let (_, v) = row.expect("row");
+                (
+                    "file data",
+                    ExtentMapping::decode(v.value()).expect("mapping").extent,
+                )
+            })
+            .collect()
+    };
+    meta.verify_with(&extents).expect("verify")
 }

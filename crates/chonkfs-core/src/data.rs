@@ -1,0 +1,444 @@
+//! File data: reading, writing and truncating over `fs.extmap`.
+//!
+//! A regular file's bytes are described by *mappings*: row `(ino, offset)` of
+//! `fs.extmap` says that file bytes `[offset, offset + logical_len)` live in
+//! one extent. The reader accepts any sorted, non-overlapping mappings and
+//! treats gaps as zeros (a hole), so later layouts (chunks, packs) need no new
+//! reader. The writer is deliberately narrower: it only produces mappings that
+//! start on a multiple of [`FILE_BLOCK`] and cover at most one block, and
+//! refuses (`Unsupported`) to rewrite a block whose mapping is anything else.
+//!
+//! Data is copy-on-write. A write stores new extents, then one transaction
+//! swaps the mappings and the inode's size and times, and only after that
+//! commits are the replaced extents freed (I-DEFER): freed earlier, a failed
+//! transaction would leave a mapping pointing at reusable space. Every extent
+//! a failed operation wrote is returned before the error propagates (C-LEAK).
+//!
+//! Truncating never rewrites data. It deletes the mappings past the new size
+//! and shortens the one that straddles it; because a partial block is always
+//! rebuilt from the first `logical_len` bytes of the old one, bytes beyond a
+//! shortened mapping can never come back.
+//!
+//! Locks: writes and truncates hold the epoch read lock and, inside it, the
+//! file's stripe lock from before they read the old mappings until the
+//! transaction has committed. Reads take neither: they read one redb
+//! snapshot, and extents are never overwritten in place.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::ops::Bound;
+
+use chonkfs_format::{
+    ExtentMapping, ExtentRef, FileKind, Timestamp, decode_extmap_key, extmap_key, inode_range,
+};
+use chonkfs_store::Store;
+use chonkfs_vfs::{Attr, Fh, Ino, VfsError};
+use redb::ReadableTable;
+
+use crate::error::{CoreError, Result, vfs};
+use crate::inode::{Working, attr_of};
+use crate::pipeline;
+use crate::schema::{EXTMAP, INODE, Rows, Tables, get_inode};
+use crate::volume::{Outcome, Shared};
+
+/// Bytes of file data per stored block: the size writes are cut into. A
+/// placeholder policy until the benchmark says otherwise; it is not on disk
+/// (mappings record their own lengths), so it can change later.
+pub const FILE_BLOCK: u32 = 64 * 1024;
+
+/// Largest file: sizes and offsets must fit the signed 64-bit `off_t`.
+pub const MAX_FILE_SIZE: u64 = i64::MAX as u64;
+
+/// Most bytes one `read` or `write` call may carry. FUSE transfers at most
+/// 1 MiB per request (probe P8); the cap keeps a bad caller from asking the
+/// core to allocate gigabytes.
+pub const MAX_IO: usize = 1 << 20;
+
+const BLOCK: u64 = FILE_BLOCK as u64;
+
+/// A mapping and the file offset it starts at.
+type Mapped = (u64, ExtentMapping);
+
+fn decode_row(ino: u64, key: &[u8], value: &[u8]) -> Result<Mapped> {
+    let (key_ino, offset) = decode_extmap_key(key)?;
+    if key_ino != ino {
+        return Err(CoreError::Corrupt(format!(
+            "extent map scan of inode {ino} met inode {key_ino}"
+        )));
+    }
+    Ok((offset, ExtentMapping::decode(value)?))
+}
+
+/// The mappings of `ino` that start in `[from, to)`, in offset order.
+fn mappings_in<T: Rows>(t: &T, ino: u64, from: u64, to: u64) -> Result<Vec<Mapped>> {
+    if from >= to {
+        return Ok(Vec::new());
+    }
+    let (lo, hi) = (extmap_key(ino, from), extmap_key(ino, to));
+    let range = (
+        Bound::Included(lo.as_slice()),
+        Bound::Excluded(hi.as_slice()),
+    );
+    let mut out = Vec::new();
+    for item in t.range::<&[u8]>(range)? {
+        let (k, v) = item?;
+        out.push(decode_row(ino, k.value(), v.value())?);
+    }
+    Ok(out)
+}
+
+/// The mapping of `ino` with the greatest start offset that is `<= at`.
+fn mapping_at_or_before<T: Rows>(t: &T, ino: u64, at: u64) -> Result<Option<Mapped>> {
+    let (lo, hi) = (extmap_key(ino, 0), extmap_key(ino, at));
+    let range = (
+        Bound::Included(lo.as_slice()),
+        Bound::Included(hi.as_slice()),
+    );
+    match t.range::<&[u8]>(range)?.next_back() {
+        Some(item) => {
+            let (k, v) = item?;
+            Ok(Some(decode_row(ino, k.value(), v.value())?))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Only regular files have data.
+fn require_regular(kind: FileKind) -> Result<()> {
+    match kind {
+        FileKind::File => Ok(()),
+        FileKind::Dir => vfs(VfsError::IsDir),
+        _ => vfs(VfsError::InvalidArgument),
+    }
+}
+
+/// Extents written by an operation that no committed mapping references yet.
+/// Dropping the guard returns them, so an error on any path out of the
+/// operation can't leak space; [`keep`](Self::keep) is called once a
+/// transaction has recorded them.
+struct Fresh<'a> {
+    store: &'a Store,
+    extents: Vec<ExtentRef>,
+}
+
+impl<'a> Fresh<'a> {
+    fn new(store: &'a Store) -> Self {
+        Self {
+            store,
+            extents: Vec::new(),
+        }
+    }
+
+    fn keep(mut self) {
+        self.extents.clear();
+    }
+}
+
+impl Drop for Fresh<'_> {
+    fn drop(&mut self) {
+        for e in self.extents.drain(..) {
+            if let Err(err) = self.store.free(&e) {
+                tracing::error!(error = %err, "returning the extent of a failed write failed");
+            }
+        }
+    }
+}
+
+/// One block a write replaces.
+struct Planned<'a> {
+    /// File offset of the block (a multiple of [`FILE_BLOCK`]).
+    at: u64,
+    /// Its current mapping, if any.
+    old: Option<ExtentMapping>,
+    /// The block's new content.
+    bytes: Cow<'a, [u8]>,
+}
+
+/// A write, planned against one snapshot.
+struct Plan<'a> {
+    /// One past the last byte written.
+    end: u64,
+    blocks: Vec<Planned<'a>>,
+}
+
+/// A block whose new extent is written but not yet recorded.
+struct Staged {
+    at: u64,
+    old: Option<ExtentMapping>,
+    new: ExtentMapping,
+}
+
+impl Shared {
+    /// Reads up to `size` bytes at `offset`; fewer at the end of the file.
+    pub(crate) fn read(&self, ino: Ino, offset: u64, size: u32) -> Result<Vec<u8>> {
+        if size as usize > MAX_IO {
+            return vfs(VfsError::InvalidArgument);
+        }
+        let txn = self.read_txn()?;
+        let inode = get_inode(&txn.open_table(INODE)?, ino.0)?;
+        require_regular(inode.kind)?;
+        if offset >= inode.size || size == 0 {
+            return Ok(Vec::new());
+        }
+        // `offset < size <= i64::MAX` and `size` is a u32: no overflow.
+        let end = inode.size.min(offset + u64::from(size));
+        let extmap = txn.open_table(EXTMAP)?;
+        let mut mapped: Vec<Mapped> = mapping_at_or_before(&extmap, ino.0, offset)?
+            .into_iter()
+            .collect();
+        mapped.extend(mappings_in(&extmap, ino.0, offset + 1, end)?);
+        let store = self.meta.store();
+        let mut out = vec![0u8; (end - offset) as usize];
+        for (start, m) in mapped {
+            let lo = start.max(offset);
+            let hi = (start + u64::from(m.logical_len)).min(end);
+            if lo >= hi {
+                continue;
+            }
+            let bytes = pipeline::load(store, &m)?;
+            let dst = out.get_mut((lo - offset) as usize..(hi - offset) as usize);
+            let src = bytes.get((lo - start) as usize..(hi - start) as usize);
+            match (dst, src) {
+                (Some(d), Some(s)) if d.len() == s.len() => d.copy_from_slice(s),
+                _ => {
+                    return Err(CoreError::Corrupt(format!(
+                        "inode {} mapping at {start} doesn't fit its extent",
+                        ino.0
+                    )));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes `data` at `offset` (at the end of the file for an append handle)
+    /// and returns how many bytes were written: all of them, or an error with
+    /// the file unchanged.
+    pub(crate) fn write(&self, ino: Ino, fh: Option<Fh>, offset: u64, data: &[u8]) -> Result<u32> {
+        let written = u32::try_from(data.len())
+            .ok()
+            .filter(|n| *n as usize <= MAX_IO)
+            .ok_or(CoreError::Vfs(VfsError::InvalidArgument))?;
+        let append = fh.is_some_and(|fh| self.handles.is_append(fh));
+        let now = self.now()?;
+        self.epoch_section(|| {
+            // Before the first read of the old mappings, so a concurrent write
+            // or truncate of this file can't change them underneath us.
+            let _file = self.locks.lock(ino.0);
+            let store = self.meta.store();
+            let Some(plan) = self.plan_write(ino.0, append, offset, data)? else {
+                return Ok(written);
+            };
+            let mut fresh = Fresh::new(store);
+            let mut staged = Vec::with_capacity(plan.blocks.len());
+            for block in plan.blocks {
+                let new = pipeline::store_block(store, &block.bytes)?;
+                fresh.extents.push(new.extent);
+                staged.push(Staged {
+                    at: block.at,
+                    old: block.old,
+                    new,
+                });
+            }
+            self.run_txn(|t| {
+                for s in &staged {
+                    let key = extmap_key(ino.0, s.at);
+                    let current = t
+                        .extmap
+                        .get(key.as_slice())?
+                        .map(|v| ExtentMapping::decode(v.value()))
+                        .transpose()?;
+                    if current != s.old {
+                        return Err(CoreError::Corrupt(
+                            "extent map changed under the inode lock".into(),
+                        ));
+                    }
+                    t.extmap.insert(key.as_slice(), s.new.encode().as_slice())?;
+                }
+                let mut w = Working::default();
+                let r = w.edit(&t.inode, ino.0)?;
+                r.size = r.size.max(plan.end);
+                r.mtime = now;
+                r.ctime = now;
+                w.flush(&mut t.inode)?;
+                Ok(Outcome::Changed(()))
+            })?;
+            fresh.keep();
+            // The transaction is committed and the epoch lock still held: the
+            // replaced extents can go (I-DEFER).
+            let replaced: Vec<ExtentRef> = staged
+                .iter()
+                .filter_map(|s| s.old.map(|m| m.extent))
+                .collect();
+            self.free_extents(&replaced);
+            Ok(written)
+        })
+    }
+
+    /// Works out which blocks a write replaces and what each will contain.
+    /// `None` for a write of no bytes.
+    fn plan_write<'d>(
+        &self,
+        ino: u64,
+        append: bool,
+        offset: u64,
+        data: &'d [u8],
+    ) -> Result<Option<Plan<'d>>> {
+        let store = self.meta.store();
+        let txn = self.read_txn()?;
+        let inode = get_inode(&txn.open_table(INODE)?, ino)?;
+        require_regular(inode.kind)?;
+        if data.is_empty() {
+            return Ok(None);
+        }
+        let offset = if append { inode.size } else { offset };
+        let end = offset
+            .checked_add(data.len() as u64)
+            .filter(|end| *end <= MAX_FILE_SIZE)
+            .ok_or(CoreError::Vfs(VfsError::FileTooLarge))?;
+        let first = offset - offset % BLOCK;
+        let last = (end - 1) - (end - 1) % BLOCK;
+
+        let extmap = txn.open_table(EXTMAP)?;
+        // A mapping that starts before the first block but reaches into it, or
+        // one that isn't exactly one block, can't be rewritten block by block.
+        if let Some(before) = first.checked_sub(1)
+            && let Some((start, m)) = mapping_at_or_before(&extmap, ino, before)?
+            && start + u64::from(m.logical_len) > first
+        {
+            return vfs(VfsError::Unsupported);
+        }
+        let mut old: BTreeMap<u64, ExtentMapping> = BTreeMap::new();
+        for (start, m) in mappings_in(&extmap, ino, first, last + BLOCK)? {
+            if start % BLOCK != 0 || u64::from(m.logical_len) > BLOCK {
+                return vfs(VfsError::Unsupported);
+            }
+            old.insert(start, m);
+        }
+
+        let mut blocks = Vec::new();
+        for at in (first..=last).step_by(FILE_BLOCK as usize) {
+            let lo = offset.max(at) - at;
+            let hi = end.min(at + BLOCK) - at;
+            let piece = data
+                .get((at + lo - offset) as usize..(at + hi - offset) as usize)
+                .ok_or_else(|| CoreError::Corrupt("write plan outside its data".into()))?;
+            let old_mapping = old.get(&at).copied();
+            let bytes = if lo == 0 && hi == BLOCK {
+                Cow::Borrowed(piece)
+            } else {
+                // Start from the old block's logical bytes only: whatever the
+                // extent holds beyond them was cut off by a truncate.
+                let mut block = match &old_mapping {
+                    Some(m) => pipeline::load(store, m)?,
+                    None => Vec::new(),
+                };
+                block.resize(block.len().max(hi as usize), 0);
+                match block.get_mut(lo as usize..hi as usize) {
+                    Some(dst) => dst.copy_from_slice(piece),
+                    None => return Err(CoreError::Corrupt("write plan outside its block".into())),
+                }
+                Cow::Owned(block)
+            };
+            blocks.push(Planned {
+                at,
+                old: old_mapping,
+                bytes,
+            });
+        }
+        Ok(Some(Plan { end, blocks }))
+    }
+
+    /// Empties a regular file (`open` and `create` with the truncate flag).
+    pub(crate) fn truncate_to_zero(&self, ino: u64) -> Result<Attr> {
+        let now = self.now()?;
+        let mut freed = Vec::new();
+        self.epoch_section(|| {
+            let _file = self.locks.lock(ino);
+            let attr = self.run_txn(|t| {
+                let mut w = Working::default();
+                let changed = truncate_rows(t, &mut w, ino, 0, now, &mut freed)?;
+                let attr = attr_of(ino, w.peek(&t.inode, ino)?);
+                w.flush(&mut t.inode)?;
+                Ok(if changed {
+                    Outcome::Changed(attr)
+                } else {
+                    Outcome::Unchanged(attr)
+                })
+            })?;
+            self.free_extents(&freed);
+            Ok(attr)
+        })
+    }
+
+    /// Releases extents that no committed mapping references any more. Call
+    /// only after the transaction that dropped the references has committed,
+    /// inside the same epoch section (I-DEFER).
+    ///
+    /// A failure can only mean the store is already finished (poisoned) or its
+    /// allocator is corrupt; the operation itself succeeded, so it is logged
+    /// rather than returned.
+    pub(crate) fn free_extents(&self, extents: &[ExtentRef]) {
+        for e in extents {
+            if let Err(err) = self.meta.store().free(e) {
+                tracing::error!(error = %err, "freeing a replaced extent failed");
+            }
+        }
+    }
+}
+
+/// Resizes the regular file `ino` to `new_size` inside a transaction, and
+/// reports whether the size changed. Times change only if it did.
+///
+/// Shrinking deletes the mappings that start at or after `new_size` (their
+/// extents are appended to `freed`, to be released after the commit) and
+/// shortens the one that straddles it. Growing only changes the size: the new
+/// range is a hole.
+pub(crate) fn truncate_rows(
+    t: &mut Tables<'_>,
+    w: &mut Working,
+    ino: u64,
+    new_size: u64,
+    now: Timestamp,
+    freed: &mut Vec<ExtentRef>,
+) -> Result<bool> {
+    let rec = w.peek(&t.inode, ino)?;
+    require_regular(rec.kind)?;
+    if new_size > MAX_FILE_SIZE {
+        return vfs(VfsError::FileTooLarge);
+    }
+    let old_size = rec.size;
+    if new_size == old_size {
+        return Ok(false);
+    }
+    if new_size < old_size {
+        let from = extmap_key(ino, new_size);
+        let upper = inode_range(ino).end;
+        let to = upper
+            .as_ref()
+            .map_or(Bound::Unbounded, |e| Bound::Excluded(e.as_slice()));
+        let mut dropped = Vec::new();
+        t.extmap
+            .retain_in::<&[u8], _>((Bound::Included(from.as_slice()), to), |_, v| {
+                dropped.push(ExtentMapping::decode(v).map_err(CoreError::from));
+                false
+            })?;
+        for m in dropped {
+            freed.push(m?.extent);
+        }
+        if let Some(before) = new_size.checked_sub(1)
+            && let Some((start, mut m)) = mapping_at_or_before(&t.extmap, ino, before)?
+            && start + u64::from(m.logical_len) > new_size
+        {
+            m.logical_len = u32::try_from(new_size - start)
+                .map_err(|_| CoreError::Corrupt("mapping longer than 4 GiB".into()))?;
+            t.extmap
+                .insert(extmap_key(ino, start).as_slice(), m.encode().as_slice())?;
+        }
+    }
+    let r = w.edit(&t.inode, ino)?;
+    r.size = new_size;
+    r.mtime = now;
+    r.ctime = now;
+    Ok(true)
+}

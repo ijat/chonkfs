@@ -40,6 +40,12 @@ pub enum CoreError {
     /// The tables contradict each other.
     #[error("file system is damaged: {0}")]
     Corrupt(String),
+    /// An extent was stored with a codec this build doesn't know.
+    #[error("an extent uses codec {0}, which needs a newer chonkfs")]
+    UnsupportedCodec(u16),
+    /// An extent was stored with a transform this build doesn't know.
+    #[error("an extent uses transform {0}, which needs a newer chonkfs")]
+    UnsupportedTransform(u16),
     /// The volume is still shared; it can only be closed by its last owner.
     #[error("the volume is still in use")]
     InUse,
