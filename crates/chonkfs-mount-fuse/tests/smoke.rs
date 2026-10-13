@@ -31,7 +31,7 @@ use chonkfs_format::Settings;
 use chonkfs_meta::Meta;
 use chonkfs_mount_fuse::{FuseBackend, signal_handlers_active};
 use chonkfs_store::{CreateOptions, FileBacking, OpenOptions, Store};
-use chonkfs_vfs::{Filesystem, MountBackend, MountError, MountOptions};
+use chonkfs_vfs::{Filesystem, MountError, MountOptions, ServingBackend};
 use rustix::fs::XattrFlags;
 use rustix::io::Errno;
 use rustix::process::{Signal, getpid, kill_process};
@@ -54,7 +54,9 @@ fn enabled() -> bool {
         eprintln!("skipped: set CHONKFS_MOUNT_TESTS=1 to run mount tests");
         return false;
     }
-    FuseBackend::check_available().expect("CHONKFS_MOUNT_TESTS=1 needs a build with libfuse3");
+    FuseBackend
+        .check_available()
+        .expect("CHONKFS_MOUNT_TESTS=1 needs a build with libfuse3");
     true
 }
 
@@ -212,9 +214,8 @@ fn mount(image: &Image) -> Mounted {
         read_only: false,
         attr_timeout: Duration::from_secs(1),
         entry_timeout: Duration::from_secs(1),
-        inherited_xattrs: Vec::new(),
     };
-    let daemon = thread::spawn(move || FuseBackend.mount(fs, &opts));
+    let daemon = thread::spawn(move || FuseBackend.serve(fs, &opts));
     let mut m = Mounted {
         mnt,
         daemon: Some(daemon),

@@ -224,3 +224,29 @@ fn an_image_without_a_file_system_is_a_problem() {
     assert!(stdout(&o).contains("PROBLEM   image has no file system"));
     assert!(!stdout(&o).contains("\nfiles "));
 }
+
+/// The FSKit backend is listed but refuses before touching the image or
+/// mounting anything; an unknown backend is refused the same way.
+#[test]
+fn unavailable_and_unknown_backends_are_refused_before_mounting() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    assert!(chonkfs(&["create"], &img).status.success());
+    let stderr = |o: &Output| String::from_utf8_lossy(&o.stderr).into_owned();
+
+    let o = chonkfs(&["mount", "--backend", "fskit"], &img);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("paid Apple Developer Program"),
+        "{}",
+        stderr(&o)
+    );
+
+    let o = chonkfs(&["mount", "--backend", "nfs"], &img);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("unknown mount backend 'nfs'"),
+        "{}",
+        stderr(&o)
+    );
+}

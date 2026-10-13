@@ -1,5 +1,5 @@
 //! Serves a chonkfs volume through libfuse3's low-level API on macFUSE's
-//! FSKit backend: [`FuseBackend`] implements [`MountBackend`] for any
+//! FSKit backend: [`FuseBackend`] implements [`ServingBackend`] for any
 //! [`Filesystem`](chonkfs_vfs::Filesystem).
 //!
 //! All libfuse calls live in a small C shim (`csrc/chonkfs_fuse.c`); Rust and
@@ -15,7 +15,6 @@ mod abi;
 mod errno;
 #[cfg(chonkfs_fuse)]
 mod ffi;
-mod overlay;
 #[cfg(chonkfs_fuse)]
 mod session;
 #[cfg(not(chonkfs_fuse))]
@@ -23,7 +22,7 @@ mod stub;
 
 use std::sync::Arc;
 
-use chonkfs_vfs::{Filesystem, MountBackend, MountError, MountOptions};
+use chonkfs_vfs::{Filesystem, MountError, MountOptions, ServingBackend};
 
 /// libfuse3 through macFUSE's FSKit backend.
 ///
@@ -34,23 +33,20 @@ use chonkfs_vfs::{Filesystem, MountBackend, MountError, MountOptions};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FuseBackend;
 
-impl FuseBackend {
-    /// Whether this build can mount at all (`Unavailable` in the stub build),
-    /// so callers can fail before opening anything.
-    pub fn check_available() -> Result<(), MountError> {
+impl ServingBackend for FuseBackend {
+    fn name(&self) -> &'static str {
+        "fuse"
+    }
+
+    /// `Unavailable` in the stub build (no libfuse3 at build time).
+    fn check_available(&self) -> Result<(), MountError> {
         #[cfg(chonkfs_fuse)]
         return Ok(());
         #[cfg(not(chonkfs_fuse))]
         return Err(stub::unavailable());
     }
-}
 
-impl MountBackend for FuseBackend {
-    fn name(&self) -> &'static str {
-        "fuse"
-    }
-
-    fn mount(&self, fs: Arc<dyn Filesystem>, opts: &MountOptions) -> Result<(), MountError> {
+    fn serve(&self, fs: Arc<dyn Filesystem>, opts: &MountOptions) -> Result<(), MountError> {
         #[cfg(chonkfs_fuse)]
         return session::run(fs, opts);
         #[cfg(not(chonkfs_fuse))]
@@ -58,6 +54,18 @@ impl MountBackend for FuseBackend {
             let _ = (fs, opts);
             Err(stub::unavailable())
         }
+    }
+
+    /// Sends this process a SIGTERM, which the backend's handler turns into
+    /// an unmount of its own mount point; only while that handler is
+    /// installed, since otherwise SIGTERM would kill the serving process and
+    /// leave the mount wedged (plan D21 T1).
+    fn request_unmount(&self) -> bool {
+        if !signal_handlers_active() {
+            return false;
+        }
+        rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TERM)
+            .is_ok()
     }
 }
 
@@ -86,15 +94,16 @@ mod tests {
     #[test]
     fn stub_build_is_unavailable() {
         assert!(matches!(
-            FuseBackend::check_available(),
+            FuseBackend.check_available(),
             Err(MountError::Unavailable { .. })
         ));
         assert!(!signal_handlers_active());
+        assert!(!FuseBackend.request_unmount(), "nothing to unmount");
     }
 
     #[cfg(chonkfs_fuse)]
     #[test]
     fn fuse_build_is_available() {
-        assert_eq!(FuseBackend::check_available(), Ok(()));
+        assert_eq!(FuseBackend.check_available(), Ok(()));
     }
 }

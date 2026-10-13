@@ -1,5 +1,6 @@
 //! `chonkfs`: create, check, mount and eject chonkfs images.
 
+mod backend;
 mod check;
 mod create;
 mod eject;
@@ -91,6 +92,10 @@ enum Command {
         /// the mount ends (for performance work; adds overhead).
         #[arg(long, value_name = "FILE")]
         profile: Option<PathBuf>,
+        /// Mount backend (`fuse`; `fskit` once chonkfs has its own FSKit
+        /// extension).
+        #[arg(long, hide = true, default_value = backend::DEFAULT)]
+        backend: String,
         /// Internal: the serving child of a background mount.
         #[arg(long, hide = true, requires = "foreground")]
         detached_child: bool,
@@ -190,6 +195,7 @@ fn main() -> ExitCode {
             settle_ms,
             commit_interval_ms,
             profile: profile_path,
+            backend,
             detached_child,
         } => mount::run(&mount::Args {
             image,
@@ -203,6 +209,7 @@ fn main() -> ExitCode {
             profile_file: profile_path,
             profile,
             detached_child,
+            backend,
         }),
         Command::Eject {
             target,

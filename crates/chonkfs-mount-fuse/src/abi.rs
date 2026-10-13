@@ -710,7 +710,6 @@ mod tests {
             read_only,
             attr_timeout: Duration::from_secs(1),
             entry_timeout: Duration::from_secs(1),
-            inherited_xattrs: Vec::new(),
         }
     }
 

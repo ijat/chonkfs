@@ -59,7 +59,7 @@ later: chonkfs-fuse (Linux), chonkfs-winfsp (Windows) on the same vfs trait
 
 ## 3. Mount layer
 
-**Decided:** primary = FUSE through **macFUSE's FSKit backend** (libfuse API, no kernel extension, no reboot). Later, an optional **NFS loopback** add-on for users who won't install macFUSE. Our own FSKit extension is shelved because it needs a paid Apple Developer account (see DECISIONS.md). The FSKit findings below remain as background.
+**Decided:** primary = FUSE through **macFUSE's FSKit backend** (libfuse API, no kernel extension, no reboot). Later, an optional **NFS loopback** add-on for users who won't install macFUSE. Our own FSKit extension is shelved because it needs a paid Apple Developer account (see DECISIONS.md); the code is prepared for swapping it in (Backends and the native FSKit swap, below). The FSKit findings below remain as background.
 
 ### FSKit findings
 
@@ -81,6 +81,14 @@ later: chonkfs-fuse (Linux), chonkfs-winfsp (Windows) on the same vfs trait
 - Code to learn from: Apple's PassthroughFS sample; ExtendFS (read-only ext4 in Swift, GPLv3, so read it but don't copy).
 
 **Minimum OS: macOS 27** (decided): use the handler API directly.
+
+### Backends and the native FSKit swap (2026-10-13)
+
+Measured since (DECISIONS.md → "Mount-layer re-check"): macFUSE's layer, not FSKit, is what makes M3 slow (Apple's own FSKit module answers a repeated `stat` in 1.3 µs against macFUSE's 138 µs). A native extension is therefore the planned upgrade once there is a paid account; until then macFUSE stays. The code is shaped so the swap touches only a new adapter and the backend list:
+
+- **Two kinds of backend** (`chonkfs-vfs`): a `ServingBackend` serves the volume from the `chonkfs mount` process (FUSE today; NFS loopback, WinFsp later); a `SystemBackend` asks the OS to mount and the OS runs the file-system code itself (an own FSKit extension, which opens the image in its own process). `MountBackend` is the enum over both; `chonkfs mount --backend <name>` (hidden, default `fuse`) picks one from the CLI's registry (`crates/chonkfs-cli/src/backend.rs`). `fskit` is listed and reports that it needs the paid program.
+- **Mount-wide policy lives above the adapters.** The inherited quarantine (security reviews S2, S4–S6) is `chonkfs_core::InheritedXattrs`, a `Filesystem` decorator. A serving backend gets the volume already wrapped; a native extension must wrap the volume it opens the same way, taking the quarantine value from the mount request. Adapters only translate requests and errors.
+- **What a native FSKit adapter needs** (not built): a `chonkfs-mount-fskit` crate built as a static library with a C ABI over `Volume` (open the image, the `Filesystem` calls, commit and close at unmount; all `unsafe` there, as in `chonkfs-mount-fuse`); the Swift extension in `apps/macos` mapping FSKit items to inode numbers and its handler calls onto that ABI; and the `SystemBackend` mount call (`mount -F -t chonk <image> <dir>`). Differences to plan for: no daemon of ours holds the mount, so the registry and `eject`'s "closed cleanly" signal (D22) need an extension-side equivalent; `fsync` and durability follow D17 unless FSKit forwards them (UNVERIFIED); whether a module over a path URL resource gets the speed measured for exFAT's block-device module is UNVERIFIED.
 
 ## 4. On-disk format
 

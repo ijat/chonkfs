@@ -1,6 +1,6 @@
 //! Serving a [`Filesystem`](crate::Filesystem) through an operating system.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,15 +21,6 @@ pub struct MountOptions {
     pub attr_timeout: Duration,
     /// How long the kernel may cache name lookups, for backends that honour it.
     pub entry_timeout: Duration,
-    /// Extended attributes `(name, value)` every item reports in place of
-    /// any value stored in the image under that name: an overlay that is
-    /// never stored. Setting the name on an item through the mount keeps that
-    /// value in memory for the rest of the mount (it then wins); removing it
-    /// reverts to the inherited value. Used to carry a downloaded image's
-    /// quarantine (`com.apple.quarantine`) onto everything inside it, so
-    /// Gatekeeper checks what the image contains and a crafted image can't
-    /// choose the quarantine its items report (security review S4).
-    pub inherited_xattrs: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// Why mounting or serving failed.
@@ -55,14 +46,22 @@ pub enum MountError {
     },
 }
 
-/// One way of putting a volume in front of the operating system.
+/// A backend that serves the volume from this process: chonkfs opens the
+/// image and answers every request the system sends. FUSE is one; NFS
+/// loopback and WinFsp would be others.
 ///
-/// FUSE is the first; NFS loopback, an own FSKit extension or WinFsp would be
-/// further implementations. Detaching into the background is the caller's job
-/// (`chonkfs mount` re-executes itself), not the backend's.
-pub trait MountBackend: Send + Sync {
-    /// Short stable name for logs and `--backend` flags.
+/// Detaching into the background is the caller's job (`chonkfs mount`
+/// re-executes itself), not the backend's. The caller hands over the
+/// [`Filesystem`] to serve, already wrapped in any mount-wide policy (such as
+/// the inherited quarantine), so backends carry no policy of their own.
+pub trait ServingBackend: Send + Sync {
+    /// Short stable name for logs and the `--backend` flag.
     fn name(&self) -> &'static str;
+
+    /// Whether this build can serve at all (`Unavailable` when the backend
+    /// isn't built in or its system component is missing), so callers fail
+    /// before opening anything.
+    fn check_available(&self) -> Result<(), MountError>;
 
     /// Mounts `fs` and serves it in the calling thread until the system has
     /// unmounted it. Calls [`Filesystem::init`] once the mount is live and
@@ -71,7 +70,68 @@ pub trait MountBackend: Send + Sync {
     /// Returns only after the kernel has unmounted the volume: the serving
     /// process must not exit while the mount is still listed, or the mount is
     /// left pointing at a dead daemon.
-    fn mount(&self, fs: Arc<dyn Filesystem>, opts: &MountOptions) -> Result<(), MountError>;
+    fn serve(&self, fs: Arc<dyn Filesystem>, opts: &MountOptions) -> Result<(), MountError>;
+
+    /// Asks the backend to unmount what it serves in this process, the way an
+    /// unmount by the system would (the running [`serve`](Self::serve) then
+    /// returns). False when it can't right now; the caller must then not stop
+    /// the process some other way, or the mount is left wedged.
+    fn request_unmount(&self) -> bool;
+}
+
+/// A backend whose file-system code the operating system runs itself, such
+/// as an own FSKit extension: that code opens the image and serves it (and
+/// must wrap it in the same mount-wide policy a [`ServingBackend`]'s caller
+/// applies). chonkfs only asks for the mount; unmounting is the system's
+/// ordinary unmount.
+pub trait SystemBackend: Send + Sync {
+    /// Short stable name for logs and the `--backend` flag.
+    fn name(&self) -> &'static str;
+
+    /// Whether the system's component is installed and usable here.
+    fn check_available(&self) -> Result<(), MountError>;
+
+    /// Asks the system to mount `image` as `opts` says; returns once the
+    /// volume is mounted.
+    fn mount(&self, image: &Path, opts: &MountOptions) -> Result<(), MountError>;
+}
+
+/// One way of putting a volume in front of the operating system. The two
+/// kinds differ in who runs the file system: this process, or the system.
+#[derive(Clone, Copy)]
+pub enum MountBackend {
+    /// This process serves the volume.
+    Serving(&'static dyn ServingBackend),
+    /// The operating system runs the file system and opens the image itself.
+    System(&'static dyn SystemBackend),
+}
+
+impl MountBackend {
+    /// The backend's short stable name.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Serving(b) => b.name(),
+            Self::System(b) => b.name(),
+        }
+    }
+
+    /// Whether the backend can mount here.
+    pub fn check_available(&self) -> Result<(), MountError> {
+        match self {
+            Self::Serving(b) => b.check_available(),
+            Self::System(b) => b.check_available(),
+        }
+    }
+}
+
+impl std::fmt::Debug for MountBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self {
+            Self::Serving(_) => "Serving",
+            Self::System(_) => "System",
+        };
+        write!(f, "{kind}({})", self.name())
+    }
 }
 
 #[cfg(test)]
@@ -107,6 +167,7 @@ mod tests {
     fn trait_objects_are_send_and_sync() {
         fn assert_send_sync<T: ?Sized + Send + Sync>() {}
         assert_send_sync::<dyn Filesystem>();
-        assert_send_sync::<dyn MountBackend>();
+        assert_send_sync::<dyn ServingBackend>();
+        assert_send_sync::<dyn SystemBackend>();
     }
 }

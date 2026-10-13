@@ -36,7 +36,7 @@ pub fn enabled() -> bool {
         eprintln!("skipped: set CHONKFS_MOUNT_TESTS=1 to run mount tests");
         return false;
     }
-    chonkfs_mount_fuse::FuseBackend::check_available()
+    chonkfs_vfs::ServingBackend::check_available(&chonkfs_mount_fuse::FuseBackend)
         .expect("CHONKFS_MOUNT_TESTS=1 needs a build with libfuse3");
     true
 }

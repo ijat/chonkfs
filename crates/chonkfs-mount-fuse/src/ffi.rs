@@ -792,19 +792,6 @@ unsafe extern "C" fn ck_setxattr(
             )
         };
         let action = abi::xattr_action(value.len(), flags, position).map_err(vfs)?;
-        let inherited = &s.inherited_xattrs;
-        if inherited.covers(name) {
-            // S4/S6: the overlay answers; sets are also stored in the image.
-            return match action {
-                XattrAction::Set(mode) => inherited
-                    .set(&*s.fs, &ctx, ino, name, value, mode)
-                    .map_err(vfs),
-                XattrAction::Remove => match inherited.remove(&*s.fs, ino, name) {
-                    Ok(()) | Err(VfsError::NoAttribute) => Ok(()),
-                    Err(e) => Err(vfs(e)),
-                },
-            };
-        }
         match action {
             XattrAction::Set(mode) => {
                 s.fs.setxattr(&ctx, Ino(ino), name, value, mode)
@@ -838,10 +825,7 @@ unsafe extern "C" fn ck_getxattr(
         }
         // SAFETY: module contract (name).
         let name = unsafe { bytes(name, name_len) }?;
-        let value = s
-            .inherited_xattrs
-            .getxattr(&*s.fs, ino, name)
-            .map_err(vfs)?;
+        let value = s.fs.getxattr(Ino(ino), name).map_err(vfs)?;
         // SAFETY: module contract: `buf` is writable for `cap` bytes, `len`
         // is the caller's writable `size_t`.
         unsafe { reply_bytes(&value, buf, cap, len) }
@@ -859,7 +843,7 @@ unsafe extern "C" fn ck_listxattr(
     len: *mut usize,
 ) -> c_int {
     guard(ud, "listxattr", |s| {
-        let names = s.inherited_xattrs.listxattr(&*s.fs, ino).map_err(vfs)?;
+        let names = s.fs.listxattr(Ino(ino)).map_err(vfs)?;
         // SAFETY: module contract: `buf` is writable for `cap` bytes, `len`
         // is the caller's writable `size_t`.
         unsafe { reply_bytes(&abi::xattr_list(&names), buf, cap, len) }
@@ -879,10 +863,6 @@ unsafe extern "C" fn ck_removexattr(
     guard(ud, "removexattr", |s| {
         // SAFETY: module contract (context and name).
         let (ctx, name) = unsafe { (ctx_in(ctx)?, bytes(name, name_len)?) };
-        if s.inherited_xattrs.covers(name) {
-            // S4: only this mount's own value can be removed.
-            return s.inherited_xattrs.remove(&*s.fs, ino, name).map_err(vfs);
-        }
         s.fs.removexattr(&ctx, Ino(ino), name).map_err(vfs)
     })
 }

@@ -23,14 +23,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use chonkfs_core::{Volume, VolumeOptions};
+use chonkfs_core::{InheritedXattrs, Volume, VolumeOptions};
 use chonkfs_meta::Meta;
-use chonkfs_mount_fuse::FuseBackend;
 use chonkfs_store::{FileBacking, OpenOptions, Store};
-use chonkfs_vfs::{Filesystem, MountBackend, MountOptions};
+use chonkfs_vfs::{Filesystem, MountBackend, MountOptions, ServingBackend, SystemBackend};
 use rustix::process::{Pid, Signal, kill_process};
 use tracing::{error, info, warn};
 
+use crate::backend;
 use crate::profile::Profile;
 use crate::registry::{self, Entry, Liveness, Registration};
 
@@ -61,19 +61,51 @@ pub(crate) struct Args {
     /// The profile being collected; set only in the serving process.
     pub profile: Option<Profile>,
     pub detached_child: bool,
+    /// Name of the mount backend (`backend::by_name`).
+    pub backend: String,
 }
 
 pub(crate) fn run(args: &Args) -> Result<u8> {
+    let backend = match backend::by_name(&args.backend) {
+        Ok(b) => b,
+        Err(e) if args.detached_child => return Err(report_child_error(e)),
+        Err(e) => return Err(e),
+    };
+    let serving = match backend {
+        MountBackend::Serving(b) => b,
+        MountBackend::System(b) => return mount_by_system(b, args),
+    };
     if args.detached_child {
         // Our own session: the terminal's SIGINT/SIGHUP no longer reach us.
         if let Err(e) = rustix::process::setsid() {
             return Err(report_child_error(anyhow!("setsid failed: {e}")));
         }
-        serve(args, true).map_err(report_child_error)
+        serve(serving, args, true).map_err(report_child_error)
     } else if args.foreground {
-        serve(args, false)
+        serve(serving, args, false)
     } else {
         background(args)
+    }
+}
+
+/// Mounts through a backend whose file system the system runs: no process of
+/// ours serves the volume, so there is nothing to detach or register.
+fn mount_by_system(b: &dyn SystemBackend, args: &Args) -> Result<u8> {
+    b.check_available()?;
+    let target = resolve(args)?;
+    b.mount(&target.image, &mount_options(&target, args))?;
+    announce(&target.image, &target.mountpoint, false);
+    Ok(0)
+}
+
+/// The backend-neutral mount options for `target`.
+fn mount_options(target: &Target, args: &Args) -> MountOptions {
+    MountOptions {
+        mountpoint: target.mountpoint.clone(),
+        volume_name: target.stem.clone(),
+        read_only: args.read_only,
+        attr_timeout: Duration::from_secs(1),
+        entry_timeout: Duration::from_secs(1),
     }
 }
 
@@ -139,7 +171,8 @@ fn background(args: &Args) -> Result<u8> {
     cmd.arg("mount")
         .arg(&target.image)
         .arg(&target.mountpoint)
-        .args(["--foreground", "--detached-child"]);
+        .args(["--foreground", "--detached-child"])
+        .arg(format!("--backend={}", args.backend));
     if args.read_only {
         cmd.arg("--readonly");
     }
@@ -265,13 +298,13 @@ enum Phase {
 /// Opens the image and serves it in this process until it's unmounted.
 /// `detached`: report on stdout with `READY` (D11's child) instead of
 /// `mounted …`.
-fn serve(args: &Args, detached: bool) -> Result<u8> {
-    FuseBackend::check_available()?;
+fn serve(backend: &'static dyn ServingBackend, args: &Args, detached: bool) -> Result<u8> {
+    backend.check_available()?;
     let target = resolve(args)?;
     refuse_registered(&target.mountpoint)?;
 
     let parent_dev = check_mountpoint(&target.mountpoint)?;
-    let inherited_xattrs = quarantine_of(&target.image)?
+    let inherited = quarantine_of(&target.image)?
         .map(|value| {
             info!(
                 image = %target.image.display(),
@@ -294,21 +327,27 @@ fn serve(args: &Args, detached: bool) -> Result<u8> {
         let mountpoint = target.mountpoint.clone();
         let image = target.image.clone();
         thread::spawn(move || {
-            announce_when_mounted(&mountpoint, parent_dev, &image, entry, &phase, detached)
+            announce_when_mounted(
+                backend,
+                &mountpoint,
+                parent_dev,
+                &image,
+                entry,
+                &phase,
+                detached,
+            )
         })
     };
 
-    let opts = MountOptions {
-        mountpoint: target.mountpoint.clone(),
-        volume_name: target.stem.clone(),
-        read_only: args.read_only,
-        attr_timeout: Duration::from_secs(1),
-        entry_timeout: Duration::from_secs(1),
-        inherited_xattrs,
-    };
-    info!(image = %target.image.display(), mountpoint = %target.mountpoint.display(), "mounting");
-    let fs: Arc<dyn Filesystem> = volume.clone();
-    let served = FuseBackend.mount(fs, &opts);
+    let opts = mount_options(&target, args);
+    info!(image = %target.image.display(), mountpoint = %target.mountpoint.display(), backend = backend.name(), "mounting");
+    // Mount-wide policy wraps the volume here, so backends carry none.
+    let fs: Arc<dyn Filesystem> = Arc::new(InheritedXattrs::new(
+        volume.clone(),
+        inherited,
+        args.read_only,
+    ));
+    let served = backend.serve(fs, &opts);
     let ended = std::mem::replace(
         &mut *phase.lock().unwrap_or_else(PoisonError::into_inner),
         Phase::Done,
@@ -511,6 +550,7 @@ fn check_mountpoint(mountpoint: &Path) -> Result<u64> {
 /// mounting, which happens only after FUSE `init` was answered), then
 /// registers the mount and reports it. Stops once `mount()` has returned.
 fn announce_when_mounted(
+    backend: &dyn ServingBackend,
     mountpoint: &Path,
     parent_dev: u64,
     image: &Path,
@@ -535,7 +575,7 @@ fn announce_when_mounted(
                         let _ = report_child_error(e);
                     }
                     drop(phase);
-                    unmount_self();
+                    unmount_self(backend);
                     return;
                 }
             };
@@ -567,14 +607,15 @@ fn announce(image: &Path, mountpoint: &Path, detached: bool) {
     let _ = out.flush();
 }
 
-/// Asks the backend to unmount through its own SIGTERM path. Only while its
-/// handler is installed: otherwise SIGTERM would kill this serving process
-/// and leave the mount wedged (plan D21 T1).
-fn unmount_self() {
-    if chonkfs_mount_fuse::signal_handlers_active() {
-        let _ = kill_process(rustix::process::getpid(), Signal::TERM);
-    } else {
-        error!("can't unmount: the backend's signal handler isn't installed");
+/// Asks the backend to unmount what this process serves. If it can't, the
+/// process keeps serving: stopping it another way would leave the mount
+/// wedged (plan D21 T1).
+fn unmount_self(backend: &dyn ServingBackend) {
+    if !backend.request_unmount() {
+        error!(
+            backend = backend.name(),
+            "can't unmount: the backend refused the request"
+        );
     }
 }
 
