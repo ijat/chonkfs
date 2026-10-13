@@ -365,7 +365,26 @@ fn pid_exists(pid: i32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
     use super::*;
+
+    /// Held while a child process is being spawned and for the whole of a
+    /// test that releases an entry lock and then checks for it. Tests run in
+    /// parallel threads, and a spawned child briefly holds copies of every
+    /// descriptor open at that moment, `flock`s included, until it execs: a
+    /// lock released in that window still looks held. Serialising the two
+    /// removes the window.
+    static SPAWN: Mutex<()> = Mutex::new(());
+
+    fn spawn_guard() -> MutexGuard<'static, ()> {
+        SPAWN.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn spawn_true() -> Result<std::process::Child> {
+        let _guard = spawn_guard();
+        Ok(std::process::Command::new("/usr/bin/true").spawn()?)
+    }
 
     fn entry() -> Entry {
         Entry {
@@ -427,6 +446,7 @@ mod tests {
     /// moved or deleted (or is unreadable) still resolves to alive or gone.
     #[test]
     fn liveness_follows_the_entry_lock_not_the_image() -> Result<()> {
+        let _guard = spawn_guard();
         let dir = tempfile::tempdir()?;
         let reg = own_entry("/nonexistent/moved.chonk").register_in(dir.path())?;
         assert_eq!(only(dir.path())?, (reg.entry().clone(), Liveness::Alive));
@@ -448,7 +468,7 @@ mod tests {
     #[test]
     fn a_held_lock_with_a_dead_pid_is_gone() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let mut child = std::process::Command::new("/usr/bin/true").spawn()?;
+        let mut child = spawn_true()?;
         let dead = i32::try_from(child.id())?;
         child.wait()?;
         let mut e = own_entry("/nonexistent/x.chonk");
@@ -477,6 +497,7 @@ mod tests {
 
     #[test]
     fn release_tells_a_clean_close_from_an_unconfirmed_one() -> Result<()> {
+        let _guard = spawn_guard();
         let dir = tempfile::tempdir()?;
         let poll = std::time::Duration::from_millis(5);
         let now = Instant::now;
@@ -517,7 +538,7 @@ mod tests {
     #[test]
     fn own_pid_exists_and_reaped_child_does_not() -> Result<()> {
         assert!(pid_exists(std::process::id().try_into()?));
-        let mut child = std::process::Command::new("/usr/bin/true").spawn()?;
+        let mut child = spawn_true()?;
         let pid = i32::try_from(child.id())?;
         child.wait()?;
         assert!(!pid_exists(pid));

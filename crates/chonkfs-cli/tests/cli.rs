@@ -652,12 +652,20 @@ fn squeeze_works_on_an_image_that_was_not_closed_cleanly() {
 /// `mount` reads the image first, so an image it can't serve is refused
 /// without a write (here: metadata but no file system, closed or crashed).
 /// Nothing is mounted: the refusal comes before any mount point is touched.
+/// Skipped in a stub build (no libfuse3): `mount` then exits before it opens
+/// the image, so the test could not tell a refusal from a missing backend.
 #[test]
 fn mount_refuses_an_image_without_a_file_system_without_writing_to_it() {
     use std::sync::Arc;
 
     use chonkfs_meta::Meta;
     use chonkfs_store::CreateOptions;
+    use chonkfs_vfs::ServingBackend;
+
+    if chonkfs_mount_fuse::FuseBackend.check_available().is_err() {
+        eprintln!("skipped: this build has no FUSE backend (stub build)");
+        return;
+    }
 
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -684,6 +692,11 @@ fn mount_refuses_an_image_without_a_file_system_without_writing_to_it() {
             .arg(image)
             .arg(&mountpoint));
         assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+        assert!(
+            stderr(&o).contains("has no file system"),
+            "mount refused for another reason: {}",
+            both(&o)
+        );
         assert!(
             std::fs::read(image).unwrap() == before,
             "mount changed the image it refused: {}",

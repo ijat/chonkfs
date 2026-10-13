@@ -27,7 +27,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use chonkfs_core::testing::{OWNER, START, fixture, ref_problems, set_race_hook};
@@ -262,9 +262,30 @@ fn model_states(ops: &[Op]) -> Vec<Tree> {
     states
 }
 
+/// Held while a child process is being spawned and while an image is opened
+/// (locked) in this process. The two parent tests run in parallel threads,
+/// and a spawned child briefly holds copies of every descriptor open at that
+/// moment, `flock`s included, until it execs. A sibling test that has just
+/// closed its image and reopens it in that window gets `Locked`. Serialising
+/// the spawn and the locking opens removes the window.
+static SPAWN: Mutex<()> = Mutex::new(());
+
+fn spawn_guard() -> MutexGuard<'static, ()> {
+    SPAWN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn open_backing(path: &Path, writable: bool) -> FileBacking {
+    let _guard = spawn_guard();
+    FileBacking::open(path, writable).unwrap()
+}
+
 fn make_image(path: &Path) {
+    let backing = {
+        let _guard = spawn_guard();
+        FileBacking::create(path).unwrap()
+    };
     let store = Store::create(
-        FileBacking::create(path).unwrap(),
+        backing,
         CreateOptions {
             settings: Settings {
                 case_sensitive: false,
@@ -283,7 +304,7 @@ fn make_image(path: &Path) {
 
 fn open_image(path: &Path, writable: bool) -> Meta {
     let (store, _) = Store::open(
-        FileBacking::open(path, writable).unwrap(),
+        open_backing(path, writable),
         OpenOptions {
             writable,
             rollback: 0,
@@ -296,13 +317,16 @@ fn open_image(path: &Path, writable: bool) -> Meta {
 /// Runs the child `test` to its death, with its job in `env`; returns the
 /// last operation count it reported committed.
 fn run_child(test: &str, env: &str, path: &Path, seed: u64) -> usize {
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture", "--test-threads=1"])
-        .env(env, format!("{}|{seed}", path.display()))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = {
+        let _guard = spawn_guard();
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(env, format!("{}|{seed}", path.display()))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
     let stdout = child.stdout.take().unwrap();
     let reader = std::thread::spawn(move || {
         let mut committed = 0;
@@ -565,7 +589,7 @@ fn recovery_after_process_death_during_squeeze_relocation_and_compaction() {
         let seen = check_ring(
             &|rollback| {
                 Store::open(
-                    FileBacking::open(&path, false).unwrap(),
+                    open_backing(&path, false),
                     OpenOptions {
                         writable: false,
                         rollback,
