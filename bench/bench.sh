@@ -142,6 +142,15 @@ verify_tree() { # verify_tree <dir>: compares against the source; prints result;
   return $ok
 }
 
+# verify <dir>: verify_tree on the volume, bounded like a step (find/stat/md5 hang on a dead mount);
+# a timeout on a chonkfs kind stops the script, any other failure marks the run.
+verify() {
+  local rc
+  bounded "$STEP_TIMEOUT" verify_tree "$1"; rc=$?
+  [ "$rc" != 142 ] || [ "$KIND" = apfs ] || wedged "verify didn't finish within $STEP_TIMEOUT s"
+  [ "$rc" = 0 ] || VERIFY_FAILED=1
+}
+
 run_steps() { # the spike's steps, in the spike's order; $1 = full|copy-only
   local d=$MNT/tree
   step copy-in "$COPY_TIMEOUT" cp -R "$SRC" "$d"
@@ -149,7 +158,7 @@ run_steps() { # the spike's steps, in the spike's order; $1 = full|copy-only
   if [ "$KIND" != apfs ]; then
     meta image_bytes_after_copy "apparent=$(stat -f %z "$IMG") allocated_kib=$(du -k "$IMG" | cut -f1)"
   fi
-  if [ "$1" = copy-only ]; then verify_tree "$d" || VERIFY_FAILED=1; return; fi
+  if [ "$1" = copy-only ]; then verify "$d"; return; fi
   step find-1 "$STEP_TIMEOUT" find "$d"
   step find-2 "$STEP_TIMEOUT" find "$d"
   step stat-all "$STEP_TIMEOUT" du -sk "$d"
@@ -158,7 +167,7 @@ run_steps() { # the spike's steps, in the spike's order; $1 = full|copy-only
   step git-status "$STEP_TIMEOUT" git -C "$d" status --porcelain
   step typecheck "$STEP_TIMEOUT" bash -c "cd '$d' && ./node_modules/.bin/tsc -p tsconfig.app.json --noEmit"
   step vite-build "$STEP_TIMEOUT" bash -c "cd '$d' && ./node_modules/.bin/vite build --logLevel silent"
-  verify_tree "$d" || VERIFY_FAILED=1 # untimed; before rm-rf so it sees what the steps left behind
+  verify "$d" # no timing row; before rm-rf so it sees what the steps left behind
   step rm-rf "$STEP_TIMEOUT" rm -rf "$d"
 }
 

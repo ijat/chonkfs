@@ -39,11 +39,18 @@ mount_it() {
   esac
   [ "$KIND" = apfs ] || { bounded 10 /sbin/mount >"$HERE/mount-table.txt" && grep -q "$MNT" "$HERE/mount-table.txt"; } || { echo "mount failed" >&2; exit 1; }
 }
+# bounded_umount: umount(8) hangs on a dead daemon too; a timeout means wedged, so stop without retrying.
+bounded_umount() {
+  local rc
+  bounded 10 umount "$MNT" >&2; rc=$?
+  [ "$rc" != 142 ] || { echo "WEDGED: umount $MNT didn't return within 10 s; not retrying" >&2; exit 3; }
+  return "$rc"
+}
 unmount_it() {
   case $KIND in
     apfs) rm -rf "$MNT" ;;
-    nfs)  umount "$MNT"; kill "$SRV" 2>/dev/null; wait "$SRV" 2>/dev/null ;;
-    fuse) umount "$MNT" ;;
+    nfs)  bounded_umount; kill "$SRV" 2>/dev/null; wait "$SRV" 2>/dev/null ;;
+    fuse) bounded_umount ;;
   esac
 }
 for RUN in $(seq 1 "$RUNS"); do
