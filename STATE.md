@@ -1,6 +1,6 @@
 # STATE — resume here
 
-_Last updated: 2026-10-13. Milestone 3 (VFS + libfuse adapter) implemented on branch `orch/m3-vfs-fuse`; **code review has not run and the branch is not merged**._
+_Last updated: 2026-10-13. Milestone 3 (VFS + libfuse adapter) implemented on branch `orch/m3-vfs-fuse`; review round 1 (code F1–F3, security S1–S3) fixed, **awaiting re-review; not merged**._
 
 **Start a session from `~/Projects/chonkfs`** so CLAUDE.md and the project memory load. Nothing is mounted or running.
 
@@ -14,6 +14,7 @@ _Last updated: 2026-10-13. Milestone 3 (VFS + libfuse adapter) implemented on br
   - Tests: unit, proptest, SimDisk power-cut and process-abort crash tests, fsck, golden images (`basic.chonk`, `fs-basic.chonk`), plus gated mount suites (below).
   - No compression yet: file data is stored as plain extents (codec seam in core). The image is 1.43x the data.
 - **Benchmark vs APFS** (36,069 files, 325 MB React/Vite tree, median of 3; full table and method: DECISIONS.md → "Milestone 3 — benchmark vs APFS", `bench/README.md`): copy-in 32.9x slower, `find` 47-51x, `du` 94.8x, read-all (`tar`) 31.6x, `rg` 11.7x, `git status` 11.5x, `rm -rf` 29.6x, `vite build` 3.9x, `tsc` 2.3x; `--sync` copy-in 568x (1 run). **R2 is measured but open.**
+- Review fix round 1 (2026-10-13): registry liveness from the daemon's lock on its own entry (D22 revised), format limits that bound per-read work on crafted images (FORMAT.md → Extent mapping), out-of-range inode numbers/sizes rejected on decode, a quarantined image's contents inherit its quarantine (probed: Gatekeeper honours it). DECISIONS.md → "Milestone 3 — review fix round 1". Gates after the fixes: `cargo test --workspace` 336 / 0 / 40 with FUSE, 332 / 0 / 40 stub; fmt and clippy clean.
 - Quality gates (last run, 2026-10-13, before review): `cargo fmt --check` clean; clippy `-D warnings` clean (real FUSE and stub); `cargo test --workspace` 319 passed / 0 failed / 38 ignored with FUSE, 315 / 0 / 38 as the stub. Gated mount suites (posix 21, e2e 2, mount 10, smoke 4) 5 consecutive clean runs after the `O_SYMLINK` fix.
 
 ## Running things
