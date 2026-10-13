@@ -113,7 +113,12 @@ pub trait Filesystem: Send + Sync {
         flags: RenameFlags,
     ) -> Result<()>;
 
-    /// Opens a file.
+    /// Opens a regular file, or a symlink itself (macOS `open(O_SYMLINK)`,
+    /// used by `cp -R` to copy a link's attributes). A symlink's handle is
+    /// metadata-only: `getattr`, `setattr`, the xattr calls and `fsync` work,
+    /// `read`, `write` and a size change fail, and `O_TRUNC` is ignored.
+    /// Directories are [`IsDir`](crate::VfsError::IsDir); other kinds are
+    /// [`Unsupported`](crate::VfsError::Unsupported).
     fn open(&self, ctx: &Ctx, ino: Ino, flags: OpenFlags) -> Result<Fh>;
 
     /// Creates a regular file and opens it. With `exclusive` an existing name

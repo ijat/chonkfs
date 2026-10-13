@@ -42,7 +42,7 @@ After copy-in and the steps, before `rm-rf`: file, directory, symlink counts and
 
 ## Known issue recorded by this run
 
-`cp -R` onto a chonkfs mount exits 1: for every symlink it prints "could not copy extended attributes ... Operation not supported", because `open(O_SYMLINK)` on a symlink returns ENOTSUP (core refuses to open anything but files and directories). Contents and symlink targets are nevertheless complete (checks above). The benchmark keeps plain `cp -R` and records the exit code 1; fixing it is a follow-up (STATE.md).
+`cp -R` onto a chonkfs mount exits 1: for every symlink it prints "could not copy extended attributes ... Operation not supported", because `open(O_SYMLINK)` on a symlink returns ENOTSUP (core refuses to open anything but files and directories). Contents and symlink targets are nevertheless complete (checks above). The benchmark keeps plain `cp -R` and records the exit code 1; fixed afterwards (DECISIONS.md → "Fixed: `open(O_SYMLINK)` on a symlink"); the recorded results come from a build without the fix.
 
 ## Caveats
 

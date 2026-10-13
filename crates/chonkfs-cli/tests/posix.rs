@@ -741,6 +741,158 @@ fn symlinks() {
     v.finish();
 }
 
+/// What a descriptor from `open(link, O_SYMLINK)` can do, one line per
+/// operation: `name result`. The test runs it on APFS and on the volume and
+/// requires identical output, so APFS is the oracle for every errno.
+const SYMLINK_FD: &str = r#"
+import ctypes, ctypes.util, errno, os, sys
+libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+O_SYMLINK = 0x200000
+d = sys.argv[1]
+p = os.path.join(d, "ln")
+os.symlink("some/target", p)
+def show(label, f):
+    try:
+        print(label, repr(f()))
+    except OSError as e:
+        print(label, "errno", errno.errorcode.get(e.errno, e.errno))
+def c(rc):
+    if rc < 0:
+        raise OSError(ctypes.get_errno(), "x")
+    return rc
+def getx(fd):
+    b = ctypes.create_string_buffer(16)
+    return c(libc.fgetxattr(fd, b"user.x", b, 16, 0, 0)), b.raw[:3]
+def listx(fd):
+    b = ctypes.create_string_buffer(64)
+    return c(libc.flistxattr(fd, b, 64, 0)), b.raw[:6]
+for name, flags in (("RDONLY", os.O_RDONLY), ("WRONLY", os.O_WRONLY), ("RDWR", os.O_RDWR)):
+    fd = os.open(p, flags | O_SYMLINK)
+    print("==", name)
+    st = os.fstat(fd)
+    print("fstat", oct(st.st_mode & 0o170000), st.st_size, st.st_nlink)
+    show("read", lambda: os.read(fd, 100))
+    show("write", lambda: os.write(fd, b"x"))
+    show("ftruncate", lambda: os.ftruncate(fd, 0))
+    show("fsetxattr", lambda: c(libc.fsetxattr(fd, b"user.x", b"val", 3, 0, 0)))
+    show("fgetxattr", lambda: getx(fd))
+    show("flistxattr", lambda: listx(fd))
+    show("fremovexattr", lambda: c(libc.fremovexattr(fd, b"user.x", 0)))
+    show("fgetxattr after remove", lambda: getx(fd))
+    show("fchmod", lambda: os.fchmod(fd, 0o700))
+    show("fchown", lambda: os.fchown(fd, os.getuid(), os.getgid()))
+    show("futimes", lambda: os.utime(fd, (1, 2)))
+    show("fsync", lambda: os.fsync(fd))
+    os.close(fd)
+    print("lstat after", oct(os.lstat(p).st_mode & 0o170000), os.lstat(p).st_mtime)
+fd = os.open(p, os.O_WRONLY | O_SYMLINK | os.O_TRUNC)
+os.close(fd)
+print("target after O_TRUNC", os.readlink(p), os.lstat(p).st_size)
+fd = os.open(p, os.O_RDONLY | O_SYMLINK)
+os.unlink(p)
+st = os.fstat(fd)
+print("unlinked fstat", oct(st.st_mode & 0o170000), st.st_nlink)
+show("unlinked fsetxattr", lambda: c(libc.fsetxattr(fd, b"user.y", b"v", 1, 0, 0)))
+show("unlinked fgetxattr", lambda: c(libc.fgetxattr(fd, b"user.y", ctypes.create_string_buffer(8), 8, 0, 0)))
+os.close(fd)
+show("open dangling without O_SYMLINK", lambda: os.close(os.open(p, os.O_RDONLY)))
+"#;
+
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn open_o_symlink_gives_a_metadata_only_descriptor_like_apfs() {
+    let Some(v) = Vol::new() else { return };
+    let mp = v.mp.clone();
+    let apfs = v.env.dir().join("apfs");
+    fs::create_dir(&apfs).unwrap();
+    let (want, got) = guarded("O_SYMLINK", SHORT, move || {
+        let want = python(SYMLINK_FD, &[apfs.as_os_str()]);
+        let got = python(SYMLINK_FD, &[mp.as_os_str()]);
+        (want, got)
+    });
+    assert!(want.status.success(), "APFS run: {want:?}");
+    assert!(got.status.success(), "volume run: {got:?}");
+    let (want, got) = (text(&want.stdout), text(&got.stdout));
+    assert!(want.contains("fgetxattr (3, b'val')"), "oracle ran: {want}");
+    assert_eq!(got, want, "volume differs from APFS");
+    v.finish();
+}
+
+/// `cp -R` opens every symlink with `O_SYMLINK` to copy its extended
+/// attributes; it used to fail with ENOTSUP and exit 1 for each one.
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn cp_r_of_a_tree_with_symlinks_copies_targets_and_xattrs() {
+    let Some(v) = Vol::new() else { return };
+    let mp = v.mp.clone();
+    let src = v.env.dir().join("src");
+    guarded("cp -R", SHORT, move || {
+        fs::create_dir_all(src.join("d/sub")).unwrap();
+        fs::write(src.join("d/f"), b"payload").unwrap();
+        symlink("d/f", src.join("rel")).unwrap();
+        symlink("nowhere/at/all", src.join("dangling")).unwrap();
+        symlink("sub", src.join("d/to-dir")).unwrap();
+        symlink("../d/f", src.join("d/sub/up")).unwrap();
+        symlink(src.join("d/f"), src.join("abs")).unwrap();
+        rustix::fs::setxattr(
+            src.join("d/f"),
+            "user.file",
+            b"on-file",
+            XattrFlags::empty(),
+        )
+        .unwrap();
+        rustix::fs::lsetxattr(
+            src.join("rel"),
+            "user.link",
+            b"on-link",
+            XattrFlags::empty(),
+        )
+        .unwrap();
+        rustix::fs::lsetxattr(
+            src.join("dangling"),
+            "com.apple.test",
+            b"dangling",
+            XattrFlags::empty(),
+        )
+        .unwrap();
+        let links = ["rel", "dangling", "d/to-dir", "d/sub/up", "abs"];
+
+        for (i, flags) in ["-R", "-Rp"].into_iter().enumerate() {
+            let dst = mp.join(format!("copy{i}"));
+            let o = common::run_for(
+                std::process::Command::new("/bin/cp")
+                    .arg(flags)
+                    .arg(&src)
+                    .arg(&dst),
+                Duration::from_secs(60),
+            );
+            assert_eq!(o.status.code(), Some(0), "cp {flags}: {o:?}");
+            assert_eq!(text(&o.stderr), "", "cp {flags} printed errors");
+            for l in links {
+                assert_eq!(
+                    fs::read_link(dst.join(l)).unwrap(),
+                    fs::read_link(src.join(l)).unwrap(),
+                    "target of {l} ({flags})"
+                );
+            }
+            assert_eq!(read_all(&dst.join("d/f")), b"payload");
+            assert_eq!(xget(&dst.join("d/f"), "user.file").unwrap(), b"on-file");
+            assert_eq!(xlist(&dst.join("rel"), false), ["user.link"]);
+            let mut buf = [0u8; 16];
+            let n = rustix::fs::lgetxattr(dst.join("rel"), "user.link", &mut buf[..]).unwrap();
+            assert_eq!(&buf[..n], b"on-link");
+            assert_eq!(xlist(&dst.join("dangling"), false), ["com.apple.test"]);
+            assert!(
+                xlist(&dst.join("abs"), false).is_empty(),
+                "no attributes appear from nowhere"
+            );
+            // The target of a link never gained the link's attributes.
+            rx(xget(&dst.join("d/f"), "user.link"), Errno::NOATTR);
+        }
+    });
+    v.finish();
+}
+
 // ---------------------------------------------- (6) attributes and timestamps
 
 #[test]

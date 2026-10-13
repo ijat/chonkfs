@@ -31,7 +31,6 @@ Steps more than 3x slower than APFS (everything except typecheck at 2.3x): copy-
 - Reads (read-all, vite build, `rg`): per-file open/read/release cost: avoid the extent checksum + copy per small file where a cached copy exists; zero-copy read replies (copied once today).
 - Space: image is 1.43x the data with no compression (16 MB metadata mirrored x2, held frees, page-table rewrites are suspects); no compaction after `rm -rf` (file does not shrink).
 - Sync mode: ~14 ms per request at 9.6 commits per file; a single sequential writer gives group commit nothing to merge, so `--sync` stays expensive unless commits get cheaper (UNVERIFIED).
-- **Bug (step-10 gap): `open(O_SYMLINK)` on a symlink returns ENOTSUP** (core `check_openable`), so `cp -R` onto a volume exits 1 for every symlink; fix + posix test (`cp -R` of a dir with a symlink exits 0).
 - Not isolated: write amplification from page-aligned rewrites into 64 KiB blocks (P8, P17); `eject` after `--sync` copy-in took 4.9 s (default 0.08 s).
 
 ## Open items

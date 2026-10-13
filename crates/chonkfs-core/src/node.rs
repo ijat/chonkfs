@@ -175,7 +175,7 @@ impl Shared {
     ) -> Result<(Entry, Fh)> {
         let name = self.parse_name(name)?;
         let now = self.now()?;
-        let (mut entry, existed) = self.mutate_if(|t| {
+        let (mut entry, existing_file) = self.mutate_if(|t| {
             let mut w = Working::default();
             w.live_dir(&t.inode, parent.0)?;
             if let Some(existing) = find_dirent(&t.dirent, parent.0, &name.key)? {
@@ -185,7 +185,11 @@ impl Shared {
                 let rec = w.peek(&t.inode, existing.ino)?;
                 self.check_openable(rec.kind)?;
                 self.refs.add_lookup(existing.ino);
-                return Ok(Outcome::Unchanged((entry_of(existing.ino, rec), true)));
+                // An existing symlink is opened itself and never truncated.
+                return Ok(Outcome::Unchanged((
+                    entry_of(existing.ino, rec),
+                    rec.kind == FileKind::File,
+                )));
             }
             let spec = NodeSpec {
                 kind: FileKind::File,
@@ -198,7 +202,7 @@ impl Shared {
             self.refs.add_lookup(ino);
             Ok(Outcome::Changed((entry_of(ino, &rec), false)))
         })?;
-        if existed && flags.truncate {
+        if existing_file && flags.truncate {
             // A separate section: truncating takes the inode lock, which must
             // come before the transaction. The lookup reference is already
             // counted, so give it back if the truncate fails.

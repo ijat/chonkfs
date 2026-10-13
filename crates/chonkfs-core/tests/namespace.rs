@@ -116,6 +116,196 @@ fn read_only_volumes_refuse_every_mutation() {
     assert_eq!(names(&ro, ROOT), ["d", "f"]);
 }
 
+// ---- handles on symlinks (`open(O_SYMLINK)`) -------------------------------
+
+fn flags(read: bool, write: bool, truncate: bool) -> OpenFlags {
+    OpenFlags {
+        read,
+        write,
+        truncate,
+        ..Default::default()
+    }
+}
+
+/// macOS opens a symlink itself with `O_SYMLINK` (`cp -R` does, to copy its
+/// extended attributes). Every operation such a handle can reach must work
+/// as on APFS: metadata yes, data no, and truncation is a no-op.
+#[test]
+fn a_symlink_can_be_opened_and_used_for_metadata() {
+    let f = fixture(false);
+    let v = &f.vol;
+    let ino = v
+        .symlink(&CTX, ROOT, b"l", b"some/target")
+        .unwrap()
+        .attr
+        .ino;
+    let before = attr(v, ino);
+
+    // Any access mode, with or without O_TRUNC, hands out a handle.
+    let handles: Vec<_> = [
+        flags(true, false, false),
+        flags(false, true, false),
+        flags(true, true, false),
+        flags(false, true, true),
+    ]
+    .into_iter()
+    .map(|fl| v.open(&CTX, ino, fl).unwrap())
+    .collect();
+    let fh = handles[0];
+
+    // getattr and fgetattr agree; O_TRUNC changed nothing.
+    assert_eq!(v.getattr(ino, Some(fh)).unwrap(), before);
+    assert_eq!(v.readlink(ino).unwrap(), b"some/target");
+
+    // xattrs: set, get, list, replace, remove.
+    v.setxattr(&CTX, ino, b"user.a", b"1", XattrMode::CreateOnly)
+        .unwrap();
+    v.setxattr(&CTX, ino, b"com.apple.x", b"", XattrMode::CreateOnly)
+        .unwrap();
+    assert_eq!(v.getxattr(ino, b"user.a").unwrap(), b"1");
+    let mut names = v.listxattr(ino).unwrap();
+    names.sort();
+    assert_eq!(names, [b"com.apple.x".to_vec(), b"user.a".to_vec()]);
+    v.setxattr(&CTX, ino, b"user.a", b"2", XattrMode::ReplaceOnly)
+        .unwrap();
+    v.removexattr(&CTX, ino, b"com.apple.x").unwrap();
+    assert_eq!(v.listxattr(ino).unwrap(), [b"user.a".to_vec()]);
+
+    // fchmod / fchown / futimes through the handle.
+    let t = later(&f);
+    let after = v
+        .setattr(
+            &CTX,
+            ino,
+            Some(fh),
+            &SetAttr {
+                perm: Some(0o700),
+                uid: Some(7),
+                mtime: Some(TimeSet::At(t)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        (after.kind, after.perm, after.uid, after.mtime),
+        (FileKind::Symlink, 0o700, 7, t)
+    );
+    v.fsync(ino, Some(fh), false).unwrap();
+
+    // Data is not reachable: nothing read, nothing written, no truncate.
+    assert_eq!(err(v.read(ino, Some(fh), 0, 10)), VfsError::InvalidArgument);
+    assert_eq!(
+        err(v.write(ino, Some(fh), 0, b"x")),
+        VfsError::InvalidArgument
+    );
+    let truncate = SetAttr {
+        size: Some(0),
+        ..Default::default()
+    };
+    assert_eq!(
+        err(v.setattr(&CTX, ino, Some(fh), &truncate)),
+        VfsError::InvalidArgument
+    );
+    assert_eq!(v.readlink(ino).unwrap(), b"some/target");
+    assert_eq!(attr(v, ino).size, "some/target".len() as u64);
+
+    for fh in handles {
+        v.release(ino, fh);
+    }
+    v.forget(ino, 1);
+    assert_image_clean(&f, "symlink handles");
+}
+
+#[test]
+fn an_unlinked_symlink_lives_until_its_handle_is_released() {
+    let f = fixture(false);
+    let v = &f.vol;
+    let e = v.symlink(&CTX, ROOT, b"l", b"t").unwrap();
+    let ino = e.attr.ino;
+    let fh = v.open(&CTX, ino, flags(true, false, false)).unwrap();
+    v.forget(ino, 1);
+    v.unlink(&CTX, ROOT, b"l").unwrap();
+    // Still there for the handle: attributes (nlink 0), xattrs.
+    assert_eq!(v.getattr(ino, Some(fh)).unwrap().nlink, 0);
+    v.setxattr(&CTX, ino, b"user.a", b"1", XattrMode::Upsert)
+        .unwrap();
+    assert_eq!(v.getxattr(ino, b"user.a").unwrap(), b"1");
+    assert_eq!(orphans(v), [ino.0]);
+    v.release(ino, fh);
+    // The last handle is gone: the next commit purges the inode and its rows.
+    f.vol.commit_now().unwrap();
+    assert!(orphans(v).is_empty());
+    assert!(stored_inode(v, ino.0).is_none());
+    assert_image_clean(&f, "unlinked symlink");
+}
+
+#[test]
+fn creating_over_a_symlink_opens_it_without_truncating() {
+    let f = fixture(false);
+    let v = &f.vol;
+    let ino = v
+        .symlink(&CTX, ROOT, b"l", b"some/target")
+        .unwrap()
+        .attr
+        .ino;
+    v.forget(ino, 1);
+    let (e, fh) = v
+        .create(&CTX, ROOT, b"l", 0o644, flags(false, true, true), false)
+        .unwrap();
+    assert_eq!((e.attr.ino, e.attr.kind), (ino, FileKind::Symlink));
+    assert_eq!(v.readlink(ino).unwrap(), b"some/target");
+    v.release(ino, fh);
+    v.forget(ino, 1);
+    assert_image_clean(&f, "create over symlink");
+}
+
+#[test]
+fn only_files_and_symlinks_are_opened_as_files() {
+    let f = fixture(false);
+    let v = &f.vol;
+    let dir = mkdir(v, ROOT, "d");
+    let fifo = v
+        .mknod(&CTX, ROOT, b"p", FileKind::Fifo, 0o600, 0)
+        .unwrap()
+        .attr
+        .ino;
+    assert_eq!(
+        err(v.open(&CTX, dir, flags(true, false, false))),
+        VfsError::IsDir
+    );
+    assert_eq!(
+        err(v.open(&CTX, fifo, flags(true, false, false))),
+        VfsError::Unsupported
+    );
+    v.forget(fifo, 1);
+}
+
+#[test]
+fn a_read_only_volume_opens_symlinks_for_reading_only() {
+    let f = fixture(false);
+    let ino = f.vol.symlink(&CTX, ROOT, b"l", b"t").unwrap().attr.ino;
+    f.vol.forget(ino, 1);
+    f.vol.commit_now().unwrap();
+    f.vol.close().unwrap();
+    let (store, _) = Store::open(
+        SimDisk::from_image(f.disk.image()),
+        chonkfs_store::OpenOptions::default(),
+    )
+    .unwrap();
+    let ro = Volume::open(Meta::open(Arc::new(store)).unwrap(), Default::default()).unwrap();
+    let ino = find(&ro, ROOT, "l").unwrap().ino;
+    let fh = ro.open(&CTX, ino, flags(true, false, false)).unwrap();
+    assert_eq!(ro.getattr(ino, Some(fh)).unwrap().kind, FileKind::Symlink);
+    assert_eq!(
+        err(ro.open(&CTX, ino, flags(false, true, false))),
+        VfsError::ReadOnly
+    );
+    assert_eq!(
+        err(ro.setxattr(&CTX, ino, b"user.a", b"1", XattrMode::Upsert)),
+        VfsError::ReadOnly
+    );
+}
+
 // ---- names -----------------------------------------------------------------
 
 #[test]

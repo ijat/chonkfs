@@ -9,10 +9,15 @@ use crate::schema::{View, get_inode};
 use crate::volume::Shared;
 
 impl Shared {
-    /// Whether a file of this kind can be opened as a file.
+    /// Whether an inode of this kind can be opened with `open`.
+    ///
+    /// A symlink can: macOS opens the link itself with `O_SYMLINK` (`cp -R`
+    /// does it to copy a link's extended attributes). Such a handle serves
+    /// metadata only (fstat, f*xattr, fchmod, futimes, ...); reads and writes
+    /// through it fail in `data.rs`, as they do on APFS.
     pub(crate) fn check_openable(&self, kind: FileKind) -> Result<()> {
         match kind {
-            FileKind::File => Ok(()),
+            FileKind::File | FileKind::Symlink => Ok(()),
             FileKind::Dir => vfs(VfsError::IsDir),
             _ => vfs(VfsError::Unsupported),
         }
@@ -28,7 +33,7 @@ impl Shared {
     pub(crate) fn open(&self, _ctx: &Ctx, ino: Ino, flags: OpenFlags) -> Result<Fh> {
         // Check and register in one section, so a purge can't delete the
         // inode in between (H1; see `ref_section`).
-        let fh = self.ref_section(|| {
+        let (fh, kind) = self.ref_section(|| {
             let txn = self.read_txn()?;
             let v = View::open(&txn)?;
             let rec = get_inode(&v.inode, ino.0)?;
@@ -37,9 +42,11 @@ impl Shared {
                 return vfs(VfsError::ReadOnly);
             }
             self.race_point("open");
-            Ok(self.open_file_handle(ino.0, flags))
+            Ok((self.open_file_handle(ino.0, flags), rec.kind))
         })?;
-        if flags.truncate {
+        // `O_TRUNC` on a symlink's own descriptor succeeds and changes
+        // nothing, as on APFS.
+        if flags.truncate && kind == FileKind::File {
             // Its own epoch section (it takes the inode lock first); the open
             // handle keeps the inode from being purged meanwhile.
             if let Err(e) = self.truncate_to_zero(ino.0) {
