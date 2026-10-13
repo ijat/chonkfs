@@ -421,6 +421,36 @@ fn overlapping_mappings_are_found() {
     expect_problem(&img, "overlaps the previous mapping");
 }
 
+/// S1: mapping starts closer than `MIN_MAPPING_SPACING` break the format
+/// rule the reader's per-read budget relies on.
+#[test]
+fn mappings_starting_too_close_together_are_found() {
+    let b = base();
+    let img = edit(&b.image, |t| {
+        // A second mapping for f, 1000 bytes after its first (it borrows
+        // g's extent, which fsck reports too).
+        let mut second = t.mapping(b.g, 0);
+        second.logical_len = 3;
+        t.set_mapping(b.f, 1000, &second);
+        t.edit_inode(b.f, |r| r.size = 2000);
+    });
+    expect_problem(&img, "starts 1000 bytes after the previous mapping");
+}
+
+/// S3: inode numbers and sizes beyond the format's limits are problems.
+#[test]
+fn inode_numbers_and_sizes_beyond_the_limits_are_found() {
+    let b = base();
+    let img = edit(&b.image, |t| {
+        t.add_dirent(b.a, "big", chonkfs_format::MAX_INO + 1, FileKind::File)
+    });
+    expect_problem(&img, "can't have a directory entry");
+    let img = edit(&b.image, |t| t.edit_inode(b.g, |r| r.size = u64::MAX));
+    expect_problem(&img, "size 18446744073709551615 above the maximum");
+    let img = edit(&b.image, |t| t.edit_inode(b.b, |r| r.parent = u64::MAX));
+    expect_problem(&img, "parent inode 18446744073709551615 above the maximum");
+}
+
 #[test]
 fn a_mapping_past_the_file_size_is_found() {
     let b = base();
@@ -480,12 +510,13 @@ fn a_mapping_longer_than_its_extent_is_found() {
 #[test]
 fn an_extent_outside_the_image_is_reported_without_reading_it() {
     let b = base();
-    // 4 GiB - 1 bytes: the reader must never allocate this.
-    for (offset, len) in [
-        (65536u64, u32::MAX),
-        (u64::MAX - 5, 10),
-        (4097, 10),
-        (0, 10),
+    // 4 GiB - 1 bytes: the reader must never allocate this; the mapping
+    // decoder already refuses it (S1).
+    for (offset, len, problem) in [
+        (65536u64, u32::MAX, "above the maximum"),
+        (u64::MAX - 5, 10, "outside the extent area"),
+        (4097, 10, "outside the extent area"),
+        (0, 10, "outside the extent area"),
     ] {
         let img = edit(&b.image, |t| {
             let mut m = t.mapping(b.f, 0);
@@ -494,7 +525,7 @@ fn an_extent_outside_the_image_is_reported_without_reading_it() {
             m.logical_len = 3;
             t.set_mapping(b.f, 0, &m);
         });
-        expect_problem(&img, "outside the extent area");
+        expect_problem(&img, problem);
     }
     let img = edit(&b.image, |t| {
         let mut m = t.mapping(b.f, 0);

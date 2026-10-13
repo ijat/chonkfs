@@ -59,7 +59,7 @@ Envelope (8 bytes): `kind u16`, `flags u16` (reserved, zero), `len u32` = payloa
 | 2 | metadata page table | `logical_len u64`, `block_size u32` (16384 in v1), `count u64` = ⌈logical_len / block_size⌉, then `count` × `MirrorRef` (all zero = hole, reads as zeros) |
 
 ## Metadata
-The metadata store is a **redb 4.3.0** database file (redb's own format, pinned; a redb format change needs a feature bit and a migration). Its logical bytes are split into 16 KiB blocks, each stored as a mirrored extent and listed in the page table; block `i` covers `[i·16384, (i+1)·16384)`.
+The metadata store is a **redb 4.3.0** database file (redb's own format, pinned; a redb format change needs a feature bit and a migration). Its logical bytes are split into 16 KiB blocks, each stored as a mirrored extent of at most `block_size` bytes (a longer one is invalid) and listed in the page table; block `i` covers `[i·16384, (i+1)·16384)`.
 
 Tables (v1):
 | Table | Key → value | Meaning |
@@ -96,18 +96,20 @@ Inode numbers: **1 is the root directory** (it has no directory entry; its `pare
 | 12 | 4 | `nlink` |
 | 16 | 4 | `flags`: BSD file flags, opaque to the format |
 | 20 | 4 | reserved, zero |
-| 24 | 8 | `size`: file bytes; directory: number of entries; symlink: target length |
+| 24 | 8 | `size`: file bytes; directory: number of entries; symlink: target length. At most 2^63 − 1 (`MAX_FILE_SIZE`, the largest `off_t`); larger is invalid |
 | 32 | 8 | `rdev` (devices; else 0) |
-| 40 | 8 | `parent` (directories; else 0) |
+| 40 | 8 | `parent` (directories; else 0). At most 2^63 (`MAX_INO`); larger is invalid |
 | 48 | 12 each | `atime`, `mtime`, `ctime`, `btime` (birth), in that order: `secs i64` since the Unix epoch + `nanos u32` (< 1,000,000,000; larger is invalid) |
 
 Readers ignore the reserved bytes.
 
 ### Directory entry record
-`ino u64` (≥ 2), `kind u8` (the inode's kind, as above), `name_len u16`, `name` (UTF-8, the name exactly as the user wrote it). The name must pass the name rules below; a record whose name doesn't is invalid.
+`ino u64` (2 to 2^63 = `MAX_INO`; anything else is invalid, so an adapter can add a small constant to any inode number without overflow, as macOS FSKit's `n + 2` does), `kind u8` (the inode's kind, as above), `name_len u16`, `name` (UTF-8, the name exactly as the user wrote it). The name must pass the name rules below; a record whose name doesn't is invalid.
 
 ### Extent mapping (57 bytes)
-`kind u8`, `codec u16`, `transform u16`, `logical_len u32` (≥ 1), then one `ExtentRef` (48). It says that file bytes `[offset, offset + logical_len)` (the offset is in the key) are stored in that extent, compressed with `codec`, then transformed by `transform`. An unknown mapping **kind** is an error (the reader can't tell how to find the bytes).
+`kind u8`, `codec u16`, `transform u16`, `logical_len u32` (1 to 65,536 = `MAX_MAPPING_LEN`), then one `ExtentRef` (48) whose `len` is at most 69,632 bytes (`MAX_MAPPED_EXTENT_LEN`: 64 KiB plus 4 KiB of room for a block transform's overhead). A mapping outside these limits is invalid. It says that file bytes `[offset, offset + logical_len)` (the offset is in the key) are stored in that extent, compressed with `codec`, then transformed by `transform`. An unknown mapping **kind** is an error (the reader can't tell how to find the bytes).
+
+**Limits that bound a read.** Within one file, consecutive mappings start at least 4096 bytes apart (`MIN_MAPPING_SPACING`). Together with the length limits this bounds what a reader has to load and hash per requested byte, whatever an image claims (a crafted image must not make a 4 KiB read touch gigabytes). The reference reader refuses (as damaged, `EIO`) a read that meets more mappings than the spacing allows, or whose mappings hold more than `2 × length + 4 × 69,632` stored bytes; it checks each before loading anything more. Writers stay within all three limits; a larger chunk or a denser layout needs an `incompat` feature bit. A later mapping kind (pack references) defines its own bounded limits.
 
 | Mapping kind | Meaning |
 |---|---|
@@ -121,7 +123,7 @@ Readers ignore the reserved bytes.
 |---|---|
 | 0 | none |
 
-Codec and transform ids are assigned once and never reused. Unknown ids decode fine; a reader rejects them only when it has to read the data ("needs a newer chonkfs"). File bytes not covered by any mapping read as zeros (holes). The reader accepts any sorted, non-overlapping mappings; the version-1 writer makes one mapping per 64 KiB block, block-aligned, which is writer policy, not format.
+Codec and transform ids are assigned once and never reused. Unknown ids decode fine; a reader rejects them only when it has to read the data ("needs a newer chonkfs"). File bytes not covered by any mapping read as zeros (holes). The reader accepts any sorted, non-overlapping mappings within the limits above; the version-1 writer makes one mapping per 64 KiB block, block-aligned, which is writer policy, not format.
 
 ### Xattr value
 `kind u8` then the payload. Kind 1 = inline: the payload (possibly empty) is the attribute's value, running to the end of the row. Any other kind is an error. Names are the attribute's bytes as the OS gave them; the writer caps values at 64 KiB.
@@ -152,7 +154,7 @@ A valid image satisfies these (`chonkfs check` verifies them):
   - `next_ino` is greater than every inode number.
   - A directory's `size` is its number of entries.
   - Every `fs.xattr` row belongs to an existing inode, has a name of 1 to 255 bytes and a decodable value.
-- **Data.** Mappings exist only for regular files; per file they are sorted by offset and don't overlap; they lie inside `[0, size)`; `logical_len ≥ 1`; codec and transform ids are known (to the reader that wants the data); a raw mapping has `logical_len ≤ extent.len`; every extent is in slice 0, block-aligned, inside the extent area (`offset + len ≤ data_end`) and passes its checksum. The reader accepts any sorted, non-overlapping layout, not just the writer's block-aligned one.
+- **Data.** Mappings exist only for regular files; per file they are sorted by offset, don't overlap, and start at least 4096 bytes apart; they lie inside `[0, size)`; `logical_len` and `extent.len` are within the mapping limits; codec and transform ids are known (to the reader that wants the data); a raw mapping has `logical_len ≤ extent.len`; every extent is in slice 0, block-aligned, inside the extent area (`offset + len ≤ data_end`) and passes its checksum. The reader accepts any sorted, non-overlapping layout, not just the writer's block-aligned one.
 - **Space.** Every extent referenced by a mapping is referenced once, lies in allocated space, and overlaps no other live extent and no free or pending range; allocated space is exactly the live extents plus pending frees.
 
 ## Commit protocol

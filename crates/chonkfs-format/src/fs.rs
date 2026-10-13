@@ -32,6 +32,33 @@ pub const NEXT_INO_KEY: &str = "next_ino";
 pub const ROOT_INO: u64 = 1;
 /// The first inode number handed to anything but the root.
 pub const FIRST_INO: u64 = 2;
+/// The largest valid inode number. Larger ones are invalid wherever they
+/// appear (a directory entry, an inode's `parent`), so a FUSE adapter can add
+/// a small constant to any inode number without overflow (macOS FSKit shows
+/// FUSE inode `n` as `n + 2`).
+pub const MAX_INO: u64 = 1 << 63;
+/// The largest valid `size` of an inode: sizes and offsets must fit the
+/// signed 64-bit `off_t` the OS uses.
+pub const MAX_FILE_SIZE: u64 = i64::MAX as u64;
+
+/// The most file bytes one extent mapping may cover (`logical_len`).
+///
+/// With [`MAX_MAPPED_EXTENT_LEN`] and [`MIN_MAPPING_SPACING`] this bounds what
+/// a reader must load and hash per byte requested, whatever an image claims:
+/// a crafted image can't make a small read touch gigabytes. Writers must stay
+/// under it; a larger chunk size needs an `incompat` feature bit. The stored
+/// length limit applies to direct mappings (kind 1, the only kind so far);
+/// a later kind (pack references) must bring its own bounded limit.
+pub const MAX_MAPPING_LEN: u32 = 64 * 1024;
+/// The most stored bytes a direct mapping's extent may hold: [`MAX_MAPPING_LEN`]
+/// plus 4 KiB of room for a block transform's per-extent overhead (a nonce
+/// and tag, later), so encryption needs no new limit.
+pub const MAX_MAPPED_EXTENT_LEN: u32 = MAX_MAPPING_LEN + 4096;
+/// Within one file, consecutive mappings start at least this many bytes apart
+/// (the last one may be shorter: it has no successor). Readers may refuse a
+/// read that meets more mappings than this allows (FORMAT.md → Extent
+/// mapping).
+pub const MIN_MAPPING_SPACING: u64 = 4096;
 
 /// What an inode is. Codes are assigned once and never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -132,11 +159,12 @@ pub struct InodeRecord {
     pub nlink: u32,
     /// BSD file flags, opaque to the format.
     pub flags: u32,
-    /// Size in bytes (directories: number of entries; symlinks: target length).
+    /// Size in bytes (directories: number of entries; symlinks: target
+    /// length); at most [`MAX_FILE_SIZE`].
     pub size: u64,
     /// Device number for character and block devices; else 0.
     pub rdev: u64,
-    /// Parent directory, for directories; else 0.
+    /// Parent directory, for directories; else 0. At most [`MAX_INO`].
     pub parent: u64,
     /// Last access.
     pub atime: Timestamp,
@@ -187,6 +215,15 @@ impl InodeRecord {
         let nlink = r.u32()?;
         let flags = r.u32()?;
         r.u32()?;
+        let size = r.u64()?;
+        if size > MAX_FILE_SIZE {
+            return Err(r.invalid(format!("size {size} above the maximum {MAX_FILE_SIZE}")));
+        }
+        let rdev = r.u64()?;
+        let parent = r.u64()?;
+        if parent > MAX_INO {
+            return Err(r.invalid(format!("parent inode {parent} above the maximum {MAX_INO}")));
+        }
         Ok(Self {
             kind,
             perm,
@@ -194,9 +231,9 @@ impl InodeRecord {
             gid,
             nlink,
             flags,
-            size: r.u64()?,
-            rdev: r.u64()?,
-            parent: r.u64()?,
+            size,
+            rdev,
+            parent,
             atime: Timestamp::decode(&mut r)?,
             mtime: Timestamp::decode(&mut r)?,
             ctime: Timestamp::decode(&mut r)?,
@@ -209,7 +246,7 @@ impl InodeRecord {
 /// as the user wrote it (the row's key holds only the name *key*).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirentRecord {
-    /// The entry's inode, at least [`FIRST_INO`].
+    /// The entry's inode, in `FIRST_INO..=MAX_INO`.
     pub ino: u64,
     /// Kind of that inode, cached so a listing needs no inode lookups.
     pub kind: FileKind,
@@ -234,7 +271,7 @@ impl DirentRecord {
         const WHAT: &str = "directory entry";
         let mut r = Reader::new(buf, WHAT);
         let ino = r.u64()?;
-        if ino < FIRST_INO {
+        if !(FIRST_INO..=MAX_INO).contains(&ino) {
             return Err(r.invalid(format!("inode {ino} can't have a directory entry")));
         }
         let kind = FileKind::decode(&mut r, WHAT)?;
@@ -282,9 +319,9 @@ pub struct ExtentMapping {
     pub codec: CodecId,
     /// Transform applied to the compressed bytes.
     pub transform: TransformId,
-    /// Bytes of file data this mapping covers, at least 1.
+    /// Bytes of file data this mapping covers, `1..=MAX_MAPPING_LEN`.
     pub logical_len: u32,
-    /// Where the stored bytes are.
+    /// Where the stored bytes are; at most [`MAX_MAPPED_EXTENT_LEN`] of them.
     pub extent: ExtentRef,
 }
 
@@ -316,14 +353,23 @@ impl ExtentMapping {
         let codec = CodecId(r.u16()?);
         let transform = TransformId(r.u16()?);
         let logical_len = r.u32()?;
-        if logical_len == 0 {
-            return Err(r.invalid("logical length 0"));
+        if !(1..=MAX_MAPPING_LEN).contains(&logical_len) {
+            return Err(r.invalid(format!(
+                "logical length {logical_len} outside 1..={MAX_MAPPING_LEN}"
+            )));
+        }
+        let extent = ExtentRef::decode(&mut r)?;
+        if extent.len > MAX_MAPPED_EXTENT_LEN {
+            return Err(r.invalid(format!(
+                "extent of {} bytes above the maximum {MAX_MAPPED_EXTENT_LEN}",
+                extent.len
+            )));
         }
         Ok(Self {
             codec,
             transform,
             logical_len,
-            extent: ExtentRef::decode(&mut r)?,
+            extent,
         })
     }
 }
@@ -377,8 +423,8 @@ mod tests {
     fn inode() -> impl Strategy<Value = InodeRecord> {
         (
             (kind_strategy(), 0u16..=0o7777, any::<u32>(), any::<u32>()),
-            (any::<u32>(), any::<u32>(), any::<u64>(), any::<u64>()),
-            any::<u64>(),
+            (any::<u32>(), any::<u32>(), 0..=MAX_FILE_SIZE, any::<u64>()),
+            0..=MAX_INO,
             (timestamp(), timestamp(), timestamp(), timestamp()),
         )
             .prop_map(
@@ -526,6 +572,37 @@ mod tests {
         }
     }
 
+    /// S3: values the kernel can't take (a negative `off_t`, an inode number
+    /// the adapter's `+ 2` mapping overflows) are invalid on decode.
+    #[test]
+    fn inode_decode_rejects_sizes_and_parents_beyond_the_limits() {
+        let at_limit = InodeRecord {
+            size: MAX_FILE_SIZE,
+            parent: MAX_INO,
+            ..sample_inode()
+        };
+        assert_eq!(InodeRecord::decode(&at_limit.encode()).unwrap(), at_limit);
+        for (size, parent) in [
+            (MAX_FILE_SIZE + 1, 0),
+            (u64::MAX, 0),
+            (0, MAX_INO + 1),
+            (0, u64::MAX),
+        ] {
+            let rec = InodeRecord {
+                size,
+                parent,
+                ..sample_inode()
+            };
+            assert!(
+                matches!(
+                    InodeRecord::decode(&rec.encode()),
+                    Err(FormatError::Invalid { .. })
+                ),
+                "size {size}, parent {parent}"
+            );
+        }
+    }
+
     #[test]
     fn inode_decode_ignores_trailing_bytes_and_reserved_fields() {
         let want = sample_inode();
@@ -556,8 +633,8 @@ mod tests {
             kind: FileKind::File,
             name: "a".into(),
         };
-        // Inodes 0 and 1 never have entries.
-        for ino in [0u64, 1] {
+        // Inodes 0 and 1 never have entries, and none above MAX_INO exist (S3).
+        for ino in [0u64, 1, MAX_INO + 1, u64::MAX] {
             let mut b = good.encode();
             b[..8].copy_from_slice(&ino.to_le_bytes());
             assert!(DirentRecord::decode(&b).is_err());
@@ -610,6 +687,43 @@ mod tests {
         );
     }
 
+    /// S1: a mapping can't claim more than the format's per-mapping limits,
+    /// so a reader never loads more than a bounded extent per mapping.
+    #[test]
+    fn extent_mapping_rejects_lengths_beyond_the_limits() {
+        let at_limit = ExtentMapping {
+            logical_len: MAX_MAPPING_LEN,
+            extent: ExtentRef {
+                len: MAX_MAPPED_EXTENT_LEN,
+                ..sample_extent()
+            },
+            ..sample_mapping()
+        };
+        assert_eq!(ExtentMapping::decode(&at_limit.encode()).unwrap(), at_limit);
+        for (logical_len, len) in [
+            (MAX_MAPPING_LEN + 1, MAX_MAPPED_EXTENT_LEN),
+            (u32::MAX, MAX_MAPPED_EXTENT_LEN),
+            (1, MAX_MAPPED_EXTENT_LEN + 1),
+            (1, u32::MAX),
+        ] {
+            let m = ExtentMapping {
+                logical_len,
+                extent: ExtentRef {
+                    len,
+                    ..sample_extent()
+                },
+                ..sample_mapping()
+            };
+            assert!(
+                matches!(
+                    ExtentMapping::decode(&m.encode()),
+                    Err(FormatError::Invalid { .. })
+                ),
+                "logical {logical_len}, stored {len}"
+            );
+        }
+    }
+
     #[test]
     fn extent_mapping_rejects_zero_length_and_truncation() {
         let mut b = sample_mapping().encode();
@@ -648,7 +762,7 @@ mod tests {
 
         #[test]
         fn dirent_records_round_trip(
-            ino in FIRST_INO..u64::MAX,
+            ino in FIRST_INO..=MAX_INO,
             kind in kind_strategy(),
             name in "[^/\0]{1,60}",
         ) {
@@ -661,9 +775,9 @@ mod tests {
         fn mappings_round_trip(
             codec in any::<u16>(),
             transform in any::<u16>(),
-            logical_len in 1u32..,
+            logical_len in 1..=MAX_MAPPING_LEN,
             slice_id in any::<u32>(),
-            len in any::<u32>(),
+            len in 0..=MAX_MAPPED_EXTENT_LEN,
             offset in any::<u64>(),
             sum in any::<[u8; 32]>(),
         ) {

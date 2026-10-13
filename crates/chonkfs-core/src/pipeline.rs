@@ -8,7 +8,9 @@
 
 use std::borrow::Cow;
 
-use chonkfs_format::{CodecId, ExtentMapping, ExtentRef, TransformId};
+use chonkfs_format::{
+    CodecId, ExtentMapping, ExtentRef, MAX_MAPPED_EXTENT_LEN, MAX_MAPPING_LEN, TransformId,
+};
 use chonkfs_store::Store;
 
 use crate::error::{CoreError, Result};
@@ -64,13 +66,22 @@ pub(crate) fn load(store: &Store, m: &ExtentMapping) -> Result<Vec<u8>> {
     decode(m, store.read_extent(&m.extent)?)
 }
 
-/// Writes `data` (1 to `u32::MAX` file bytes) to a new extent and returns the
-/// mapping that covers it. The caller owns the extent until a transaction
-/// records the mapping, and must free it if that never happens.
+/// Writes `data` (1 to `MAX_MAPPING_LEN` file bytes) to a new extent and
+/// returns the mapping that covers it. The caller owns the extent until a
+/// transaction records the mapping, and must free it if that never happens.
 pub(crate) fn store_block(store: &Store, data: &[u8]) -> Result<ExtentMapping> {
+    // A longer mapping would be unreadable (the decoder refuses it).
     let logical_len = u32::try_from(data.len())
-        .map_err(|_| CoreError::Corrupt("block larger than 4 GiB".into()))?;
+        .ok()
+        .filter(|n| *n <= MAX_MAPPING_LEN)
+        .ok_or_else(|| CoreError::Corrupt(format!("block of {} bytes", data.len())))?;
     let encoded = encode(data);
+    if encoded.bytes.len() > MAX_MAPPED_EXTENT_LEN as usize {
+        return Err(CoreError::Corrupt(format!(
+            "block encodes to {} bytes",
+            encoded.bytes.len()
+        )));
+    }
     let extent: ExtentRef = store.write_extent(&encoded.bytes)?;
     Ok(ExtentMapping {
         codec: encoded.codec,

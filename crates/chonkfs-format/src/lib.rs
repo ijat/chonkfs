@@ -19,7 +19,8 @@ pub use extent::{Checksum, ExtentRef, MirrorRef};
 pub use features::{Access, FeatureSet, KNOWN as KNOWN_FEATURES};
 pub use fs::{
     CodecId, DIRENT_TABLE, DirentRecord, EXTMAP_TABLE, ExtentMapping, FIRST_INO, FileKind,
-    INODE_TABLE, InodeRecord, NEXT_INO_KEY, ORPHAN_TABLE, ROOT_INO, SUPER_TABLE, SYMLINK_TABLE,
+    INODE_TABLE, InodeRecord, MAX_FILE_SIZE, MAX_INO, MAX_MAPPED_EXTENT_LEN, MAX_MAPPING_LEN,
+    MIN_MAPPING_SPACING, NEXT_INO_KEY, ORPHAN_TABLE, ROOT_INO, SUPER_TABLE, SYMLINK_TABLE,
     Timestamp, TransformId, XATTR_TABLE, XattrValue,
 };
 pub use header::{

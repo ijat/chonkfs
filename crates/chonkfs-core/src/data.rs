@@ -2,9 +2,14 @@
 //!
 //! A regular file's bytes are described by *mappings*: row `(ino, offset)` of
 //! `fs.extmap` says that file bytes `[offset, offset + logical_len)` live in
-//! one extent. The reader accepts any sorted, non-overlapping mappings and
-//! treats gaps as zeros (a hole), so later layouts (chunks, packs) need no new
-//! reader. The writer is deliberately narrower: it only produces mappings that
+//! one extent. The reader accepts any sorted, non-overlapping mappings within
+//! the format's limits (each covers at most `MAX_MAPPING_LEN` bytes from an
+//! extent of at most `MAX_MAPPED_EXTENT_LEN`, starts `MIN_MAPPING_SPACING`
+//! apart) and treats gaps as zeros (a hole), so later layouts (chunks, packs)
+//! need no new reader. Those limits bound what one read loads and hashes by
+//! a function of the requested length, whatever an image claims; a read that
+//! would exceed them fails as corrupt (EIO) before loading anything more. The
+//! writer is deliberately narrower: it only produces mappings that
 //! start on a multiple of [`FILE_BLOCK`] and cover at most one block, and
 //! refuses (`Unsupported`) to rewrite a block whose mapping is anything else.
 //!
@@ -31,7 +36,8 @@ use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use chonkfs_format::{
-    ExtentMapping, ExtentRef, FileKind, Timestamp, decode_extmap_key, extmap_key, inode_range,
+    ExtentMapping, ExtentRef, FileKind, MAX_MAPPED_EXTENT_LEN, MAX_MAPPING_LEN,
+    MIN_MAPPING_SPACING, Timestamp, decode_extmap_key, extmap_key, inode_range,
 };
 use chonkfs_store::{Store, StoreError};
 use chonkfs_vfs::{Attr, Fh, Ino, VfsError};
@@ -45,11 +51,17 @@ use crate::volume::{Outcome, Shared};
 
 /// Bytes of file data per stored block: the size writes are cut into. A
 /// placeholder policy until the benchmark says otherwise; it is not on disk
-/// (mappings record their own lengths), so it can change later.
+/// (mappings record their own lengths), so it can change later within the
+/// format's limits (checked below).
 pub const FILE_BLOCK: u32 = 64 * 1024;
 
+const _: () = assert!(
+    FILE_BLOCK <= MAX_MAPPING_LEN && (FILE_BLOCK as u64).is_multiple_of(MIN_MAPPING_SPACING),
+    "blocks must fit one mapping, and block-aligned mappings must be far enough apart"
+);
+
 /// Largest file: sizes and offsets must fit the signed 64-bit `off_t`.
-pub const MAX_FILE_SIZE: u64 = i64::MAX as u64;
+pub use chonkfs_format::MAX_FILE_SIZE;
 
 /// Most bytes one `read` or `write` call may carry. FUSE transfers at most
 /// 1 MiB per request (probe P8); the cap keeps a bad caller from asking the
@@ -72,10 +84,15 @@ fn decode_row(ino: u64, key: &[u8], value: &[u8]) -> Result<Mapped> {
 }
 
 /// The mappings of `ino` that start in `[from, to)`, in offset order.
+///
+/// Mapping starts are at least `MIN_MAPPING_SPACING` apart, so a valid file
+/// has at most `⌈(to − from) / MIN_MAPPING_SPACING⌉` of them here; meeting
+/// more is corruption, reported before reading further rows.
 fn mappings_in<T: Rows>(t: &T, ino: u64, from: u64, to: u64) -> Result<Vec<Mapped>> {
     if from >= to {
         return Ok(Vec::new());
     }
+    let most = (to - from).div_ceil(MIN_MAPPING_SPACING);
     let (lo, hi) = (extmap_key(ino, from), extmap_key(ino, to));
     let range = (
         Bound::Included(lo.as_slice()),
@@ -83,10 +100,23 @@ fn mappings_in<T: Rows>(t: &T, ino: u64, from: u64, to: u64) -> Result<Vec<Mappe
     );
     let mut out = Vec::new();
     for item in t.range::<&[u8]>(range)? {
+        if out.len() as u64 >= most {
+            return Err(CoreError::Corrupt(format!(
+                "inode {ino}: more than {most} mappings start in [{from}, {to}), closer than \
+                 {MIN_MAPPING_SPACING} bytes apart"
+            )));
+        }
         let (k, v) = item?;
         out.push(decode_row(ino, k.value(), v.value())?);
     }
     Ok(out)
+}
+
+/// The most stored bytes a read of `len` file bytes may load: every mapping
+/// it overlaps, whole. Valid files stay under it: with mappings at least a
+/// block apart they load about `len` plus one partly used extent at each end.
+fn stored_budget(len: u64) -> u64 {
+    2 * len + 4 * u64::from(MAX_MAPPED_EXTENT_LEN)
 }
 
 /// The mapping of `ino` with the greatest start offset that is `<= at`.
@@ -224,11 +254,21 @@ impl Shared {
         mapped.extend(mappings_in(&extmap, ino.0, offset + 1, end)?);
         let store = self.meta.store();
         let mut out = vec![0u8; (end - offset) as usize];
+        let budget = stored_budget(end - offset);
+        let mut loaded = 0u64;
         for (start, m) in mapped {
             let lo = start.max(offset);
             let hi = (start + u64::from(m.logical_len)).min(end);
             if lo >= hi {
                 continue;
+            }
+            loaded += u64::from(m.extent.len);
+            if loaded > budget {
+                return Err(CoreError::Corrupt(format!(
+                    "inode {}: reading {} bytes at {offset} needs more than {budget} stored bytes",
+                    ino.0,
+                    end - offset
+                )));
             }
             let bytes = pipeline::load(store, &m)?;
             let dst = out.get_mut((lo - offset) as usize..(hi - offset) as usize);

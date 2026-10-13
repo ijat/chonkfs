@@ -30,6 +30,8 @@ struct SimState {
     crashed: bool,
     /// `(writes to let through first, error kind)`; see `fail_write`.
     fail_write: Option<(u64, io::ErrorKind)>,
+    /// Bytes requested by `read_at` so far, including failed reads.
+    read_bytes: u64,
 }
 
 /// In-memory image that can lose power on demand.
@@ -96,6 +98,14 @@ impl SimDisk {
     /// Mutating calls so far.
     pub fn ops(&self) -> u64 {
         self.state().ops
+    }
+
+    /// Bytes requested by reads over the disk's lifetime, counted before the
+    /// read is checked against the image (a reader allocates its buffer
+    /// first, so this is also what reads cost in memory). Lets tests count
+    /// work instead of timing it.
+    pub fn read_bytes(&self) -> u64 {
+        self.state().read_bytes
     }
 
     /// Whether power has been cut.
@@ -169,7 +179,8 @@ impl SimDisk {
 
 impl Backing for SimDisk {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let s = self.state();
+        let mut s = self.state();
+        s.read_bytes = s.read_bytes.saturating_add(buf.len() as u64);
         let start = offset as usize;
         let end = start + buf.len();
         let src = s

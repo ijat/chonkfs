@@ -4,20 +4,19 @@
 use std::collections::btree_map::Entry as MapEntry;
 use std::collections::{BTreeMap, BTreeSet};
 
-use chonkfs_format::{self as format, InodeRecord, NEXT_INO_KEY, inode_key};
+use chonkfs_format::{
+    self as format, InodeRecord, MAX_FILE_SIZE, MAX_INO, NEXT_INO_KEY, inode_key,
+};
 use chonkfs_vfs::{Attr, Entry, Fh, FileKind, Ino, SetAttr, TimeSet, Timestamp, VfsError};
 use redb::{ReadableTable, Table};
 
-use crate::data::{MAX_FILE_SIZE, truncate_rows};
+use crate::data::truncate_rows;
 use crate::error::{CoreError, Result, vfs};
 use crate::schema::{Rows, View, get_inode};
 use crate::volume::{Outcome, Shared};
 
 /// Most hard links to a file, and most subdirectories (plus 2) of a directory.
 pub(crate) const MAX_LINKS: u32 = 32767;
-/// Inode numbers above this are refused, so the adapter's `ino + 2` mapping
-/// (macOS FSKit shows FUSE inode `n` as `n + 2`) can't overflow.
-pub(crate) const MAX_INO: u64 = 1 << 63;
 /// `Attr.blocks` is computed from this allocation unit.
 const BLOCK_SIZE: u64 = 4096;
 

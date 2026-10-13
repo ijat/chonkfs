@@ -70,6 +70,21 @@ impl Pages {
                 table.logical_len
             )));
         }
+        // Every page is written as exactly one block. A longer extent pointer
+        // is corrupt, and refusing it here keeps a crafted page table from
+        // making each page read load and hash far more than a block.
+        if let Some(e) = table
+            .blocks
+            .iter()
+            .flatten()
+            .flat_map(|m| m.copies.iter())
+            .find(|e| e.len > BLOCK_SIZE)
+        {
+            return Err(MetaError::PageTable(format!(
+                "a page extent of {} bytes (blocks are {BLOCK_SIZE})",
+                e.len
+            )));
+        }
         Ok(Self {
             store,
             blocks: table.blocks,
@@ -306,6 +321,36 @@ mod tests {
         p.flush().unwrap();
         assert!(p.blocks[0].is_some());
         assert!(p.blocks[1].is_none());
+    }
+
+    /// S1 (class review): a page table whose page pointer claims more than a
+    /// block is refused at load, before any page is read through it.
+    #[test]
+    fn a_page_extent_longer_than_a_block_is_refused() {
+        let store = store();
+        let mut p = Pages::empty(store.clone());
+        p.write(0, &[1; 10]).unwrap();
+        p.flush().unwrap();
+        let mut table = MetaPageTable {
+            logical_len: p.len,
+            block_size: BLOCK_SIZE,
+            blocks: p.blocks.clone(),
+        };
+        assert!(
+            Pages::load(
+                store.clone(),
+                store.write_mirrored(&table.encode()).unwrap()
+            )
+            .is_ok()
+        );
+        if let Some(m) = table.blocks[0].as_mut() {
+            m.copies[1].len = BLOCK_SIZE + 1;
+        }
+        let root = store.write_mirrored(&table.encode()).unwrap();
+        assert!(matches!(
+            Pages::load(store, root),
+            Err(MetaError::PageTable(msg)) if msg.contains("page extent")
+        ));
     }
 
     proptest! {

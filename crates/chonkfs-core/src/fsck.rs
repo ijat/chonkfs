@@ -14,13 +14,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chonkfs_format::{
     BLOCK_SIZE, DATA_START, DirentRecord, ExtentMapping, ExtentRef, FileKind, InodeRecord,
-    MAX_NAME_LEN, NEXT_INO_KEY, ROOT_INO, XattrValue, decode_dirent_key, decode_extmap_key,
-    decode_inode_key, decode_xattr_key, dirent_key, name_key,
+    MAX_NAME_LEN, MIN_MAPPING_SPACING, NEXT_INO_KEY, ROOT_INO, XattrValue, decode_dirent_key,
+    decode_extmap_key, decode_inode_key, decode_xattr_key, dirent_key, name_key,
 };
 use chonkfs_meta::{Meta, VerifyReport};
 use redb::{ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable, TableError};
 
-use crate::data::MAX_FILE_SIZE;
 use crate::error::Result;
 use crate::pipeline::check_ids;
 use crate::schema::{DIRENT, EXTMAP, INODE, ORPHAN, SUPER, SYMLINK, XATTR};
@@ -409,9 +408,12 @@ impl Scan {
             };
         });
         // Rows come in key order: by inode, then offset.
-        let mut prev: Option<(u64, u64)> = None; // (ino, end of the previous mapping)
+        // (ino, start, end) of the previous mapping.
+        let mut prev: Option<(u64, u64, u64)> = None;
         for (ino, offset, mapping) in found {
-            let prev_end = prev.filter(|(p, _)| *p == ino).map(|(_, end)| end);
+            let before = prev
+                .filter(|(p, _, _)| *p == ino)
+                .map(|(_, start, end)| (start, end));
             let mapping = match mapping {
                 Ok(m) => m,
                 Err(e) => {
@@ -420,18 +422,19 @@ impl Scan {
                     continue;
                 }
             };
-            let end = self.check_mapping(ino, offset, &mapping, prev_end);
-            prev = Some((ino, end.unwrap_or(offset)));
+            let end = self.check_mapping(ino, offset, &mapping, before);
+            prev = Some((ino, offset, end.unwrap_or(offset)));
         }
     }
 
-    /// Checks one mapping; returns where it ends if that is well defined.
+    /// Checks one mapping against the previous one of the same file (its
+    /// start and end); returns where it ends if that is well defined.
     fn check_mapping(
         &mut self,
         ino: u64,
         offset: u64,
         m: &ExtentMapping,
-        prev_end: Option<u64>,
+        before: Option<(u64, u64)>,
     ) -> Option<u64> {
         let what = format!("inode {ino}: mapping at {offset}");
         match self.inodes.get(&ino) {
@@ -461,12 +464,18 @@ impl Scan {
             )),
             _ => {}
         }
-        if let Some(prev_end) = prev_end
-            && offset < prev_end
-        {
-            self.problems.add(format!(
-                "{what}: overlaps the previous mapping (ends {prev_end})"
-            ));
+        if let Some((prev_start, prev_end)) = before {
+            if offset < prev_end {
+                self.problems.add(format!(
+                    "{what}: overlaps the previous mapping (ends {prev_end})"
+                ));
+            } else if offset - prev_start < MIN_MAPPING_SPACING {
+                self.problems.add(format!(
+                    "{what}: starts {} bytes after the previous mapping (at least \
+                     {MIN_MAPPING_SPACING} required)",
+                    offset - prev_start
+                ));
+            }
         }
         self.stats.extents += 1;
         self.stats.stored_bytes = self
@@ -546,10 +555,6 @@ impl Scan {
                     if kind == FileKind::Symlink && !self.symlinks_seen.contains(&ino) {
                         self.problems
                             .add(format!("symlink {ino} has no target row"));
-                    }
-                    if kind == FileKind::File && rec.size > MAX_FILE_SIZE {
-                        self.problems
-                            .add(format!("file {ino}: size {} is out of range", rec.size));
                     }
                 }
             }

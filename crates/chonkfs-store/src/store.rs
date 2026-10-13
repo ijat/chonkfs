@@ -306,6 +306,15 @@ impl Store {
         if r.offset < DATA_START || !r.offset.is_multiple_of(BLOCK_SIZE) {
             return Err(corrupt("misaligned or inside the header area"));
         }
+        // Before allocating: an extent pointer is untrusted, and one claiming
+        // up to 4 GiB must not cost more than the image actually holds.
+        let image_end = self.backing.len()?;
+        if r.offset
+            .checked_add(u64::from(r.len))
+            .is_none_or(|end| end > image_end)
+        {
+            return Err(corrupt("beyond the end of the image"));
+        }
         let mut buf = vec![0; r.len as usize];
         self.backing.read_at(r.offset, &mut buf).map_err(|e| {
             if e.kind() == std::io::ErrorKind::UnexpectedEof {
