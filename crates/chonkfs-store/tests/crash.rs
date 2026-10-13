@@ -14,10 +14,17 @@ use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{CreateOptions, OpenOptions, Result, Store, StoreError};
 
 const ROUNDS: u32 = 12;
+/// Extent numbers from here on are big ones, to make the file long.
+const BIG: u32 = 100;
+const BIG_LEN: usize = 60_000;
 
 /// Deterministic payload for extent `j` of round `round`, of varied sizes.
 fn payload(round: u32, j: u32) -> Vec<u8> {
-    let len = 100 + (round as usize * 1777 + j as usize * 4099) % 9000;
+    let len = if j >= BIG {
+        BIG_LEN
+    } else {
+        100 + (round as usize * 1777 + j as usize * 4099) % 9000
+    };
     (0..len)
         .map(|k| (k as u32 ^ round ^ (j << 4)) as u8)
         .collect()
@@ -59,7 +66,17 @@ fn decode_meta(buf: &[u8]) -> (u32, Vec<(u32, u32, ExtentRef)>) {
 
 /// One round: three new extents, frees from two rounds back, new metadata.
 fn round(store: &Store, round: u32, live: &mut Vec<(u32, u32, ExtentRef)>) -> Result<u64> {
-    for j in 0..3 {
+    round_with(store, round, live, 0)
+}
+
+/// [`round`] with `big` more big extents, which the round after next frees.
+fn round_with(
+    store: &Store,
+    round: u32,
+    live: &mut Vec<(u32, u32, ExtentRef)>,
+    big: u32,
+) -> Result<u64> {
+    for j in (0..3).chain(BIG..BIG + big) {
         let e = store.write_extent(&payload(round, j))?;
         live.push((round, j, e));
     }
@@ -115,12 +132,9 @@ fn verify(store: &Store) -> u32 {
     round
 }
 
-/// `shrunk_rollback_ok`: a rollback root whose `data_end` lies past the end of
-/// the file is refused with `Truncated` rather than opened. That happens in
-/// plain operation too, for the commits after the file shrinks (the check is
-/// conservative: such a root's own extents are all below the new end), so a
-/// test that shrinks the file on purpose tolerates exactly that error.
-fn check_image(img: Vec<u8>, committed: Option<u32>, shrunk_rollback_ok: bool) {
+/// Every root retained in the header ring opens and verifies, however the file
+/// was shrunk, extended or cut short by a power loss on the way here.
+fn check_image(img: Vec<u8>, committed: Option<u32>) {
     let opened = Store::open(SimDisk::from_image(img.clone()), OpenOptions::default());
     let (store, _) = match (opened, committed) {
         (Ok(s), _) => s,
@@ -147,7 +161,6 @@ fn check_image(img: Vec<u8>, committed: Option<u32>, shrunk_rollback_ok: bool) {
         );
         match old {
             Ok((old, _)) => assert_eq!(verify(&old), got - k as u32, "rollback {k}"),
-            Err(StoreError::Truncated { .. }) if shrunk_rollback_ok => {}
             Err(e) => panic!("rollback {k}: {e}"),
         }
     }
@@ -192,7 +205,7 @@ fn survives_power_cut_at_every_write() {
         let committed = workload(&disk);
         assert!(disk.crashed());
         for img in disk.crash_images() {
-            check_image(img, committed, false);
+            check_image(img, committed);
             images += 1;
         }
     }
@@ -278,7 +291,7 @@ fn header_only_operations_survive_power_cut_at_every_write() {
                     }
                 }
                 drop(store);
-                check_image(img, Some(ROUNDS), matches!(op, HeaderOp::DropHistory));
+                check_image(img, Some(ROUNDS));
                 images += 1;
             }
         }
@@ -355,4 +368,64 @@ fn read_only_store_refuses_writes() {
         Err(StoreError::ReadOnly)
     ));
     assert!(matches!(store.commit(None), Err(StoreError::ReadOnly)));
+}
+
+/// Round 1 writes ten big extents that round 3 frees; the 16 rounds after
+/// that release the space and trim the file's tail while older roots, written
+/// when the file was longer, are still in the ring. Returns the last round
+/// whose commit returned Ok.
+fn shrinking_workload(disk: &Arc<SimDisk>) -> Option<u32> {
+    let store = Store::create(disk.clone(), CreateOptions::default()).ok()?;
+    let mut committed = 0;
+    let mut live = Vec::new();
+    for r in 1..=SHRINK_ROUNDS {
+        let big = if r == 1 { 10 } else { 0 };
+        if round_with(&store, r, &mut live, big).is_err() {
+            return Some(committed);
+        }
+        committed = r;
+    }
+    let _ = store.close();
+    Some(committed)
+}
+
+const SHRINK_ROUNDS: u32 = 20;
+
+/// The shrinking workload's file really gets shorter (or the test proves
+/// nothing), and every root of the ring opens and verifies after a power cut
+/// at every mutating call, including the ones that truncate the file.
+#[test]
+fn every_retained_root_survives_power_cut_while_the_file_shrinks() {
+    let clean = SimDisk::new();
+    assert_eq!(shrinking_workload(&clean), Some(SHRINK_ROUNDS));
+    let total = clean.ops();
+    let longest = (0..total)
+        .map(|n| {
+            let d = SimDisk::new();
+            d.crash_at(n);
+            shrinking_workload(&d);
+            d.crash_images().iter().map(Vec::len).max().unwrap_or(0)
+        })
+        .max()
+        .unwrap();
+    let end = clean.image().len();
+    assert!(
+        end + 400_000 < longest,
+        "the file should shrink by the big extents: {longest} -> {end}"
+    );
+
+    let mut images = 0;
+    for n in 0..total {
+        let disk = SimDisk::new();
+        disk.crash_at(n);
+        let committed = shrinking_workload(&disk);
+        assert!(disk.crashed());
+        for img in disk.crash_images() {
+            check_image(img, committed);
+            images += 1;
+        }
+    }
+    eprintln!("checked {images} crash images over {total} crash points");
+    // And the finished image, rolled back through the whole ring.
+    check_image(clean.image(), Some(SHRINK_ROUNDS));
 }

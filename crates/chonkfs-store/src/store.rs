@@ -14,7 +14,8 @@ use std::sync::{Mutex, MutexGuard};
 
 use chonkfs_format::{
     Access, AllocState, BLOCK_SIZE, Checksum, DATA_START, ExtentRef, FeatureSet, HEADER_SIZE,
-    Header, HeaderSlot, KNOWN_FEATURES, MirrorRef, ROOT_RING_LEN, RootSet, Settings, VolumeState,
+    Header, HeaderSlot, KNOWN_FEATURES, MirrorRef, PendingFree, ROOT_RING_LEN, Range, RootSet,
+    Settings, VolumeState,
 };
 use tracing::{debug, warn};
 
@@ -181,13 +182,42 @@ impl Store {
             });
         }
         header.roots.drain(..opts.rollback);
-        let root = header.roots[0];
-        if root.data_end > len {
-            return Err(StoreError::Truncated {
-                expected: root.data_end,
-                actual: len,
-            });
+        // Where the extent area ends in this file: the newest root's tail
+        // header fills the last `HEADER_SIZE` bytes.
+        let area_end = len.saturating_sub(HEADER_SIZE as u64) / BLOCK_SIZE * BLOCK_SIZE;
+        let mut clamped = false;
+        if header.roots[0].data_end > len {
+            // The newest root must lie inside the file: anything else is a
+            // truncated image. A rollback root may legitimately end past the
+            // file, because commits trim the tail: the allocator only trims
+            // space in its free list, space enters the free list only once
+            // every root in the ring is newer than the commit that freed it,
+            // so no root still retained references anything the trim cut
+            // off, and such a root's own `data_end` is just a stale upper
+            // bound. It opens if everything it points at directly (its
+            // allocator state and metadata root, both copies) lies inside
+            // the file; what they point at in turn is checked when it is
+            // read (`read_extent` refuses extents past the end) and by
+            // `verify`. Failing that, the image really is truncated.
+            let root = &header.roots[0];
+            let outside = if opts.rollback == 0 || area_end < DATA_START {
+                Some(root.data_end)
+            } else {
+                root_outside(root, area_end)
+            };
+            if let Some(expected) = outside {
+                return Err(StoreError::Truncated {
+                    expected,
+                    actual: len,
+                });
+            }
+            // From here the root's tail is the file's: nothing may allocate
+            // past the end into a hole, and the header-only commit `open`
+            // writes must not record an end the file doesn't have.
+            header.roots[0].data_end = area_end;
+            clamped = true;
         }
+        let root = header.roots[0];
 
         let report = OpenReport {
             slot: header.slot,
@@ -204,7 +234,10 @@ impl Store {
                 degraded_reads: 0,
             }),
         };
-        let state = AllocState::decode(&store.read_mirrored(&root.alloc)?)?;
+        let mut state = AllocState::decode(&store.read_mirrored(&root.alloc)?)?;
+        if clamped {
+            state = clamp_state(state, root.data_end);
+        }
         let mut alloc = Allocator::from_state(&state, root.data_end)?;
         {
             let mut g = store.lock()?;
@@ -643,6 +676,41 @@ fn extent_len(data: &[u8]) -> Result<u64> {
         .map_err(|_| StoreError::ExtentTooLarge(data.len()))
 }
 
+/// The end of the first extent of `root`'s allocator state or metadata root
+/// that doesn't lie inside the extent area ending at `area_end`.
+fn root_outside(root: &RootSet, area_end: u64) -> Option<u64> {
+    [Some(root.alloc), root.meta]
+        .into_iter()
+        .flatten()
+        .flat_map(|m| m.copies)
+        .map(|c| c.offset.saturating_add(u64::from(c.len)))
+        .find(|end| *end > area_end)
+}
+
+/// `state` without the space at or past `end` (a free or pending range that
+/// straddles it is cut at it): the file has no such space.
+fn clamp_state(state: AllocState, end: u64) -> AllocState {
+    let cut = |r: Range| {
+        (r.offset < end).then(|| Range {
+            len: r.len.min(end - r.offset),
+            ..r
+        })
+    };
+    AllocState {
+        free: state.free.into_iter().filter_map(cut).collect(),
+        pending: state
+            .pending
+            .into_iter()
+            .filter_map(|p| {
+                cut(p.range).map(|range| PendingFree {
+                    freed_in: p.freed_in,
+                    range,
+                })
+            })
+            .collect(),
+    }
+}
+
 fn read_header(backing: &(impl Backing + ?Sized), at: u64, len: u64) -> Result<Header> {
     if at + HEADER_SIZE as u64 > len {
         return Err(StoreError::Truncated {
@@ -1037,5 +1105,183 @@ mod tests {
             reopen(&disk, false).write_extent_below(b"x", u64::MAX),
             Err(StoreError::ReadOnly)
         ));
+    }
+
+    /// 10 extents of 100 KB written past the first commit and then freed, and
+    /// 16 more commits: the freed space is released and the tail trimmed
+    /// while older roots, written when the file was longer, are still in the
+    /// ring.
+    fn shrink_the_tail() -> (Arc<SimDisk>, Store, Vec<usize>) {
+        let (disk, store) = new_store();
+        store.write_extent(&[9; 100]).unwrap();
+        store.commit(None).unwrap();
+        let tail: Vec<_> = (0..10)
+            .map(|i| store.write_extent(&[i; 100_000]).unwrap())
+            .collect();
+        store.commit(None).unwrap();
+        for e in &tail {
+            store.free(e).unwrap();
+        }
+        let mut lens = Vec::new();
+        for _ in 0..16 {
+            store.commit(None).unwrap();
+            lens.push(disk.image().len());
+        }
+        (disk, store, lens)
+    }
+
+    fn open_root(disk: &Arc<SimDisk>, k: usize, writable: bool) -> Result<Store> {
+        Store::open(
+            SimDisk::from_image(disk.image()),
+            OpenOptions {
+                writable,
+                rollback: k,
+            },
+        )
+        .map(|(s, _)| s)
+    }
+
+    #[test]
+    fn every_retained_root_opens_after_the_tail_is_trimmed() {
+        let (disk, store, lens) = shrink_the_tail();
+        let longest = *lens.iter().max().unwrap();
+        assert!(
+            lens.last().unwrap() + 1_000_000 <= longest,
+            "the file shrank: {lens:?}"
+        );
+        let ring = store.header().unwrap().roots.len();
+        assert_eq!(ring, ROOT_RING_LEN);
+        store.close().unwrap();
+        let len = disk.image().len() as u64;
+        let mut past_the_end = 0;
+        for k in 0..ring {
+            let s = open_root(&disk, k, false).unwrap_or_else(|e| panic!("rollback {k}: {e}"));
+            let root = s.header().unwrap().roots[0];
+            past_the_end += usize::from(root.data_end > len);
+            // The allocator never hands out or holds space the file lacks.
+            assert!(s.data_end().unwrap() <= len);
+            let state = s.alloc_state().unwrap();
+            for r in state
+                .free
+                .iter()
+                .chain(state.pending.iter().map(|p| &p.range))
+            {
+                assert!(r.offset + r.len <= s.data_end().unwrap(), "{r:?}");
+            }
+            // Its own state is readable.
+            s.read_mirrored(&root.alloc).unwrap();
+        }
+        assert_eq!(past_the_end, 0, "open clamps a root's end to the file");
+        // Before the clamp, rollback roots from before the trim ended past
+        // the file (the case that used to be refused).
+        let raw = Header::decode(&disk.image()[..HEADER_SIZE]).unwrap();
+        let other = Header::decode(&disk.image()[HEADER_SIZE..2 * HEADER_SIZE]).unwrap();
+        let newest = if raw.sequence > other.sequence {
+            raw
+        } else {
+            other
+        };
+        assert!(
+            newest.roots.iter().any(|r| r.data_end > len),
+            "the scenario must have a root past the end: {:?}",
+            newest.roots
+        );
+    }
+
+    #[test]
+    fn a_writable_rollback_to_such_a_root_appends_inside_the_file() {
+        let (disk, store, _) = shrink_the_tail();
+        store.close().unwrap();
+        let len = disk.image().len() as u64;
+        let ring = ROOT_RING_LEN;
+        for k in 1..ring {
+            let s = open_root(&disk, k, true).unwrap_or_else(|e| panic!("rollback {k}: {e}"));
+            assert!(s.data_end().unwrap() <= len);
+            let e = s.write_extent(&[5; 3000]).unwrap();
+            assert!(e.offset < len, "allocated past the end of the file: {e:?}");
+            s.commit(None).unwrap();
+            // The header-only commit open wrote and the new commit both leave
+            // an image whose newest root opens strictly.
+            s.close().unwrap();
+        }
+        // Independent copies of the image, one rollback each.
+        let copy = SimDisk::from_image(disk.image());
+        let (s, _) = Store::open(
+            copy.clone(),
+            OpenOptions {
+                writable: true,
+                rollback: 3,
+            },
+        )
+        .unwrap();
+        s.commit(None).unwrap();
+        s.close().unwrap();
+        let reopened = reopen(&copy, false);
+        assert_eq!(
+            reopened.header().unwrap().roots.len(),
+            ROOT_RING_LEN - 3 + 1
+        );
+    }
+
+    #[test]
+    fn a_rollback_root_with_an_extent_past_the_end_is_refused() {
+        let (disk, store, _) = shrink_the_tail();
+        store.close().unwrap();
+        let len = disk.image().len() as u64;
+        let mut image = disk.image();
+        let slots = [&image[..HEADER_SIZE], &image[HEADER_SIZE..2 * HEADER_SIZE]]
+            .map(|b| Header::decode(b).unwrap());
+        let (at, header) = if slots[0].sequence > slots[1].sequence {
+            (0, slots[0].clone())
+        } else {
+            (HEADER_SIZE, slots[1].clone())
+        };
+        // Root 3 is past the end; its control opens.
+        assert!(header.roots[3].data_end > len);
+        open_root(&disk, 3, false).unwrap();
+        for which in 0..3 {
+            let mut bad = header.clone();
+            let root = &mut bad.roots[3];
+            let copy = match which {
+                0 => &mut root.alloc.copies[1],
+                1 => {
+                    &mut root
+                        .meta
+                        .get_or_insert(MirrorRef {
+                            copies: [root.alloc.copies[0]; 2],
+                        })
+                        .copies[0]
+                }
+                _ => &mut root.alloc.copies[0],
+            };
+            copy.offset = len;
+            image[at..at + HEADER_SIZE].copy_from_slice(&bad.encode().unwrap());
+            let err = Store::open(
+                SimDisk::from_image(image.clone()),
+                OpenOptions {
+                    writable: false,
+                    rollback: 3,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, StoreError::Truncated { .. }),
+                "{which}: {err}"
+            );
+            // The newest root and the roots inside the file are unaffected.
+            Store::open(SimDisk::from_image(image.clone()), OpenOptions::default()).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_newest_root_must_still_lie_inside_the_file() {
+        let (disk, store, _) = shrink_the_tail();
+        store.close().unwrap();
+        let mut image = disk.image();
+        image.truncate(image.len() - HEADER_SIZE - 4096);
+        // The tail copy is gone with it, but A and B are intact: the newest
+        // root now ends past the file.
+        let err = Store::open(SimDisk::from_image(image), OpenOptions::default()).unwrap_err();
+        assert!(matches!(err, StoreError::Truncated { .. }), "{err}");
     }
 }

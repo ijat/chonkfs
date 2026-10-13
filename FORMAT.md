@@ -228,6 +228,6 @@ In addition to those above, an image with `packed` satisfies (`chonkfs check` ve
 ## Opening
 1. Decode slots A and B; take the valid copy with the highest sequence number. Only if neither is valid, try the tail copy at `file length − 4096`.
 2. Check feature bits (above).
-3. Pick ring entry `rollback` (default 0). Its `data_end` must not exceed the file length (else: truncated image).
+3. Pick ring entry `rollback` (default 0). The newest root's `data_end` must not exceed the file length (else: truncated image). An older root's may: commits trim the file's tail, and no retained root references what the trim cut off (space reaches the free list only once every root in the ring is newer than the commit that freed it), so its `data_end` is a stale upper bound. Such a root opens if its allocator state and metadata root (both copies of each) lie inside the file, else it is refused as truncated; its allocator then ends at the extent area's real end (free and pending ranges past it are dropped) and its recorded `data_end` is lowered to match.
 4. Read the allocator state (first copy, else the mirror) and release pending frees allowed by the ring.
 5. A writable open performs a header-only commit with state = open; a clean close performs one with state = closed.
