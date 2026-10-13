@@ -373,3 +373,76 @@ pub fn attrs(v: &Volume) -> BTreeMap<u64, Attr> {
     walk(v, ROOT, &mut out);
     out
 }
+
+// ---- the root ring (crash tests) ----
+
+use chonkfs_core::fsck;
+use chonkfs_core::testing::ref_problems;
+use chonkfs_format::ROOT_RING_LEN;
+use chonkfs_store::StoreError;
+
+/// What [`check_ring`] saw: the ring's length, and which of the allowed
+/// trees the newest root showed.
+#[derive(Debug)]
+pub struct Seen {
+    pub ring: usize,
+    pub newest: usize,
+}
+
+/// Every root of an image's ring opens, passes fsck with exact refcounts and
+/// reads back: the newest shows one of `allowed`, an older one any of
+/// `known` (a state the image has been in). `open(k)` opens root `k`
+/// read-only (`OpenOptions::rollback`). The roots of `Store::create`'s and the
+/// format's own commits, which have no volume yet, are skipped.
+///
+/// # Panics
+///
+/// On the first thing that is wrong, saying which root.
+pub fn check_ring(
+    open: &dyn Fn(usize) -> Result<Store, StoreError>,
+    allowed: &[&Tree],
+    known: &[&Tree],
+) -> Seen {
+    let mut ring = 1;
+    let mut newest = 0;
+    let mut k = 0;
+    while k < ring {
+        let store = open(k).unwrap_or_else(|e| panic!("root {k} of {ring} doesn't open: {e}"));
+        if k == 0 {
+            ring = store.header().unwrap().roots.len();
+            assert!((1..=ROOT_RING_LEN).contains(&ring), "ring of {ring}");
+        }
+        if store.meta_root().unwrap().is_none() {
+            assert!(k > 0, "the newest root has no metadata");
+            k += 1;
+            continue;
+        }
+        let mut meta = Meta::open(Arc::new(store))
+            .unwrap_or_else(|e| panic!("root {k} of {ring}: metadata doesn't open: {e}"));
+        assert!(!meta.repaired_on_open(), "root {k}: redb needed repair");
+        let report = fsck(&mut meta).unwrap();
+        if !report.stats.has_file_system {
+            assert!(k > 0, "the newest root has no file system");
+            k += 1;
+            continue;
+        }
+        assert!(
+            report.is_ok(),
+            "root {k} of {ring}: fsck: {:#?}",
+            report.problems
+        );
+        let vol = Volume::open(meta, VolumeOptions::default()).unwrap();
+        let tree = snapshot(&vol);
+        let set = if k == 0 { allowed } else { known };
+        let Some(which) = set.iter().position(|t| **t == tree) else {
+            panic!("root {k} of {ring} shows a tree the image never had");
+        };
+        if k == 0 {
+            newest = which;
+        }
+        let problems = ref_problems(&vol);
+        assert!(problems.is_empty(), "root {k}: refcounts: {problems:#?}");
+        k += 1;
+    }
+    Seen { ring, newest }
+}

@@ -300,6 +300,16 @@ pub fn force_commit(vol: &Volume) {
     vol.shared.meta.commit().expect("commit");
 }
 
+/// [`force_commit`] that reports a failure instead of panicking: a crash
+/// test lets the disk lose power under it.
+///
+/// # Errors
+///
+/// As [`chonkfs_meta::Meta::commit`].
+pub fn try_force_commit(vol: &Volume) -> chonkfs_meta::Result<u64> {
+    vol.shared.meta.commit()
+}
+
 /// Opens the image bytes read-only and runs [`fsck`](crate::fsck): every
 /// invariant of the namespace and the data mappings, every checksum, no overlaps,
 /// no leaked space.
@@ -358,6 +368,17 @@ pub fn squeeze_with_codecs(
     codecs: &CodecRegistry,
 ) -> crate::Result<SqueezeReport> {
     vol.shared.squeeze(opts, codecs)
+}
+
+/// Drops every rollback root but the newest (the store's `drop_history`, the
+/// step `compact` takes between its commits) and returns how many went.
+/// Call it on an idle volume, right after a commit, as `compact` does.
+///
+/// # Errors
+///
+/// As the store call (a crash test lets the disk lose power under it).
+pub fn drop_history(vol: &Volume) -> chonkfs_store::Result<usize> {
+    vol.shared.meta.store().drop_history()
 }
 
 /// Holds the volume's squeeze lock while `body` runs, as a running pass

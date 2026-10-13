@@ -10,6 +10,13 @@
 //! The child is this test binary run again on `process_crash_child` with the
 //! job in the environment. It kills itself with SIGKILL rather than
 //! `abort()`: the same uncatchable death without a macOS crash report per run.
+//!
+//! A second pair, `process_crash_squeeze_child` and the test that runs it,
+//! does the same to the M4 background operations on a real image file: a
+//! squeeze pass (killed at a seeded unit or a seeded moment), a relocation
+//! pass and a compaction (killed at a seeded moment or between passes). They
+//! change no file, so the image must show the base tree, with every root
+//! still in its ring readable.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
@@ -23,9 +30,9 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chonkfs_core::testing::{OWNER, START, fixture};
-use chonkfs_core::{ManualClock, Volume, VolumeOptions, fsck};
-use chonkfs_format::{CREATE_FEATURES, Settings};
+use chonkfs_core::testing::{OWNER, START, fixture, ref_problems, set_race_hook};
+use chonkfs_core::{ManualClock, SqueezeOptions, Volume, VolumeOptions, fsck};
+use chonkfs_format::{CREATE_FEATURES, Level, Settings};
 use chonkfs_meta::Meta;
 use chonkfs_store::{CreateOptions, FileBacking, OpenOptions, Store};
 use chonkfs_vfs::{Filesystem, Ino, SetAttr};
@@ -286,17 +293,12 @@ fn open_image(path: &Path, writable: bool) -> Meta {
     Meta::open(Arc::new(store)).unwrap()
 }
 
-/// Runs the child to its death; returns the last operation count it reported
-/// committed.
-fn run_child(path: &Path, seed: u64) -> usize {
+/// Runs the child `test` to its death, with its job in `env`; returns the
+/// last operation count it reported committed.
+fn run_child(test: &str, env: &str, path: &Path, seed: u64) -> usize {
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "process_crash_child",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env(JOB_ENV, format!("{}|{seed}", path.display()))
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(env, format!("{}|{seed}", path.display()))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -342,7 +344,7 @@ fn recovery_after_process_death_lands_on_an_operation_prefix() {
         make_image(&path);
         let ops = ops_for(seed);
         assert_eq!(ops.len(), OPS);
-        let committed = run_child(&path, seed);
+        let committed = run_child("process_crash_child", JOB_ENV, &path, seed);
         reported.insert(committed);
         let states = model_states(&ops);
 
@@ -388,4 +390,233 @@ fn recovery_after_process_death_lands_on_an_operation_prefix() {
         landed.iter().any(|(c, j)| j > c) || landed.iter().any(|(_, j)| *j > 0),
         "no run recovered anything: {landed:?}"
     );
+}
+
+// ---- M4: squeeze, relocation and compaction ----
+
+const SQUEEZE_JOB_ENV: &str = "CHONKFS_CRASH_SQUEEZE_CHILD";
+const SQUEEZE_SEEDS: u64 = 16;
+const MIB: usize = 1 << 20;
+
+/// SIGKILL to this process; returns never (the signal arrives first).
+fn die() -> ! {
+    rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL)
+        .unwrap();
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn die_after(ms: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(ms));
+        die();
+    });
+}
+
+fn squeeze_options() -> SqueezeOptions {
+    SqueezeOptions {
+        threads: 2,
+        level: Some(Level::Balanced),
+        // Several commits, so a death can also land between them.
+        commit_every: 400_000,
+        ..SqueezeOptions::default()
+    }
+}
+
+fn volume_on(path: &Path, writable: bool) -> Volume {
+    Volume::open(
+        open_image(path, writable),
+        VolumeOptions {
+            clock: Arc::new(ManualClock::new(START)),
+            ..VolumeOptions::default()
+        },
+    )
+    .unwrap()
+}
+
+/// The M4 child: seed % 4 picks the operation and the death. It never mounts
+/// anything.
+#[test]
+fn process_crash_squeeze_child() {
+    let Ok(job) = std::env::var(SQUEEZE_JOB_ENV) else {
+        return;
+    };
+    let mut parts = job.split('|');
+    let path = parts.next().unwrap().to_owned();
+    let seed: u64 = parts.next().unwrap().parse().unwrap();
+    let mut rng = Rng::new(seed ^ 0xfeed_f00d);
+    let vol = volume_on(Path::new(&path), true);
+    let counter = std::sync::atomic::AtomicUsize::new(0);
+    let kill_at = |point: &'static str, nth: usize| {
+        move |at: &'static str| {
+            if at == point && counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == nth
+            {
+                die();
+            }
+        }
+    };
+    match seed % 4 {
+        // Squeeze, killed between two units.
+        0 => {
+            let nth = 1 + rng.below(3);
+            let hook = kill_at("squeeze:before-apply", nth);
+            set_race_hook(&vol, hook);
+            let _ = vol.squeeze(&squeeze_options());
+        }
+        // Squeeze, killed at a seeded moment: mid-pack, mid-commit.
+        1 => {
+            die_after(2 + rng.below(80) as u64);
+            let _ = vol.squeeze(&squeeze_options());
+        }
+        // Relocation and compaction, killed at a seeded moment.
+        2 => {
+            die_after(2 + rng.below(80) as u64);
+            let _ = vol.relocate();
+            let _ = vol.compact();
+        }
+        // Compaction, killed after one of its passes.
+        _ => {
+            let nth = 1 + rng.below(2);
+            let hook = kill_at("compact:pass", nth);
+            set_race_hook(&vol, hook);
+            let _ = vol.compact();
+        }
+    }
+    // The operation was faster than the death: die right after it.
+    die();
+}
+
+fn put_all(v: &Volume, ino: Ino, data: &[u8]) {
+    for (i, part) in data.chunks(MIB).enumerate() {
+        put(v, ino, (i * MIB) as u64, part);
+    }
+}
+
+/// Builds an image of small files and a 2.5 MiB file at `path`; with
+/// `squeezed`, squeezes it and deletes half of it, so compaction has
+/// something to do. Returns every tree the image has had (one per commit).
+fn build_image(path: &Path, squeezed: bool) -> Vec<Tree> {
+    make_image(path);
+    let v = volume_on(path, true);
+    let mut known = vec![snapshot(&v)];
+    let docs = mkdir(&v, ROOT, "docs");
+    for i in 0..30u64 {
+        file_with(
+            &v,
+            docs,
+            &format!("t{i}"),
+            &text(i % 5, 3000 + 700 * i as usize),
+        );
+    }
+    let big = touch(&v, ROOT, "big");
+    put_all(&v, big, &[text(9, 2 * MIB), noise(5, 500_000)].concat());
+    v.commit_now().unwrap();
+    known.push(snapshot(&v));
+    if squeezed {
+        v.squeeze(&SqueezeOptions {
+            threads: 2,
+            level: Some(Level::Balanced),
+            ..SqueezeOptions::default()
+        })
+        .unwrap();
+        v.commit_now().unwrap();
+        known.push(snapshot(&v));
+        v.unlink(&CTX, ROOT, b"big").unwrap();
+        for i in (0..30).step_by(2) {
+            v.unlink(&CTX, docs, format!("t{i}").as_bytes()).unwrap();
+        }
+        v.commit_now().unwrap();
+        known.push(snapshot(&v));
+    }
+    v.close().unwrap();
+    known
+}
+
+#[test]
+fn recovery_after_process_death_during_squeeze_relocation_and_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("raw.chonk");
+    let squeezed = dir.path().join("squeezed.chonk");
+    let known_raw = build_image(&raw, false);
+    let known_squeezed = build_image(&squeezed, true);
+    let (raw_bytes, squeezed_bytes) = (
+        std::fs::read(&raw).unwrap(),
+        std::fs::read(&squeezed).unwrap(),
+    );
+
+    let mut touched = 0;
+    let mut rings = BTreeSet::new();
+    for seed in 0..SQUEEZE_SEEDS {
+        let compacting = seed % 4 >= 2;
+        let (base, known, base_bytes) = if compacting {
+            (&squeezed, &known_squeezed, &squeezed_bytes)
+        } else {
+            (&raw, &known_raw, &raw_bytes)
+        };
+        let path = dir.path().join(format!("seed{seed}.chonk"));
+        std::fs::copy(base, &path).unwrap();
+        run_child("process_crash_squeeze_child", SQUEEZE_JOB_ENV, &path, seed);
+        touched += usize::from(std::fs::read(&path).unwrap() != *base_bytes);
+
+        // The operations change no file: the base tree, every root readable.
+        let known: Vec<&Tree> = known.iter().collect();
+        let tree = *known.last().unwrap();
+        let seen = check_ring(
+            &|rollback| {
+                Store::open(
+                    FileBacking::open(&path, false).unwrap(),
+                    OpenOptions {
+                        writable: false,
+                        rollback,
+                    },
+                )
+                .map(|(store, _)| store)
+            },
+            &[tree],
+            &known,
+        );
+        rings.insert(seen.ring);
+
+        // Recovery: the same tree, and the interrupted operation can be run
+        // again to its end.
+        let vol = volume_on(&path, true);
+        assert!(
+            snapshot(&vol) == *tree,
+            "seed {seed}: recovery changed the tree"
+        );
+        let problems = ref_problems(&vol);
+        assert!(problems.is_empty(), "seed {seed}: refcounts: {problems:#?}");
+        if compacting {
+            let report = vol.compact().unwrap();
+            eprintln!("seed {seed}: compacted after the death: {report:?}");
+        } else {
+            let report = vol.squeeze(&squeeze_options()).unwrap();
+            eprintln!("seed {seed}: squeezed after the death: {report:?}");
+            vol.close().unwrap();
+        }
+        let mut meta = open_image(&path, false);
+        assert!(!meta.repaired_on_open(), "seed {seed}: redb needed repair");
+        let report = fsck(&mut meta).unwrap();
+        assert!(
+            report.is_ok(),
+            "seed {seed} after rerun: {:#?}",
+            report.problems
+        );
+        let vol = Volume::open(meta, VolumeOptions::default()).unwrap();
+        assert!(
+            snapshot(&vol) == *tree,
+            "seed {seed}: the rerun changed the tree"
+        );
+        assert!(
+            ref_problems(&vol).is_empty(),
+            "seed {seed}: refcounts after the rerun"
+        );
+    }
+    eprintln!(
+        "images changed before the death: {touched} of {SQUEEZE_SEEDS}; ring lengths {rings:?}"
+    );
+    // The instrument must see deaths after work began, not only before it.
+    assert!(touched >= 3, "the children died too early: {touched}");
+    assert!(rings.len() >= 2, "ring lengths seen: {rings:?}");
 }
