@@ -15,6 +15,7 @@ FORMAT.md      on-disk format spec (keep in sync with crates/chonkfs-format)
 STATE.md       resume point for the next agent
 crates/        product code (Cargo workspace; layout below)
 tests/fixtures/images/<version>/   golden images, read by crates/chonkfs-meta/tests/golden.rs and crates/chonkfs-core/tests/golden.rs
+bench/         benchmark vs APFS (bench.sh, results/, README.md)
 spikes/        throwaway experiments, not product code (see spikes/CLAUDE.md)
 ```
 
@@ -35,7 +36,7 @@ spikes/        throwaway experiments, not product code (see spikes/CLAUDE.md)
 ## Engineering standards
 The user expects idiomatic best practice, clean code, a sound project structure and extension points that make future add-ons (NFS, encryption, new codecs, Linux/Windows, snapshots) cheap. Concretely:
 
-**Target workspace layout** (create crates as milestones need them, keep the boundaries):
+**Target workspace layout** (create crates as milestones need them, keep the boundaries; built so far: format, store, meta, vfs, core, mount-fuse, cli):
 ```
 crates/
   chonkfs-format/      on-disk types + (de)serialization, versioning, feature flags; no I/O
@@ -57,7 +58,8 @@ apps/macos/          chonkfs.app (Swift), later
   - On-disk codec ids and feature bits are stable and never reused.
 - **Errors:** `thiserror` enums in library crates, `anyhow` only in binaries. No `unwrap`/`expect`/`panic!` in library code paths except provable invariants with a comment. Map to errno only at the adapter edge.
 - **Unsafe:** only in FFI/adapter crates. Every block gets a `// SAFETY:` comment; the safe wrapper upholds the invariants.
-- **Quality gates** before calling work done: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`. Unit tests next to the code; crash, fuzz and property tests (`proptest`) for format/store; integration tests mount a real volume.
+- **Quality gates** before calling work done: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`. Unit tests next to the code; crash, fuzz and property tests (`proptest`) for format/store/core; integration tests mount a real volume. Run the gates with `CHONKFS_REQUIRE_FUSE=1` (a missing libfuse3 is then a build error instead of a stub adapter) on this Mac; CI builds the stub.
+- **Mount tests** are `#[ignore]` and need `CHONKFS_MOUNT_TESTS=1`, one at a time: `CHONKFS_MOUNT_TESTS=1 cargo test -p chonkfs-cli --test posix --test e2e --test mount -- --ignored --test-threads=1` and `-p chonkfs-mount-fuse --test smoke` (same flags). `e2e` also needs `CHONKFS_FSX=<path to fsx 0.3.2>` (installed outside the repo, see `crates/chonkfs-cli/tests/e2e.rs`). Run the gated suites ≥ 5 times in a row after touching the mount path: some bugs only show on the third run.
 - **Style:** small modules with one job, descriptive names, doc comments (`///`) on public items explaining *why*, no dead code or commented-out code, no premature generalisation beyond the extension points above.
 - **Logging:** `tracing` (structured), no `println!` in libraries.
 - **Format changes:** follow DECISIONS.md → Versioning & upgrades. Add a feature bit (compat/ro_compat/incompat, chosen honestly), never reuse ids, never remove a decoder, update `FORMAT.md` and DESIGN.md §4, and add a golden fixture image in the same change. Never auto-upgrade an image on mount.
@@ -65,4 +67,8 @@ apps/macos/          chonkfs.app (Swift), later
 ## Conventions
 - Rust 2024 edition rules: `#[unsafe(no_mangle)]`, `unsafe extern "C" {}`.
 - Unmount everything you mounted and stop background servers before you finish.
-- Benchmark claims need numbers from `spikes/r2-bakeoff/bench.sh` (or its successor) against an APFS baseline; sanity-check implausibly fast results.
+- **Mount safety (a wedged mount can only be cleared by the user; DECISIONS.md → Milestone 3, P18):**
+  - **T1** Never SIGKILL or SIGSTOP a process that serves a mount. Stop daemons with `chonkfs eject`, `/sbin/umount <mnt>`, or SIGTERM/SIGINT.
+  - **T2** Never run `diskutil` on a chonkfs mount point or a path inside one (it can target the system volume).
+  - **T3** Run every command that may touch a mount whose daemon could be dead (`umount`, `mount` with no arguments, `df`, `stat`/`ls` of the mount point) with a bounded wait (≤ 10 s, polling; e.g. `perl -e 'alarm 10; exec @ARGV' …`). A timeout means wedged: stop and report the stuck pid; no retry, no `umount -f` without a live daemon, no killing system processes, no reboot.
+- Benchmark claims need numbers from `bench/bench.sh` against an APFS baseline; sanity-check implausibly fast results.

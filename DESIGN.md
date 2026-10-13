@@ -133,16 +133,29 @@ projects/                 any folder; several images can live side by side
 
 ## 5. Write path and squeeze
 
-1. **Hot path:** writes land in a per-file buffer, then get flushed as chunks compressed with zstd level 1 (or stored raw if a sample barely compresses). A commit happens on `fsync`, roughly every 5 s, or on eject: data → `F_FULLFSYNC` → header → `F_FULLFSYNC`.
+1. **Hot path:** writes land in a per-file buffer, then get flushed as chunks compressed with zstd level 1 (or stored raw if a sample barely compresses). *(M3, as built: no buffer and no compression yet. Every write call becomes new extents plus one metadata transaction; the buffer comes with the codec work, DECISIONS.md → D4.)* Commits are scheduled, not triggered by `fsync` (see Durability below). A commit is data → `F_FULLFSYNC` → header → `F_FULLFSYNC`.
 2. **Squeeze** runs when idle (no writes for N seconds, on AC power) or via `chonkfs squeeze`:
    - Pick cold data: unchanged for more than T minutes, still lightly compressed, or in packs with less than 50% live data.
    - Regroup small files by type and similarity, retrain dictionaries, recompress at the preset level.
    - **Write the new copy → decompress it and verify its hash → commit → only then free the old copy.**
    - Compact and truncate the tail.
-3. Hard links and rename are metadata-only. `mmap` gets no special handling: reads go through the page cache and writes come back to us as ordinary writes. Its behaviour under FSKit is UNVERIFIED (*risk R2*).
+3. Hard links and rename are metadata-only. `mmap` gets no special handling: reads go through the page cache and writes come back to us as ordinary writes. **Verified (M3):** `mmap` read, write and `msync` work under FSKit, and `fsx` ran 4 × 10,000 operations with mmap reads and writes on, matching its model (DECISIONS.md → Milestone 3 — POSIX findings).
+
+### Durability (as built in M3)
+
+macOS's FSKit backend never passes `fsync`, `F_FULLFSYNC`, `F_BARRIERFSYNC` or `sync(1)` to a FUSE file system (spike r3, P9), so chonkfs can't commit "when the app asks". It commits on a schedule instead (DECISIONS.md → D17):
+
+- **Default:** a commit begins about 1 s (`settle`) after the last change, at least every 5 s (`interval`) while changes keep coming, and at eject, SIGTERM and unmount. A clean volume never commits.
+- **`chonkfs mount --sync`:** every change is committed before its call returns (group commit, so concurrent writers share one). Durable when the syscall returns; a commit is two `F_FULLFSYNC`s (about 10 ms measured), so this is slow (DECISIONS.md → Milestone 3 — benchmark).
+- **After a crash or power loss** the volume equals its state at one commit: everything before it, nothing after, in order (a commit holds whole operations; an interrupted write larger than 1 MiB can be partly present). Saving through write-temp-then-rename gives the old or the new file, never a torn one, even without `fsync`. Up to 8 older roots stay readable (`chonkfs check --rollback`).
+- **What an app's `fsync` does:** it succeeds and nothing more. The data already reached chonkfs when `write(2)` returned; durability follows the schedule above.
+
+> **User text** (README; `chonkfs mount --help` carries a shortened form): chonkfs commits about 1 s after activity stops, at least every 5 s while busy, and on eject. A crash or power loss rolls the volume back to its last commit: consistent and in order, but later changes are lost. `fsync`/`F_FULLFSYNC` succeed without forcing a commit, because macOS's FSKit backend doesn't pass them to FUSE file systems. Use `chonkfs eject` (or mount with `--sync`, slower) when data must be on disk now.
+
+Adapters whose OS delivers `fsync` (a Linux FUSE adapter, NFS, WinFsp) get the barrier through `Filesystem::fsync`, which the core implements as a real commit.
 
 ## 5a. Dev-machine performance
-- **Bottleneck = per-call overhead** (`stat`/`open`/lookup crossing into our process), not decompression. The main lever is **kernel caching** with long attribute, name and data lifetimes via `DataCacheHandler`. This is safe because chonkfs holds an exclusive lock. Effect UNVERIFIED until spike R2.
+- **Bottleneck = per-call overhead** (`stat`/`open`/lookup crossing into our process), not decompression. The main lever was meant to be **kernel caching** with long attribute, name and data lifetimes. **Measured (M3):** under macFUSE's FSKit backend that lever doesn't exist: FSKit ignores the attribute and entry timeouts, re-fetches attributes only after its own mutations, and sends one `ACCESS` round trip per `stat` whether or not the file system implements it (about 145 µs per `stat` against 1.4 µs on APFS, spike r3 P16/P19). `DataCacheHandler` belongs to the shelved own-FSKit route. What chonkfs can still do is avoid adding round trips (fewer requests per create, readdirplus-style batching, cheaper metadata transactions): see STATE.md follow-ups.
 - **Compression by activity:** per-inode rewrite counter and last-write time.
   - Hot = LZ4 or raw, never squeezed.
   - Warm = zstd-1.
@@ -151,7 +164,7 @@ projects/                 any folder; several images can live side by side
 - **Two pack layouts:** hot and warm data go in small packs (64–256 KiB) grouped by folder and compressed with per-type dictionaries, for read locality. Squeeze rewrites cold data into large packs grouped by type and similarity, for ratio.
 - **`.chonkrules`** (gitignore syntax, or an xattr `chonkfs.policy`): `fast` = always hot codec; `passthrough` = contents live in a host-disk directory next to the image's state and are not compressed. Default rules mark `target/`, `build/`, `DerivedData/` and `*.o` as `fast`.
 - **Host decompressed cache:** default 10 GB LRU in `~/Library/Caches/chonkfs/<image-uuid>/`, keyed and checked by chunk BLAKE3; the RAM LRU sits in front of it. **Must be disabled or encrypted when encryption ships.**
-- **Parallelism:** multi-threaded request handling; compression runs on background threads; writes return once buffered; `fsync` is honoured with `F_FULLFSYNC`.
+- **Parallelism:** multi-threaded request handling; compression runs on background threads; writes return once buffered. `fsync` is a barrier in the core (`F_FULLFSYNC` commit) for adapters that deliver it; under macFUSE's FSKit backend it never arrives, see Durability in §5.
 
 ## 6. Compression pipeline
 
@@ -179,24 +192,27 @@ Crates:
 - Open/close: `chonkfs check --deep` exists; a normal mount only checks the header and the root checksum.
 
 ## 8. UX
-- CLI: `chonkfs create | mount | eject | info | squeeze | scrub | check | set`. Levels: `none | balanced | max`. Create defaults: `--level balanced --recovery 5%`, case-insensitive, growing with no cap.
+- CLI: `chonkfs create | mount | eject | info | squeeze | scrub | check | set`. **Built (M3):** `create`, `check`, `mount`, `eject`. `chonkfs mount IMAGE [MOUNTPOINT]` (default `/Volumes/<image name>`; any existing directory works) runs in the background and prints `mounted …` once the mount is live; `--foreground` serves in the calling process (Ctrl-C or SIGTERM unmounts), `--readonly`, `--sync` (see Durability, §5), `--log-file`. `chonkfs eject TARGET` (mount point or image) unmounts and waits until the image is closed; exit 1 = files still open, `--force` unmounts anyway; exit 2 = could not eject. Mounts are tracked in `~/Library/Application Support/chonkfs/mounts/`, daemon logs in `~/Library/Logs/chonkfs/`. Levels: `none | balanced | max`. Create defaults: `--level balanced --recovery 5%`, case-insensitive, growing with no cap.
 - **chonkfs.app:** host app that owns the `.chonk` file type; on double-click it starts the chonkfs daemon (libfuse, `-o backend=fskit`) and opens Finder. A menu bar item lists mounted images with their compression ratio, squeeze progress and an eject button. First run checks that macFUSE is installed and its FSKit extension is enabled. Note: enable it via **By Category → File System Extensions**; the By App toggle doesn't stick on macOS 27.0.1.
 - Finder shows the **real host free space**.
+- **Stuck mount.** If the chonkfs daemon dies without unmounting (`kill -9`, a crash), macOS keeps listing the mount and programs that touch it (`mount`, `df`, Finder, `ls` of the mount point) can hang in an uninterruptible state; the image itself is fine and consistent as of its last commit (`chonkfs check`). chonkfs never kills a serving daemon and `chonkfs eject` refuses to touch a mount whose daemon is gone (it says so and removes the registry entry). Don't run `diskutil` on the mount path (it can target the system volume). Clearing the stuck mount has needed the user (DECISIONS.md → Milestone 3, P18); in the one observed case, terminating macFUSE's FSKit module process dropped it from the mount table.
 
 ## 9. Risks and spikes (do these first, in order)
 
 | # | Risk | Spike | Kill / fallback |
 |---|---|---|---|
 | R1 | ~~FSKit mount of a file~~ **Done:** own FSKit needs a paid account; macFUSE FSKit backend works without kext or reboot | — | — |
-| R2 | macFUSE-FSKit too slow for millions of small files | Benchmark the real core through the libfuse adapter (`spikes/r2-bakeoff/bench.sh`) against APFS | Tune caching; NFS add-on; own FSKit with a paid account |
+| R2 | macFUSE-FSKit too slow for millions of small files | Benchmark the real core through the libfuse adapter (`bench/bench.sh`) against APFS | Tune caching; NFS add-on; own FSKit with a paid account |
+| | **M3 status: measured, open.** On a 36k-file React/Vite tree chonkfs is 11–95× slower than APFS on metadata-heavy steps (`find` 47×, `du` 95×, copy-in 33×, `rm -rf` 30×) and 2.3–3.9× on `tsc`/`vite build`. FSKit's per-`stat` floor explains only a part (≈ 6 s of `find`'s 13.7 s); where the rest goes is unprofiled. A self-build runs inside a volume, but chonkfs is not yet at the "tools never notice" bar. Fallbacks unchanged; profiling and fewer round trips come first (STATE.md). | | |
 | R3 | ~~redb inside our single file doesn't fit our commit ordering or metadata mirroring~~ **Done (M2):** fits; power-cut test passes | — | — |
 | R4 | Squeeze CPU and disk I/O hurts foreground work | Measure on a 50 GB dev tree | Throttle, run only on AC power / when idle, nice levels |
 | R5 | POSIX corners (rename over open files, hard links, xattrs, locks, mmap) break git or IDE tooling | Run the `pjdfstest` and `fsx` test suites plus the git test suite inside a mounted volume | Fix it or document the limits |
+| | **M3 status: closed with documented limits.** Own conformance suite (21 tests), `fsx` (4 seeds × 10,000 ops, mmap on), and a `git clone` + `git fsck` + `cargo build` + `cargo test -p chonkfs-format` of this repository inside a volume pass; `pjdfstest` was not run (needs root, unsupported on macOS). Limits: `RENAME_SWAP`/`exchangedata` act as a plain rename, `fsync` is a no-op, locks are kernel-local, mode bits are advisory, xattr values above 64 KiB are refused, `ctime` after `setxattr` is stale in the live view (DECISIONS.md → Milestone 3). | | |
 
 ## 10. Milestones
 1. ~~Spikes R1 + R2: decide the mount layer~~ **Done:** macFUSE FSKit backend (see DECISIONS.md).
 2. ~~**Core store:** container, headers, redb backend, allocator, commit, crash-test harness, `create`/`check`. No compression yet.~~ **Done.**
-3. **VFS + libfuse adapter:** full read/write, passes basic POSIX tests; then benchmark (R2).
+3. ~~**VFS + libfuse adapter:** full read/write, passes basic POSIX tests; then benchmark (R2).~~ **Done** (pending review and merge): `chonkfs-vfs`, `chonkfs-core`, `chonkfs-mount-fuse`, `chonkfs mount`/`eject`, fsck; benchmark recorded, R2 stays open (§9).
 4. **Codec pipeline:** detection, packs, dedup, zstd/LZMA, squeeze, compaction.
 4b. **Sync-friendly split images:** ~512 MB slices, active vs sealed slices, per-slice throttled/scheduled squeeze, sync-safe handoff (DECISIONS.md → Sync-friendly mode).
 5. **Safety:** Reed-Solomon recovery data, scrub, rollback, fuzzing.

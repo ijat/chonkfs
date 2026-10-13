@@ -11,9 +11,11 @@
 </p>
 
 > [!WARNING]
-> **chonkfs is early in development. There is no usable release yet.** The crash-safe container
-> and `chonkfs create` / `chonkfs check` exist; nothing can be mounted or stored in an image yet.
-> Numbers below are goals or estimates until benchmarks are published.
+> **chonkfs is early in development. There is no release yet.** You can create an image, mount it
+> read-write through macFUSE, use it like a folder (git, builds and `fsx` run inside it) and eject
+> it, with crash-safe commits. **Nothing is compressed yet** (compression is milestone 4), and it
+> is far slower than APFS on metadata-heavy work (see [Performance](#performance-today)).
+> Compression numbers below are goals or estimates until benchmarks are published.
 
 ## Why
 
@@ -44,29 +46,53 @@ and the alternatives each miss something:
 
 Rough expectation for a typical 200 GB dev folder: about **half the size**. That's an estimate, not a measurement: dependencies and build output shrink a lot, while git history and media barely shrink.
 
-## Requirements (planned)
+## Requirements
 
-- macOS 27 or later (Linux and Windows adapters come later; the core is OS-neutral).
+- macOS 27 or later, Apple Silicon (Linux and Windows adapters come later; the core is OS-neutral).
 - [macFUSE](https://macfuse.github.io/) 5.x with its **FSKit backend** enabled. No kernel extension and no reboot. Enable it in *System Settings → General → Login Items & Extensions → By Category → File System Extensions*.
 
 ## Roadmap
 
 1. ~~Design and mount-layer spikes~~ ✅
 2. ~~Core store: single-file container, crash-safe commits, metadata, `create` / `check`~~ ✅
-3. File-system core + libfuse adapter, POSIX tests, benchmarks
+3. ~~File-system core + libfuse adapter, POSIX tests, benchmarks~~ ✅ (pending review)
 4. Compression pipeline: type detection, packing, deduplication, squeeze
 5. Sync-friendly split images: ~512 MB slices so Syncthing/Dropbox only rescan and send what changed
 6. Safety: recovery data, scrub, rollback, fuzzing
 7. `chonkfs.app`: double-click mounting and a menu bar item
 8. Later: encryption, snapshots, JPEG/zip recompression, NFS add-on, parity across slices, Linux, Windows
 
-## Building
+## Building and using
 
 ```sh
-cargo build --release          # binary: target/release/chonkfs
+cargo build --release          # binary: target/release/chonkfs (needs macFUSE's headers to build the mount support)
 chonkfs create work.chonk      # new empty image
-chonkfs check work.chonk       # verify headers, every metadata copy, allocator, database
+chonkfs mount work.chonk       # mounts at /Volumes/work; or: chonkfs mount work.chonk ~/some/empty/dir
+chonkfs eject /Volumes/work    # unmount and wait until the image is closed
+chonkfs check work.chonk       # verify headers, every metadata copy, allocator, database, file system
 ```
+
+`chonkfs mount` runs in the background and prints `mounted …` once the volume is live; `--foreground` serves in the terminal (Ctrl-C unmounts), `--readonly` refuses all changes, `--sync` makes every change durable before it returns (much slower). Logs go to `~/Library/Logs/chonkfs/`.
+
+### When your data reaches the disk
+
+chonkfs commits about 1 s after activity stops, at least every 5 s while busy, and on eject. A crash or power loss rolls the volume back to its last commit: consistent and in order, but later changes are lost. `fsync`/`F_FULLFSYNC` succeed without forcing a commit, because macOS's FSKit backend doesn't pass them to FUSE file systems. Use `chonkfs eject` (or mount with `--sync`, slower) when data must be on disk now.
+
+### Known limits on macOS
+
+- `renamex_np(RENAME_SWAP)` and `exchangedata` act as a plain rename (macFUSE 5.4 doesn't tell the file system which one was asked for).
+- File permission bits are advisory: FSKit doesn't enforce them (even for the owner), so don't rely on them to keep other local users out. Whether other users can reach a mount at all was not tested. Ownership is stored. The mount is `nosuid,nodev`.
+- Extended attribute values above 64 KiB are refused (large resource forks may fail to copy). Setting an xattr to an empty value with plain `setxattr` removes it; removing a missing attribute succeeds.
+- `ctime` right after `setxattr` can look stale until the volume is remounted (FSKit re-reads attributes only after its own changes).
+- `flock`/`fcntl` locks work between processes on the same Mac (the kernel handles them); they aren't visible inside the image.
+
+### If a mount gets stuck
+
+If the chonkfs process dies without unmounting (for example `kill -9`), macOS can keep listing the mount, and programs that touch it (`mount`, `df`, Finder, `ls`) may hang. The image is fine: run `chonkfs check work.chonk`. Always stop a mounted volume with `chonkfs eject` (or SIGTERM / Ctrl-C), never `kill -9`, and don't run `diskutil` on the mount path. `chonkfs eject` on a mount whose process is gone says so and clears its record, but it can't clear macOS's side; that has needed help from the user (see [`DECISIONS.md`](DECISIONS.md) → Milestone 3, P18).
+
+### Performance today
+
+First measurement against APFS (a 36,069-file React/Vite tree, 325 MB, copied in and then scanned, searched, type-checked and built; median of 3): `tsc` 2.3x slower, `vite build` 3.9x, `rg` 11.7x, `git status` 11.5x, copy-in 33x, `rm -rf` 30x, `find` 47x, `du` 95x. Every call crosses FSKit (about 145 µs per `stat` against 1.4 µs on APFS) and chonkfs hasn't been profiled or tuned yet. Details: [`DECISIONS.md`](DECISIONS.md) → Milestone 3 — benchmark vs APFS; method in [`bench/README.md`](bench/README.md).
 
 ## Docs
 
@@ -75,6 +101,7 @@ chonkfs check work.chonk       # verify headers, every metadata copy, allocator,
 - [`FORMAT.md`](FORMAT.md): the on-disk format spec.
 - [`STATE.md`](STATE.md): where development is and what's next.
 - [`spikes/`](spikes/): experiments behind the mount-layer choice.
+- [`bench/`](bench/): the benchmark against APFS and its results.
 
 ## License
 
