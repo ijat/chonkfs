@@ -323,3 +323,26 @@ Findings:
 - **Inside chonkfs:** a redb write transaction costs 94 µs mean (`redb.commit` 88 µs of it; 386,290 in copy-in, 11.5 backend page writes each). That is A11 measured: well under 1 ms, but at 9.6 transactions per copied file it is 36 s of the 44 s inside. Reads are cheap: `fuse read` 26 µs mean, `store.read_extent` 16 µs, `lookup`/`getattr` 4–10 µs.
 - **Commits are not the problem:** 53 commits during copy-in, 18.5 ms mean (`store.full_fsync` 8.4 ms × 2), 1.0 s in total. `core.epoch_wait` totals 1.05 s, but individual writers waited up to 34 ms behind a commit (p99 1 µs).
 - Consequences for the follow-ups (STATE.md): readdirplus or attribute-timeout tuning can't help much (FSKit ignores timeouts, P16; `find` already makes ≈ 1 lookup per entry). The candidates are fewer requests (answer what FSKit asks without a round trip where macFUSE allows it: `statfs` frequency, `setattr` coalescing on our side as one transaction, the double `open`) and a cheaper mutation (`setattr` that changes nothing without a write transaction; redb `Durability::None` per mutation with the store commit as the only durable point, if redb's semantics allow it: UNVERIFIED). The ≈ 135–260 µs per round trip itself is macFUSE/FSKit's, and chonkfs can't remove it.
+
+## Pre-M4 concurrency experiment: can more cores help? (2026-10-13)
+Question (user): could chonkfs use multiple cores to go faster? **Answer: for one-at-a-time tools (`cp`, `tar`, `find`, `git`) barely; when the client keeps several requests in flight, yes (2.8–4.1× at 16 threads), and then the limits are redb's single writer for mutations and macFUSE/FSKit's own CPU for everything else.**
+
+Instrument: `bench/parallel.sh` runs `bench/parallel.py` (Python threads, GIL released in each system call) over the tree's 36,069 regular files: copy (`shutil.copy2`), stat, read, unlink, with 1–16 threads, on APFS and on chonkfs, each chonkfs phase in its own `chonkfs mount --profile`. Release build, one run per point. Raw data: `bench/results/2026-10-13-parallel/` (`times.tsv`, a profile per phase and thread count, `cpu.txt`).
+
+| phase | 1 thread | 2 | 4 | 8 | 16 | speed-up at 16 | vs APFS at 16 |
+|---|---|---|---|---|---|---|---|
+| copy | 226.7 s | 216.0 | 176.3 | 98.0 | 68.0 | 3.3× | 12× slower |
+| stat | 16.9 s | 11.5 | 8.3 | 6.4 | 6.0 | 2.8× | 12× |
+| read | 46.9 s | 30.2 | 19.0 | 13.1 | 11.6 | 4.1× | 6× |
+| unlink | 88.8 s | 61.6 | 36.7 | 32.8 | 31.8 | 2.8× | 21× |
+
+- **The macFUSE/FSKit pipeline is the ceiling for stat and read**, and it is CPU-heavy. Sampled with `top` during 16-thread phases (`cpu.txt`): macFUSE's FSKit module process (`io.macfuse.app.fsmodule.macfuse`) used 290–400 % CPU and `fskitd` 90–120 %, against chonkfs's 105–160 %. chonkfs's handlers are busy only 2–4 s of a 6–12 s phase, so its own threads mostly wait. Which component saturates first (the module's threads, `fskitd`, the kernel) is **UNVERIFIED**.
+- **Mutations hit redb's single writer.** At 16 copy threads the threads spent 61.5 s in total waiting in `redb.begin_write`, and the writer slot was held ≈ 50 s of the 68 s wall (`core.write_txn` minus the wait), so copy is close to writer-bound; each transaction also got slower under load (`redb.commit` mean 78 → 143 µs). 2 and 4 threads gained almost nothing (1.0×, 1.3×) for reasons not isolated (UNVERIFIED).
+- **Unlink stops scaling at 4 threads although chonkfs isn't busy** (≈ 4.8 s of handler time in a 32 s phase, no writer contention: `redb.begin_write` 1.4 µs mean). The limit is outside chonkfs; serialization of namespace changes per directory in FSKit/the kernel is a guess (UNVERIFIED).
+- **Single-threaded tools gain at most what chonkfs's own share is** (Amdahl, from the pre-M4 profile): copy-in ≤ 1.2×, `tar` ≤ 1.03×, `find` ≤ 1.04× if chonkfs's handlers took zero time. Their requests arrive one at a time and each waits ≈ 140–260 µs in FSKit; extra cores can only take chonkfs's part off the critical path (reply first, apply later), which is that small share.
+
+Where multiple cores do pay (candidates, all UNVERIFIED until measured):
+1. **Bypass FUSE for bulk work:** a `chonkfs` subcommand that imports or exports a folder straight through `chonkfs-core` (no FSKit round trips, N worker threads, batched transactions). Copy-in is 28–41× APFS through FUSE and only the per-request cost stands between them.
+2. **Batch mutations into shared redb transactions** (group commit across FUSE threads: one leader commits the queued operations of all waiting threads in one transaction). This attacks the single-writer limit at 16 threads and the 94 µs per mutation at 1 thread. It needs care with I-ATOMIC (an operation's error must not abort the others').
+3. **M4: keep compression off the request path and spread it over cores.** A request already costs 140–260 µs in FSKit, and chonkfs's handlers 5–130 µs; inline compression of every 64 KiB write would add that much again per request. The M4 plan's background squeeze (DESIGN §5) should run in a worker pool (one pack per core, zstd's own multithreading for large packs), with a cheap path or plain extents on the write itself.
+4. Fewer requests per file (pre-M4 profile: 12.8 `statfs`, 8.6 `setattr` per copied file) helps one-at-a-time and parallel clients alike.

@@ -27,6 +27,9 @@ _Last updated: 2026-10-13. Milestone 3 merged into `main` (CI green at dd6ecd6).
 ## Profile result (2026-10-13; DECISIONS.md → "Pre-M4 profile")
 83–97 % of each benchmark step's wall time is outside chonkfs: the macFUSE FSKit round trip (≈ 135–260 µs per request) times many requests per file (copy-in 33.3: 12.8 `statfs`, 8.6 `setattr`; `tar` 17.5; `rm -rf` 12.4). Inside chonkfs, the main cost is one redb write transaction per mutation (≈ 94 µs; 36 s of copy-in's 44 s inside). Commits cost 1 s in total. Reports: `bench/results/2026-10-13-profile/`.
 
+## Concurrency result (2026-10-13; DECISIONS.md → "Pre-M4 concurrency experiment")
+With 16 client threads chonkfs gets 2.8–4.1× faster (copy 3.3×, stat 2.8×, read 4.1×, unlink 2.8×), still 6–21× slower than APFS. Limits: redb's single writer for mutations; macFUSE's FSKit module (3–4 cores) and `fskitd` (~1 core) for stat and read. One-at-a-time tools (`cp`, `tar`, `find`) can gain at most chonkfs's own share (≤ 1.2×). Multiple cores pay off in: a FUSE-bypassing bulk import/export, group-committed mutations, and parallel background compression in M4. Data: `bench/results/2026-10-13-parallel/`.
+
 ## Next (user decides; paused here)
 1. Optional: cut requests and mutation cost before M4: find who sends the `statfs` flood and why `setattr` comes 8.6× per file (log the valid mask), skip write transactions for no-op `setattr`, check redb `Durability::None` per mutation (UNVERIFIED that it's safe with our backend), look at the double `open` in `tar`. The round trip itself can't be removed from our side.
 2. Then milestone 4, the codec pipeline. Plan: DESIGN §10 item 4 (detection, packs, dedup, zstd/LZMA, squeeze, compaction); `chonkfs-codec` crate with a `Codec` registry; the block-transform stage between codec and store; add `chunk`/`pack`/`dict` tables with a feature bit.

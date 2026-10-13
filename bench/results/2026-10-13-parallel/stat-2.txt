@@ -1,0 +1,19 @@
+# chonkfs profile: 16.694 s mounted, 122014 FUSE requests, 0.697 s inside them
+# spans nest: a row's total includes the rows it calls; p50/p99 are log2-bucket upper bounds
+span                              count    total_ms    mean_us     p50_us     p99_us     max_us
+fuse lookup                       78368       567.1        7.2        8.2       65.5      426.8
+fuse forget                       39839       106.0        2.7        4.1       16.4       38.9
+redb.begin_read                  122012        77.9        0.6        0.5        8.2       40.8
+redb.backend_read                  2260        50.1       22.1       32.8       65.5       65.5
+meta.block_load                    2263        43.4       19.2       32.8       55.7       55.7
+store.read_extent                  2265        41.2       18.2       32.8       65.5      100.9
+fuse statfs                        3796        23.9        6.3        8.2       32.8       92.2
+store.full_fsync                      4        21.3     5332.6     6109.0     6109.0     6109.0
+core.epoch_wait                   78368        20.4        0.3        0.3        1.0       27.3
+store.commit                          1        15.9    15945.4    15945.4    15945.4    15945.4
+store.write_extent                   10         0.3       26.2       16.4       78.0       78.0
+fuse init                             1         0.1      107.6      107.6      107.6      107.6
+redb.backend_write                    9         0.1       10.9        0.5       44.0       44.0
+fuse getxattr                         8         0.1       10.9        8.2       23.8       23.8
+fuse getattr                          1         0.1       73.1       73.1       73.1       73.1
+fuse case_insensitive                 1         0.0        3.5        3.5        3.5        3.5

@@ -1,0 +1,17 @@
+# CPU per process (top -l 14 -s 1, samples > 5 %), 16 threads of bench/parallel.py on one chonkfs mount,
+# right after a 16-thread copy in the same mount (FSKit's node cache warm, so faster than times.tsv's
+# fresh-mount stat). iTerm2 is the terminal running the session (unrelated load). 2026-10-13.
+stat 16 threads: 3.07 s
+  io.macfuse.app.fsmodule.macfuse   avg 292%
+  chonkfs                           avg 105%
+  fskitd                            avg  89%
+  python3.12                        avg  65%
+read 16 threads: 8.85 s
+  io.macfuse.app.fsmodule.macfuse   avg 400%
+  chonkfs                           avg 160%
+  fskitd                            avg 119%
+  python3.12                        avg  79%
+stat 16 threads (repeat): 3.16 s
+  io.macfuse.app.fsmodule.macfuse   avg 305%
+  chonkfs                           avg 109%
+  fskitd                            avg  94%

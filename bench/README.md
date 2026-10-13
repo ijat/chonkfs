@@ -54,3 +54,8 @@ After copy-in and the steps, before `rm-rf`: file, directory, symlink counts and
 ## Profiling (`profile.sh`)
 
 `bench/profile.sh <tree> <out-dir>` copies the tree into a fresh image and runs copy-in, `find`, `du -sk`, `tar`, `git status` and `rm -rf`, each in its own `chonkfs mount --profile <out-dir>/<step>.txt`. Each report lists every trace span (`fuse <op>` per request, `core.*`, `redb.*`, `meta.*`, `store.*`) with count, total, mean, p50/p99 (log2 buckets) and max, plus the mount's wall time and the time spent inside FUSE callbacks. Profiling adds overhead and each step starts from a fresh mount, so these are not benchmark numbers. Results and analysis: `results/2026-10-13-profile/`, DECISIONS.md → "Pre-M4 profile".
+
+## Concurrency (`parallel.sh`)
+
+`bench/parallel.sh <tree> <out-dir> [threads...]` runs `parallel.py`'s phases (copy with `shutil.copy2`, stat, read, unlink over the tree's regular files; symlinks skipped) with 1, 2, 4, 8 and 16 threads on APFS and on chonkfs, each chonkfs phase in its own profiled mount. Output: `times.tsv` (kind, phase, threads, seconds, files) and one profile per phase and thread count. Results and analysis: `results/2026-10-13-parallel/`, DECISIONS.md → "Pre-M4 concurrency experiment".
+

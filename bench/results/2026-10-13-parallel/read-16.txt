@@ -1,0 +1,22 @@
+# chonkfs profile: 16.759 s mounted, 314550 FUSE requests, 4.845 s inside them
+# spans nest: a row's total includes the rows it calls; p50/p99 are log2-bucket upper bounds
+span                              count    total_ms    mean_us     p50_us     p99_us     max_us
+fuse lookup                       90431      1825.7       20.2       16.4      262.1      771.3
+fuse read                         36158      1426.0       39.4       32.8      262.1     2307.3
+store.read_extent                 43264       829.5       19.2       16.4      262.1      406.6
+redb.begin_read                  278479       562.6        2.0        1.0       32.8      331.0
+fuse statfs                       39865       561.1       14.1        8.2      131.1      353.7
+fuse open                         36069       473.1       13.1        8.2      131.1      274.2
+fuse getattr                      36109       386.8       10.7        8.2      131.1      253.9
+redb.backend_read                  4023       258.5       64.3       65.5      524.3      693.8
+meta.block_load                    4028       116.5       28.9       32.8      131.1      236.5
+fuse forget                       39839       108.6        2.7        4.1       16.4       38.2
+core.epoch_wait                  126500        86.5        0.7        0.5        8.2      148.4
+fuse release                      36069        63.1        1.7        1.0       32.8      217.9
+store.full_fsync                      4        20.7     5176.3     6036.5     6036.5     6036.5
+store.commit                          1         9.7     9690.7     9690.7     9690.7     9690.7
+store.write_extent                   14         0.4       25.9       16.4      119.1      119.1
+fuse init                             1         0.1      110.2      110.2      110.2      110.2
+redb.backend_write                    9         0.1       10.0       16.4       18.2       18.2
+fuse getxattr                         8         0.1        9.0        8.2       15.3       15.3
+fuse case_insensitive                 1         0.0        3.5        3.5        3.5        3.5
