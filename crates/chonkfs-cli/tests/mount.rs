@@ -492,6 +492,138 @@ fn a_quarantined_images_contents_report_its_quarantine() {
     env.assert_check_clean(&img);
 }
 
+/// Opens a closed image's metadata for writing.
+fn open_meta(img: &Path) -> chonkfs_meta::Meta {
+    use chonkfs_store::{OpenOptions, Store};
+
+    let (store, _) = Store::open(
+        FileBacking::open(img, true).unwrap(),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    chonkfs_meta::Meta::open(std::sync::Arc::new(store)).unwrap()
+}
+
+/// Creates empty files `names` in the root of a closed image (through the
+/// volume, not a mount); their inode numbers.
+fn create_files(img: &Path, names: &[&str]) -> Vec<u64> {
+    use chonkfs_vfs::{Ctx, Filesystem, Ino, OpenFlags};
+
+    let vol = chonkfs_core::Volume::open(open_meta(img), Default::default()).unwrap();
+    let ctx = Ctx {
+        uid: rustix::process::getuid().as_raw(),
+        gid: rustix::process::getgid().as_raw(),
+        pid: 0,
+    };
+    let flags = OpenFlags {
+        read: true,
+        write: true,
+        ..OpenFlags::default()
+    };
+    let inos = names
+        .iter()
+        .map(|name| {
+            let (e, fh) = vol
+                .create(&ctx, Ino::ROOT, name.as_bytes(), 0o644, flags, false)
+                .unwrap();
+            vol.release(e.attr.ino, fh);
+            e.attr.ino.0
+        })
+        .collect();
+    vol.close().unwrap();
+    inos
+}
+
+/// Writes raw `fs.xattr` rows into a closed image, bypassing the VFS (rows
+/// that fail to decode, as a crafted image would carry).
+fn plant_xattr_rows(img: &Path, rows: &[(Vec<u8>, Vec<u8>)]) {
+    use redb::TableDefinition;
+
+    let meta = open_meta(img);
+    let txn = meta.begin_write().unwrap();
+    {
+        let def: TableDefinition<&[u8], &[u8]> = TableDefinition::new(chonkfs_format::XATTR_TABLE);
+        let mut t = txn.open_table(def).unwrap();
+        for (k, v) in rows {
+            t.insert(k.as_slice(), v.as_slice()).unwrap();
+        }
+    }
+    txn.commit().unwrap();
+    std::sync::Arc::into_inner(meta.close().unwrap())
+        .unwrap()
+        .close()
+        .unwrap();
+}
+
+/// The raw answers of getxattr(quarantine) and listxattr through the mount
+/// (bounded): `Err(errno)` instead of a panic, for damaged items.
+fn raw_xattrs(path: PathBuf) -> (rustix::io::Result<Vec<u8>>, rustix::io::Result<Vec<u8>>) {
+    within("xattrs", move || {
+        let mut v = Vec::with_capacity(4096);
+        let value = rustix::fs::getxattr(&path, QUARANTINE, rustix::buffer::spare_capacity(&mut v))
+            .map(|_| v);
+        let mut n = Vec::with_capacity(4096);
+        let names = rustix::fs::listxattr(&path, rustix::buffer::spare_capacity(&mut n)).map(|_| n);
+        (value, names)
+    })
+}
+
+/// S5: rows a crafted image stores for an item (a quarantine value that
+/// doesn't decode, an attribute key with no name) can't turn the image's
+/// quarantine into an error on a quarantined image.
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn damaged_xattr_rows_still_report_the_inherited_quarantine() {
+    use chonkfs_format::{XattrValue, xattr_key};
+    use rustix::fs::XattrFlags;
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.image("crafted");
+    let mp = env.mountpoint();
+    let inos = create_files(&img, &["g.txt", "l.txt"]);
+    plant_xattr_rows(
+        &img,
+        &[
+            (xattr_key(inos[0], QUARANTINE.as_bytes()), vec![2, b'x']),
+            (
+                inos[1].to_be_bytes().to_vec(),
+                XattrValue::Inline(b"v".to_vec()).encode(),
+            ),
+        ],
+    );
+
+    // Control: without the image's quarantine the damage shows (so the rows
+    // landed on these items).
+    env.mount_bg(&img, &mp, &[]);
+    let (value, names) = raw_xattrs(mp.join("g.txt"));
+    assert_eq!(value, Err(rustix::io::Errno::IO), "g value");
+    assert!(names.is_ok(), "g names: {names:?}");
+    let (_, names) = raw_xattrs(mp.join("l.txt"));
+    assert_eq!(names, Err(rustix::io::Errno::IO), "l names");
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+
+    let value = b"0081;6acdef41;chonkfs-test;".to_vec();
+    rustix::fs::setxattr(&img, QUARANTINE, &value, XattrFlags::empty()).unwrap();
+    env.mount_bg(&img, &mp, &[]);
+    for item in ["g.txt", "l.txt"] {
+        let (v, names) = raw_xattrs(mp.join(item));
+        assert_eq!(v, Ok(value.clone()), "{item}");
+        let names = names.unwrap();
+        let listed = names
+            .split(|b| *b == 0)
+            .filter(|n| *n == QUARANTINE.as_bytes());
+        assert_eq!(listed.count(), 1, "{item}: {names:?}");
+    }
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+}
+
 /// F1: neither liveness nor eject's close check needs the image at its
 /// registered path. Moving or deleting the image while mounted still ejects
 /// by mount point, cleanly, and leaves no entry behind.

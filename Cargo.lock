@@ -198,6 +198,7 @@ dependencies = [
  "chonkfs-store",
  "chonkfs-vfs",
  "clap",
+ "redb",
  "rustix",
  "tempfile",
  "tracing",

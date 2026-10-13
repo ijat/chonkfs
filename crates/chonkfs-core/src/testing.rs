@@ -13,7 +13,7 @@ use redb::ReadableDatabase;
 
 use crate::clock::ManualClock;
 use crate::fsck::{FsckReport, fsck};
-use crate::schema::{EXTMAP, INODE, ORPHAN, SUPER, bounds, list_orphans};
+use crate::schema::{EXTMAP, INODE, ORPHAN, SUPER, XATTR, bounds, list_orphans};
 use crate::volume::{Owner, Volume, VolumeOptions};
 
 /// The owner of the root directory in test volumes.
@@ -227,6 +227,22 @@ pub fn set_extmap_row(vol: &Volume, ino: u64, offset: u64, bytes: &[u8]) {
         let mut t = txn.open_table(EXTMAP).expect("extmap table");
         t.insert(extmap_key(ino, offset).as_slice(), bytes)
             .expect("insert");
+    }
+    txn.commit().expect("commit");
+}
+
+/// Writes the raw `fs.xattr` row `key` → `bytes`, bypassing the VFS (to
+/// plant a key or value that fails to decode, say).
+///
+/// # Panics
+///
+/// If the database can't be written.
+#[allow(clippy::expect_used)]
+pub fn set_xattr_row(vol: &Volume, key: &[u8], bytes: &[u8]) {
+    let txn = vol.shared.meta.begin_write().expect("write txn");
+    {
+        let mut t = txn.open_table(XATTR).expect("xattr table");
+        t.insert(key, bytes).expect("insert");
     }
     txn.commit().expect("commit");
 }

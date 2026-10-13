@@ -832,7 +832,7 @@ unsafe extern "C" fn ck_getxattr(
         let name = unsafe { bytes(name, name_len) }?;
         let value = s
             .inherited_xattrs
-            .value(ino, name, s.fs.getxattr(Ino(ino), name))
+            .getxattr(&*s.fs, ino, name)
             .map_err(vfs)?;
         // SAFETY: module contract: `buf` is writable for `cap` bytes, `len`
         // is the caller's writable `size_t`.
@@ -851,9 +851,7 @@ unsafe extern "C" fn ck_listxattr(
     len: *mut usize,
 ) -> c_int {
     guard(ud, |s| {
-        let names = s
-            .inherited_xattrs
-            .names(s.fs.listxattr(Ino(ino)).map_err(vfs)?);
+        let names = s.inherited_xattrs.listxattr(&*s.fs, ino).map_err(vfs)?;
         // SAFETY: module contract: `buf` is writable for `cap` bytes, `len`
         // is the caller's writable `size_t`.
         unsafe { reply_bytes(&abi::xattr_list(&names), buf, cap, len) }

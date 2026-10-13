@@ -17,7 +17,7 @@ tracing.workspace = true
 cc.workspace = true
 
 [dev-dependencies]
-chonkfs-core.workspace = true
+chonkfs-core = { workspace = true, features = ["testing"] }
 chonkfs-format.workspace = true
 chonkfs-meta.workspace = true
 chonkfs-store.workspace = true
