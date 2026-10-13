@@ -87,9 +87,13 @@ fn a_handle_serves_one_enumeration_from_a_snapshot() {
     touch(v, ROOT, "c");
     let rest = list(&f, ROOT, Some(fh), first.last().unwrap().next, usize::MAX);
     assert_eq!(rest.iter().map(name_of).collect::<Vec<_>>(), ["b"]);
+    // Everything was handed out, but the consumer may not have taken it all:
+    // the snapshot stays until a call resumes at its end.
+    assert!(has_listing(v, fh));
+    assert!(list(&f, ROOT, Some(fh), rest.last().unwrap().next, usize::MAX).is_empty());
     assert!(
         !has_listing(v, fh),
-        "the snapshot is gone after the end of the listing"
+        "the snapshot is gone after the end-of-listing call"
     );
 
     // The next enumeration through the same handle (offset 0) sees it.
@@ -105,6 +109,39 @@ fn a_handle_serves_one_enumeration_from_a_snapshot() {
         6,
         "a repeat from offset 0 takes a fresh snapshot"
     );
+    v.releasedir(ROOT, fh);
+}
+
+/// Found by the POSIX suite (10,000 entries, deleting while listing): FSKit
+/// takes about 204 of the 256 entries a batch offers and re-requests from the
+/// last one it took, so after the batch that handed out the final entry the
+/// consumer still comes back for the tail. By then the program had deleted
+/// the entries it saw, so the directory was shorter than the resume offset
+/// and the call returned nothing: the last entries were never listed.
+#[test]
+fn entries_the_consumer_did_not_take_are_still_listed_after_deletions() {
+    let f = fixture(false);
+    let v = &f.vol;
+    let total = 40;
+    let inos: Vec<_> = (0..total)
+        .map(|i| touch(v, ROOT, &format!("e{i:02}")))
+        .collect();
+    let fh = v.opendir(&CTX, ROOT).unwrap();
+    // One batch carries everything; the consumer takes the first 30 entries
+    // (". .." + e00..e27) and the program deletes what it has seen.
+    let batch = list(&f, ROOT, Some(fh), 0, usize::MAX);
+    assert_eq!(batch.len(), total + 2);
+    let taken = &batch[..30];
+    for e in taken.iter().skip(2) {
+        v.unlink(&CTX, ROOT, &e.name).unwrap();
+    }
+    let rest = list(&f, ROOT, Some(fh), taken.last().unwrap().next, usize::MAX);
+    assert_eq!(
+        rest.iter().map(name_of).collect::<Vec<_>>(),
+        (28..total).map(|i| format!("e{i:02}")).collect::<Vec<_>>(),
+        "the tail the consumer had not taken must still be listed"
+    );
+    assert!(list(&f, ROOT, Some(fh), rest.last().unwrap().next, usize::MAX).is_empty());
     v.releasedir(ROOT, fh);
 }
 

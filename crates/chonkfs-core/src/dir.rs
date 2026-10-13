@@ -399,7 +399,15 @@ impl Shared {
                 return Ok(());
             }
         }
-        if let Some(fh) = fh {
+        // Handing every remaining entry to the sink doesn't end the
+        // enumeration: FSKit takes fewer entries than it is offered and asks
+        // again from the last one it took, and the program may have deleted
+        // entries meanwhile (a fresh snapshot would then be shorter and the
+        // resume offset would skip or miss entries). Only the call that
+        // resumes at the end of the snapshot, which delivers nothing, ends it.
+        if let Some(fh) = fh
+            && start >= snapshot.len()
+        {
             self.handles.set_snapshot(fh, None);
         }
         Ok(())
