@@ -64,10 +64,13 @@ type CkResult = Result<(), Errno>;
 /// session has failed to start, and turns the outcome into a C return value.
 fn guard(ud: *mut c_void, body: impl FnOnce(&Session) -> CkResult) -> c_int {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: `ud` is the `Box<Session>` pointer `session::run` passed to
-        // `chonkfs_fuse_new`; libfuse hands it back unchanged, and the box is
-        // freed only after `chonkfs_fuse_destroy` returned, when no callback
-        // can run any more. `as_ref` handles a null pointer.
+        // SAFETY: `ud` is `Arc::as_ptr` of the `Session` that `session::run`
+        // passed to `chonkfs_fuse_new`; libfuse hands it back unchanged. `run`
+        // holds that `Arc` until `serve` has returned, and `serve` destroys
+        // the libfuse session (`FuseSession` drop → `chonkfs_fuse_destroy`)
+        // on every path before returning, so no callback can run once the
+        // `Session` may be freed. Callbacks only create shared references
+        // (`Session` is `Sync`). `as_ref` handles a null pointer.
         let Some(session) = (unsafe { ud.cast::<Session>().as_ref() }) else {
             return Err(Errno::IO);
         };
