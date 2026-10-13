@@ -13,9 +13,11 @@
 > [!WARNING]
 > **chonkfs is early in development. There is no release yet.** You can create an image, mount it
 > read-write through macFUSE, use it like a folder (git, builds and `fsx` run inside it) and eject
-> it, with crash-safe commits. **Nothing is compressed yet** (compression is milestone 4), and it
-> is far slower than APFS on metadata-heavy work (see [Performance](#performance-today)).
-> Compression numbers below are goals or estimates until benchmarks are published.
+> it, with crash-safe commits. Files are compressed, packed and deduplicated by "squeeze"
+> (background while mounted, or `chonkfs squeeze` on an unmounted image); that is new in
+> milestone 4 and pending review. chonkfs is far slower than APFS on metadata-heavy work (see
+> [Performance](#performance-today)). Compression numbers below are measurements only where they
+> say so; the rest are goals.
 
 ## Why
 
@@ -30,17 +32,17 @@ and the alternatives each miss something:
 | New files compressed automatically | n/a | ❌ | ✅ | ZFS only | ✅ |
 | Duplicates stored once | ❌ | ❌ | ❌ | ZFS only (RAM-hungry) | ✅ |
 | Detects and repairs corruption | ❌ | ❌ | ❌ | ZFS with extra disks | ✅ |
-| Image file shrinks when you delete | ❌ | n/a (not a file) | n/a (not a file) | ❌ | ✅ |
+| Image file shrinks when you delete | ❌ | n/a (not a file) | n/a (not a file) | ❌ | ✅ (`squeeze --compact`) |
 | One portable file | ✅ | ❌ | ❌ | ✅ | ✅ |
 | Works on a Mac without a kernel extension | ✅ | ✅ | ❌ (no NTFS write) | VeraCrypt via macFUSE; ZFS needs a kext | ✅ (macFUSE FSKit backend) |
 
-## How it works (planned)
+## How it works
 
-- **One image file.** `chonkfs create work.chonk`, then mount it by double-clicking or with `chonkfs mount`. It grows as needed and shrinks after deletes.
-- **Fast now, small later.** Writes get light, fast compression so builds and `git checkout` stay quick. Data that stops changing is recompressed hard in the background ("squeeze") while you're idle.
-- **Smart per file type.** Detected from the file's contents: source and text get zstd/LZMA with trained dictionaries, executables get an executable filter, and already-compressed media is stored as-is. Nothing is ever stored larger than the original.
+- **One image file.** `chonkfs create work.chonk`, then mount it by double-clicking or with `chonkfs mount`. It grows as needed; `chonkfs squeeze --compact` (unmounted) shrinks it to its live data at once, at the price of the older rollback slots.
+- **Fast now, small later.** Writes land as plain blocks, so builds and `git checkout` stay quick. Data that stops changing is compressed hard in the background ("squeeze") while you're idle, or on demand with `chonkfs squeeze`.
+- **Smart per file type.** Detected from the file's contents: source and text get zstd-19 (and LZMA at the `max` level), ARM64 executables an executable filter, and already-compressed media is stored as-is. Nothing is ever stored larger than the original. (Trained dictionaries are not built yet.)
 - **Tiny files packed together.** Thousands of small files share compressed blocks, where most of a dev folder's savings come from.
-- **Duplicates stored once.** Twelve copies of the same package take the space of one; each copy still behaves as an independent file.
+- **Duplicates stored once.** Twelve copies of the same package take the space of one, found when squeeze runs (identical files and identical 1 MiB blocks); each copy still behaves as an independent file.
 - **Paranoid about your data.** Append-only, crash-safe commits (`F_FULLFSYNC`), checksums on every block, metadata stored twice, 5% recovery data by default, and `chonkfs scrub` to verify and repair.
 - **Built to last.** Feature-flagged on-disk format: newer versions always open older images, and upgrades are never silent.
 
@@ -56,7 +58,7 @@ Rough expectation for a typical 200 GB dev folder: about **half the size**. That
 1. ~~Design and mount-layer spikes~~ ✅
 2. ~~Core store: single-file container, crash-safe commits, metadata, `create` / `check`~~ ✅
 3. ~~File-system core + libfuse adapter, POSIX tests, benchmarks~~ ✅ (pending review)
-4. Compression pipeline: type detection, packing, deduplication, squeeze
+4. ~~Compression pipeline: type detection, packing, deduplication, squeeze~~ ✅ (pending review)
 5. Sync-friendly split images: ~512 MB slices so Syncthing/Dropbox only rescan and send what changed
 6. Safety: recovery data, scrub, rollback, fuzzing
 7. `chonkfs.app`: double-click mounting and a menu bar item
@@ -70,11 +72,16 @@ chonkfs create work.chonk      # new empty image
 chonkfs mount work.chonk       # mounts at /Volumes/work; or: chonkfs mount work.chonk ~/some/empty/dir
 chonkfs eject /Volumes/work    # unmount and wait until the image is closed
 chonkfs check work.chonk       # verify headers, every metadata copy, allocator, database, file system
+chonkfs squeeze work.chonk     # unmounted: compress, pack and deduplicate everything now (--threads N)
+chonkfs squeeze --compact work.chonk   # ...and shrink the file to its live data; keeps only the newest rollback slot
+chonkfs upgrade work.chonk     # image made by chonkfs 0.1.0: enable the features of this version (--dry-run to look)
 ```
 
 `chonkfs mount` runs in the background and prints `mounted …` once the volume is live; `--foreground` serves in the terminal (Ctrl-C unmounts), `--readonly` refuses all changes, `--sync` makes every change durable before it returns (much slower), `--no-squeeze` turns off background squeeze. Logs go to `~/Library/Logs/chonkfs/`.
 
-While a writable volume is mounted and has had no requests for 30 s, chonkfs squeezes files that haven't changed for 5 minutes: compresses, packs and deduplicates them, at most 64 MiB per pass, using half the cores. Any request stops a pass before its next step; what it finished stays. Each pass that changed something is one commit, so it takes one of the 8 rollback slots.
+While a writable volume is mounted and has had no requests for 30 s, chonkfs squeezes files that haven't changed for 5 minutes: compresses, packs and deduplicates them, at most 64 MiB per pass, using half the cores. Any request stops a pass before its next step; what it finished stays. Each pass that changed something is one commit, so it takes one of the 8 rollback slots. Squeezing never changes anything you can see (names, sizes, times, contents); a write to a squeezed file turns the touched 1 MiB (at most) back into plain blocks until it is squeezed again.
+
+Space comes back in steps: deleting or squeezing frees the old data only once the 8 rollback slots have moved past it, so the file shrinks as later commits happen. `chonkfs squeeze --compact` gives it back at once by dropping every rollback slot but the newest (it says so), and leaves up to about 1 MB of slack. `chonkfs create` makes images with the `packed` feature that squeeze needs; `chonkfs upgrade` adds it to an image from chonkfs 0.1.0, after which chonkfs 0.1.x can no longer open it (there is no downgrade, so keep a copy if you may need one).
 
 ### When your data reaches the disk
 

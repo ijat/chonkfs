@@ -36,7 +36,7 @@ spikes/        throwaway experiments, not product code (see spikes/CLAUDE.md)
 ## Engineering standards
 The user expects idiomatic best practice, clean code, a sound project structure and extension points that make future add-ons (NFS, encryption, new codecs, Linux/Windows, snapshots) cheap. Concretely:
 
-**Target workspace layout** (create crates as milestones need them, keep the boundaries; built so far: format, store, meta, vfs, core, mount-fuse, cli):
+**Target workspace layout** (create crates as milestones need them, keep the boundaries; built so far: format, store, meta, codec, vfs, core, mount-fuse, cli):
 ```
 crates/
   chonkfs-format/      on-disk types + (de)serialization, versioning, feature flags; no I/O
