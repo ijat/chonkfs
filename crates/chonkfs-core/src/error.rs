@@ -61,6 +61,11 @@ pub enum CoreError {
     /// The operation needs the `packed` feature, which the image lacks.
     #[error("the image doesn't have the packed feature; run `chonkfs upgrade` first")]
     NeedsUpgrade,
+    /// A background squeeze pass ended early: a request arrived, or the
+    /// volume is shutting down. What it applied so far stays (each apply is
+    /// whole); the next pass picks up the rest.
+    #[error("the background pass was interrupted")]
+    Interrupted,
     /// A volume thread (the committer, a squeeze worker) could not be started.
     #[error("starting a volume thread failed")]
     Thread(#[source] std::io::Error),

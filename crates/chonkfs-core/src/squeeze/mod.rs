@@ -33,17 +33,24 @@
 //!
 //! After the files, `repack` moves the live chunks of packs that are at most
 //! half live into new packs, through the same workers and in-order applies.
+//!
+//! `service` runs passes in the background of a mounted volume when it is
+//! idle (`BackgroundSqueeze`).
 
 mod apply;
 mod plan;
 mod repack;
 mod scan;
+mod service;
 mod worker;
+
+pub use self::service::BackgroundSqueeze;
+pub(crate) use self::service::{Activity, Squeezer};
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
-use std::sync::{Mutex, TryLockError};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 use chonkfs_codec::CodecRegistry;
@@ -56,6 +63,17 @@ use crate::volume::{Shared, Volume};
 
 use self::plan::Planner;
 use self::worker::{Built, Job};
+
+/// Asks a running pass to end early (the background service: a request
+/// arrived, or the volume is closing). Checked before each unit is read and
+/// before each apply; a pass that sees it fails with
+/// [`CoreError::Interrupted`], keeping what it applied.
+pub(crate) type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
+
+/// A [`Stop`] for passes that run to their end.
+pub(crate) fn never() -> bool {
+    false
+}
 
 /// Settings for one squeeze pass ([`Volume::squeeze`]).
 #[derive(Debug, Clone)]
@@ -155,6 +173,18 @@ impl Shared {
         opts: &SqueezeOptions,
         codecs: &CodecRegistry,
     ) -> Result<SqueezeReport> {
+        let _engine = self.squeeze_engine()?;
+        let mut report = self.squeeze_pass(opts, codecs, &never)?;
+        if self.bg_dirty.load(Ordering::Acquire) {
+            self.commit_now()?;
+            report.commits += 1;
+        }
+        Ok(report)
+    }
+
+    /// The checks of [`Volume::squeeze`], then the engine lock: one squeeze
+    /// or relocation engine per volume.
+    pub(crate) fn squeeze_engine(&self) -> Result<MutexGuard<'_, ()>> {
         not_in_epoch("squeeze inside an epoch section")?;
         if self.read_only {
             return vfs(VfsError::ReadOnly);
@@ -163,12 +193,23 @@ impl Shared {
         if !self.packed {
             return Err(CoreError::NeedsUpgrade);
         }
-        let _engine = match self.squeeze_lock.try_lock() {
-            Ok(g) => g,
+        match self.squeeze_lock.try_lock() {
+            Ok(g) => Ok(g),
             // The guard protects no data; a panicked pass left nothing behind.
-            Err(TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(TryLockError::WouldBlock) => return vfs(VfsError::Busy),
-        };
+            Err(TryLockError::Poisoned(p)) => Ok(p.into_inner()),
+            Err(TryLockError::WouldBlock) => vfs(VfsError::Busy),
+        }
+    }
+
+    /// One pass, without its closing commit (commits at `commit_every`
+    /// boundaries still happen). The caller holds the engine lock
+    /// ([`squeeze_engine`](Self::squeeze_engine)) and commits if `bg_dirty`.
+    pub(crate) fn squeeze_pass(
+        &self,
+        opts: &SqueezeOptions,
+        codecs: &CodecRegistry,
+        stop: Stop<'_>,
+    ) -> Result<SqueezeReport> {
         let level = match opts.level {
             Some(l) => l,
             None => self.meta.store().header()?.settings.level,
@@ -184,12 +225,12 @@ impl Shared {
                 std::thread::Builder::new()
                     .name(format!("chonkfs-squeeze-{i}"))
                     .spawn_scoped(scope, move || {
-                        worker::run(jobs, &done, codecs, transforms, level);
+                        worker::run(jobs, &done, codecs, transforms, level, stop);
                     })
                     .map_err(CoreError::Thread)?;
             }
             drop(done_tx);
-            let engine = Engine::new(self, opts, threads, job_tx, done_rx)?;
+            let engine = Engine::new(self, opts, threads, stop, job_tx, done_rx)?;
             // Returning drops the job sender: idle workers stop, busy ones
             // finish their job and then stop; the scope joins them.
             engine.run()
@@ -226,6 +267,7 @@ struct Pending {
 struct Engine<'a> {
     shared: &'a Shared,
     opts: &'a SqueezeOptions,
+    stop: Stop<'a>,
     planner: Planner<'a>,
     jobs: Sender<Job>,
     done: Receiver<(u64, Built)>,
@@ -249,6 +291,7 @@ impl<'a> Engine<'a> {
         shared: &'a Shared,
         opts: &'a SqueezeOptions,
         threads: usize,
+        stop: Stop<'a>,
         jobs: Sender<Job>,
         done: Receiver<(u64, Built)>,
     ) -> Result<Self> {
@@ -256,6 +299,7 @@ impl<'a> Engine<'a> {
         Ok(Self {
             shared,
             opts,
+            stop,
             planner: Planner::new(shared, cutoff),
             jobs,
             done,
@@ -284,6 +328,7 @@ impl<'a> Engine<'a> {
                 if self.opts.input_budget.is_some_and(|b| planned >= b) {
                     break 'scan;
                 }
+                self.check_stop()?;
                 let Some(data) = self.planner.read(file.ino, a, &mut self.report) else {
                     continue;
                 };
@@ -303,9 +348,6 @@ impl<'a> Engine<'a> {
         }
         self.drain()?;
         self.repack(&mut planned)?;
-        if self.shared.bg_dirty.load(Ordering::Acquire) {
-            self.commit()?;
-        }
         self.report.files_squeezed = self.squeezed.len() as u64;
         Ok(self.report)
     }
@@ -319,6 +361,7 @@ impl<'a> Engine<'a> {
             if self.opts.input_budget.is_some_and(|b| *planned >= b) {
                 break;
             }
+            self.check_stop()?;
             let (units, read) = repacker.add_pack(pack, &chunks, &mut self.report)?;
             *planned += read;
             for unit in units {
@@ -419,6 +462,7 @@ impl<'a> Engine<'a> {
             .get(&self.next_apply)
             .is_some_and(|p| !p.waiting)
         {
+            self.check_stop()?;
             let Some(p) = self.pending.remove(&self.next_apply) else {
                 break;
             };
@@ -479,6 +523,16 @@ impl<'a> Engine<'a> {
             && self.shared.bg_dirty.load(Ordering::Acquire)
         {
             self.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Fails with `Interrupted` once the pass is asked to stop. Units not
+    /// applied yet are dropped: nothing of theirs is on disk (packs are
+    /// written by their apply).
+    fn check_stop(&self) -> Result<()> {
+        if (self.stop)() {
+            return Err(CoreError::Interrupted);
         }
         Ok(())
     }

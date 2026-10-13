@@ -23,6 +23,7 @@ use crate::locks::InodeLocks;
 use crate::pipeline::Pipeline;
 use crate::refs::Refs;
 use crate::schema::{SUPER, Tables, View};
+use crate::squeeze::{Activity, BackgroundSqueeze, Squeezer};
 
 /// Who owns the root directory of a new volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +54,10 @@ pub struct VolumeOptions {
     /// Bytes of decoded packs kept in memory (least recently used out first);
     /// 0 turns the cache off.
     pub pack_cache_bytes: u64,
+    /// Squeeze in the background while the mounted volume is idle (started
+    /// by `init`); `None`, the default, never does. `chonkfs mount` turns it
+    /// on unless given `--no-squeeze`.
+    pub background_squeeze: Option<BackgroundSqueeze>,
 }
 
 impl Default for VolumeOptions {
@@ -63,6 +68,7 @@ impl Default for VolumeOptions {
             settle: Duration::from_secs(1),
             sync: false,
             pack_cache_bytes: 32 << 20,
+            background_squeeze: None,
         }
     }
 }
@@ -100,6 +106,8 @@ pub(crate) struct Shared {
     pub bg_dirty: AtomicBool,
     /// Held by the one squeeze engine running on this volume.
     pub squeeze_lock: Mutex<()>,
+    /// When the last request but `statfs` arrived (background squeeze).
+    pub activity: Activity,
     /// Change times since the last commit, for the committer's deadlines.
     pub window: Window,
     /// An orphan may have become purgeable since the last commit.
@@ -251,8 +259,11 @@ impl Shared {
 /// Dropping a volume without [`close`](Self::close) stops its committer and
 /// commits nothing more, like a crash: the image keeps its last commit.
 pub struct Volume {
-    /// Declared first so it is dropped (and its thread, which holds a
-    /// reference to `shared`, joined) before `shared`.
+    /// Declared first so it is stopped (its thread joined) before the
+    /// committer: a pass may still commit, and its thread holds `shared`.
+    pub(crate) squeezer: Squeezer,
+    /// Declared before `shared` so it is dropped (and its thread, which holds
+    /// a reference to `shared`, joined) before `shared`.
     pub(crate) committer: Committer,
     pub(crate) shared: Arc<Shared>,
 }
@@ -335,6 +346,7 @@ impl Volume {
             dirty: AtomicBool::new(false),
             bg_dirty: AtomicBool::new(false),
             squeeze_lock: Mutex::new(()),
+            activity: Activity::default(),
             window: Window::default(),
             purge_pending: AtomicBool::new(false),
             commit_mutex: Mutex::new(()),
@@ -353,6 +365,7 @@ impl Volume {
             shared.meta.commit()?;
         }
         Ok(Self {
+            squeezer: Squeezer::new(opts.background_squeeze),
             committer: Committer::default(),
             shared,
         })
@@ -365,19 +378,23 @@ impl Volume {
         self.shared.commit_now()
     }
 
-    /// Starts the background committer (`Filesystem::init`). A read-only
-    /// volume needs none.
+    /// Starts the background committer and, if enabled, the background
+    /// squeeze service (`Filesystem::init`). A read-only volume needs
+    /// neither.
     pub(crate) fn start(&self) -> Result<()> {
         if self.shared.read_only {
             return Ok(());
         }
-        self.committer.start(self.shared.clone())
+        self.committer.start(self.shared.clone())?;
+        self.squeezer.start(self.shared.clone())
     }
 
-    /// Ends the session (`Filesystem::destroy`): stops the committer and
-    /// forgets every reference and handle, since a forced unmount sends no
-    /// `release` (P11). The next commit or `close` purges every orphan.
+    /// Ends the session (`Filesystem::destroy`): stops the background
+    /// squeeze service, then the committer, and forgets every reference and
+    /// handle, since a forced unmount sends no `release` (P11). The next
+    /// commit or `close` purges every orphan.
     pub(crate) fn end_session(&self) {
+        self.squeezer.stop();
         self.committer.stop();
         self.shared.refs.clear();
         self.shared.handles.clear();
@@ -386,7 +403,8 @@ impl Volume {
         }
     }
 
-    /// Closes the volume: stops the committer, releases every reference and
+    /// Closes the volume: stops the background squeeze service and the
+    /// committer (in that order), releases every reference and
     /// handle, deletes the unlinked inodes, commits and marks the image
     /// cleanly closed.
     ///
@@ -394,7 +412,12 @@ impl Volume {
     /// still holds the volume. After a failed commit it commits nothing and
     /// returns that failure: the image keeps its last good commit.
     pub fn close(self) -> Result<()> {
-        let Self { committer, shared } = self;
+        let Self {
+            squeezer,
+            committer,
+            shared,
+        } = self;
+        drop(squeezer);
         drop(committer);
         let shared = Arc::try_unwrap(shared).map_err(|_| CoreError::InUse)?;
         shared.check_failed()?;

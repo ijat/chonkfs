@@ -35,12 +35,15 @@ pub(super) enum Built {
 }
 
 /// A worker thread's loop: one job at a time until the job channel closes.
+/// Once the pass is asked to stop, jobs are answered without compressing, so
+/// a stopping pass waits for at most the compressions already running.
 pub(super) fn run(
     jobs: &Mutex<Receiver<Job>>,
     done: &Sender<(u64, Built)>,
     codecs: &CodecRegistry,
     transforms: &TransformRegistry,
     level: Level,
+    stop: super::Stop<'_>,
 ) {
     loop {
         // The lock is held only to take a job, never while compressing.
@@ -48,6 +51,15 @@ pub(super) fn run(
             Ok(job) => job,
             Err(_) => return,
         };
+        if stop() {
+            if done
+                .send((job.seq, Built::Failed("the pass was interrupted".into())))
+                .is_err()
+            {
+                return;
+            }
+            continue;
+        }
         let built = catch_unwind(AssertUnwindSafe(|| {
             encode_pack(codecs, transforms, &job.raw, job.class, level)
         }));

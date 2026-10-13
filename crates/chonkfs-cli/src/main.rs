@@ -89,6 +89,10 @@ enum Command {
     /// lost. `fsync` doesn't force a commit (macOS's FSKit backend doesn't
     /// pass it on); use `chonkfs eject`, or mount with `--sync`, when data
     /// must be on disk now.
+    ///
+    /// Files unchanged for 5 minutes are squeezed (compressed, packed,
+    /// deduplicated) in the background once the volume has been idle for
+    /// 30 s; each such pass is one commit.
     Mount {
         /// Image to mount.
         image: PathBuf,
@@ -115,6 +119,20 @@ enum Command {
         /// Longest time between commits while busy, in milliseconds.
         #[arg(long, hide = true)]
         commit_interval_ms: Option<u64>,
+        /// Don't squeeze in the background (`chonkfs squeeze` still works
+        /// on the unmounted image).
+        #[arg(long)]
+        no_squeeze: bool,
+        /// Idle time before a background squeeze pass, in milliseconds.
+        #[arg(long, hide = true, conflicts_with = "no_squeeze")]
+        squeeze_idle_ms: Option<u64>,
+        /// Age (since the last change) a file needs before background
+        /// squeeze takes it, in milliseconds.
+        #[arg(long, hide = true, conflicts_with = "no_squeeze")]
+        squeeze_cold_ms: Option<u64>,
+        /// Compression threads of background squeeze.
+        #[arg(long, hide = true, conflicts_with = "no_squeeze")]
+        squeeze_threads: Option<u16>,
         /// Time every request and write a latency table to this file when
         /// the mount ends (for performance work; adds overhead).
         #[arg(long, value_name = "FILE")]
@@ -227,6 +245,10 @@ fn main() -> ExitCode {
             sync,
             settle_ms,
             commit_interval_ms,
+            no_squeeze,
+            squeeze_idle_ms,
+            squeeze_cold_ms,
+            squeeze_threads,
             profile: profile_path,
             backend,
             detached_child,
@@ -239,6 +261,11 @@ fn main() -> ExitCode {
             sync,
             settle_ms,
             commit_interval_ms,
+            squeeze: (!no_squeeze).then_some(mount::SqueezeArgs {
+                idle_ms: squeeze_idle_ms,
+                cold_ms: squeeze_cold_ms,
+                threads: squeeze_threads,
+            }),
             profile_file: profile_path,
             profile,
             detached_child,

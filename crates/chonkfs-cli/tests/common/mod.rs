@@ -165,14 +165,19 @@ pub fn text(bytes: &[u8]) -> String {
 /// Highest commit sequence among the image's two start header slots, read
 /// raw without taking the image lock (the daemon holds it).
 pub fn header_sequence(image: &Path) -> u64 {
-    let bytes = fs::read(image).unwrap();
+    try_header_sequence(image).expect("no valid header slot")
+}
+
+/// [`header_sequence`], or `None` if neither slot decodes (both torn by
+/// writes racing the read; read again).
+pub fn try_header_sequence(image: &Path) -> Option<u64> {
+    let bytes = fs::read(image).ok()?;
     [0, HEADER_SIZE]
         .iter()
         .filter_map(|&at| bytes.get(at..at + HEADER_SIZE))
         .filter_map(|slot| Header::decode(slot).ok())
         .map(|h| h.sequence)
         .max()
-        .expect("no valid header slot")
 }
 
 /// One test's world: its own `HOME`, images and mount points. Dropping it

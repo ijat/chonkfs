@@ -16,7 +16,10 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use chonkfs_store::FileBacking;
-use common::{BOUND, Env, POLL, enabled, header_sequence, run_bounded, text, unique_name, within};
+use common::{
+    BOUND, Env, POLL, enabled, header_sequence, run_bounded, text, try_header_sequence,
+    unique_name, within,
+};
 use rustix::process::{Pid, Signal, kill_process};
 
 fn pattern(len: usize, seed: usize) -> Vec<u8> {
@@ -513,6 +516,13 @@ fn open_meta(img: &Path) -> chonkfs_meta::Meta {
 /// Creates empty files `names` in the root of a closed image (through the
 /// volume, not a mount); their inode numbers.
 fn create_files(img: &Path, names: &[&str]) -> Vec<u64> {
+    let files: Vec<(&str, &[u8])> = names.iter().map(|n| (*n, &[][..])).collect();
+    create_files_with(img, &files)
+}
+
+/// Creates files `(name, content)` in the root of a closed image (through
+/// the volume, not a mount); their inode numbers.
+fn create_files_with(img: &Path, files: &[(&str, &[u8])]) -> Vec<u64> {
     use chonkfs_vfs::{Ctx, Filesystem, Ino, OpenFlags};
 
     let vol = chonkfs_core::Volume::open(open_meta(img), Default::default()).unwrap();
@@ -526,12 +536,18 @@ fn create_files(img: &Path, names: &[&str]) -> Vec<u64> {
         write: true,
         ..OpenFlags::default()
     };
-    let inos = names
+    let inos = files
         .iter()
-        .map(|name| {
+        .map(|(name, data)| {
             let (e, fh) = vol
                 .create(&ctx, Ino::ROOT, name.as_bytes(), 0o644, flags, false)
                 .unwrap();
+            if !data.is_empty() {
+                assert_eq!(
+                    vol.write(e.attr.ino, Some(fh), 0, data).unwrap() as usize,
+                    data.len()
+                );
+            }
             vol.release(e.attr.ino, fh);
             e.attr.ino.0
         })
@@ -740,5 +756,184 @@ fn a_stale_entry_is_reported_and_blocks_its_mount_point() {
     assert!(
         text(&o.stderr).contains("no chonkfs mount registered"),
         "{o:?}"
+    );
+}
+
+/// A small tree to copy in: `(relative path, content)`; text, duplicates,
+/// a file of more than one squeeze unit and one of incompressible bytes.
+fn small_tree() -> Vec<(String, Vec<u8>)> {
+    let words = |seed: usize, len: usize| -> Vec<u8> {
+        let w = [
+            "chonk ", "squeeze ", "pack ", "volume ", "extent ", "commit ",
+        ];
+        (0..)
+            .flat_map(|i: usize| w[(i * 7 + seed) % w.len()].bytes())
+            .take(len)
+            .collect()
+    };
+    let noise = |seed: u64, len: usize| -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    };
+    vec![
+        ("a.txt".into(), words(1, 20_000)),
+        ("dup1.txt".into(), words(2, 30_000)),
+        ("d/dup2.txt".into(), words(2, 30_000)),
+        ("d/e/big.txt".into(), words(3, 1_500_000)),
+        ("d/e/noise.bin".into(), noise(4, 70_000)),
+    ]
+}
+
+fn copy_in(mp: &Path, tree: &[(String, Vec<u8>)]) {
+    for (rel, data) in tree {
+        let path = mp.join(rel);
+        let dir = path.parent().unwrap().to_owned();
+        within("mkdir -p", move || fs::create_dir_all(dir)).unwrap();
+        write_file(path, data.clone());
+    }
+}
+
+/// `chonkfs check`'s pack count (its `packed` line).
+fn packs_of(env: &Env, img: &Path) -> u64 {
+    let out = text(&env.check(img).stdout);
+    out.lines()
+        .find_map(|l| {
+            l.strip_prefix("packed")?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("no packed line in check output: {out}"))
+}
+
+/// Polls the image's header sequence (read from the host file, never the
+/// mount) until it passes `above`; false if it doesn't within `limit`.
+fn sequence_passes(img: &Path, above: u64, limit: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        // A torn read (a slot being rewritten) just means "look again".
+        if try_header_sequence(img).is_some_and(|s| s > above) {
+            return true;
+        }
+        if start.elapsed() > limit {
+            return false;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn background_squeeze_packs_an_idle_volume_and_keeps_every_byte() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.image("squeeze");
+    let mp = env.mountpoint();
+    // Commits: the copy's own (settle 200 ms; no interval commit during
+    // it), then the squeeze pass's (2 s after the last request).
+    env.mount_bg(
+        &img,
+        &mp,
+        &[
+            "--squeeze-idle-ms=2000",
+            "--squeeze-cold-ms=0",
+            "--settle-ms=200",
+            "--commit-interval-ms=60000",
+        ],
+    );
+    let tree = small_tree();
+    copy_in(&mp, &tree);
+    // Between the copy's commit and the earliest pass; no request from here.
+    let copied = Instant::now();
+    while copied.elapsed() < Duration::from_secs(1) {
+        std::thread::sleep(POLL);
+    }
+    let after_copy = header_sequence(&img);
+    assert!(
+        sequence_passes(&img, after_copy, Duration::from_secs(60)),
+        "no squeeze commit within 60 s of idling (sequence stayed {after_copy})"
+    );
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    env.assert_check_clean(&img);
+    let packs = packs_of(&env, &img);
+    assert!(packs > 0, "background squeeze made no pack");
+
+    env.mount_bg(&img, &mp, &["--no-squeeze"]);
+    for (rel, data) in &tree {
+        assert!(
+            read_file(mp.join(rel)) == *data,
+            "{rel} differs after squeeze"
+        );
+    }
+    assert_eq!(env.eject(&mp).status.code(), Some(0));
+    env.assert_check_clean(&img);
+    assert_eq!(packs_of(&env, &img), packs);
+}
+
+/// A1: does an idle FSKit mount get quiet enough for squeeze to start with
+/// the default 30 s idle time? Mounts an image holding one file, touches
+/// nothing for 60 s, and prints the requests macOS sent by op.
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn an_untouched_mount_goes_idle_enough_for_background_squeeze() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.image("idle");
+    let data: Vec<u8> = (0..200_000u32).map(|i| (i % 7) as u8 + b'a').collect();
+    create_files_with(&img, &[("cold.txt", &data)]);
+    let mp = env.mountpoint();
+    let profile = env.dir().join("idle.profile");
+    let profile_arg = format!("--profile={}", profile.display());
+    env.mount_bg(&img, &mp, &["--squeeze-cold-ms=0", &profile_arg]);
+    let mounted = Instant::now();
+    let base = header_sequence(&img);
+    let window = Duration::from_secs(60);
+    let squeezed = sequence_passes(&img, base, window);
+    let at = mounted.elapsed();
+    while mounted.elapsed() < window {
+        std::thread::sleep(POLL);
+    }
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    // The daemon writes its profile after it closed the image, which is
+    // when eject returns.
+    let written = Instant::now();
+    let report = loop {
+        match fs::read_to_string(&profile) {
+            Ok(r) if r.ends_with('\n') => break r,
+            _ => {
+                assert!(written.elapsed() < BOUND, "no profile written");
+                std::thread::sleep(POLL);
+            }
+        }
+    };
+    let ops: Vec<&str> = report.lines().filter(|l| l.starts_with("fuse ")).collect();
+    eprintln!(
+        "A1: {} s untouched; squeeze commit {}; requests by op:\n{}",
+        window.as_secs(),
+        if squeezed {
+            format!("{:.1} s after mounting", at.as_secs_f64())
+        } else {
+            "never".into()
+        },
+        ops.join("\n")
+    );
+    env.assert_check_clean(&img);
+    assert!(
+        squeezed && packs_of(&env, &img) > 0,
+        "A1: squeeze never started on an untouched mount; requests: {ops:#?}"
     );
 }

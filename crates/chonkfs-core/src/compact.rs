@@ -35,6 +35,7 @@ use crate::data::Fresh;
 use crate::error::{CoreError, Result, vfs};
 use crate::release::release;
 use crate::schema::{EXTMAP, PACK, Tables, find_pack, open_optional};
+use crate::squeeze::Squeezer;
 use crate::volume::{Outcome, Shared, Volume};
 
 /// Compaction stops after this many passes even if the end is still falling
@@ -128,7 +129,7 @@ impl Volume {
             Err(TryLockError::Poisoned(p)) => p.into_inner(),
             Err(TryLockError::WouldBlock) => return vfs(VfsError::Busy),
         };
-        let report = s.relocate_pass()?;
+        let report = s.relocate_pass(&crate::squeeze::never, None)?;
         if s.bg_dirty.load(Ordering::Acquire) {
             s.commit_now()?;
         }
@@ -154,7 +155,12 @@ impl Volume {
             let closed = self.close();
             return Err(closed.err().unwrap_or(CoreError::InUse));
         }
-        let Self { committer, shared } = self;
+        let Self {
+            squeezer,
+            committer,
+            shared,
+        } = self;
+        drop(squeezer);
         drop(committer);
         let shared = Arc::try_unwrap(shared).map_err(|_| CoreError::InUse)?;
         if shared.read_only {
@@ -166,6 +172,7 @@ impl Volume {
             // Every pass commits whole moves only: close at the last commit
             // (a failed commit makes this fail too, leaving that commit).
             let vol = Volume {
+                squeezer: Squeezer::new(None),
                 committer: Committer::default(),
                 shared: Arc::new(shared),
             };
@@ -183,7 +190,16 @@ impl Shared {
     /// One relocation pass; see [`Volume::relocate`]. Only extents that end
     /// above `data_end − free bytes` move: below that line every gap is
     /// eventually filled by something from above it.
-    pub(crate) fn relocate_pass(&self) -> Result<RelocateReport> {
+    ///
+    /// `stop` is checked before every move; once it says so the pass fails
+    /// with [`CoreError::Interrupted`], keeping the moves made so far (each
+    /// is whole). With a `budget`, the pass ends once it moved that many
+    /// bytes (the background service's per-pass bound).
+    pub(crate) fn relocate_pass(
+        &self,
+        stop: crate::squeeze::Stop<'_>,
+        budget: Option<u64>,
+    ) -> Result<RelocateReport> {
         let store = self.meta.store();
         let mut report = RelocateReport::default();
         let free = store.free_bytes()?;
@@ -198,6 +214,12 @@ impl Shared {
         // and this pass only takes space). Skipped without reading it.
         let mut no_room_len = u32::MAX;
         for item in items {
+            if stop() {
+                return Err(CoreError::Interrupted);
+            }
+            if budget.is_some_and(|b| report.bytes_moved >= b) {
+                break;
+            }
             let len = item.extent().len;
             if len >= no_room_len {
                 report.no_room += 1;
@@ -298,7 +320,7 @@ impl Shared {
             if pass == 1 {
                 report.roots_discarded = dropped as u64;
             }
-            let moved = self.relocate_pass()?;
+            let moved = self.relocate_pass(&crate::squeeze::never, None)?;
             report.extents_moved += moved.extents_moved;
             report.bytes_moved += moved.bytes_moved;
             if moved.extents_moved > 0 {

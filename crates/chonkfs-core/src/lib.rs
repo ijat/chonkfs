@@ -40,5 +40,5 @@ pub use data::{FILE_BLOCK, MAX_FILE_SIZE, MAX_IO};
 pub use error::{CoreError, Result};
 pub use fsck::{FsStats, FsckReport, fsck};
 pub use inherit::InheritedXattrs;
-pub use squeeze::{SqueezeOptions, SqueezeReport};
+pub use squeeze::{BackgroundSqueeze, SqueezeOptions, SqueezeReport};
 pub use volume::{Owner, Volume, VolumeOptions};

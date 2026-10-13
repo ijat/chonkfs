@@ -23,7 +23,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use chonkfs_core::{InheritedXattrs, Volume, VolumeOptions};
+use chonkfs_core::{BackgroundSqueeze, InheritedXattrs, Volume, VolumeOptions};
 use chonkfs_meta::Meta;
 use chonkfs_store::{FileBacking, OpenOptions, Store};
 use chonkfs_vfs::{Filesystem, MountBackend, MountOptions, ServingBackend, SystemBackend};
@@ -56,6 +56,8 @@ pub(crate) struct Args {
     pub sync: bool,
     pub settle_ms: Option<u64>,
     pub commit_interval_ms: Option<u64>,
+    /// Background squeeze settings; `None` with `--no-squeeze`.
+    pub squeeze: Option<SqueezeArgs>,
     /// Where `--profile` writes its report.
     pub profile_file: Option<PathBuf>,
     /// The profile being collected; set only in the serving process.
@@ -63,6 +65,27 @@ pub(crate) struct Args {
     pub detached_child: bool,
     /// Name of the mount backend (`backend::by_name`).
     pub backend: String,
+}
+
+/// `chonkfs mount`'s background squeeze settings; `None` fields take the
+/// defaults of [`BackgroundSqueeze`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SqueezeArgs {
+    pub idle_ms: Option<u64>,
+    pub cold_ms: Option<u64>,
+    pub threads: Option<u16>,
+}
+
+impl SqueezeArgs {
+    fn options(self) -> BackgroundSqueeze {
+        let d = BackgroundSqueeze::default();
+        BackgroundSqueeze {
+            idle: self.idle_ms.map_or(d.idle, Duration::from_millis),
+            cold_age: self.cold_ms.map_or(d.cold_age, Duration::from_millis),
+            threads: self.threads.map_or(d.threads, |t| usize::from(t).max(1)),
+            ..d
+        }
+    }
 }
 
 pub(crate) fn run(args: &Args) -> Result<u8> {
@@ -187,6 +210,22 @@ fn background(args: &Args) -> Result<u8> {
     }
     if let Some(ms) = args.commit_interval_ms {
         cmd.arg(format!("--commit-interval-ms={ms}"));
+    }
+    match args.squeeze {
+        None => {
+            cmd.arg("--no-squeeze");
+        }
+        Some(s) => {
+            if let Some(ms) = s.idle_ms {
+                cmd.arg(format!("--squeeze-idle-ms={ms}"));
+            }
+            if let Some(ms) = s.cold_ms {
+                cmd.arg(format!("--squeeze-cold-ms={ms}"));
+            }
+            if let Some(n) = s.threads {
+                cmd.arg(format!("--squeeze-threads={n}"));
+            }
+        }
     }
     let mut child = cmd
         .stdin(Stdio::null())
@@ -484,6 +523,7 @@ fn open_volume(image: &Path, args: &Args) -> Result<(Volume, String)> {
                 commit_interval: args
                     .commit_interval_ms
                     .map_or(defaults.commit_interval, Duration::from_millis),
+                background_squeeze: args.squeeze.map(SqueezeArgs::options),
                 ..defaults
             },
         )?;

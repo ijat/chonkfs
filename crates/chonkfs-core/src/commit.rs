@@ -464,19 +464,20 @@ impl Shared {
     }
 }
 
-/// Stop flag and wake-up for the committer thread.
+/// Stop flag and wake-up for a volume thread (the committer, the background
+/// squeeze service).
 #[derive(Debug, Default)]
-struct Signal {
+pub(crate) struct Signal {
     stop: Mutex<bool>,
     cv: Condvar,
     /// How often the thread finished a wait; lets tests wait for "the
-    /// committer looked at least n times" instead of sleeping.
+    /// thread looked at least n times" instead of sleeping.
     wakeups: AtomicU64,
 }
 
 impl Signal {
     /// Waits up to `d`; true once stopping.
-    fn wait(&self, d: Duration) -> bool {
+    pub(crate) fn wait(&self, d: Duration) -> bool {
         let stop = self.stop.lock().unwrap_or_else(PoisonError::into_inner);
         if *stop {
             return true;
@@ -489,9 +490,21 @@ impl Signal {
         *stop
     }
 
-    fn raise(&self) {
+    /// Asks the thread to stop and wakes it.
+    pub(crate) fn raise(&self) {
         *self.stop.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.cv.notify_all();
+    }
+
+    /// Whether `raise` was called.
+    pub(crate) fn raised(&self) -> bool {
+        *self.stop.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many waits the thread has finished.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn wakeups(&self) -> u64 {
+        self.wakeups.load(Ordering::Relaxed)
     }
 }
 
@@ -554,7 +567,7 @@ impl Committer {
     /// How many waits the thread has finished.
     #[cfg(any(test, feature = "testing"))]
     pub fn wakeups(&self) -> u64 {
-        self.signal.wakeups.load(Ordering::Relaxed)
+        self.signal.wakeups()
     }
 
     fn thread_slot(&self) -> MutexGuard<'_, Option<JoinHandle<()>>> {

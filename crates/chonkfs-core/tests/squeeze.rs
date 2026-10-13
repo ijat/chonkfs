@@ -3,7 +3,10 @@
 //! exact refcounts (I-REF), no lost update or error for a concurrent writer
 //! (C-CAS, stripe locks), at most the commits it is allowed (I-RING),
 //! fail-closed ids (I-ID), verified dedup (I-DEDUP-TRUST) and output that
-//! doesn't depend on the thread count (I-DETERMINISTIC).
+//! doesn't depend on the thread count (I-DETERMINISTIC). Last, the background
+//! service of a mounted volume: when passes start and stop, one commit per
+//! pass, and its lifecycle. Its tests wait on polled conditions with a bound,
+//! never on a fixed sleep.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
@@ -15,12 +18,13 @@ use std::time::{Duration, Instant};
 
 use chonkfs_codec::{Class, Codec, CodecError, CodecRegistry};
 use chonkfs_core::testing::{
-    chunk_rows, committed_sequence, extmap_row, fixture_v1, force_commit, is_bg_dirty, is_dirty,
-    mappings, namespace_rows, next_pack, pack_file_as, pack_rows, put_chunk_row, put_mapping_row,
-    put_pack_row, ref_problems, reopen, set_next_pack, set_race_hook, squeeze_with_codecs,
+    background_stats, chunk_rows, committed_sequence, extmap_row, fixture_v1, fixture_with,
+    force_commit, has_failed, is_bg_dirty, is_dirty, mappings, namespace_rows, next_pack,
+    pack_file_as, pack_rows, put_chunk_row, put_mapping_row, put_pack_row, ref_problems, reopen,
+    reopen_with, set_background_codecs, set_next_pack, set_race_hook, squeeze_with_codecs,
     verify_image, while_squeezing, write_extent,
 };
-use chonkfs_core::{CoreError, SqueezeOptions, SqueezeReport, Volume};
+use chonkfs_core::{BackgroundSqueeze, CoreError, SqueezeOptions, SqueezeReport, Volume};
 use chonkfs_format::{
     ChunkId, ChunkMapping, ChunkRecord, CodecId, Level, Mapping, PackRecord, TransformId,
 };
@@ -926,4 +930,335 @@ fn a_chunk_that_changes_before_repack_applies_keeps_the_users_change() {
     assert_eq!(pack_rows(v)[0].0, rec.pack);
     assert_eq!(content(v, inos[4]), data[4]);
     assert_consistent(&f, "after the race");
+}
+
+// ---- the background service ----
+
+/// Longest wait for a background condition; reaching it fails the test.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// Extra time allowed on top of an expected duration (scheduling, the other
+/// tests of this binary running alongside).
+const SLACK: Duration = Duration::from_millis(1000);
+
+fn background(idle_ms: u64) -> BackgroundSqueeze {
+    BackgroundSqueeze {
+        idle: Duration::from_millis(idle_ms),
+        cold_age: Duration::ZERO,
+        threads: 2,
+        pass_budget: 64 << 20,
+    }
+}
+
+fn with_background(config: BackgroundSqueeze) -> Fixture {
+    fixture_with(false, |o| o.background_squeeze = Some(config))
+}
+
+/// Polls `cond` until it holds; returns how long that took.
+fn wait_until(what: &str, mut cond: impl FnMut() -> bool) -> Duration {
+    let start = Instant::now();
+    while !cond() {
+        assert!(start.elapsed() < PATIENCE, "gave up waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    start.elapsed()
+}
+
+/// A codec that sleeps for its duration per pack and returns the bytes as
+/// they are (so the policy stores them raw): makes "within one compression"
+/// measurable.
+struct Slow(Duration);
+
+impl Codec for Slow {
+    fn id(&self) -> CodecId {
+        CodecId::ZSTD
+    }
+    fn name(&self) -> &'static str {
+        "slow"
+    }
+    fn score(&self, _: Class, _: Level) -> Option<u8> {
+        Some(99)
+    }
+    fn compress(&self, raw: &[u8], _: Level, _: Class) -> Result<Vec<u8>, CodecError> {
+        std::thread::sleep(self.0);
+        Ok(raw.to_vec())
+    }
+    fn decompress(&self, stored: &[u8], _: usize) -> Result<Vec<u8>, CodecError> {
+        Ok(stored.to_vec())
+    }
+}
+
+/// A volume with `n` files of one 1 MiB unit each (a pack each), committed,
+/// whose background service compresses with [`Slow`]`(delay)`.
+fn slow_volume(n: u64, delay: Duration, threads: usize) -> (Fixture, Vec<(Ino, Vec<u8>)>) {
+    let f = with_background(BackgroundSqueeze {
+        threads,
+        ..background(20)
+    });
+    set_background_codecs(&f.vol, CodecRegistry::builtin().with(Arc::new(Slow(delay))));
+    let files = (0..n)
+        .map(|i| {
+            let data = noise(100 + i, MIB);
+            (file(&f.vol, ROOT, &format!("s{i}"), &data), data)
+        })
+        .collect();
+    f.vol.commit_now().unwrap();
+    (f, files)
+}
+
+fn packed(v: &Volume, ino: Ino) -> bool {
+    kinds(v, ino).iter().all(|&(_, chunk)| chunk)
+}
+
+#[test]
+fn the_service_starts_only_at_init_on_writable_packed_volumes_when_enabled() {
+    let started = |v: &Volume| {
+        v.init().unwrap();
+        background_stats(v).running
+    };
+    let f = with_background(background(10));
+    file(&f.vol, ROOT, "f", &text(1, 5000));
+    f.vol.commit_now().unwrap();
+    let seq = committed_sequence(&f.vol);
+    // Long enough for several idle periods: nothing runs before `init`.
+    std::thread::sleep(Duration::from_millis(100));
+    let before = background_stats(&f.vol);
+    assert_eq!((before.passes, before.running), (0, false));
+    assert_eq!(committed_sequence(&f.vol), seq);
+    assert!(started(&f.vol));
+    f.vol.destroy();
+
+    let off = fixture(false);
+    assert!(!started(&off.vol), "no service without the option");
+    let old = fixture_v1(false);
+    let (_, old) = reopen_with(old.disk.image(), &old.clock, |o| {
+        o.background_squeeze = Some(background(10));
+    });
+    assert!(!started(&old), "no service on an image without `packed`");
+    let (store, _) = chonkfs_store::Store::open(
+        chonkfs_store::testing::SimDisk::from_image(f.disk.image()),
+        chonkfs_store::OpenOptions {
+            writable: false,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let ro = Volume::open(
+        chonkfs_meta::Meta::open(Arc::new(store)).unwrap(),
+        chonkfs_core::VolumeOptions {
+            background_squeeze: Some(background(10)),
+            ..chonkfs_core::VolumeOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(!started(&ro), "no service on a read-only volume");
+}
+
+#[test]
+fn an_idle_volume_is_squeezed_in_one_commit_and_then_never_commits() {
+    let f = with_background(background(30));
+    let v = &f.vol;
+    golden_tree(v);
+    let big = file(v, ROOT, "big", &[text(3, MIB), noise(4, 300_000)].concat());
+    v.commit_now().unwrap();
+    let (rows, tree, stats) = (namespace_rows(v), snapshot(v), attrs(v));
+    let seq = committed_sequence(v);
+    v.init().unwrap();
+
+    wait_until("a pass that commits", || background_stats(v).commits == 1);
+    assert_eq!(committed_sequence(v), seq + 1, "one commit for the pass");
+    assert!(packed(v, big));
+    // Further passes find nothing to do and commit nothing (I-IDLE).
+    let done = background_stats(v).completed;
+    wait_until("three more passes", || {
+        background_stats(v).completed >= done + 3
+    });
+    let s = background_stats(v);
+    assert_eq!((s.commits, s.interrupted, s.failed), (1, 0, false), "{s:?}");
+    assert_eq!(committed_sequence(v), seq + 1);
+    assert!(!is_dirty(v) && !is_bg_dirty(v));
+
+    v.destroy();
+    assert_eq!(namespace_rows(v), rows);
+    assert_eq!(snapshot(v), tree);
+    assert_eq!(attrs(v), stats);
+    assert_consistent(&f, "after background passes");
+}
+
+#[test]
+fn no_pass_starts_within_idle_of_a_request_and_statfs_does_not_count() {
+    let idle = Duration::from_millis(300);
+    let f = with_background(background(300));
+    let v = &f.vol;
+    let ino = file(v, ROOT, "f", &text(1, 20_000));
+    v.commit_now().unwrap();
+    v.init().unwrap();
+
+    // Requests closer together than `idle`: no pass ever starts.
+    let busy = Instant::now() + Duration::from_millis(1200);
+    while Instant::now() < busy {
+        attr(v, ino);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    attr(v, ino);
+    let last = Instant::now();
+    assert_eq!(background_stats(v).passes, 0);
+
+    // Only `statfs` from now on: a pass starts `idle` after the last request.
+    let waited = wait_until("a pass while only statfs arrives", || {
+        v.statfs().unwrap();
+        background_stats(v).passes >= 1
+    });
+    assert!(
+        last.elapsed() + Duration::from_millis(20) >= idle,
+        "a pass started {waited:?} after a request"
+    );
+    wait_until("the pass to commit", || background_stats(v).commits == 1);
+    assert!(packed(v, ino));
+    v.destroy();
+    assert_consistent(&f, "statfs only");
+}
+
+#[test]
+fn a_request_stops_a_pass_at_its_next_apply_and_a_later_pass_finishes() {
+    let delay = Duration::from_millis(300);
+    let (f, files) = slow_volume(8, delay, 1);
+    let v = &f.vol;
+    let seq = committed_sequence(v);
+    v.init().unwrap();
+
+    wait_until("the first apply", || is_bg_dirty(v));
+    let asked = Instant::now();
+    attr(v, ROOT);
+    let stopped = wait_until("the pass to stop", || background_stats(v).interrupted == 1);
+    assert!(
+        stopped <= delay + SLACK,
+        "a request stopped the pass only after {stopped:?}"
+    );
+    let s = background_stats(v);
+    assert_eq!((s.completed, s.commits), (0, 0), "{s:?}");
+    assert_eq!(
+        committed_sequence(v),
+        seq,
+        "an interrupted pass doesn't commit"
+    );
+    let done = files.iter().filter(|(ino, _)| packed(v, *ino)).count();
+    assert!(
+        (1..files.len()).contains(&done),
+        "{done} of {} files packed",
+        files.len()
+    );
+    for (ino, data) in &files {
+        assert_eq!(&content(v, *ino), data);
+    }
+    // Reading the files was a request too; the next pass starts after them.
+    wait_until("a pass that finishes", || background_stats(v).commits == 1);
+    assert!(asked.elapsed() >= Duration::from_millis(20));
+    assert_eq!(
+        committed_sequence(v),
+        seq + 1,
+        "one commit, with the interrupted pass's applies"
+    );
+    assert!(files.iter().all(|(ino, _)| packed(v, *ino)));
+    for (ino, data) in &files {
+        assert_eq!(&content(v, *ino), data);
+    }
+    v.destroy();
+    assert_consistent(&f, "after the interrupted pass");
+}
+
+/// How a test ends a session while a pass runs.
+#[derive(Debug, Clone, Copy)]
+enum End {
+    Close,
+    Destroy,
+    Drop,
+}
+
+/// Ends the session in the middle of a slow pass and checks it returns
+/// within one compression and leaves a clean image with every file intact.
+fn end_during_a_pass(end: End) {
+    // Long against the slack, so that waiting for a second compression
+    // (a worker taking a queued job after the stop) fails the bound.
+    let delay = Duration::from_millis(1000);
+    let bound = delay + delay / 2;
+    let (f, files) = slow_volume(8, delay, 2);
+    f.vol.init().unwrap();
+    wait_until("the first apply", || is_bg_dirty(&f.vol));
+    assert_eq!(background_stats(&f.vol).completed, 0);
+
+    let Fixture { disk, clock, vol } = f;
+    let t = Instant::now();
+    match end {
+        End::Close => vol.close().unwrap(),
+        End::Destroy => {
+            vol.destroy();
+            let took = t.elapsed();
+            assert!(!background_stats(&vol).running);
+            assert!(!has_failed(&vol));
+            assert!(took <= bound, "{end:?} took {took:?}");
+            vol.close().unwrap();
+        }
+        End::Drop => drop(vol),
+    }
+    let took = t.elapsed();
+    assert!(took <= bound, "{end:?} took {took:?}");
+
+    let report = verify_image(disk.image());
+    assert!(report.is_ok(), "{end:?}: {:?}", report.problems);
+    let (_, again) = reopen(disk.image(), &clock);
+    assert!(ref_problems(&again).is_empty());
+    for (ino, data) in &files {
+        assert_eq!(&content(&again, *ino), data, "{end:?}");
+    }
+}
+
+#[test]
+fn close_stops_a_running_pass_within_one_compression() {
+    end_during_a_pass(End::Close);
+}
+
+#[test]
+fn destroy_stops_a_running_pass_within_one_compression() {
+    end_during_a_pass(End::Destroy);
+}
+
+#[test]
+fn dropping_the_volume_stops_a_running_pass_within_one_compression() {
+    end_during_a_pass(End::Drop);
+}
+
+#[test]
+fn a_failing_pass_stops_the_service_once_and_nothing_else_notices() {
+    let f = with_background(background(20));
+    let v = &f.vol;
+    file(v, ROOT, "a", &text(1, 10_000));
+    v.squeeze(&opts(Level::None)).unwrap();
+    let b = file(v, ROOT, "b", &text(2, 10_000));
+    v.commit_now().unwrap();
+    // Pack 1 exists: the apply for `b` must fail closed (I-ID).
+    set_next_pack(v, Some(1));
+    force_commit(v);
+    let seq = committed_sequence(v);
+    v.init().unwrap();
+
+    wait_until("the pass to fail", || background_stats(v).failed);
+    wait_until("the service to end", || !background_stats(v).running);
+    // Several idle periods later: no retry, no commit.
+    std::thread::sleep(Duration::from_millis(200));
+    let s = background_stats(v);
+    assert_eq!((s.passes, s.commits), (1, 0), "{s:?}");
+    assert_eq!(committed_sequence(v), seq);
+    assert!(!has_failed(&f.vol), "the volume itself is fine");
+    assert!(!packed(v, b));
+
+    // Unrelated requests work as before, and commit as usual.
+    let c = file(v, ROOT, "c", &text(3, 70_000));
+    assert_eq!(content(v, c), text(3, 70_000));
+    assert_eq!(content(v, b), text(2, 10_000));
+    v.commit_now().unwrap();
+    assert_eq!(committed_sequence(v), seq + 1);
+    v.destroy();
+    set_next_pack(v, Some(2));
+    assert_consistent(&f, "after the failed pass");
 }

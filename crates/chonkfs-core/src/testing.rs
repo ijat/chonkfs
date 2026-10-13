@@ -370,6 +370,35 @@ pub fn squeeze_with_codecs(
     vol.shared.squeeze(opts, codecs)
 }
 
+/// What a volume's background squeeze service has done
+/// ([`background_stats`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackgroundStats {
+    /// Passes started.
+    pub passes: u64,
+    /// Passes that ran to their end.
+    pub completed: u64,
+    /// Passes a request or shutdown stopped early.
+    pub interrupted: u64,
+    /// Commits the service made.
+    pub commits: u64,
+    /// A pass failed and the service ended.
+    pub failed: bool,
+    /// The service thread exists and hasn't ended.
+    pub running: bool,
+}
+
+/// What the volume's background squeeze service has done so far.
+pub fn background_stats(vol: &Volume) -> BackgroundStats {
+    vol.squeezer.stats()
+}
+
+/// Makes the background squeeze service encode packs with `codecs` (a slow
+/// or faulty test codec). Call before `init`.
+pub fn set_background_codecs(vol: &Volume, codecs: CodecRegistry) {
+    vol.squeezer.set_codecs(codecs);
+}
+
 /// Drops every rollback root but the newest (the store's `drop_history`, the
 /// step `compact` takes between its commits) and returns how many went.
 /// Call it on an idle volume, right after a commit, as `compact` does.
