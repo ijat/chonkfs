@@ -19,7 +19,7 @@ mount_it() {
     fuse) MNT=$HERE/mnt-fuse; mkdir -p "$MNT"
           "$BIN" fuse "$MNT" -o backend=fskit,entry_timeout=120,attr_timeout=120,negative_timeout=120,volname=bakeoff; sleep 2 ;;
   esac
-  [ "$KIND" = apfs ] || mount | grep -q "$MNT" || { echo "mount failed" >&2; exit 1; }
+  [ "$KIND" = apfs ] || { perl -e 'alarm 10; exec @ARGV' /sbin/mount | grep -q "$MNT"; } || { echo "mount failed" >&2; exit 1; }
 }
 unmount_it() {
   case $KIND in

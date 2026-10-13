@@ -10,8 +10,9 @@
 # meta:   TSV  kind, run, key, value  -> appended to $BENCH_META (if set) and echoed to stderr
 # Env:    CHONKFS (binary, default: <repo>/target/release/chonkfs), BENCH_SCRATCH (parent of the scratch dir,
 #         default $TMPDIR), STEP_TIMEOUT (s, default 1200), COPY_TIMEOUT (s, default = STEP_TIMEOUT)
-# Mount safety: every command that touches a mount is bounded by alarm(2); the daemon is only ever stopped
-# through `chonkfs eject`; the EXIT trap ejects what this script mounted and removes only its own scratch dir.
+# Mount safety: every command that touches a mount (mount(8) included) is bounded by alarm(2), and a timeout
+# there stops the script (exit 3) without eject or retry; the daemon is only ever stopped through
+# `chonkfs eject`; the EXIT trap ejects what this script mounted and removes only its own scratch dir.
 set -u
 SRC=${1:?usage: bench.sh <source-tree> <apfs|chonkfs|chonkfs-sync> [runs]}
 KIND=${2:?usage: bench.sh <source-tree> <apfs|chonkfs|chonkfs-sync> [runs]}
@@ -35,7 +36,23 @@ note() { echo "bench: $*" >&2; }
 meta() { # meta <key> <value>
   printf "%s\t%s\t%s\t%s\n" "$KIND" "$RUN" "$1" "$2" | tee -a "${BENCH_META:-/dev/null}" >&2
 }
-is_mounted() { mount | grep -qF " on $MNT "; }
+# is_mounted: 0 = $MNT is in the mount table, 1 = it isn't. mount(8) hangs for good once a daemon
+# has died (F-R8), so it is bounded too; no answer within 10 s means a wedged mount: report and stop.
+is_mounted() {
+  local table rc
+  table=$(bounded 10 /sbin/mount); rc=$?
+  [ "$rc" = 0 ] || wedged "mount(8) gave no answer within 10 s (rc=$rc)"
+  grep -qF " on $MNT " <<<"$table"
+}
+# wedged <why>: name the daemon and stop. No eject and no retry (both would hang on a dead daemon);
+# the scratch dir stays because the mount may still sit inside it.
+wedged() {
+  local pids
+  pids=$(bounded 5 /usr/bin/pgrep -f "chonkfs mount" | tr '\n' ' ')
+  note "WEDGED: $1; mount point $MNT; chonkfs mount pid(s): ${pids:-none}; not ejecting or retrying; scratch $SCRATCH kept"
+  trap - EXIT
+  exit 3
+}
 
 cleanup() {
   if [ "$MOUNTED" = 1 ] && is_mounted; then
