@@ -91,3 +91,30 @@ fn rollback_checks_older_roots() {
         Some(2)
     );
 }
+
+#[test]
+fn create_formats_an_empty_file_system_owned_by_the_caller() {
+    use std::sync::Arc;
+
+    use chonkfs_core::Volume;
+    use chonkfs_meta::Meta;
+    use chonkfs_vfs::{Filesystem, Ino};
+
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    assert!(chonkfs(&["create"], &img).status.success());
+    let (store, _) = Store::open(
+        FileBacking::open(&img, false).unwrap(),
+        OpenOptions::default(),
+    )
+    .unwrap();
+    let volume = Volume::open(Meta::open(Arc::new(store)).unwrap(), Default::default()).unwrap();
+    let root = volume.getattr(Ino::ROOT, None).unwrap();
+    assert_eq!(root.uid, rustix::process::getuid().as_raw());
+    assert_eq!(root.gid, rustix::process::getgid().as_raw());
+    assert_eq!((root.perm, root.nlink, root.size), (0o755, 2, 0));
+    assert!(
+        volume.properties().read_only,
+        "a read-only open serves read-only"
+    );
+}

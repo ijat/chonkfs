@@ -1,0 +1,13 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b84772c9c81fec5df011c029a50c4a4a343f209a151dc96e533ee457cff415a0 # shrinks to ops = [Mkdir { d: 0, n: 0 }, Mkdir { d: 0, n: 2 }, Mkdir { d: 2, n: 3 }, Rename { sd: 14, sn: 3, dd: 36, dn: 3, mode: 0 }]
+cc 827d600ca1fa3f86ec35edcc490e42a4f03ff2078a9493b694c7ff0c79c97936 # shrinks to ops = [Mkdir { d: 0, n: 2 }, Mkdir { d: 0, n: 3 }, Mkdir { d: 0, n: 0 }, Mkdir { d: 9, n: 0 }, Mkdir { d: 0, n: 5 }, Mkdir { d: 1, n: 1 }, Mkdir { d: 37, n: 3 }, Mkdir { d: 1, n: 2 }, Rename { sd: 29, sn: 3, dd: 12, dn: 0, mode: 0 }]
+cc c01ef41628736bcf691c45ff85f9af84fc6b904b0cbf62d3fd337bbec500182d # shrinks to ops = [Mkdir { d: 0, n: 5 }, Mkdir { d: 5, n: 8 }, Create { d: 3, n: 3 }, Rename { sd: 15, sn: 3, dd: 34, dn: 8, mode: 2 }]
+cc 6aa7df0bc40a1d888bfa23e67ec7bf1b20d8db6d6bb00fa4e7238ffe52e4aba0 # shrinks to ops = [Mkdir { d: 0, n: 0 }, Mkdir { d: 20, n: 3 }, Create { d: 0, n: 0 }, Mkdir { d: 13, n: 2 }, Mkdir { d: 37, n: 0 }, Rename { sd: 41, sn: 0, dd: 15, dn: 3, mode: 2 }]
+cc eec525abc986043e6c5f5feb3606fe63e57b6ece0d04cb710426b66cf6765499 # shrinks to ops = [Create { d: 0, n: 0 }, Create { d: 0, n: 5 }, Link { sd: 0, sn: 5, dd: 0, dn: 8 }, Rename { sd: 0, sn: 5, dd: 0, dn: 8, mode: 0 }]
+cc 3b67c2c9f77d391a35593d39efcd470a6ddc849bdd59c3b4e3bb2450ef824f95 # shrinks to ops = [Create { d: 0, n: 3 }, Link { sd: 0, sn: 3, dd: 0, dn: 5 }, Rename { sd: 0, sn: 3, dd: 0, dn: 5, mode: 0 }]
+cc 800efd0d45a531b24900a1050c069738f5ca9c63ec9339ef75dd632458349066 # shrinks to ops = [Create { d: 0, n: 4 }, Rename { sd: 0, sn: 3, dd: 0, dn: 3, mode: 2 }]

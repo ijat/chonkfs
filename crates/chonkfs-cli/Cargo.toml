@@ -13,14 +13,17 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+chonkfs-core.workspace = true
 chonkfs-format.workspace = true
 chonkfs-meta.workspace = true
 chonkfs-store.workspace = true
 clap.workspace = true
+rustix.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+chonkfs-vfs.workspace = true
 tempfile.workspace = true
 
 [lints]

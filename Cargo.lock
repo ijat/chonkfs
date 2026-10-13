@@ -191,13 +191,31 @@ name = "chonkfs-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chonkfs-core",
  "chonkfs-format",
  "chonkfs-meta",
  "chonkfs-store",
+ "chonkfs-vfs",
  "clap",
+ "rustix",
  "tempfile",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "chonkfs-core"
+version = "0.1.0"
+dependencies = [
+ "chonkfs-core",
+ "chonkfs-format",
+ "chonkfs-meta",
+ "chonkfs-store",
+ "chonkfs-vfs",
+ "proptest",
+ "redb",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]

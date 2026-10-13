@@ -12,6 +12,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/ijat/chonkfs"
 
 [workspace.dependencies]
+chonkfs-core = { path = "crates/chonkfs-core" }
 chonkfs-format = { path = "crates/chonkfs-format" }
 chonkfs-store = { path = "crates/chonkfs-store" }
 chonkfs-meta = { path = "crates/chonkfs-meta" }
@@ -24,7 +25,7 @@ proptest = "1.12.0"
 # Pinned exactly: redb's file format is part of the chonkfs on-disk format
 # (FORMAT.md → Metadata). Changing it needs a feature bit and a migration.
 redb = "=4.3.0"
-rustix = { version = "1.1.5", features = ["fs"] }
+rustix = { version = "1.1.5", features = ["fs", "process"] }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 tracing = "0.1"

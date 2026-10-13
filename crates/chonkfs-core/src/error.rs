@@ -1,0 +1,155 @@
+//! Errors inside the core, and the single place they become [`VfsError`]s.
+
+use std::io::ErrorKind;
+
+use chonkfs_format::FormatError;
+use chonkfs_meta::MetaError;
+use chonkfs_store::StoreError;
+use chonkfs_vfs::VfsError;
+use redb::{CommitError, StorageError, TableError, TransactionError};
+use thiserror::Error;
+
+/// What can go wrong below the [`Filesystem`](chonkfs_vfs::Filesystem) trait.
+///
+/// File-system conditions a caller can act on travel as [`CoreError::Vfs`]
+/// and pass through unchanged; everything else is infrastructure failing and
+/// reaches the adapter as an I/O error (see the `VfsError` conversion).
+#[derive(Debug, Error)]
+pub enum CoreError {
+    /// A POSIX-style condition: the request itself was wrong.
+    #[error(transparent)]
+    Vfs(#[from] VfsError),
+    /// The container failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The metadata layer failed.
+    #[error(transparent)]
+    Meta(#[from] MetaError),
+    /// A stored record failed to decode.
+    #[error(transparent)]
+    Format(#[from] FormatError),
+    /// redb failed.
+    #[error("metadata database error")]
+    Db(#[from] redb::Error),
+    /// The image has no file-system tables.
+    #[error("the image has no file system (created before the file system existed); recreate it")]
+    NoFileSystem,
+    /// `format` was called on an image that already has a file system.
+    #[error("the image already has a file system")]
+    AlreadyFormatted,
+    /// The tables contradict each other.
+    #[error("file system is damaged: {0}")]
+    Corrupt(String),
+    /// The volume is still shared; it can only be closed by its last owner.
+    #[error("the volume is still in use")]
+    InUse,
+}
+
+/// Result alias for this crate.
+pub type Result<T> = std::result::Result<T, CoreError>;
+
+/// Funnels redb's per-operation error types into [`CoreError::Db`].
+macro_rules! from_redb {
+    ($($ty:ty),+) => {$(
+        impl From<$ty> for CoreError {
+            fn from(e: $ty) -> Self {
+                Self::Db(e.into())
+            }
+        }
+    )+};
+}
+from_redb!(TableError, StorageError, TransactionError, CommitError);
+
+/// Shorthand for the many `Err(VfsError::X.into())` returns.
+pub(crate) fn vfs<T>(e: VfsError) -> Result<T> {
+    Err(CoreError::Vfs(e))
+}
+
+fn is_full(e: &std::io::Error) -> bool {
+    e.kind() == ErrorKind::StorageFull
+}
+
+fn store_is_full(e: &StoreError) -> bool {
+    matches!(e, StoreError::Io(io) if is_full(io))
+}
+
+impl From<CoreError> for VfsError {
+    /// The one place core errors become adapter-facing ones. Semantic errors
+    /// map one to one, a full disk becomes `NoSpace`, a read-only store
+    /// `ReadOnly`; everything else is logged and reported as `Io`.
+    fn from(e: CoreError) -> Self {
+        match e {
+            CoreError::Vfs(v) => v,
+            CoreError::Store(StoreError::ReadOnly)
+            | CoreError::Meta(MetaError::Store(StoreError::ReadOnly)) => Self::ReadOnly,
+            CoreError::Store(ref s) | CoreError::Meta(MetaError::Store(ref s))
+                if store_is_full(s) =>
+            {
+                Self::NoSpace
+            }
+            CoreError::Db(redb::Error::Io(ref io)) if is_full(io) => Self::NoSpace,
+            other => {
+                tracing::error!(error = ?other, "file-system call failed");
+                Self::Io(other.to_string())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::*;
+
+    fn full() -> io::Error {
+        io::Error::from(ErrorKind::StorageFull)
+    }
+
+    #[test]
+    fn semantic_errors_pass_through() {
+        for v in [VfsError::NotFound, VfsError::Exists, VfsError::NotEmpty] {
+            assert_eq!(VfsError::from(CoreError::Vfs(v.clone())), v);
+        }
+    }
+
+    #[test]
+    fn full_disk_is_no_space_at_every_layer() {
+        let cases = [
+            CoreError::Store(StoreError::Io(full())),
+            CoreError::Meta(MetaError::Store(StoreError::Io(full()))),
+            CoreError::Db(redb::Error::Io(full())),
+        ];
+        for c in cases {
+            assert_eq!(VfsError::from(c), VfsError::NoSpace);
+        }
+    }
+
+    #[test]
+    fn read_only_store_is_read_only() {
+        assert_eq!(
+            VfsError::from(CoreError::Store(StoreError::ReadOnly)),
+            VfsError::ReadOnly
+        );
+        assert_eq!(
+            VfsError::from(CoreError::Meta(MetaError::Store(StoreError::ReadOnly))),
+            VfsError::ReadOnly
+        );
+    }
+
+    #[test]
+    fn everything_else_is_io() {
+        assert!(matches!(
+            VfsError::from(CoreError::Corrupt("x".into())),
+            VfsError::Io(_)
+        ));
+        assert!(matches!(
+            VfsError::from(CoreError::Store(StoreError::Poisoned)),
+            VfsError::Io(_)
+        ));
+        assert!(matches!(
+            VfsError::from(CoreError::Store(StoreError::Io(io::Error::other("x")))),
+            VfsError::Io(_)
+        ));
+    }
+}

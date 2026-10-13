@@ -1,0 +1,28 @@
+[package]
+name = "chonkfs-core"
+description = "chonkfs volume: the Filesystem implementation on top of the store and metadata layers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Exposes in-memory volume fixtures (SimDisk-backed) for other crates' tests.
+testing = ["chonkfs-store/testing"]
+
+[dependencies]
+chonkfs-format.workspace = true
+chonkfs-meta.workspace = true
+chonkfs-store.workspace = true
+chonkfs-vfs.workspace = true
+redb.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+chonkfs-core = { path = ".", features = ["testing"] }
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,278 @@
+//! The volume: ownership of the metadata store, the epoch lock every mutation
+//! runs under, and format/open/close.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
+
+use chonkfs_format::{
+    FIRST_INO, FileKind, InodeRecord, MAX_NAME_LEN, NEXT_INO_KEY, ROOT_INO, SUPER_TABLE, Timestamp,
+    inode_key,
+};
+use chonkfs_meta::Meta;
+use chonkfs_vfs::{StatFs, VfsError};
+use redb::{ReadTransaction, ReadableDatabase, ReadableTableMetadata, TableError};
+
+use crate::clock::{Clock, SystemClock};
+use crate::error::{CoreError, Result, vfs};
+use crate::handles::Handles;
+use crate::inode::ts_in;
+use crate::refs::Refs;
+use crate::schema::{SUPER, Tables, View};
+
+/// Who owns the root directory of a new volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Owner {
+    /// User id.
+    pub uid: u32,
+    /// Group id.
+    pub gid: u32,
+}
+
+/// Settings for [`Volume::open`].
+#[derive(Debug, Clone)]
+pub struct VolumeOptions {
+    /// Where timestamps come from.
+    pub clock: Arc<dyn Clock>,
+    /// Longest time a changed volume goes without a commit while it is busy.
+    pub commit_interval: Duration,
+}
+
+impl Default for VolumeOptions {
+    fn default() -> Self {
+        Self {
+            clock: Arc::new(SystemClock),
+            commit_interval: Duration::from_secs(5),
+        }
+    }
+}
+
+/// What a mutation's closure reports back to [`Shared::mutate_if`].
+pub(crate) enum Outcome<T> {
+    /// The transaction changed something: commit it.
+    Changed(T),
+    /// Nothing changed: abort the transaction, leave the volume clean.
+    Unchanged(T),
+}
+
+/// State shared by every call, and (later) by the background committer.
+pub(crate) struct Shared {
+    pub meta: Meta,
+    pub clock: Arc<dyn Clock>,
+    pub case_sensitive: bool,
+    pub read_only: bool,
+    /// Read side: held by every mutation for its whole body. Write side: held
+    /// by commits, so a commit never captures half an operation.
+    pub epoch: RwLock<()>,
+    /// Something changed since the last commit.
+    pub dirty: AtomicBool,
+    pub refs: Refs,
+    pub handles: Handles,
+}
+
+impl Shared {
+    pub fn now(&self) -> Result<Timestamp> {
+        ts_in(self.clock.now())
+    }
+
+    pub fn read_txn(&self) -> Result<ReadTransaction> {
+        Ok(self.meta.db().begin_read()?)
+    }
+
+    /// Runs `op` as one mutation: the epoch read lock, then exactly one redb
+    /// write transaction (I-ATOMIC). The transaction commits if `op` returns
+    /// `Ok` and aborts if it returns an error, so a failed call changes nothing.
+    ///
+    /// `op` must not call `mutate` itself: a second epoch read lock would
+    /// deadlock behind a waiting commit (I-EPOCH). Helpers take the tables.
+    pub fn mutate<T>(&self, op: impl FnOnce(&mut Tables<'_>) -> Result<T>) -> Result<T> {
+        self.mutate_if(|t| op(t).map(Outcome::Changed))
+    }
+
+    /// Like [`mutate`](Self::mutate), but `op` may report that it changed nothing.
+    pub fn mutate_if<T>(
+        &self,
+        op: impl FnOnce(&mut Tables<'_>) -> Result<Outcome<T>>,
+    ) -> Result<T> {
+        if self.read_only {
+            return vfs(VfsError::ReadOnly);
+        }
+        let _epoch = self.epoch.read().unwrap_or_else(PoisonError::into_inner);
+        let txn = self.meta.begin_write()?;
+        let outcome = {
+            let mut tables = Tables::open(&txn)?;
+            op(&mut tables)
+        };
+        match outcome {
+            Ok(Outcome::Changed(v)) => {
+                txn.commit()?;
+                // Inside the epoch section, so a commit can't slip in between
+                // and miss this change.
+                self.dirty.store(true, Ordering::Release);
+                Ok(v)
+            }
+            Ok(Outcome::Unchanged(v)) => {
+                txn.abort()?;
+                Ok(v)
+            }
+            Err(e) => {
+                if let Err(abort) = txn.abort() {
+                    tracing::warn!(error = %abort, "aborting a failed transaction failed");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Volume-wide space and limits.
+    pub fn statfs(&self) -> Result<StatFs> {
+        const BLOCK: u64 = 4096;
+        /// Inodes the volume could still name; the count is not a real limit.
+        const FILES_FREE: u64 = 1 << 32;
+        let store = self.meta.store();
+        let (free, avail) = match store.host_space()? {
+            Some(h) => (h.free / BLOCK, h.avail / BLOCK),
+            None => {
+                let free = store.free_bytes()? / BLOCK;
+                (free, free)
+            }
+        };
+        let txn = self.read_txn()?;
+        let v = View::open(&txn)?;
+        Ok(StatFs {
+            block_size: BLOCK as u32,
+            blocks: store.data_end()? / BLOCK + free,
+            blocks_free: free,
+            blocks_avail: avail,
+            files: v.inode.len()? + FILES_FREE,
+            files_free: FILES_FREE,
+            name_max: MAX_NAME_LEN as u32,
+            read_only: self.read_only,
+        })
+    }
+
+    /// Makes everything applied so far durable, if anything changed.
+    pub fn commit_now(&self) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
+        let _exclusive = self.epoch.write().unwrap_or_else(PoisonError::into_inner);
+        if self.dirty.swap(false, Ordering::AcqRel)
+            && let Err(e) = self.meta.commit()
+        {
+            self.dirty.store(true, Ordering::Release);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+}
+
+/// An open chonkfs file system. Implements [`chonkfs_vfs::Filesystem`].
+pub struct Volume {
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for Volume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Volume")
+            .field("case_sensitive", &self.shared.case_sensitive)
+            .field("read_only", &self.shared.read_only)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Volume {
+    /// Creates the file-system tables and the root directory in a metadata
+    /// store that has none, and commits.
+    pub fn format(meta: &Meta, owner: Owner, clock: &dyn Clock) -> Result<()> {
+        if !meta.store().is_writable() {
+            return vfs(VfsError::ReadOnly);
+        }
+        let now = ts_in(clock.now())?;
+        let txn = meta.begin_write()?;
+        if txn
+            .list_tables()?
+            .any(|t| redb::TableHandle::name(&t) == SUPER_TABLE)
+        {
+            txn.abort()?;
+            return Err(CoreError::AlreadyFormatted);
+        }
+        {
+            let mut t = Tables::open(&txn)?;
+            let root = InodeRecord {
+                kind: FileKind::Dir,
+                perm: 0o755,
+                uid: owner.uid,
+                gid: owner.gid,
+                nlink: 2,
+                flags: 0,
+                size: 0,
+                rdev: 0,
+                parent: ROOT_INO,
+                atime: now,
+                mtime: now,
+                ctime: now,
+                btime: now,
+            };
+            t.inode
+                .insert(inode_key(ROOT_INO).as_slice(), root.encode().as_slice())?;
+            t.sup.insert(NEXT_INO_KEY, FIRST_INO)?;
+        }
+        txn.commit()?;
+        meta.commit()?;
+        Ok(())
+    }
+
+    /// Opens the file system of `meta`.
+    ///
+    /// Reads whether names are case-sensitive from the image header, and (if
+    /// the store is writable) purges every inode that was unlinked but not yet
+    /// deleted when the image was last open, committing if there were any.
+    /// Starts no threads.
+    pub fn open(meta: Meta, opts: VolumeOptions) -> Result<Self> {
+        match meta.db().begin_read()?.open_table(SUPER) {
+            Ok(_) => {}
+            Err(TableError::TableDoesNotExist(_)) => return Err(CoreError::NoFileSystem),
+            Err(e) => return Err(e.into()),
+        }
+        let case_sensitive = meta.store().header()?.settings.case_sensitive;
+        let read_only = !meta.store().is_writable();
+        let shared = Arc::new(Shared {
+            meta,
+            clock: opts.clock,
+            case_sensitive,
+            read_only,
+            epoch: RwLock::new(()),
+            dirty: AtomicBool::new(false),
+            refs: Refs::default(),
+            handles: Handles::default(),
+        });
+        if !read_only && shared.purge_orphans()? > 0 {
+            shared.meta.commit()?;
+        }
+        Ok(Self { shared })
+    }
+
+    /// Makes every change so far durable: one store commit, or nothing if the
+    /// volume is clean.
+    pub fn commit_now(&self) -> Result<()> {
+        self.shared.commit_now()
+    }
+
+    /// Closes the volume: releases every reference and handle, deletes the
+    /// unlinked inodes, commits and marks the image cleanly closed.
+    ///
+    /// Fails with [`CoreError::InUse`] while another owner (a running mount)
+    /// still holds the volume.
+    pub fn close(self) -> Result<()> {
+        let shared = Arc::try_unwrap(self.shared).map_err(|_| CoreError::InUse)?;
+        shared.refs.clear();
+        shared.handles.clear();
+        if !shared.read_only {
+            shared.purge_orphans()?;
+        }
+        let store = shared.meta.close()?;
+        Arc::into_inner(store).ok_or(CoreError::InUse)?.close()?;
+        Ok(())
+    }
+}
