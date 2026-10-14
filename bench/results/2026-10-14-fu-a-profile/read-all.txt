@@ -1,0 +1,28 @@
+# chonkfs profile: 171.494 s mounted, 632380 FUSE requests, 4.484 s inside them
+# spans nest: a row's total includes the rows it calls; p50/p99 are log2-bucket upper bounds
+span                              count    total_ms    mean_us     p50_us     p99_us     max_us
+fuse read                         37503      1066.7       28.4       32.8      131.1     1470.6
+fuse statfs                       85650       785.1        9.2        8.2       32.8     1221.0
+fuse lookup                       83206       761.1        9.1        8.2       32.8      630.8
+store.read_extent                 42406       687.5       16.2       16.4       65.5      121.1
+fuse open                         73863       450.6        6.1        8.2       32.8      123.2
+fuse listxattr                    83204       431.1        5.2        8.2       16.4      201.0
+redb.begin_read                  554594       389.8        0.7        1.0        4.1      192.2
+fuse getattr                      78805       366.9        4.7        4.1       16.4      123.4
+fuse getxattr                     57341       300.8        5.2        8.2       16.4       86.9
+fuse forget                       41602       121.9        2.9        4.1       16.4       89.5
+fuse readdir                       8014        90.0       11.2        8.2       65.5     1510.5
+fuse release                      73863        69.4        0.9        1.0        8.2       28.0
+redb.backend_read                  2994        65.8       22.0       32.8       65.5       94.8
+meta.block_load                    3003        61.6       20.5       32.8       49.9       49.9
+core.epoch_wait                  160990        47.7        0.3        0.3        1.0       29.2
+fuse opendir                       3921        25.3        6.4        8.2       32.8       39.6
+store.full_fsync                      4        25.0     6254.7     8388.6     9746.1     9746.1
+store.commit                          1        14.9    14864.2    14864.2    14864.2    14864.2
+fuse readlink                      1485        10.5        7.1        8.2       59.9       59.9
+store.write_extent                   16         5.8      363.7       32.8     5414.2     5414.2
+fuse releasedir                    3921         4.8        1.2        2.0        8.2       14.7
+meta.publish                          1         0.2      193.9      193.9      193.9      193.9
+redb.backend_write                   25         0.2        6.8        1.0       16.1       16.1
+fuse init                             1         0.1       91.1       91.1       91.1       91.1
+fuse case_insensitive                 1         0.0        3.0        3.0        3.0        3.0

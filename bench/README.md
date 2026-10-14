@@ -37,6 +37,8 @@ Medians (three runs per kind):
 sort -t$'\t' -k3,3 -k4,4n <results.tsv> | awk -F'\t' '{ if ($3!=s) { if (s!="") print s, v[int((n+1)/2)]; s=$3; n=0 } v[++n]=$4 } END { print s, v[int((n+1)/2)] }'
 ```
 
+Follow-ups Phase A (`followups-m3m4`, after the one-phase metadata commits): same commands with `<date>-fu-a-` names, plus `bench/profile.sh <tree> bench/results/<date>-fu-a-profile`. Set `BENCH_SCRATCH` to the canonical `/private/var/folders/.../T` (no trailing slash): with a `$TMPDIR` of `/var/folders/.../T/` the mount-table check never matches and the script stops at the first mount. Results: DECISIONS.md → "Follow-ups — Phase A results".
+
 ## Steps
 
 TSV columns: `kind, run, step, seconds, exit code`. Steps, in order: `copy-in` (`cp -R`), `find-1`, `find-2`, `stat-all` (`du -sk`), `read-all` (`tar -cf /dev/null`), `rg` (`rg -uu -c useState`), `git-status`, `typecheck` (`tsc -p tsconfig.app.json --noEmit`; the repo's root tsconfig has `"files": []`, so the spike's bare `tsc --noEmit` would check nothing), `vite-build`, `rm-rf`. For chonkfs kinds: `mount`, `eject`, `check` (`chonkfs check` on the image after eject). `chonkfs-sync` mounts with `--sync` (a commit before every change returns) and runs `copy-in` only; its image is checked while still holding the tree.

@@ -550,3 +550,37 @@ Orchestration task `followups-m3m4`, step 2 (plan Revision 1). Supersedes the pl
   - Production effect is step 3's to measure (bench E1/E4); UNVERIFIED until then.
 - `crates/chonkfs-core/tests/compact.rs`: the rm-rf test's residue is now `saturating_sub`: the compacted image's metadata (180,224 B) can end below the uncompacted empty fixture's (188,416 B), which underflowed in debug and wrapped (passing vacuously) in release. Bounds unchanged.
 - **Follow-on rule for step 4:** redb's `Database::compact()` commits bypass `begin_write` and record no allocator state, so `Meta::compact()` must make an unconditional quick-repair commit after it (not the skip-guarded `publish`).
+
+## Follow-ups — Phase A results (2026-10-14)
+Orchestration task `followups-m3m4`, step 3: the checkpoint after the one-phase metadata commits (step 2, 1c18c50). Release build of `orch/followups-m3m4` at c9afe43 (step 2 plus INIT logging), macOS 27.0.1, macFUSE 5.4.0 FSKit backend, every bench mount `--no-squeeze`. Tree: `satnaing/shadcn-admin` @ `e16c87f`, installed by the orchestrator (pnpm 11.6.0, node v26.10.0; `ERR_PNPM_IGNORED_BUILDS` for `@clerk/shared` and `esbuild`, so their build scripts did not run), `tsc` and `vite build` run once in it: 36,069 files, 3,918 directories, 1,485 symlinks, 325,126,914 bytes (M4's install: 325,137,274). Instruments: `bench/bench.sh` kinds `chonkfs` ×3, `apfs` ×1, `chonkfs-squeeze` ×1, then `bench/profile.sh`; raw rows `bench/results/2026-10-14-fu-a-*.tsv` and `2026-10-14-fu-a-profile/`. Every run: md5 of every file and every symlink target identical to the source, `chonkfs check` rc 0. (`BENCH_SCRATCH` had to be the canonical `/private/var/folders/.../T`: with `$TMPDIR` as given (`/var/folders/.../T/`, trailing slash) `bench.sh` compares the mount point against the mount table's `/private/var/...` path and reports "mount point not in mount table"; the first attempt stopped there, was ejected by hand, nothing lost.)
+
+**Verdicts.**
+
+| | gate | measured | verdict |
+|---|---|---|---|
+| E1 `copy-in` median of 3 | ≤ 250 s (M4 260.6; predicted 244–246) | 290.25 (290.25 / 294.63 / 281.99) | **MISSED** |
+| E2 `rm-rf` median | ≤ 73.4 s (M4 69.90 + 5 %; predicted ≈ 68) | 79.38 (79.38 / 80.58 / 75.48), +13.6 % | **MISSED** |
+| E3 other steps within ±5 % of M4's `chonkfs` ×1 | | find-1 +15 %, find-2 +16 %, stat-all +22 %, read-all +25 % (154.81 vs 123.58), rg +8 %, git-status +20 %, typecheck +18 %, vite-build +22 % | **MISSED** (see below) |
+| E4 `redb.commit` mean | ≤ 55 µs (M3 88.0) | 41.8 | met |
+| E4 `core.write_txn` mean | ≤ 62 µs (93.8) | 54.4 | met |
+| E4 `core.commit` mean | ≤ 25 ms (18.5) | 17.0 (58 commits) | met |
+| E4 `core.epoch_wait` total | ≤ 2.5 s (1.05) | 1.07 s | met |
+| E5 metadata non-hole blocks after `squeeze --compact` | ≤ 990 (M4 970) | 972 (`check`: 26,243,072 bytes logical) | met |
+| E5 image | ≤ 98.2 MB (M4 97.2) | 97,918,976 B (3.32×) | met |
+| E6 parallel copy at 16 threads | < 68.0 s | not run (optional; stop rule) | n/a |
+
+E4 instrument: the copy-in profile (`bench/results/2026-10-14-fu-a-profile/copy-in.txt`, `bench/profile.sh`, M3's profile as the baseline). E5 instrument: `chonkfs check` lines recorded by `bench.sh` (`check_after_squeeze.lines`). The squeeze run looked at 36,182 files (M4: 36,055), so the two block counts are not over the identical set.
+
+**What the numbers say.**
+- The step-2 mechanism works as predicted inside chonkfs: write-transaction total in copy-in 36.2 s → 21.1 s (−15.1 s; predicted 386,290 × 38.9–41.4 µs ≈ 15–16 s), time inside FUSE callbacks 43.9 s → 29.4 s, rm-rf `redb.commit` mean 110.6 → 58.3 µs.
+- The wall clock did not follow: mounted time of the profiled copy-in went 268.4 s (M3 profile) → 291.9 s, so the time outside chonkfs's callbacks (kernel, FSKit extension, `cp`) grew from 224.5 s to 262.5 s (+38 s). Steps that never touch the metadata write path (read-all, find, stat-all, typecheck, vite build) are 8–25 % slower than in M4's run too.
+- Same-session APFS baseline against M4's APFS run: copy-in 8.85 vs 8.03 s (+10 %), rm-rf 2.78 vs 2.34 (+19 %), typecheck 3.78 vs 3.27 (+16 %), rg 1.04 vs 0.84, but read-all 4.33 vs 4.38 and find-1 0.34 vs 0.35: the machine was slower by 10–19 % on CPU-bound work. `ps` during the run showed `Lunegit Canary` at 70 % CPU for the whole session (started 5 h before, not by this task), `WindowServer` at 46 % and the macFUSE FSKit extension at 60–70 %. That a quieter machine would have met E1 is UNVERIFIED: even deflating 290 s by the APFS copy-in factor (1.10) gives 264 s, above the gate. The +38 s outside the callbacks and the 25 % on read-all are unexplained.
+- Not measured: whether the same build on the M4 bench session's conditions gives 244–246 s. The only way to find out is a re-run on an idle machine.
+
+**Stop rule applied (plan step 3).** E1 missed, so the task stopped here and asked whether to keep step 2: it costs no space (E5 972 vs 970 blocks; step 2's own space test 93 vs 95), is correct (gated suites 5×, crash tests), and its in-process saving is measured at −15 s of a 290 s copy-in; its effect on the wall clock is not confirmed.
+
+**FUSE INIT (new logging, `ck_init`).** `FUSE init proto=7.19 capable_ext=0xb800800 want_ext=0x800 capable_darwin=0xef want_darwin=0x4f` (release build, `CHONKFS_LOG=info chonkfs mount --no-squeeze`, mount log). `capable_ext` bits 11, 23, 24, 25, 27 = IOCTL_DIR, CACHE_SYMLINKS, NO_OPENDIR_SUPPORT, EXPLICIT_INVAL_DATA, SETXATTR_EXT (bit scan against `/usr/local/include/fuse3/fuse_common.h`). **Bit 13 `FUSE_CAP_READDIRPLUS` (and bit 14 `READDIRPLUS_AUTO`) are not offered**: the libfuse side has nothing to switch on, so the readdirplus follow-up closes as not available. UNVERIFIED: whether macFUSE's FSKit path has its own attribute prefetch outside `capable_ext`.
+
+**Gated suites, 5 consecutive clean rounds** (`CHONKFS_REQUIRE_FUSE=1 CHONKFS_MOUNT_TESTS=1 CHONKFS_FSX=<fsx 0.3.2>`, one at a time, `--ignored --test-threads=1`): e2e 2, mount 15, posix 21, smoke 4 passed per round, 0 failures. Workspace gates at c9afe43: fmt and clippy `-D warnings` clean (FUSE and stub), `cargo test --workspace` 581 / 0 / 44 ignored (FUSE), 577 / 0 / 44 (stub).
+
+Also recorded: `chonkfs-squeeze` ×1: squeeze + compact 10.01 s, image 97,918,976 B, packs 60.11 MiB (5.21×), copy-in 286.77 s; after `rm -rf` + compact 11,575,296 B (M4: 8.9–9.6 MB; step 4 addresses this). Commits during copy-in 57–59 (M4: 52), the 5 s cadence over a longer copy.

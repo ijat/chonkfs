@@ -1,0 +1,23 @@
+# chonkfs profile: 31.847 s mounted, 148692 FUSE requests, 0.859 s inside them
+# spans nest: a row's total includes the rows it calls; p50/p99 are log2-bucket upper bounds
+span                              count    total_ms    mean_us     p50_us     p99_us     max_us
+fuse lookup                       83206       564.5        6.8        8.2       32.8      504.0
+fuse forget                       41602       115.1        2.8        4.1       16.4       41.1
+redb.begin_read                  144769        89.7        0.6        0.5        4.1       32.4
+fuse readdir                       7919        82.2       10.4        8.2       65.5     1475.8
+fuse statfs                        7866        65.9        8.4        8.2       32.8      146.0
+redb.backend_read                  2154        44.9       20.8       32.8       65.5       67.1
+meta.block_load                    2164        42.9       19.8       32.8       65.5       65.6
+store.read_extent                  2168        40.9       18.9       32.8       32.8       68.6
+fuse opendir                       3921        24.6        6.3        8.2       16.4       24.2
+store.full_fsync                      4        22.8     5704.4     8212.3     8212.3     8212.3
+core.epoch_wait                   87127        19.7        0.2        0.3        1.0       13.6
+store.commit                          1        12.6    12618.5    12618.5    12618.5    12618.5
+store.write_extent                   16         5.4      340.3       32.8     5013.3     5013.3
+fuse releasedir                    3921         4.3        1.1        1.0        6.1        6.1
+fuse getattr                        245         1.6        6.7        8.2       16.4       46.1
+meta.publish                          1         0.2      207.9      207.9      207.9      207.9
+redb.backend_write                   25         0.2        7.0        1.0       18.5       18.5
+fuse getxattr                        10         0.1       11.7        8.2       30.6       30.6
+fuse init                             1         0.1       79.4       79.4       79.4       79.4
+fuse case_insensitive                 1         0.0        3.4        3.4        3.4        3.4

@@ -1,0 +1,32 @@
+# chonkfs profile: 80.420 s mounted, 447811 FUSE requests, 6.961 s inside them
+# spans nest: a row's total includes the rows it calls; p50/p99 are log2-bucket upper bounds
+span                              count    total_ms    mean_us     p50_us     p99_us     max_us
+core.write_txn                    45520      3922.9       86.2      131.1      262.1      326.0
+fuse unlink                       37681      3578.2       95.0      131.1      262.1    32406.9
+redb.commit                       41602      2423.6       58.3       65.5      131.1      266.4
+fuse lookup                      146578      1530.5       10.4        8.2       32.8    38953.8
+fuse statfs                       87112       681.7        7.8        8.2       32.8      566.3
+core.epoch_wait                  199934       530.3        2.7        0.3        1.0    38927.0
+fuse rmdir                         7839       507.1       64.7      131.1      262.1      313.3
+core.commit                          15       474.9    31659.1    33554.4    38983.6    38983.6
+redb.backend_write               564797       377.4        0.7        0.5        2.0      135.0
+store.commit                         16       274.6    17163.8    21207.2    21207.2    21207.2
+store.full_fsync                     34       265.6     7812.0     8388.6    14696.7    14696.7
+redb.begin_read                  394453       265.0        0.7        0.5        4.1       68.8
+fuse forget                       83242       231.4        2.8        4.1       16.4       80.3
+fuse getattr                      53996       225.3        4.2        4.1       16.4       61.4
+fuse readdir                      15678       117.4        7.5        8.2       65.5     1452.1
+meta.block_load                    5770       112.2       19.4       16.4       65.5      133.2
+store.read_extent                  5774       108.1       18.7       16.4       65.5      132.2
+core.purge_orphans                   15       107.4     7161.2     8388.6     8699.5     8699.5
+store.write_extent                 6998       106.5       15.2       16.4       65.5     1762.5
+meta.flush                           15       105.2     7014.5     8388.6     9860.0     9860.0
+redb.begin_write                  45520        86.6        1.9        2.0        8.2       23.5
+fuse opendir                       7836        79.9       10.2        8.2       32.8    32780.1
+redb.backend_read                  2988        44.0       14.7       16.4       65.5       97.6
+fuse releasedir                    7836         9.0        1.2        1.0        8.2       51.8
+meta.publish                         16         1.4       84.5      113.3      113.3      113.3
+fuse getxattr                        11         0.1       10.4        8.2       26.6       26.6
+fuse init                             1         0.1       91.2       91.2       91.2       91.2
+core.commit_lock_wait                15         0.1        5.3        0.5       76.5       76.5
+fuse case_insensitive                 1         0.0        3.4        3.4        3.4        3.4
