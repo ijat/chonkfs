@@ -39,6 +39,8 @@ pub struct Meta {
     /// counted under redb's writer slot. Only `publish` reads it.
     begun: AtomicU64,
     /// `begun` as read under the writer slot of the last boundary commit.
+    /// `u64::MAX` (never equal to `begun`) after an open that repaired redb:
+    /// the repair commit has no allocator state, so it isn't a boundary.
     published: AtomicU64,
     /// Serialises [`Meta::commit`]s: one boundary commit and flush at a time.
     commit_lock: Mutex<()>,
@@ -110,7 +112,7 @@ impl Meta {
             store,
             repaired,
             begun: AtomicU64::new(0),
-            published: AtomicU64::new(0),
+            published: AtomicU64::new(if repaired { u64::MAX } else { 0 }),
             commit_lock: Mutex::new(()),
             #[cfg(feature = "testing")]
             hooks: testing::Hooks::default(),
@@ -188,6 +190,8 @@ impl Meta {
         // Holding redb's single writer slot keeps it from writing pages while
         // they are flushed, so the flush captures the boundary (I-CAPTURE).
         let quiesce = self.publish()?;
+        #[cfg(feature = "testing")]
+        self.hooks.call("meta:before-flush");
         let root = tracing::trace_span!("meta.flush").in_scope(|| {
             let mut pages = self.backend.pages()?;
             if let Some(above) = relocate_above {
@@ -219,7 +223,9 @@ impl Meta {
     ///
     /// No boundary at all when nothing began since the last one: redb is
     /// still at it, and an empty commit would only rewrite pages (so a
-    /// commit with nothing to do keeps writing nothing).
+    /// commit with nothing to do keeps writing nothing). After an open that
+    /// repaired redb there is no last boundary (the repair commit has no
+    /// allocator state), so the first publish always makes one.
     fn publish(&self) -> Result<WriteTransaction> {
         loop {
             let mut txn = self.db.begin_write().map_err(db_err)?;
@@ -297,8 +303,13 @@ mod testing {
         /// between it and the next `begin_write` of `publish`.
         pub(crate) fn after_boundary(&self) {
             self.boundaries.fetch_add(1, Ordering::Relaxed);
+            self.call("meta:after-boundary");
+        }
+
+        /// Calls the race hook, if any, at the named point.
+        pub(crate) fn call(&self, point: &'static str) {
             if let Some(hook) = &self.race_hook {
-                hook("meta:after-boundary");
+                hook(point);
             }
         }
     }
@@ -320,11 +331,26 @@ mod testing {
             self.hooks.quick_repair_each = on;
         }
 
-        /// Calls `hook` right after every boundary commit, in the gap
-        /// before `publish` takes redb's writer slot again
-        /// (`"meta:after-boundary"`), so a test can widen that window.
+        /// Calls `hook` at the points where `Meta` must hold redb's writer
+        /// slot or race for it, so a test can widen the window there:
+        /// `"meta:after-boundary"` is right after a boundary commit, in the
+        /// gap before `publish` takes the slot again; `"meta:before-flush"`
+        /// is with the slot held, just before the pages are flushed.
         pub fn set_race_hook(&mut self, hook: impl Fn(&'static str) + Send + Sync + 'static) {
             self.hooks.race_hook = Some(Box::new(hook));
+        }
+
+        /// Flushes the pages and commits the store without the boundary
+        /// commit, capturing whatever redb last committed (a one-phase commit
+        /// has no allocator state), so tests can make an image that needs
+        /// redb repair. Never safe beside writers.
+        pub fn commit_without_boundary(&self) -> crate::Result<u64> {
+            let _serial = self
+                .commit_lock
+                .lock()
+                .map_err(|_| crate::MetaError::Poisoned)?;
+            let root = self.backend.pages()?.flush()?;
+            Ok(self.store.commit(Some(root))?)
         }
 
         /// Boundary commits made on this handle so far.

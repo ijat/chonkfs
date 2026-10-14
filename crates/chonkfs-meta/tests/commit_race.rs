@@ -7,6 +7,13 @@
 //! commit, a copy of the image must open without redb repair, hold a prefix
 //! of the writer's rows, and hold every row whose transaction finished
 //! before the commit began.
+//!
+//! Every window in which `Meta` must hold redb's writer slot has a race-hook
+//! point, and a test that sleeps there with a writer waiting: the gap after
+//! a boundary commit (c2: the boundary is repeated) and the flush (c3: the
+//! slot is held until the flush is done). Releasing the slot early makes a
+//! writer land a one-phase commit that the flush then captures, and the
+//! image needs repair.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
@@ -25,6 +32,8 @@ const T: TableDefinition<u64, &[u8]> = TableDefinition::new("test");
 const TXNS: u64 = 3_000;
 /// Store commits the committer makes.
 const COMMITS: usize = 50;
+/// Transactions the writer may commit while one store commit runs.
+const WINDOW: u64 = TXNS / COMMITS as u64;
 
 fn value(key: u64) -> Vec<u8> {
     vec![key as u8; (key as usize * 37) % 2000]
@@ -67,28 +76,62 @@ impl Drop for Unblock<'_> {
     }
 }
 
-/// Runs the race; `gap` widens the window between a boundary commit and the
-/// writer slot `Meta::commit` takes next. Returns how many commits retried
-/// the boundary (made more than one).
-fn race(gap: Option<Duration>) -> usize {
+/// Writer progress shared with the hooks.
+#[derive(Default)]
+struct Progress {
+    /// Transactions finished.
+    done: AtomicU64,
+    /// Transactions started (the writer is about to ask for the slot).
+    started: AtomicU64,
+    /// How far the writer may go.
+    allowed: AtomicU64,
+}
+
+/// Where a race sleeps, and for how long.
+type Widen = (&'static str, Duration);
+
+/// What a run saw.
+struct Outcome {
+    /// Commits that retried the boundary.
+    retried: usize,
+    /// Times the hook woke to find the writer waiting inside a transaction.
+    contended: usize,
+}
+
+/// Runs the race; `widen` makes the hook sleep at one point of
+/// `Meta::commit`, widening that window.
+fn race(widen: Option<Widen>) -> Outcome {
     let disk = SimDisk::new();
     let store = Arc::new(Store::create(disk.clone(), CreateOptions::default()).unwrap());
     let mut meta = Meta::create(store).unwrap();
-    if let Some(gap) = gap {
-        meta.set_race_hook(move |_| thread::sleep(gap));
+    let progress = Arc::new(Progress::default());
+    let contended = Arc::new(AtomicU64::new(0));
+    if let Some((point, gap)) = widen {
+        let (progress, contended) = (progress.clone(), contended.clone());
+        meta.set_race_hook(move |at| {
+            if at == point {
+                thread::sleep(gap);
+                // A writer that started a transaction and hasn't finished it
+                // after the gap is waiting for the slot.
+                if progress.started.load(Ordering::Acquire) > progress.done.load(Ordering::Acquire)
+                {
+                    contended.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
     }
-    let per = TXNS / COMMITS as u64;
-    // Transactions finished, and how far the writer may go: it stays at
-    // most two windows ahead, so every commit races a running writer
-    // without the committer's checks falling far behind.
-    let done = AtomicU64::new(0);
-    let allowed = AtomicU64::new(0);
-    let retried = thread::scope(|s| {
+    let Progress {
+        done,
+        started,
+        allowed,
+    } = &*progress;
+    let (raced, retried) = thread::scope(|s| {
         let writer = s.spawn(|| {
             for key in 0..TXNS {
                 while key >= allowed.load(Ordering::Acquire) {
                     thread::yield_now();
                 }
+                started.store(key + 1, Ordering::Release);
                 let txn = meta.begin_write().unwrap();
                 txn.open_table(T)
                     .unwrap()
@@ -100,19 +143,22 @@ fn race(gap: Option<Duration>) -> usize {
         });
         // If a check below panics, let the writer finish so the scope can
         // join it and report the panic.
-        let _unblock = Unblock(&allowed);
+        let _unblock = Unblock(allowed);
         let (mut raced, mut retried) = (0, 0);
-        for i in 0..COMMITS as u64 {
-            allowed.store(TXNS.min((i + 2) * per), Ordering::Release);
-            while done.load(Ordering::Acquire) < (i + 1) * per {
-                assert!(!writer.is_finished(), "writer stopped early");
-                thread::yield_now();
-            }
+        for _ in 0..COMMITS {
+            assert!(!writer.is_finished(), "writer stopped early");
+            // The writer is held between commits and let go as one starts,
+            // for a window of transactions that outlasts the commit, so every
+            // commit races a running writer.
             let before = done.load(Ordering::Acquire);
+            let started_before = started.load(Ordering::Acquire);
+            allowed.store(TXNS.min(before + WINDOW), Ordering::Release);
             let boundaries = meta.boundaries();
             meta.commit().unwrap();
             let after = done.load(Ordering::Acquire);
-            raced += usize::from(after > before);
+            allowed.store(after, Ordering::Release);
+            // The writer asked for the slot during the commit.
+            raced += usize::from(started.load(Ordering::Acquire) > started_before);
             // A commit makes no boundary when nothing began since the last
             // one, one normally, and another for every writer that slipped
             // in after one.
@@ -129,19 +175,20 @@ fn race(gap: Option<Duration>) -> usize {
                 "commit has rows not yet begun: {rows} > {after} + 1"
             );
         }
-        eprintln!(
-            "{raced} of {COMMITS} commits overlapped a writer transaction, \
-             {retried} retried the boundary"
-        );
         // A run where the writer never got in during a commit tests nothing.
         assert!(raced > 0, "no commit raced the writer");
-        retried
+        (raced, retried)
     });
+    let contended = contended.load(Ordering::Relaxed) as usize;
+    eprintln!(
+        "{raced} of {COMMITS} commits had the writer start a transaction, \
+         {retried} retried the boundary, the writer waited in {contended} hook calls"
+    );
     assert_eq!(done.load(Ordering::Acquire), TXNS);
     let store = meta.close().unwrap();
     Arc::into_inner(store).unwrap().close().unwrap();
     assert_eq!(committed_rows(disk.image()), TXNS, "close lost rows");
-    retried
+    Outcome { retried, contended }
 }
 
 /// (c1) Default timing.
@@ -155,8 +202,48 @@ fn commits_racing_a_writer_capture_a_prefix() {
 #[test]
 fn commits_retry_the_boundary_when_a_writer_slips_in() {
     // A run without a retry tests nothing.
-    assert!(
-        race(Some(Duration::from_micros(150))) > 0,
-        "no commit retried"
-    );
+    let out = race(Some(("meta:after-boundary", Duration::from_micros(150))));
+    assert!(out.retried > 0, "no commit retried");
+}
+
+/// (c3) A writer wants the slot while the pages are flushed, so `Meta::commit`
+/// must still hold it then: the writer waits, and the flush captures the
+/// boundary.
+#[test]
+fn commits_hold_the_writer_slot_through_the_flush() {
+    let out = race(Some(("meta:before-flush", Duration::from_micros(500))));
+    // A run where no writer waited at the hook tests nothing.
+    assert!(out.contended > 0, "no writer waited for the slot");
+}
+
+/// After an open that repaired redb, the first commit makes a boundary even
+/// with nothing begun: the flushed repair commit has no allocator state.
+#[test]
+fn first_commit_after_a_repaired_open_makes_a_boundary() {
+    let disk = SimDisk::new();
+    let store = Arc::new(Store::create(disk.clone(), CreateOptions::default()).unwrap());
+    let meta = Meta::create(store).unwrap();
+    let txn = meta.begin_write().unwrap();
+    txn.open_table(T)
+        .unwrap()
+        .insert(0, value(0).as_slice())
+        .unwrap();
+    txn.commit().unwrap();
+    // The image holds a one-phase commit: redb has to repair it.
+    meta.commit_without_boundary().unwrap();
+    let image = disk.image();
+    drop(meta);
+
+    let repaired_disk = SimDisk::from_image(image);
+    let opts = OpenOptions {
+        writable: true,
+        ..OpenOptions::default()
+    };
+    let (store, _) = Store::open(repaired_disk.clone(), opts).unwrap();
+    let meta = Meta::open(Arc::new(store)).unwrap();
+    assert!(meta.repaired_on_open(), "the image should need repair");
+    // Nothing begun since the open, yet this must make a boundary.
+    meta.commit().unwrap();
+    assert_eq!(meta.boundaries(), 1, "no boundary after a repaired open");
+    assert_eq!(committed_rows(repaired_disk.image()), 1);
 }
