@@ -1,0 +1,8 @@
+#!/bin/sh
+# chonkfs local test only. DiskArbitration runs this as root for 4 KiB whole disks with no
+# content hint (macFUSE's `-o local` placeholder). It reads nothing: -p answers "recognised"
+# (FSUR_RECOGNIZED = -1, exit 255) with no volume name; -k (volume UUID) answers "none".
+case "$1" in
+  -p) exit 255 ;;
+  *) exit 1 ;;
+esac

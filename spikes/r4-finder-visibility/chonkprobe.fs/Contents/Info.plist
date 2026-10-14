@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>my.ijat.chonkfs.placeholder-probe-test</string>
+	<key>CFBundleName</key>
+	<string>chonkprobe</string>
+	<key>CFBundlePackageType</key>
+	<string>fs  </string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.0.1</string>
+	<key>FSMediaTypes</key>
+	<dict>
+		<key>macfuse-placeholder</key>
+		<dict>
+			<key>FSMediaProperties</key>
+			<dict>
+				<key>Size</key>
+				<integer>4096</integer>
+				<key>Whole</key>
+				<true/>
+				<key>Leaf</key>
+				<true/>
+				<key>Content Hint</key>
+				<string></string>
+			</dict>
+			<key>FSProbeArguments</key>
+			<string>-p</string>
+			<key>FSProbeExecutable</key>
+			<string>chonkprobe.util</string>
+			<key>FSProbeOrder</key>
+			<integer>1000</integer>
+			<key>autodiskmount</key>
+			<false/>
+		</dict>
+	</dict>
+	<key>FSPersonalities</key>
+	<dict>
+		<key>chonkprobe</key>
+		<dict>
+			<key>FSName</key>
+			<string>macFUSE placeholder (chonkfs local test)</string>
+		</dict>
+	</dict>
+</dict>
+</plist>
