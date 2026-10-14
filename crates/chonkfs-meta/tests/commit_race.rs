@@ -9,18 +9,20 @@
 //! before the commit began.
 //!
 //! Every window in which `Meta` must hold redb's writer slot has a race-hook
-//! point, and a test that sleeps there with a writer waiting: the gap after
-//! a boundary commit (c2: the boundary is repeated) and the flush (c3: the
-//! slot is held until the flush is done). Releasing the slot early makes a
-//! writer land a one-phase commit that the flush then captures, and the
-//! image needs repair.
+//! point, and a test that makes the writer be there: the gap after a
+//! boundary commit (c2: the writer lands a transaction, the boundary is
+//! repeated) and the flush (c3: the writer asks for the slot and must stay
+//! blocked). The hooks wait for the writer (bounded, panicking on timeout)
+//! instead of sleeping, so the overlap never depends on thread scheduling.
+//! Releasing the slot early makes a writer land a one-phase commit that the
+//! flush then captures, and the image needs repair.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
@@ -29,11 +31,13 @@ use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefiniti
 
 const T: TableDefinition<u64, &[u8]> = TableDefinition::new("test");
 /// Transactions the writer commits.
-const TXNS: u64 = 3_000;
+const TXNS: u64 = 4_000;
 /// Store commits the committer makes.
 const COMMITS: usize = 50;
-/// Transactions the writer may commit while one store commit runs.
-const WINDOW: u64 = TXNS / COMMITS as u64;
+/// Transactions the writer may commit while one store commit runs, plus the
+/// couple a hook lets it start. `TXNS` leaves room for all of them, so the
+/// writer never runs out before the last commit.
+const WINDOW: u64 = 60;
 
 fn value(key: u64) -> Vec<u8> {
     vec![key as u8; (key as usize * 37) % 2000]
@@ -76,7 +80,21 @@ impl Drop for Unblock<'_> {
     }
 }
 
-/// Writer progress shared with the hooks.
+/// Longest a test waits for the writer or a hook before it calls the run
+/// stuck. Generous: waits end as soon as the condition holds, and only a
+/// broken run ever reaches it.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Spins until `cond` holds, or panics naming `what` after [`PATIENCE`].
+fn wait_until(what: &str, cond: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !cond() {
+        assert!(start.elapsed() < PATIENCE, "timed out waiting for {what}");
+        thread::sleep(Duration::from_micros(20));
+    }
+}
+
+/// Writer progress, shared with the committer and the hooks.
 #[derive(Default)]
 struct Progress {
     /// Transactions finished.
@@ -85,45 +103,77 @@ struct Progress {
     started: AtomicU64,
     /// How far the writer may go.
     allowed: AtomicU64,
+    /// Set by the committer before each commit; (c2)'s hook consumes it.
+    armed: AtomicBool,
 }
 
-/// Where a race sleeps, and for how long.
-type Widen = (&'static str, Duration);
+impl Progress {
+    /// Whether the writer is inside a transaction it hasn't finished: past
+    /// the start, waiting for the slot or holding it.
+    fn writer_inside(&self) -> bool {
+        self.started.load(Ordering::Acquire) > self.done.load(Ordering::Acquire)
+    }
 
-/// What a run saw.
-struct Outcome {
-    /// Commits that retried the boundary.
-    retried: usize,
-    /// Times the hook woke to find the writer waiting inside a transaction.
-    contended: usize,
+    /// Lets the writer start one more transaction, then waits for it to ask
+    /// for the slot. Returns the number of the transaction it is inside.
+    fn wait_for_writer(&self, what: &str) -> u64 {
+        let done = self.done.load(Ordering::Acquire);
+        self.allowed.fetch_max(done + 2, Ordering::AcqRel);
+        wait_until(what, || self.started.load(Ordering::Acquire) > done);
+        self.started.load(Ordering::Acquire)
+    }
 }
 
-/// Runs the race; `widen` makes the hook sleep at one point of
-/// `Meta::commit`, widening that window.
-fn race(widen: Option<Widen>) -> Outcome {
+/// Where a run forces the writer in, instead of leaving it to scheduling.
+#[derive(Clone, Copy, PartialEq)]
+enum Force {
+    /// Nowhere: the writer runs freely while the commits go on.
+    Nothing,
+    /// In the gap after a commit's first boundary commit: the writer lands a
+    /// whole transaction there, so the commit has to repeat the boundary.
+    GapAfterBoundary,
+    /// While the pages are flushed: the writer asks for the slot and has to
+    /// stay blocked until the commit is done.
+    Flush,
+}
+
+/// Runs the race and returns how many commits repeated the boundary.
+fn race(force: Force) -> usize {
     let disk = SimDisk::new();
     let store = Arc::new(Store::create(disk.clone(), CreateOptions::default()).unwrap());
     let mut meta = Meta::create(store).unwrap();
     let progress = Arc::new(Progress::default());
-    let contended = Arc::new(AtomicU64::new(0));
-    if let Some((point, gap)) = widen {
-        let (progress, contended) = (progress.clone(), contended.clone());
-        meta.set_race_hook(move |at| {
-            if at == point {
-                thread::sleep(gap);
-                // A writer that started a transaction and hasn't finished it
-                // after the gap is waiting for the slot.
-                if progress.started.load(Ordering::Acquire) > progress.done.load(Ordering::Acquire)
-                {
-                    contended.fetch_add(1, Ordering::Relaxed);
+    {
+        let progress = progress.clone();
+        meta.set_race_hook(move |at| match (force, at) {
+            (Force::GapAfterBoundary, "meta:after-boundary") => {
+                // Once per commit: a hook that kept feeding the writer could
+                // keep the commit retrying until the writer's window ends.
+                if progress.armed.swap(false, Ordering::AcqRel) {
+                    let txn = progress.wait_for_writer("the writer to ask for the slot (gap)");
+                    // The slot is free: the writer takes it and finishes.
+                    wait_until("the writer to finish in the gap", || {
+                        progress.done.load(Ordering::Acquire) >= txn
+                    });
                 }
             }
+            (Force::Flush, "meta:before-flush") => {
+                progress.wait_for_writer("the writer to ask for the slot (flush)");
+                // Time for a writer that isn't blocked to finish.
+                thread::sleep(Duration::from_micros(500));
+                assert!(
+                    progress.writer_inside(),
+                    "the writer finished a transaction while the flush held the slot"
+                );
+            }
+            _ => {}
         });
     }
     let Progress {
         done,
         started,
         allowed,
+        armed,
     } = &*progress;
     let (raced, retried) = thread::scope(|s| {
         let writer = s.spawn(|| {
@@ -147,17 +197,24 @@ fn race(widen: Option<Widen>) -> Outcome {
         let (mut raced, mut retried) = (0, 0);
         for _ in 0..COMMITS {
             assert!(!writer.is_finished(), "writer stopped early");
-            // The writer is held between commits and let go as one starts,
-            // for a window of transactions that outlasts the commit, so every
-            // commit races a running writer.
+            // The writer is held between commits and let go for one commit's
+            // worth of transactions. The commit starts only once it has
+            // finished one, so there is always something to publish, and the
+            // rest of its window runs beside the commit.
+            let finished = done.load(Ordering::Acquire);
+            allowed.store(TXNS.min(finished + WINDOW), Ordering::Release);
+            wait_until("the writer to finish a transaction", || {
+                done.load(Ordering::Acquire) > finished
+            });
             let before = done.load(Ordering::Acquire);
             let started_before = started.load(Ordering::Acquire);
-            allowed.store(TXNS.min(before + WINDOW), Ordering::Release);
             let boundaries = meta.boundaries();
+            armed.store(true, Ordering::Release);
             meta.commit().unwrap();
             let after = done.load(Ordering::Acquire);
             allowed.store(after, Ordering::Release);
-            // The writer asked for the slot during the commit.
+            // Only reported: without a hook, whether the writer gets in
+            // during a commit is up to the scheduler.
             raced += usize::from(started.load(Ordering::Acquire) > started_before);
             // A commit makes no boundary when nothing began since the last
             // one, one normally, and another for every writer that slipped
@@ -175,45 +232,43 @@ fn race(widen: Option<Widen>) -> Outcome {
                 "commit has rows not yet begun: {rows} > {after} + 1"
             );
         }
-        // A run where the writer never got in during a commit tests nothing.
-        assert!(raced > 0, "no commit raced the writer");
         (raced, retried)
     });
-    let contended = contended.load(Ordering::Relaxed) as usize;
     eprintln!(
         "{raced} of {COMMITS} commits had the writer start a transaction, \
-         {retried} retried the boundary, the writer waited in {contended} hook calls"
+         {retried} repeated the boundary"
     );
     assert_eq!(done.load(Ordering::Acquire), TXNS);
     let store = meta.close().unwrap();
     Arc::into_inner(store).unwrap().close().unwrap();
     assert_eq!(committed_rows(disk.image()), TXNS, "close lost rows");
-    Outcome { retried, contended }
+    retried
 }
 
-/// (c1) Default timing.
+/// (c1) Natural timing: a writer running beside the commits.
 #[test]
 fn commits_racing_a_writer_capture_a_prefix() {
-    race(None);
+    race(Force::Nothing);
 }
 
-/// (c2) A writer's commit lands in the gap after a boundary commit, so
-/// `Meta::commit` must make another boundary before it flushes.
+/// (c2) A writer's whole transaction lands in the gap after a boundary
+/// commit, in every commit, so `Meta::commit` must make another boundary
+/// before it flushes.
 #[test]
 fn commits_retry_the_boundary_when_a_writer_slips_in() {
-    // A run without a retry tests nothing.
-    let out = race(Some(("meta:after-boundary", Duration::from_micros(150))));
-    assert!(out.retried > 0, "no commit retried");
+    assert_eq!(
+        race(Force::GapAfterBoundary),
+        COMMITS,
+        "a commit didn't repeat the boundary"
+    );
 }
 
-/// (c3) A writer wants the slot while the pages are flushed, so `Meta::commit`
-/// must still hold it then: the writer waits, and the flush captures the
-/// boundary.
+/// (c3) A writer wants the slot while the pages are flushed, in every
+/// commit, so `Meta::commit` must still hold it then: the writer stays
+/// blocked (asserted in the hook), and the flush captures the boundary.
 #[test]
 fn commits_hold_the_writer_slot_through_the_flush() {
-    let out = race(Some(("meta:before-flush", Duration::from_micros(500))));
-    // A run where no writer waited at the hook tests nothing.
-    assert!(out.contended > 0, "no writer waited for the slot");
+    race(Force::Flush);
 }
 
 /// After an open that repaired redb, the first commit makes a boundary even
