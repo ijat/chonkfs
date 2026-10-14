@@ -418,8 +418,9 @@ fn compact_after_deleting_everything_gives_the_space_back() {
     assert!(after.slack() <= SLACK + METADATA_SLACK, "{after:?}");
     // What stays is metadata: redb keeps the pages the deleted rows used
     // (free inside its file, not zeroed), so the metadata doesn't fall back
-    // to an empty volume's.
-    let residue = after.metadata - empty_space.metadata;
+    // to an empty volume's. It can still end below the uncompacted empty
+    // fixture's (one-phase commits reclaim as they go), so no residue then.
+    let residue = after.metadata.saturating_sub(empty_space.metadata);
     assert!(
         report.len_after <= empty_len + residue + SLACK + METADATA_SLACK,
         "{} > {empty_len} + metadata residue {residue}",

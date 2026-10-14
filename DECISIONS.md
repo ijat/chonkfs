@@ -517,3 +517,73 @@ The probe bundle, `-o local` and `chonkfs finder install|uninstall|status` were 
 - **Other findings:** `local` volumes are block-resource FSKit volumes (lifs opens the placeholder disk in the kernel; `maxwritecnt` 2 MiB vs 8 MiB) and run fsx about 2× slower than nonlocal (25–28 s vs 11–12 s per seed). Under the FSKit transport libfuse's debug trace always shows `pid: 0`, so requests can't be attributed to callers.
 - **Decision (user, 2026-10-14): shelved.** The probe bundle, `-o local` and `chonkfs finder` stay on branch `shelved/finder-probe` (f8e511e), unmerged, until a macFUSE release fixes this. Re-test after a macFUSE update by repeating rung I3: fresh image, markers, `local`, fsx seeds 101→404 ×3 under the stall protocol. Local-only upstream draft: `spikes/r4-finder-visibility/UPSTREAM-DRAFT.md` (not posted).
 - **Goal dropped (user, 2026-10-14):** sidebar and desktop listing are no longer wanted; Go → Computer, which lists every chonkfs mount, is enough. The branch is kept, not deleted.
+
+## Follow-ups: corrections (2026-10-14)
+Found while planning the M3/M4 follow-ups (orchestration task `followups-m3m4`). Earlier entries are left as written.
+- **Metadata share in the M4 benchmark.** "metadata 25.3 MB (26 %)" is redb's logical length (`VerifyReport.logical_len`, holes included), not what the image stores. Metadata blocks are stored as full 16 KiB extents, twice (mirrored): 970 blocks × 16,384 × 2 = 31,784,960 B, 32.7 % of the 97.2 MB image. The "≈ 9.5 MB everything else" is ≈ 3 MB (page-table copies, 4 KiB rounding of pack extents ≈ 1.9 MB, 0.8 MB slack).
+- **The rm-rf residue.** On the planner's probe tree (38,887 files), the space left after `rm -rf` + `squeeze --compact` was mostly free space the final commit leaves untrimmed (`check`: reusable), not redb pages; a second compact took it from 25.1 MB to 2.4 MB. UNVERIFIED for the bench tree (the M4 run recorded no `check` output after rm + compact) until the Phase B checkpoint measures it.
+- **NOTICE scope.** The `NOTICE` file covers the native code compiled into the binary: libzstd's BSD-3 text verbatim (zstd-sys 2.1.1+zstd.1.5.7), plus statements for liblzma (0BSD, xz 5.8.4) and BLAKE3 (CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception, used under CC0-1.0). The full notices for the Rust crates (MIT/Apache-2.0) are NOT included yet: no binary has been distributed. Add them when binaries are first distributed.
+- **Linux build of the new code** needs no work: CI run 38560376796 at 66eed70 passed fmt, clippy and test on macos-latest and ubuntu-latest.
+
+## Follow-ups — metadata transactions (2026-10-14)
+Orchestration task `followups-m3m4`, step 2 (plan Revision 1). Supersedes the plan's D5 ("durable every K = 64 transactions, the rest `Durability::None`"), which was built, measured and dropped before merge.
+- **Decision (R1-D1).** Every metadata write transaction (`Meta::begin_write`) is a one-phase durable redb commit: `Durability::Immediate`, quick repair off, two-phase off (redb 4.3.0's defaults, `transactions.rs:982-989`). Before every flush, `Meta::commit`/`close` make one empty Immediate + quick-repair commit (the boundary) and flush while holding redb's writer slot. The boundary is repeated until the slot taken after it has seen no `begin_write` since (a counter read under the slot); it is skipped when nothing began since the last one. No `Durability::None` anywhere in `crates/*/src`.
+- **Why not `Durability::None`.** redb can't reuse a page of its last durable root until the next durable commit, so a window of non-durable commits keeps the old copy of every durable-root page it touched. A squeeze apply transaction rewrites a whole pack's extent rows, so windows of them raise redb's high-water mark; redb trims only a free tail and chonkfs stores every non-zero block, so the extra blocks stay stored until a redb compaction (and mounted volumes are never compacted). Measured: +40 % stored metadata after squeeze + compact on 3,300 files at K = 64 (133 vs 95 blocks), +42 % at K = 16, +13 % even at K = 2; `core/tests/compact.rs`'s rm-rf slack test failed too.
+- **Why a one-phase commit reclaims.** It takes redb's normal durable-commit path (same freed-page processing and post-commit epilogue), and only skips the allocator-state record (which it deletes) and the second header flush. The boundary puts the allocator state back, and a flush only ever captures a boundary, so redb's one-phase checksum recovery is never exercised on chonkfs images.
+- **The gap race.** Committing the boundary releases redb's writer slot; a one-phase commit landing before `publish` takes it again leaves a header whose commit has no allocator state, and a flush then needs redb repair on open. Hence the retry loop. Core can't hit it (mutations hold the epoch read lock, `Meta::commit` runs under the write lock); `Meta`'s contract holds anyway, tested by `chonkfs-meta/tests/commit_race.rs` with the gap widened by a test hook (fails "redb needed repair" 3/3 without the loop).
+- **Designs measured** (planner probe on a copy of the WIP; release, SimDisk; blocks = non-hole 16 KiB metadata blocks):
+
+  | | before: QR every txn | A: None + QR every 64th | B: A + background txns QR | **C: one-phase + boundary (chosen)** |
+  |---|---:|---:|---:|---:|
+  | single-row txn + commit share, µs | 66.4–67.3 | 19.5–19.7 | 19.5–19.7 | 28.4–28.9 |
+  | fill, µs per txn, 13.2k files | 94.7–96.6 | ≈ B | 46.4–47.3 | 56.3–57.0 |
+  | blocks after squeeze + compact, 3.3k / 13.2k / 36.3k files | 95 / 282 / 671 | 133 / 342 / 730 | 95 / 282 / 673 | 93 / 280 / 670 |
+  | blocks after fill, same scales | 65 / 234 / 623 | 72 / 241 / 630 | 72 / 241 / 630 | 63 / 231 / 621 |
+  | compact.rs rm-rf slack (limit 320 KiB) | 176 KiB | 368 KiB FAIL | 432 KiB FAIL | 208 KiB |
+
+  B wins ≈ 1.5 % more copy-in speed (extrapolated, below the bench's ±2 % spread) but fails the compact.rs bound without a second boundary, and needs a class split and the K counter. K = 1 gives no gain.
+- **Measured on the merged code** (step 2 tests; release, SimDisk):
+  - cost (`chonkfs-meta/tests/txn_cost.rs`, single-row update on a 40,000-row table, `Meta::commit` share included, two runs): quick repair each 69.4 / 69.9 µs (transaction alone 66.1 / 66.4), one-phase + boundary 29.3 / 29.8 µs (26.8 / 27.0); ratio 0.422 / 0.427 (gate ≤ 0.5);
+  - space (`chonkfs-core/tests/meta_space.rs`, 3,300 files, squeeze 2 threads + compact): after fill 63 vs 64 blocks (2,105,344 vs 2,138,112 B stored), after squeeze + compact 93 vs 95 (3,096,576 vs 3,153,920 B); gate ≤ 1.02×;
+  - compact.rs rm-rf slack 212,992 B (limit 327,680), debug and release;
+  - race (`commit_race.rs`): 10 consecutive runs clean; with the widened gap 5–14 of 50 commits per run retried the boundary.
+  - Production effect is step 3's to measure (bench E1/E4); UNVERIFIED until then.
+- `crates/chonkfs-core/tests/compact.rs`: the rm-rf test's residue is now `saturating_sub`: the compacted image's metadata (180,224 B) can end below the uncompacted empty fixture's (188,416 B), which underflowed in debug and wrapped (passing vacuously) in release. Bounds unchanged.
+- **Follow-on rule for step 4:** redb's `Database::compact()` commits bypass `begin_write` and record no allocator state, so `Meta::compact()` must make an unconditional quick-repair commit after it (not the skip-guarded `publish`).
+
+## Follow-ups — Phase A results (2026-10-14)
+Orchestration task `followups-m3m4`, step 3: the checkpoint after the one-phase metadata commits (step 2, 1c18c50). Release build of `orch/followups-m3m4` at c9afe43 (step 2 plus INIT logging), macOS 27.0.1, macFUSE 5.4.0 FSKit backend, every bench mount `--no-squeeze`. Tree: `satnaing/shadcn-admin` @ `e16c87f`, installed by the orchestrator (pnpm 11.6.0, node v26.10.0; `ERR_PNPM_IGNORED_BUILDS` for `@clerk/shared` and `esbuild`, so their build scripts did not run), `tsc` and `vite build` run once in it: 36,069 files, 3,918 directories, 1,485 symlinks, 325,126,914 bytes (M4's install: 325,137,274). Instruments: `bench/bench.sh` kinds `chonkfs` ×3, `apfs` ×1, `chonkfs-squeeze` ×1, then `bench/profile.sh`; raw rows `bench/results/2026-10-14-fu-a-*.tsv` and `2026-10-14-fu-a-profile/`. Every run: md5 of every file and every symlink target identical to the source, `chonkfs check` rc 0. (`BENCH_SCRATCH` had to be the canonical `/private/var/folders/.../T`: with `$TMPDIR` as given (`/var/folders/.../T/`, trailing slash) `bench.sh` compares the mount point against the mount table's `/private/var/...` path and reports "mount point not in mount table"; the first attempt stopped there, was ejected by hand, nothing lost.)
+
+**Verdicts.**
+
+| | gate | measured | verdict |
+|---|---|---|---|
+| E1 `copy-in` median of 3 | ≤ 250 s (M4 260.6; predicted 244–246) | 290.25 (290.25 / 294.63 / 281.99) | **MISSED** |
+| E2 `rm-rf` median | ≤ 73.4 s (M4 69.90 + 5 %; predicted ≈ 68) | 79.38 (79.38 / 80.58 / 75.48), +13.6 % | **MISSED** |
+| E3 other steps within ±5 % of M4's `chonkfs` ×1 | | find-1 +15 %, find-2 +16 %, stat-all +22 %, read-all +25 % (154.81 vs 123.58), rg +8 %, git-status +20 %, typecheck +18 %, vite-build +22 % | **MISSED** (see below) |
+| E4 `redb.commit` mean | ≤ 55 µs (M3 88.0) | 41.8 | met |
+| E4 `core.write_txn` mean | ≤ 62 µs (93.8) | 54.4 | met |
+| E4 `core.commit` mean | ≤ 25 ms (18.5) | 17.0 (58 commits) | met |
+| E4 `core.epoch_wait` total | ≤ 2.5 s (1.05) | 1.07 s | met |
+| E5 metadata non-hole blocks after `squeeze --compact` | ≤ 990 (M4 970) | 972 (`check`: 26,243,072 bytes logical) | met |
+| E5 image | ≤ 98.2 MB (M4 97.2) | 97,918,976 B (3.32×) | met |
+| E6 parallel copy at 16 threads | < 68.0 s | not run (optional; stop rule) | n/a |
+
+E4 instrument: the copy-in profile (`bench/results/2026-10-14-fu-a-profile/copy-in.txt`, `bench/profile.sh`, M3's profile as the baseline). E5 instrument: `chonkfs check` lines recorded by `bench.sh` (`check_after_squeeze.lines`). The squeeze run looked at 36,182 files (M4: 36,055), so the two block counts are not over the identical set.
+
+**What the numbers say.**
+- The step-2 mechanism works as predicted inside chonkfs: write-transaction total in copy-in 36.2 s → 21.1 s (−15.1 s; predicted 386,290 × 38.9–41.4 µs ≈ 15–16 s), time inside FUSE callbacks 43.9 s → 29.4 s, rm-rf `redb.commit` mean 110.6 → 58.3 µs.
+- The wall clock did not follow: mounted time of the profiled copy-in went 268.4 s (M3 profile) → 291.9 s, so the time outside chonkfs's callbacks (kernel, FSKit extension, `cp`) grew from 224.5 s to 262.5 s (+38 s). Steps that never touch the metadata write path (read-all, find, stat-all, typecheck, vite build) are 8–25 % slower than in M4's run too.
+- Same-session APFS baseline against M4's APFS run: copy-in 8.85 vs 8.03 s (+10 %), rm-rf 2.78 vs 2.34 (+19 %), typecheck 3.78 vs 3.27 (+16 %), rg 1.04 vs 0.84, but read-all 4.33 vs 4.38 and find-1 0.34 vs 0.35: the machine was slower by 10–19 % on CPU-bound work. `ps` during the run showed `Lunegit Canary` at 70 % CPU for the whole session (started 5 h before, not by this task), `WindowServer` at 46 % and the macFUSE FSKit extension at 60–70 %. That a quieter machine would have met E1 is UNVERIFIED: even deflating 290 s by the APFS copy-in factor (1.10) gives 264 s, above the gate. The +38 s outside the callbacks and the 25 % on read-all are unexplained.
+- Not measured: whether the same build on the M4 bench session's conditions gives 244–246 s. The only way to find out is a re-run on an idle machine.
+- Evidence that cuts against a pure machine-load explanation: the profile run's own `steps.tsv` (`bench/results/2026-10-14-fu-a-profile/` vs M3's `2026-10-13-profile/`, same `profile.sh`) has the read steps level with M3's profile and only the metadata-writing step slower: read-all 166.18 vs 167.73 s, find 15.37 vs 16.33, stat-all 26.63 vs 26.57, but copy-in 286.63 vs 262.43 (+9.2 %). (rm-rf 80.05 vs 85.61, −6.5 %.) The profile run came after the bench runs in the same session, so load may have eased by then; either way the extra out-of-callback time in copy-in has no identified cause.
+
+**Stop rule applied (plan step 3).** E1 missed, so the task stopped here and asked whether to keep step 2: it costs no space (E5 972 vs 970 blocks; step 2's own space test 93 vs 95), is correct (gated suites 5×, crash tests), and its in-process saving is measured at −15 s of a 290 s copy-in; its effect on the wall clock is not confirmed.
+
+**Decision (2026-10-14, user): keep step 2** despite E1 missed, on the profile evidence: `redb.commit` 88.0 → 41.8 µs per transaction and write-transaction total in copy-in −15.1 s inside chonkfs, at no space cost. The cause of the extra time outside the callbacks is unidentified, and that an idle machine would meet E1 is UNVERIFIED. Open: re-run copy-in on an idle machine to settle E1 (STATE.md).
+
+**FUSE INIT (new logging, `ck_init`).** `FUSE init proto=7.19 capable_ext=0xb800800 want_ext=0x800 capable_darwin=0xef want_darwin=0x4f` (release build, `CHONKFS_LOG=info chonkfs mount --no-squeeze`, mount log). `capable_ext` bits 11, 23, 24, 25, 27 = IOCTL_DIR, CACHE_SYMLINKS, NO_OPENDIR_SUPPORT, EXPLICIT_INVAL_DATA, SETXATTR_EXT (bit scan against `/usr/local/include/fuse3/fuse_common.h`). **Bit 13 `FUSE_CAP_READDIRPLUS` (and bit 14 `READDIRPLUS_AUTO`) are not offered**: the libfuse side has nothing to switch on, so the readdirplus follow-up closes as not available. UNVERIFIED: whether macFUSE's FSKit path has its own attribute prefetch outside `capable_ext`.
+
+**Gated suites, 5 consecutive clean rounds** (`CHONKFS_REQUIRE_FUSE=1 CHONKFS_MOUNT_TESTS=1 CHONKFS_FSX=<fsx 0.3.2>`, one at a time, `--ignored --test-threads=1`): e2e 2, mount 15, posix 21, smoke 4 passed per round, 0 failures. Workspace gates at c9afe43: fmt and clippy `-D warnings` clean (FUSE and stub), `cargo test --workspace` 581 / 0 / 44 ignored (FUSE), 577 / 0 / 44 (stub).
+
+Also recorded: `chonkfs-squeeze` ×1: squeeze + compact 10.01 s, image 97,918,976 B, packs 60.11 MiB (5.21×), copy-in 286.77 s; after `rm -rf` + compact 11,575,296 B (M4: 8.9–9.6 MB; step 4 addresses this). Commits during copy-in 57–59 (M4: 52), the 5 s cadence over a longer copy.

@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 # Exposes in-memory volume fixtures (SimDisk-backed) for other crates' tests.
-testing = ["chonkfs-store/testing"]
+testing = ["chonkfs-store/testing", "chonkfs-meta/testing"]
 
 [dependencies]
 chonkfs-codec.workspace = true

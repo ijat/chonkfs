@@ -1,0 +1,15 @@
+chonkfs-squeeze	0	source_counts	files=36069 dirs=3918 links=1485 bytes=325126914
+chonkfs-squeeze	1	image_bytes_after_copy	apparent=469250048 allocated_kib=459092
+chonkfs-squeeze	1	image_after_squeeze.report	squeezed  /private/var/folders/7m/qdg9l16d2bn67x7p0pbxxqjc0000gn/T/chonkfs-bench.mewPNx/bench-1.chonk;files     36182 looked at, 36182 squeezed;data      313.34 MiB in 36285 units -> 60.11 MiB in 950 packs (5.21x);dedup     8036 units (17.19 MiB) share data stored once; 0 units of zeros are holes;commits   1;compacted 2 passes, 950 extents (60.11 MiB) moved down;file      535.31 MiB -> 93.38 MiB (97918976 bytes, 441.93 MiB smaller);rollback  7 older roots discarded: the image now keeps only its newest commit, so there is nothing to roll back to;
+chonkfs-squeeze	1	image_after_squeeze	apparent=97918976 allocated_kib=111704
+chonkfs-squeeze	1	ratio_source_over_image	325126914 / 97918976 = 3.320
+chonkfs-squeeze	1	check_after_squeeze	rc=0: OK
+chonkfs-squeeze	1	check_after_squeeze.lines	roots 1 kept for rollback;metadata 26243072 bytes in 972 blocks, 2898 extent copies verified;data 328565706 bytes in 0 extents (0 bytes stored), 0 extended attributes, 0 unlinked;packed 950 packs (63031597 bytes stored, 310541548 raw, 310541548 live), 28249 chunks, 36285 references, 18024158 bytes saved by sharing;space 97914880 bytes in extents, 806912 reusable;
+chonkfs-squeeze	1	tree_counts	files=36069 dirs=3918 links=1485 bytes=325126914
+chonkfs-squeeze	1	content_md5	identical
+chonkfs-squeeze	1	symlink_targets	identical
+chonkfs-squeeze	1	image_after_rm_compact.report	squeezed  /private/var/folders/7m/qdg9l16d2bn67x7p0pbxxqjc0000gn/T/chonkfs-bench.mewPNx/bench-1.chonk;files     0 looked at, 0 squeezed;data      0 B in 0 units -> 0 B in 0 packs (-);dedup     0 units (0 B) share data stored once; 0 units of zeros are holes;commits   0;compacted 3 passes, 0 extents (0 B) moved down;file      244.70 MiB -> 11.04 MiB (11575296 bytes, 233.66 MiB smaller);rollback  7 older roots discarded: the image now keeps only its newest commit, so there is nothing to roll back to;
+chonkfs-squeeze	1	image_after_rm_compact	apparent=11575296 allocated_kib=11304
+chonkfs-squeeze	1	commits	copy_in=58 total=116 (header sequence 5 -> 63 after copy-in -> 121 after eject)
+chonkfs-squeeze	1	image_bytes_final	apparent=11575296 allocated_kib=11304
+chonkfs-squeeze	1	check	rc=0: OK

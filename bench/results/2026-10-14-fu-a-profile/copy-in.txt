@@ -1,0 +1,35 @@
+# chonkfs profile: 291.889 s mounted, 1188031 FUSE requests, 29.440 s inside them
+# spans nest: a row's total includes the rows it calls; p50/p99 are log2-bucket upper bounds
+span                              count    total_ms    mean_us     p50_us     p99_us     max_us
+core.write_txn                   387580     21102.3       54.4       65.5      131.1      813.1
+fuse setattr                     309693     16380.6       52.9       65.5      131.1    27288.0
+redb.commit                      351398     14692.5       41.8       65.5      131.1      666.8
+fuse write                        36285      4199.1      115.7      131.1      524.3    17673.4
+fuse statfs                      463922      3338.3        7.2        8.2       32.8    12076.2
+fuse create                       36196      3328.3       92.0      131.1      262.1    29016.6
+redb.backend_write              3072327      1491.6        0.5        0.5        1.0      320.9
+store.write_extent                43997      1291.7       29.4       32.8      131.1     5802.9
+core.epoch_wait                  466865      1071.8        2.3        0.3        1.0    28694.7
+core.commit                          58       987.3    17021.8    16777.2    28701.3    28701.3
+store.full_fsync                    120       913.9     7616.2     8388.6    21310.2    21310.2
+store.commit                         59       912.6    15467.5    16777.2    27329.3    27329.3
+redb.begin_write                 387580       570.2        1.5        2.0        8.2      188.1
+redb.begin_read                  762857       558.7        0.7        1.0        4.1      160.9
+fuse lookup                       41604       514.9       12.4       16.4       32.8    24052.2
+fuse mkdir                         3921       370.1       94.4      131.1      262.1    17619.3
+fuse getattr                      83321       363.4        4.4        4.1       16.4      114.5
+fuse open                         37681       293.4        7.8        8.2       16.4    19851.5
+fuse listxattr                    41602       227.3        5.5        8.2       16.4      319.3
+fuse symlink                       1485       137.3       92.5      131.1      262.1      299.5
+fuse forget                       41602       121.0        2.9        4.1       16.4      183.2
+fuse getxattr                     16840        85.9        5.1        8.2       16.4       42.7
+fuse release                      73877        80.3        1.1        1.0        4.1       49.1
+meta.flush                           58        79.4     1368.4     2097.2     2351.4     2351.4
+meta.block_load                    1517        27.7       18.3       16.4       43.9       43.9
+store.read_extent                  1521        26.7       17.5       16.4       32.8       43.0
+core.inode_lock_wait              72467        19.0        0.3        0.3        0.5       22.3
+meta.publish                         59         6.0      102.0      131.1      190.5      190.5
+core.commit_lock_wait                58         0.4        7.2        0.3      155.7      155.7
+redb.backend_read                    21         0.3       12.8       16.4       30.8       30.8
+fuse init                             1         0.1      108.9      108.9      108.9      108.9
+fuse case_insensitive                 1         0.0        3.0        3.0        3.0        3.0

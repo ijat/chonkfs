@@ -231,6 +231,10 @@ unsafe extern "C" fn ck_case_insensitive(ud: *mut c_void) -> c_int {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn ck_init(
     ud: *mut c_void,
+    proto_major: u32,
+    proto_minor: u32,
+    capable_ext: u64,
+    want_ext: u64,
     capable_darwin: u64,
     want_darwin: u64,
     reply_buf_cleared: c_int,
@@ -238,6 +242,9 @@ unsafe extern "C" fn ck_init(
 ) {
     guard_void(ud, "init", |s| {
         info!(
+            proto = format_args!("{proto_major}.{proto_minor}"),
+            capable_ext = format_args!("{capable_ext:#x}"),
+            want_ext = format_args!("{want_ext:#x}"),
             capable_darwin = format_args!("{capable_darwin:#x}"),
             want_darwin = format_args!("{want_darwin:#x}"),
             "FUSE init"

@@ -140,7 +140,8 @@ static void ll_init(void *ud, struct fuse_conn_info *conn)
 	 * the kernel's capability (still set after the unset above on macFUSE
 	 * 5.4.0), not what the file system asked for. */
 	int reply_buf_cleared = (conn->want_darwin & FUSE_DARWIN_CAP_REPLY_BUF) == 0;
-	ck_init(ud, conn->capable_darwin, conn->want_darwin, reply_buf_cleared, case_ok);
+	ck_init(ud, conn->proto_major, conn->proto_minor, conn->capable_ext, conn->want_ext,
+		conn->capable_darwin, conn->want_darwin, reply_buf_cleared, case_ok);
 }
 
 static void ll_destroy(void *ud)
