@@ -6,7 +6,7 @@
 use std::io::ErrorKind;
 use std::sync::Arc;
 
-use chonkfs_format::ExtentRef;
+use chonkfs_format::{ExtentRef, FeatureSet, INCOMPAT_COMPRESSED_META};
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{Backing, CreateOptions, Store};
@@ -40,6 +40,29 @@ fn verify_is_clean_across_commits_and_frees() {
         churn(&meta, n);
         let report = meta.verify().unwrap();
         assert!(report.is_ok(), "round {n}: {:?}", report.problems);
+    }
+}
+
+/// With `compressed-meta`, blocks are stored compressed, every one decodes,
+/// and the stored size counts their real copy lengths.
+#[test]
+fn verify_decodes_compressed_blocks_across_commits() {
+    let disk = SimDisk::new();
+    let opts = CreateOptions {
+        features: FeatureSet {
+            incompat: INCOMPAT_COMPRESSED_META,
+            ..FeatureSet::default()
+        },
+        ..CreateOptions::default()
+    };
+    let store = Store::create(disk, opts).unwrap();
+    let mut meta = Meta::create(Arc::new(store)).unwrap();
+    for n in 0..12 {
+        churn(&meta, n);
+        let report = meta.verify().unwrap();
+        assert!(report.is_ok(), "round {n}: {:?}", report.problems);
+        assert!(report.coded_blocks > 0 && report.coded_blocks <= report.blocks);
+        assert!(report.stored_len < 2 * 16384 * report.blocks as u64);
     }
 }
 

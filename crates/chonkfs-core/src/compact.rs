@@ -476,7 +476,7 @@ fn metadata_threshold(store: &Store) -> Result<Option<u64>> {
         return Ok(None);
     };
     let table = MetaPageTable::decode(&store.read_mirrored(&root)?)?;
-    let blocks: Vec<&MirrorRef> = table.blocks.iter().flatten().collect();
+    let blocks: Vec<&MirrorRef> = table.blocks.iter().flatten().map(|b| &b.mirror).collect();
     Ok(threshold(&blocks, &store.alloc_state()?.free))
 }
 

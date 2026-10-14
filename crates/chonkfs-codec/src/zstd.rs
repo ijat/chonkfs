@@ -10,9 +10,27 @@ use crate::error::{CodecError, Result};
 /// read many times, so the slowest practical level pays off.
 const COMPRESSION_LEVEL: i32 = 19;
 
+/// Level for [`Zstd::compress_fast`]: metadata blocks are compressed inside
+/// a commit's exclusive section, where level 19 measured about 2 ms per
+/// 16 KiB block and level 3 about 36 µs for nearly the same ratio
+/// (DECISIONS.md → Follow-ups, D7).
+pub const FAST_LEVEL: i32 = 3;
+
 /// zstd (libzstd, statically bundled).
 #[derive(Debug, Clone, Copy)]
 pub struct Zstd;
+
+impl Zstd {
+    /// Compresses `raw` into one frame at [`FAST_LEVEL`], for data written
+    /// on the commit path. Decodes with [`Codec::decompress`] like any other
+    /// zstd stream. Deterministic for a given libzstd.
+    pub fn compress_fast(&self, raw: &[u8]) -> Result<Vec<u8>> {
+        if raw.len() > MAX_PACK_RAW_LEN as usize {
+            return Err(CodecError::TooLarge);
+        }
+        zstd::bulk::compress(raw, FAST_LEVEL).map_err(|e| CodecError::Compress(e.to_string()))
+    }
+}
 
 impl Codec for Zstd {
     fn id(&self) -> CodecId {

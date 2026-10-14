@@ -7,6 +7,7 @@
 //! crate owns the plumbing and the schema version.
 
 mod backend;
+mod coding;
 mod error;
 mod verify;
 

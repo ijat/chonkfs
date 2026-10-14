@@ -30,6 +30,15 @@ pub enum MetaError {
     /// The page table doesn't fit the logical size it claims.
     #[error("metadata page table is inconsistent: {0}")]
     PageTable(String),
+    /// A metadata block's stored bytes don't turn back into its 16 KiB
+    /// page (corrupt or crafted); nothing past the page size was decoded.
+    #[error("metadata block {index} doesn't decode: {detail}")]
+    BadBlock {
+        /// Block index in redb's file.
+        index: u64,
+        /// What was wrong.
+        detail: String,
+    },
     /// A flush failed halfway; reopen the image.
     #[error("metadata layer is unusable after an earlier write failure; reopen the image")]
     Poisoned,

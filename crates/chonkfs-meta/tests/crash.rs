@@ -5,13 +5,15 @@
 //! in flight), with the exact table contents of that round, no redb repair,
 //! and every rollback root intact. Two shapes: two transactions per round,
 //! and 150 per round, one-phase commits inside redb that each store commit
-//! must capture through its quick-repair boundary.
+//! must capture through its quick-repair boundary. The TWO shape runs once
+//! more on an image with `compressed-meta`, whose blocks are compressed.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use chonkfs_format::{FeatureSet, INCOMPAT_COMPRESSED_META};
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{CreateOptions, OpenOptions, Store, StoreError};
@@ -102,8 +104,12 @@ fn round(meta: &Meta, shape: Shape, r: u32) -> chonkfs_meta::Result<()> {
 }
 
 /// Returns the last round whose store commit succeeded (0 = created).
-fn workload(disk: &Arc<SimDisk>, shape: Shape) -> Option<u32> {
-    let store = Arc::new(Store::create(disk.clone(), CreateOptions::default()).ok()?);
+fn workload(disk: &Arc<SimDisk>, shape: Shape, features: FeatureSet) -> Option<u32> {
+    let opts = CreateOptions {
+        features,
+        ..CreateOptions::default()
+    };
+    let store = Arc::new(Store::create(disk.clone(), opts).ok()?);
     let meta = Meta::create(store).ok()?;
     let mut committed = 0;
     for r in 1..=ROUNDS {
@@ -212,15 +218,26 @@ fn check_image(img: &[u8], shape: Shape, committed: Option<u32>) {
     assert_eq!(verify(&mut meta, shape), got + 1);
 }
 
-fn power_cut_at_every_write(shape: Shape) {
+fn power_cut_at_every_write(shape: Shape, features: FeatureSet) {
     let clean = SimDisk::new();
-    assert_eq!(workload(&clean, shape), Some(ROUNDS));
+    assert_eq!(workload(&clean, shape, features), Some(ROUNDS));
+    if features.has_compressed_meta() {
+        let (mut meta, _) = open_meta(&clean.image(), OpenOptions::default())
+            .unwrap()
+            .unwrap();
+        let report = meta.verify().unwrap();
+        assert!(report.coded_blocks > 0, "nothing was compressed");
+        eprintln!(
+            "{} of {} blocks compressed, {} bytes stored (both copies)",
+            report.coded_blocks, report.blocks, report.stored_len
+        );
+    }
     let total = clean.ops();
     let mut images = 0;
     for n in 0..total {
         let disk = SimDisk::new();
         disk.crash_at(n);
-        let committed = workload(&disk, shape);
+        let committed = workload(&disk, shape, features);
         for img in disk.crash_images() {
             check_image(&img, shape, committed);
             images += 1;
@@ -231,12 +248,22 @@ fn power_cut_at_every_write(shape: Shape) {
 
 #[test]
 fn redb_survives_power_cut_at_every_write() {
-    power_cut_at_every_write(TWO);
+    power_cut_at_every_write(TWO, FeatureSet::default());
+}
+
+/// Compressed metadata blocks and kind-3 page tables: same guarantees.
+#[test]
+fn redb_survives_power_cut_with_compressed_metadata() {
+    let features = FeatureSet {
+        incompat: INCOMPAT_COMPRESSED_META,
+        ..FeatureSet::default()
+    };
+    power_cut_at_every_write(TWO, features);
 }
 
 /// Many one-phase transactions per store commit; each store commit must
 /// still capture all of them (the boundary commit) and nothing else.
 #[test]
 fn redb_survives_power_cut_with_many_transactions_per_commit() {
-    power_cut_at_every_write(MANY);
+    power_cut_at_every_write(MANY, FeatureSet::default());
 }

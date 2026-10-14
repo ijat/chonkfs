@@ -8,6 +8,11 @@
 //! commit is durable, so an image always opens with redb's file exactly as it
 //! was at some flush, never half-updated.
 //!
+//! On an image with the `compressed-meta` feature a block may be stored
+//! compressed (see [`crate::coding`]) and the page table is record kind 3;
+//! without it, blocks are raw and the table is kind 2, exactly as chonkfs
+//! 0.2.0 writes them.
+//!
 //! `sync_data` is a no-op: durability comes from the store commit. A flush
 //! is therefore only meaningful between redb transactions (see
 //! [`crate::Meta::commit`]).
@@ -16,9 +21,10 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use chonkfs_format::{MetaPageTable, MirrorRef};
+use chonkfs_format::{Level, MetaBlock, MetaPageTable, MirrorRef};
 use chonkfs_store::Store;
 
+use crate::coding::Coding;
 use crate::error::{MetaError, Result};
 
 /// Logical block size. Placeholder until benchmarked: smaller blocks cut
@@ -29,8 +35,9 @@ const BLOCK: u64 = BLOCK_SIZE as u64;
 #[derive(Debug)]
 pub(crate) struct Pages {
     store: Arc<Store>,
-    /// Committed block locations; `None` = all zeros.
-    blocks: Vec<Option<MirrorRef>>,
+    coding: Coding,
+    /// Committed block locations and codings; `None` = all zeros.
+    blocks: Vec<Option<MetaBlock>>,
     /// Blocks changed since the last flush, always `BLOCK` bytes long.
     dirty: BTreeMap<u64, Vec<u8>>,
     /// Current logical length.
@@ -46,6 +53,7 @@ impl Pages {
     pub(crate) fn empty(store: Arc<Store>) -> Self {
         Self {
             store,
+            coding: Coding::builtin(),
             blocks: Vec::new(),
             dirty: BTreeMap::new(),
             len: 0,
@@ -55,8 +63,16 @@ impl Pages {
         }
     }
 
+    /// Loads the page table at `root` and checks every entry's limits
+    /// before any block is read through it (I-META-BOUND); `check` reaches
+    /// metadata only through here, so both refuse the same tables.
     pub(crate) fn load(store: Arc<Store>, root: MirrorRef) -> Result<Self> {
         let table = MetaPageTable::decode(&store.read_mirrored(&root)?)?;
+        if table.coded && !store.features()?.has_compressed_meta() {
+            return Err(MetaError::PageTable(
+                "a kind-3 page table on an image without the compressed-meta feature".into(),
+            ));
+        }
         if table.block_size != BLOCK_SIZE {
             return Err(MetaError::PageTable(format!(
                 "block size {} (this build uses {BLOCK_SIZE})",
@@ -70,23 +86,20 @@ impl Pages {
                 table.logical_len
             )));
         }
-        // Every page is written as exactly one block. A longer extent pointer
-        // is corrupt, and refusing it here keeps a crafted page table from
-        // making each page read load and hash far more than a block.
-        if let Some(e) = table
-            .blocks
-            .iter()
-            .flatten()
-            .flat_map(|m| m.copies.iter())
-            .find(|e| e.len > BLOCK_SIZE)
-        {
-            return Err(MetaError::PageTable(format!(
-                "a page extent of {} bytes (blocks are {BLOCK_SIZE})",
-                e.len
-            )));
+        // A longer extent pointer than a stored block can need is corrupt,
+        // and refusing it here keeps a crafted page table from making each
+        // page read load and hash far more than a block.
+        let coding = Coding::builtin();
+        for (idx, b) in table.blocks.iter().enumerate() {
+            if let Some(b) = b {
+                coding
+                    .check(b)
+                    .map_err(|e| MetaError::PageTable(format!("block {idx}: {e}")))?;
+            }
         }
         Ok(Self {
             store,
+            coding,
             blocks: table.blocks,
             dirty: BTreeMap::new(),
             len: table.logical_len,
@@ -106,8 +119,8 @@ impl Pages {
         self.len
     }
 
-    /// Committed block locations (for verification).
-    pub(crate) fn blocks(&self) -> &[Option<MirrorRef>] {
+    /// Committed block locations and codings (for verification).
+    pub(crate) fn blocks(&self) -> &[Option<MetaBlock>] {
         &self.blocks
     }
 
@@ -122,11 +135,9 @@ impl Pages {
             return Ok(d.clone());
         }
         match self.blocks.get(idx as usize).copied().flatten() {
-            Some(m) => {
+            Some(b) => {
                 let _span = tracing::trace_span!("meta.block_load").entered();
-                let mut data = self.store.read_mirrored(&m)?;
-                data.resize(BLOCK_SIZE as usize, 0);
-                Ok(data)
+                self.coding.read(&self.store, idx, &b)
             }
             None => Ok(vec![0; BLOCK_SIZE as usize]),
         }
@@ -174,7 +185,8 @@ impl Pages {
             let keep = len.div_ceil(BLOCK);
             self.dirty.retain(|&idx, _| idx < keep);
             let cut = (keep as usize).min(self.blocks.len());
-            self.dropped.extend(self.blocks.drain(cut..).flatten());
+            self.dropped
+                .extend(self.blocks.drain(cut..).flatten().map(|b| b.mirror));
             // Bytes past the new end must read as zero if the file regrows.
             let within = (len % BLOCK) as usize;
             if within != 0 {
@@ -197,7 +209,7 @@ impl Pages {
             .iter()
             .enumerate()
             .filter_map(|(idx, m)| {
-                let m = m.as_ref()?;
+                let m = &m.as_ref()?.mirror;
                 m.copies.iter().any(|c| c.offset >= above).then_some(idx)
             })
             .filter(|idx| !self.dirty.contains_key(&(*idx as u64)))
@@ -227,6 +239,11 @@ impl Pages {
         if let (Some(root), false) = (self.root, self.has_changes()) {
             return Ok(root);
         }
+        // Read at every flush: `chonkfs upgrade` may have set the bit since
+        // the load. Without it, write exactly what 0.2.0 writes.
+        let header = self.store.header()?;
+        let coded = header.features.has_compressed_meta();
+        let compress = coded && header.settings.level != Level::None;
         for old in std::mem::take(&mut self.dropped) {
             self.store.free_mirrored(&old)?;
         }
@@ -234,22 +251,29 @@ impl Pages {
         for (idx, data) in std::mem::take(&mut self.dirty) {
             let slot = &mut self.blocks[idx as usize];
             if let Some(old) = slot.take() {
-                self.store.free_mirrored(&old)?;
+                self.store.free_mirrored(&old.mirror)?;
             }
             // All-zero blocks are stored as holes.
             if data.iter().any(|&b| b != 0) {
-                *slot = Some(self.store.write_mirrored(&data)?);
+                let (codec, transform, stored) = self.coding.encode(&data, compress)?;
+                *slot = Some(MetaBlock {
+                    codec,
+                    transform,
+                    mirror: self.store.write_mirrored(&stored)?,
+                });
             }
         }
         let table = MetaPageTable {
             logical_len: self.len,
             block_size: BLOCK_SIZE,
+            coded,
             blocks: self.blocks.clone(),
         };
+        let encoded = table.encode()?;
         if let Some(old) = self.root.take() {
             self.store.free_mirrored(&old)?;
         }
-        let root = self.store.write_mirrored(&table.encode())?;
+        let root = self.store.write_mirrored(&encoded)?;
         self.root = Some(root);
         Ok(root)
     }
@@ -317,6 +341,7 @@ impl redb::StorageBackend for Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chonkfs_format::{FeatureSet, INCOMPAT_COMPRESSED_META};
     use chonkfs_store::testing::SimDisk;
     use chonkfs_store::{CreateOptions, OpenOptions};
     use proptest::prelude::*;
@@ -358,73 +383,181 @@ mod tests {
         let mut table = MetaPageTable {
             logical_len: p.len,
             block_size: BLOCK_SIZE,
+            coded: false,
             blocks: p.blocks.clone(),
         };
         assert!(
             Pages::load(
                 store.clone(),
-                store.write_mirrored(&table.encode()).unwrap()
+                store.write_mirrored(&table.encode().unwrap()).unwrap()
             )
             .is_ok()
         );
-        if let Some(m) = table.blocks[0].as_mut() {
-            m.copies[1].len = BLOCK_SIZE + 1;
+        if let Some(b) = table.blocks[0].as_mut() {
+            b.mirror.copies[1].len = BLOCK_SIZE + 1;
         }
-        let root = store.write_mirrored(&table.encode()).unwrap();
+        let root = store.write_mirrored(&table.encode().unwrap()).unwrap();
         assert!(matches!(
             Pages::load(store, root),
             Err(MetaError::PageTable(msg)) if msg.contains("page extent")
         ));
     }
 
-    proptest! {
-        /// The paged space behaves like a plain byte vector, before and
-        /// after flushes and a reload through a committed store.
-        #[test]
-        fn behaves_like_a_vec(ops in proptest::collection::vec(
-            (0u64..3 * BLOCK, proptest::collection::vec(any::<u8>(), 0..2 * BLOCK as usize), any::<u8>()),
-            1..20,
-        )) {
-            let disk = SimDisk::new();
-            let s = Arc::new(Store::create(disk.clone(), CreateOptions::default()).unwrap());
-            let mut p = Pages::empty(s.clone());
-            let mut model: Vec<u8> = Vec::new();
-            for (off, data, action) in ops {
-                match action % 4 {
-                    0 => {
-                        p.set_len(off).unwrap();
-                        model.resize(off as usize, 0);
-                    }
-                    1 => {
-                        let root = p.flush().unwrap();
-                        s.commit(Some(root)).unwrap();
-                    }
-                    _ => {
-                        p.write(off, &data).unwrap();
-                        let end = off as usize + data.len();
-                        if model.len() < end {
-                            model.resize(end, 0);
-                        }
-                        model[off as usize..end].copy_from_slice(&data);
-                    }
-                }
-                let mut out = vec![0; model.len()];
-                p.read(0, &mut out).unwrap();
-                prop_assert_eq!(p.len, model.len() as u64);
-                prop_assert!(out == model);
+    /// The page table record a flush wrote, raw.
+    fn table_bytes(p: &Pages) -> Vec<u8> {
+        p.store.read_mirrored(&p.root.unwrap()).unwrap()
+    }
+
+    fn compressible() -> Vec<u8> {
+        (0..BLOCK_SIZE).map(|i| (i % 7) as u8).collect()
+    }
+
+    /// Without the feature: kind 2 and raw, full-block copies, as 0.2.0.
+    #[test]
+    fn without_the_feature_blocks_stay_raw_in_a_kind_2_table() {
+        let mut p = Pages::empty(store());
+        p.write(0, &compressible()).unwrap();
+        p.flush().unwrap();
+        assert_eq!(&table_bytes(&p)[..2], &2u16.to_le_bytes());
+        let b = p.blocks[0].unwrap();
+        assert!(b.is_raw());
+        assert!(b.mirror.copies.iter().all(|c| c.len == BLOCK_SIZE));
+    }
+
+    /// With it: kind 3, compressed where that saves a 4 KiB block, raw
+    /// where it doesn't, and both read back.
+    #[test]
+    fn with_the_feature_blocks_compress_in_a_kind_3_table() {
+        let mut p = Pages::empty(coded_store(SimDisk::new()));
+        // Hash output: incompressible.
+        let noise: Vec<u8> = (0..BLOCK / 32)
+            .flat_map(|i| chonkfs_format::Checksum::of(&i.to_le_bytes()).0)
+            .collect();
+        p.write(0, &compressible()).unwrap();
+        p.write(BLOCK, &noise).unwrap();
+        p.flush().unwrap();
+        assert_eq!(&table_bytes(&p)[..2], &3u16.to_le_bytes());
+        let (z, raw) = (p.blocks[0].unwrap(), p.blocks[1].unwrap());
+        assert_eq!(z.codec, chonkfs_format::CodecId::ZSTD);
+        assert!(z.mirror.copies.iter().all(|c| c.len < 4096));
+        assert!(raw.is_raw() && raw.mirror.copies[0].len == BLOCK_SIZE);
+        let mut out = vec![0; 2 * BLOCK as usize];
+        p.read(0, &mut out).unwrap();
+        assert_eq!(out[..BLOCK as usize], compressible()[..]);
+        assert_eq!(out[BLOCK as usize..], noise[..]);
+    }
+
+    /// Level `none` keeps blocks raw, still in a kind-3 table.
+    #[test]
+    fn level_none_stores_raw_blocks() {
+        let opts = CreateOptions {
+            features: FeatureSet {
+                incompat: INCOMPAT_COMPRESSED_META,
+                ..FeatureSet::default()
+            },
+            settings: chonkfs_format::Settings {
+                level: Level::None,
+                ..chonkfs_format::Settings::default()
+            },
+            ..CreateOptions::default()
+        };
+        let mut p = Pages::empty(Arc::new(Store::create(SimDisk::new(), opts).unwrap()));
+        p.write(0, &compressible()).unwrap();
+        p.flush().unwrap();
+        assert_eq!(&table_bytes(&p)[..2], &3u16.to_le_bytes());
+        assert!(p.blocks[0].unwrap().is_raw());
+    }
+
+    fn coded_store(disk: Arc<SimDisk>) -> Arc<Store> {
+        let opts = CreateOptions {
+            features: FeatureSet {
+                incompat: INCOMPAT_COMPRESSED_META,
+                ..FeatureSet::default()
+            },
+            ..CreateOptions::default()
+        };
+        Arc::new(Store::create(disk, opts).unwrap())
+    }
+
+    /// The paged space behaves like a plain byte vector, before and after
+    /// flushes and a reload through a committed store. `squash` makes the
+    /// data compressible (2-bit symbols), so a coded image stores blocks
+    /// compressed.
+    fn behaves_like_a_vec(
+        s: Arc<Store>,
+        disk: Arc<SimDisk>,
+        ops: Vec<(u64, Vec<u8>, u8)>,
+        squash: bool,
+    ) -> std::result::Result<(), TestCaseError> {
+        let mut p = Pages::empty(s.clone());
+        let mut model: Vec<u8> = Vec::new();
+        for (off, mut data, action) in ops {
+            if squash {
+                data.iter_mut().for_each(|b| *b %= 4);
             }
-            let root = p.flush().unwrap();
-            s.commit(Some(root)).unwrap();
-            drop(p);
-            let s = Arc::try_unwrap(s).unwrap();
-            s.close().unwrap();
-            let (s, _) = Store::open(disk, OpenOptions::default()).unwrap();
-            let s = Arc::new(s);
-            let root = s.meta_root().unwrap().unwrap();
-            let p = Pages::load(s, root).unwrap();
+            match action % 4 {
+                0 => {
+                    p.set_len(off).unwrap();
+                    model.resize(off as usize, 0);
+                }
+                1 => {
+                    let root = p.flush().unwrap();
+                    s.commit(Some(root)).unwrap();
+                }
+                _ => {
+                    p.write(off, &data).unwrap();
+                    let end = off as usize + data.len();
+                    if model.len() < end {
+                        model.resize(end, 0);
+                    }
+                    model[off as usize..end].copy_from_slice(&data);
+                }
+            }
             let mut out = vec![0; model.len()];
             p.read(0, &mut out).unwrap();
+            prop_assert_eq!(p.len, model.len() as u64);
             prop_assert!(out == model);
+        }
+        let root = p.flush().unwrap();
+        s.commit(Some(root)).unwrap();
+        drop(p);
+        let s = Arc::try_unwrap(s).unwrap();
+        s.close().unwrap();
+        let (s, _) = Store::open(disk, OpenOptions::default()).unwrap();
+        let s = Arc::new(s);
+        let root = s.meta_root().unwrap().unwrap();
+        let p = Pages::load(s, root).unwrap();
+        let mut out = vec![0; model.len()];
+        p.read(0, &mut out).unwrap();
+        prop_assert!(out == model);
+        Ok(())
+    }
+
+    fn ops() -> impl Strategy<Value = Vec<(u64, Vec<u8>, u8)>> {
+        proptest::collection::vec(
+            (
+                0u64..3 * BLOCK,
+                proptest::collection::vec(any::<u8>(), 0..2 * BLOCK as usize),
+                any::<u8>(),
+            ),
+            1..20,
+        )
+    }
+
+    proptest! {
+        /// Raw blocks, kind-2 table: the 0.2.0 format.
+        #[test]
+        fn behaves_like_a_vec_raw(ops in ops(), squash in any::<bool>()) {
+            let disk = SimDisk::new();
+            let s = Arc::new(Store::create(disk.clone(), CreateOptions::default()).unwrap());
+            behaves_like_a_vec(s, disk, ops, squash)?;
+        }
+
+        /// `compressed-meta`: compressed blocks where they shrink, kind 3.
+        #[test]
+        fn behaves_like_a_vec_compressed(ops in ops(), squash in any::<bool>()) {
+            let disk = SimDisk::new();
+            behaves_like_a_vec(coded_store(disk.clone()), disk, ops, squash)?;
         }
     }
 }

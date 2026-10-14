@@ -255,6 +255,7 @@ dependencies = [
 name = "chonkfs-meta"
 version = "0.2.0"
 dependencies = [
+ "chonkfs-codec",
  "chonkfs-format",
  "chonkfs-meta",
  "chonkfs-store",

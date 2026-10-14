@@ -49,6 +49,7 @@ fn metadata_offsets(store: &Store) -> Vec<u64> {
         .blocks
         .iter()
         .flatten()
+        .map(|b| &b.mirror)
         .chain([&table_root, &root.alloc])
         .flat_map(|m| m.copies.iter().map(|c| c.offset))
         .collect()

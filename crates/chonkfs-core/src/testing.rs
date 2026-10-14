@@ -861,7 +861,12 @@ pub fn image_space(image: Vec<u8>) -> ImageSpace {
             &store.read_mirrored(&table_ref).expect("page table"),
         )
         .expect("decode page table");
-        metadata += table.blocks.iter().flatten().map(mirrored).sum::<u64>();
+        metadata += table
+            .blocks
+            .iter()
+            .flatten()
+            .map(|b| mirrored(&b.mirror))
+            .sum::<u64>();
     }
     let data_end = store.data_end().expect("data end");
     let meta = Meta::open(Arc::new(store)).expect("open meta");

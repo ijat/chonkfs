@@ -1,11 +1,13 @@
-//! Deep verification for `chonkfs check`: every metadata copy, allocator
-//! consistency, and redb's own integrity check.
+//! Deep verification for `chonkfs check`: every metadata copy, every
+//! compressed block decoded, allocator consistency, and redb's own integrity
+//! check.
 
 use std::collections::BTreeMap;
 
-use chonkfs_format::{BLOCK_SIZE as EXTENT_BLOCK, DATA_START, ExtentRef, MirrorRef};
+use chonkfs_format::{BLOCK_SIZE as EXTENT_BLOCK, DATA_START, ExtentRef, MetaBlock, MirrorRef};
 
 use crate::Meta;
+use crate::coding::Coding;
 use crate::error::{Result, db_err};
 
 /// What [`Meta::verify`] found. Problems are listed, not returned as errors,
@@ -16,6 +18,8 @@ pub struct VerifyReport {
     pub logical_len: u64,
     /// Metadata blocks holding data (holes excluded).
     pub blocks: usize,
+    /// Of those, the ones stored compressed or transformed.
+    pub coded_blocks: usize,
     /// Bytes the metadata occupies in the image: both copies of every
     /// block and of the page table, each rounded up to the extent block
     /// (the allocator state is the store's, not counted).
@@ -34,9 +38,11 @@ impl VerifyReport {
 }
 
 impl Meta {
-    /// Reads and checksums both copies of every metadata extent, checks no
-    /// live extent overlaps another or a free range, that no allocated space
-    /// is unaccounted for, then runs redb's integrity check.
+    /// Reads and checksums both copies of every metadata extent, decodes
+    /// both copies of every compressed block, checks no live extent overlaps
+    /// another or a free range, that no allocated space is unaccounted for,
+    /// then runs redb's integrity check (skipped, as a problem, when a block
+    /// doesn't decode: redb would only fail on it).
     ///
     /// Only metadata is known to be live here; use [`verify_with`](Self::verify_with)
     /// on an image that also holds file data.
@@ -67,20 +73,31 @@ impl Meta {
         let mut mirror = |what: &'static str, m: &MirrorRef| {
             live.extend(m.copies.iter().map(|c| (what, *c)));
         };
+        let coding = Coding::builtin();
+        let mut coded: Vec<(u64, MetaBlock)> = Vec::new();
         {
             let pages = self.backend.pages()?;
             report.logical_len = pages.len_for_verify();
             if let Some(root) = pages.root() {
                 mirror("page table", &root);
             }
-            for m in pages.blocks().iter().flatten() {
+            for (idx, b) in pages.blocks().iter().enumerate() {
+                let Some(b) = b else { continue };
                 report.blocks += 1;
-                mirror("metadata block", m);
+                mirror("metadata block", &b.mirror);
+                // Load checked the table it read; this also covers blocks
+                // written since, with the same limits.
+                if let Err(e) = coding.check(b) {
+                    report.problems.push(format!("metadata block {idx}: {e}"));
+                } else if !b.is_raw() {
+                    coded.push((idx as u64, *b));
+                }
             }
+            report.coded_blocks = coded.len();
             report.stored_len = pages
                 .root()
                 .iter()
-                .chain(pages.blocks().iter().flatten())
+                .chain(pages.blocks().iter().flatten().map(|b| &b.mirror))
                 .flat_map(|m| m.copies.iter())
                 .map(|c| u64::from(c.len).div_ceil(EXTENT_BLOCK) * EXTENT_BLOCK)
                 .sum();
@@ -99,6 +116,22 @@ impl Meta {
             }
             done += u64::from(e.len);
             read(done, total);
+        }
+
+        // Each copy on its own: the reader falls back to the second copy,
+        // so it has to decode too. A copy that failed its checksum is
+        // reported above already.
+        let mut undecodable = false;
+        for (idx, b) in &coded {
+            for c in &b.mirror.copies {
+                let Ok(stored) = self.store.read_extent(c) else {
+                    continue;
+                };
+                if let Err(e) = coding.decode(*idx, b, &stored) {
+                    report.problems.push(format!("copy at {}: {e}", c.offset));
+                    undecodable = true;
+                }
+            }
         }
 
         // Live extents, then free ranges, as half-open intervals by offset.
@@ -155,7 +188,11 @@ impl Meta {
 
         check_space(&live, &alloc, data_end, &spans, &mut report);
 
-        if !self.db.check_integrity().map_err(db_err)? {
+        if undecodable {
+            report
+                .problems
+                .push("redb integrity check skipped: metadata blocks don't decode".into());
+        } else if !self.db.check_integrity().map_err(db_err)? {
             report
                 .problems
                 .push("redb integrity check failed (it repaired in memory only)".into());

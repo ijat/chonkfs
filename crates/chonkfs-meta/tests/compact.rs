@@ -65,6 +65,9 @@ fn block_copies(store: &Store) -> Vec<Option<MirrorRef>> {
     MetaPageTable::decode(&store.read_mirrored(&root).unwrap())
         .unwrap()
         .blocks
+        .into_iter()
+        .map(|b| b.map(|b| b.mirror))
+        .collect()
 }
 
 fn open(image: Vec<u8>, writable: bool) -> (Arc<SimDisk>, Meta) {

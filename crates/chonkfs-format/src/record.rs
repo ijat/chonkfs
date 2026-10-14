@@ -8,6 +8,7 @@
 
 use crate::error::{FormatError, Result};
 use crate::extent::MirrorRef;
+use crate::fs::{CodecId, TransformId};
 use crate::wire::{Reader, Writer};
 
 /// Record kinds. Assigned once, never reused.
@@ -15,8 +16,11 @@ use crate::wire::{Reader, Writer};
 pub enum RecordKind {
     /// [`AllocState`].
     AllocState,
-    /// [`MetaPageTable`].
+    /// [`MetaPageTable`] of raw blocks only (every image).
     MetaPageTable,
+    /// [`MetaPageTable`] with a codec and transform per block (feature
+    /// `compressed-meta`).
+    CodedMetaPageTable,
 }
 
 impl RecordKind {
@@ -24,6 +28,7 @@ impl RecordKind {
         match self {
             Self::AllocState => 1,
             Self::MetaPageTable => 2,
+            Self::CodedMetaPageTable => 3,
         }
     }
 
@@ -31,6 +36,7 @@ impl RecordKind {
         match self {
             Self::AllocState => "allocator state",
             Self::MetaPageTable => "metadata page table",
+            Self::CodedMetaPageTable => "coded metadata page table",
         }
     }
 }
@@ -38,14 +44,24 @@ impl RecordKind {
 const ENVELOPE_LEN: usize = 8;
 
 fn open(kind: RecordKind, buf: &[u8]) -> Result<Reader<'_>> {
-    let mut r = Reader::new(buf, kind.name());
+    open_one_of(&[kind], kind.name(), buf).map(|(_, r)| r)
+}
+
+/// Opens a record of any of `kinds` and says which it is; `what` names the
+/// structure in errors.
+fn open_one_of<'a>(
+    kinds: &[RecordKind],
+    what: &'static str,
+    buf: &'a [u8],
+) -> Result<(RecordKind, Reader<'a>)> {
+    let mut r = Reader::new(buf, what);
     let tag = r.u16()?;
-    if tag != kind.tag() {
+    let Some(&kind) = kinds.iter().find(|k| k.tag() == tag) else {
         return Err(FormatError::WrongRecordKind {
-            expected: kind.name(),
+            expected: what,
             found: tag,
         });
-    }
+    };
     r.u16()?;
     let len = r.u32()? as usize;
     if r.remaining() < len {
@@ -54,9 +70,9 @@ fn open(kind: RecordKind, buf: &[u8]) -> Result<Reader<'_>> {
             needed: len - r.remaining(),
         });
     }
-    Ok(Reader::new(
-        &buf[ENVELOPE_LEN..ENVELOPE_LEN + len],
-        kind.name(),
+    Ok((
+        kind,
+        Reader::new(&buf[ENVELOPE_LEN..ENVELOPE_LEN + len], kind.name()),
     ))
 }
 
@@ -153,48 +169,137 @@ impl AllocState {
     }
 }
 
+/// The most bytes one stored copy of a metadata block may hold: a 16 KiB
+/// block plus the 4 KiB the format reserves for a block transform. A page
+/// table entry claiming more is invalid, so reading one page never loads
+/// more than this per copy (FORMAT.md → Feature `compressed-meta`).
+pub const MAX_META_STORED_LEN: u32 = 16 * 1024 + 4096;
+
+/// One stored metadata block: where its two copies are, and how their bytes
+/// turn back into the block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetaBlock {
+    /// How the block was compressed; [`CodecId::RAW`] for stored as is.
+    pub codec: CodecId,
+    /// Transform applied after the codec; [`TransformId::NONE`] for none.
+    pub transform: TransformId,
+    /// Both copies of the stored bytes.
+    pub mirror: MirrorRef,
+}
+
+impl MetaBlock {
+    /// Encoded size of a kind-3 entry: codec, transform, mirror.
+    pub const ENCODED_LEN: usize = 2 + 2 + MirrorRef::ENCODED_LEN;
+
+    /// A block stored as is, the only kind a kind-2 table can name.
+    pub fn raw(mirror: MirrorRef) -> Self {
+        Self {
+            codec: CodecId::RAW,
+            transform: TransformId::NONE,
+            mirror,
+        }
+    }
+
+    /// Whether the stored bytes are the block itself (no codec, no transform).
+    pub fn is_raw(&self) -> bool {
+        self.codec == CodecId::RAW && self.transform == TransformId::NONE
+    }
+}
+
 /// Maps the metadata store's logical byte space onto mirrored extents.
 ///
 /// The logical space is cut into fixed-size blocks; block `i` covers
 /// `[i * block_size, (i + 1) * block_size)`. A missing block reads as zeros.
+///
+/// Two record kinds: 2 lists raw blocks only, 3 adds a codec and transform
+/// per block (feature `compressed-meta`). Limits on the entries (copy
+/// lengths, known ids) are the metadata layer's to check before it reads a
+/// block; this type only enforces the encoding.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MetaPageTable {
     /// Logical length in bytes.
     pub logical_len: u64,
     /// Block size in bytes.
     pub block_size: u32,
+    /// Record kind 3 (`true`) or 2.
+    pub coded: bool,
     /// One entry per block; `None` = never written (zeros).
-    pub blocks: Vec<Option<MirrorRef>>,
+    pub blocks: Vec<Option<MetaBlock>>,
 }
 
 impl MetaPageTable {
-    /// Serialises into an enveloped record.
-    pub fn encode(&self) -> Vec<u8> {
+    /// Serialises into an enveloped record of kind 3 if `coded`, else 2.
+    /// Fails if a kind-2 table would have to name a block that isn't raw.
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let mut w = Writer::new();
         w.u64(self.logical_len);
         w.u32(self.block_size);
         w.u64(self.blocks.len() as u64);
-        for b in &self.blocks {
-            MirrorRef::encode_opt(b.as_ref(), &mut w);
+        if self.coded {
+            for b in &self.blocks {
+                // A hole is an all-zero entry.
+                let (codec, transform) = b.map_or((0, 0), |b| (b.codec.0, b.transform.0));
+                w.u16(codec);
+                w.u16(transform);
+                MirrorRef::encode_opt(b.as_ref().map(|b| &b.mirror), &mut w);
+            }
+            return Ok(encode_record(RecordKind::CodedMetaPageTable, w));
         }
-        encode_record(RecordKind::MetaPageTable, w)
+        for (i, b) in self.blocks.iter().enumerate() {
+            if b.is_some_and(|b| !b.is_raw()) {
+                return Err(FormatError::Invalid {
+                    what: RecordKind::MetaPageTable.name(),
+                    detail: format!("block {i} isn't raw; only kind 3 can name it"),
+                });
+            }
+            MirrorRef::encode_opt(b.as_ref().map(|b| &b.mirror), &mut w);
+        }
+        Ok(encode_record(RecordKind::MetaPageTable, w))
     }
 
-    /// Parses an enveloped record.
+    /// Parses an enveloped record of kind 2 or 3.
     pub fn decode(buf: &[u8]) -> Result<Self> {
-        let mut r = open(RecordKind::MetaPageTable, buf)?;
+        let (kind, mut r) = open_one_of(
+            &[RecordKind::MetaPageTable, RecordKind::CodedMetaPageTable],
+            RecordKind::MetaPageTable.name(),
+            buf,
+        )?;
         let logical_len = r.u64()?;
         let block_size = r.u32()?;
         if block_size == 0 {
             return Err(r.invalid("block size 0"));
         }
-        let n = count(&mut r, MirrorRef::ENCODED_LEN)?;
+        let coded = kind == RecordKind::CodedMetaPageTable;
+        let entry_len = if coded {
+            MetaBlock::ENCODED_LEN
+        } else {
+            MirrorRef::ENCODED_LEN
+        };
+        let n = count(&mut r, entry_len)?;
         let blocks = (0..n)
-            .map(|_| MirrorRef::decode_opt(&mut r))
+            .map(|i| {
+                if !coded {
+                    return Ok(MirrorRef::decode_opt(&mut r)?.map(MetaBlock::raw));
+                }
+                let (codec, transform) = (CodecId(r.u16()?), TransformId(r.u16()?));
+                match MirrorRef::decode_opt(&mut r)? {
+                    Some(mirror) => Ok(Some(MetaBlock {
+                        codec,
+                        transform,
+                        mirror,
+                    })),
+                    None if codec == CodecId::RAW && transform == TransformId::NONE => Ok(None),
+                    None => Err(r.invalid(format!(
+                        "block {i} is a hole with codec {} and transform {}",
+                        codec.0, transform.0
+                    ))),
+                }
+            })
             .collect::<Result<_>>()?;
         Ok(Self {
             logical_len,
             block_size,
+            coded,
             blocks,
         })
     }
@@ -247,9 +352,83 @@ mod tests {
         let t = MetaPageTable {
             logical_len: 40000,
             block_size: 16384,
-            blocks: vec![Some(MirrorRef { copies: [e, e] }), None, None],
+            coded: false,
+            blocks: vec![
+                Some(MetaBlock::raw(MirrorRef { copies: [e, e] })),
+                None,
+                None,
+            ],
         };
-        assert_eq!(MetaPageTable::decode(&t.encode()).unwrap(), t);
+        let bytes = t.encode().unwrap();
+        assert_eq!(&bytes[..2], &2u16.to_le_bytes());
+        assert_eq!(MetaPageTable::decode(&bytes).unwrap(), t);
+    }
+
+    fn coded_table() -> MetaPageTable {
+        let e = ExtentRef {
+            slice_id: 0,
+            len: 5000,
+            offset: 8192,
+            checksum: Checksum::of(b"x"),
+        };
+        MetaPageTable {
+            logical_len: 40000,
+            block_size: 16384,
+            coded: true,
+            blocks: vec![
+                Some(MetaBlock {
+                    codec: CodecId::ZSTD,
+                    transform: TransformId(7),
+                    mirror: MirrorRef { copies: [e, e] },
+                }),
+                None,
+                Some(MetaBlock::raw(MirrorRef { copies: [e, e] })),
+            ],
+        }
+    }
+
+    #[test]
+    fn coded_page_table_round_trips() {
+        let t = coded_table();
+        let bytes = t.encode().unwrap();
+        assert_eq!(&bytes[..2], &3u16.to_le_bytes());
+        assert_eq!(bytes.len(), 8 + 8 + 4 + 8 + 3 * MetaBlock::ENCODED_LEN);
+        assert_eq!(MetaBlock::ENCODED_LEN, 100);
+        assert_eq!(MetaPageTable::decode(&bytes).unwrap(), t);
+    }
+
+    #[test]
+    fn kind_2_refuses_to_encode_a_coded_block() {
+        let t = MetaPageTable {
+            coded: false,
+            ..coded_table()
+        };
+        assert!(matches!(t.encode(), Err(FormatError::Invalid { .. })));
+    }
+
+    #[test]
+    fn a_hole_with_a_codec_or_transform_is_invalid() {
+        for (codec, transform) in [(1, 0), (0, 1)] {
+            let mut t = coded_table();
+            t.blocks[1] = Some(MetaBlock {
+                codec: CodecId(codec),
+                transform: TransformId(transform),
+                mirror: MirrorRef::default(),
+            });
+            let err = MetaPageTable::decode(&t.encode().unwrap()).unwrap_err();
+            assert!(
+                matches!(&err, FormatError::Invalid { detail, .. } if detail.contains("hole")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kind_3_count_is_bounded_by_its_entry_size() {
+        let mut bytes = coded_table().encode().unwrap();
+        // Three entries of 100 bytes; claim a fourth.
+        bytes[20..28].copy_from_slice(&4u64.to_le_bytes());
+        assert!(MetaPageTable::decode(&bytes).is_err());
     }
 
     #[test]
@@ -265,6 +444,15 @@ mod tests {
         #[test]
         fn decoders_never_panic(buf in proptest::collection::vec(any::<u8>(), 0..512)) {
             let _ = AllocState::decode(&buf);
+            let _ = MetaPageTable::decode(&buf);
+        }
+
+        /// Kind 3 with a valid envelope around arbitrary payload.
+        #[test]
+        fn coded_table_decoder_never_panics(payload in proptest::collection::vec(any::<u8>(), 0..1024)) {
+            let mut buf = vec![3, 0, 0, 0];
+            buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&payload);
             let _ = MetaPageTable::decode(&buf);
         }
 
