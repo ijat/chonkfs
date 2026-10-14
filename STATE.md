@@ -1,6 +1,6 @@
 # STATE — resume here
 
-_Last updated: 2026-10-14. **Milestone 4 (codec pipeline) is merged into `main` (e7ca499) after code review (2 rounds, 0 blockers, 5 nits fixed).** CI result for e7ca499 not checked yet. Milestone 3 is merged (CI green at dd6ecd6). Orchestration task files: `~/.claude/orchestrations/chonkfs/m4-codec/`._
+_Last updated: 2026-10-14. **Milestone 4 (codec pipeline) is merged into `main` (e7ca499) after code review (2 rounds, 0 blockers, 5 nits fixed).** CI green at e7ca499. Milestone 3 is merged (CI green at dd6ecd6). Orchestration task files: `~/.claude/orchestrations/chonkfs/m4-codec/`._
 
 **Start a session from `~/Projects/chonkfs`** so CLAUDE.md and the project memory load. Nothing is mounted or running.
 
@@ -40,7 +40,7 @@ macFUSE's FSKit backend is the bottleneck: Apple's own FSKit module (exFAT image
 User decision: stay on macFUSE; the code is ready for an own FSKit extension. `MountBackend` = `ServingBackend` (FUSE) | `SystemBackend` (`fskit`, a stub that says it needs the paid program); `chonkfs mount --backend` (hidden, default `fuse`); the quarantine overlay is `chonkfs_core::InheritedXattrs`, a `Filesystem` decorator, so adapters carry no policy. Gates after the change: `cargo test --workspace` 349 / 0 / 41 with FUSE, 345 / 0 / 41 stub; fmt and clippy clean; gated mount suites (e2e 2, mount 13, posix 21, smoke 4) 5 consecutive clean runs.
 
 ## Next
-1. Check CI on `main` at e7ca499 (first CI run with the C dependencies; the Linux container run passed locally).
+1. ~~Check CI on `main` at e7ca499~~ green (first CI run with the C dependencies).
 2. Then, user decides: the M3 follow-ups below (request count, mutation cost), milestone 4b (sync-friendly split images), 5 (safety: recovery data, scrub, fuzzing), or the M4 follow-ups under Open items.
 3. Constraints that still hold: I-COHERENT (squeeze changes no visible attribute), and every new mapping kind needs its own caps and read bound in FORMAT.md, enforced by the decoder and the reader and checked by fsck.
 
