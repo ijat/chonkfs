@@ -67,6 +67,17 @@ pub fn fixture_v1(case_sensitive: bool) -> Fixture {
     build(case_sensitive, FeatureSet::default(), |_| {})
 }
 
+/// Like [`fixture`], with the given feature bits instead of the ones a new
+/// image gets: an image as an older chonkfs made it (0.2.0: `packed` only),
+/// for tests of upgrades and of what an old image does and doesn't gain.
+///
+/// # Panics
+///
+/// On any setup failure; this is test scaffolding.
+pub fn fixture_featured(case_sensitive: bool, features: FeatureSet) -> Fixture {
+    build(case_sensitive, features, |_| {})
+}
+
 /// Like [`fixture`], with `tune` applied to the volume options (commit
 /// timing, `sync`); the clock stays the fixture's.
 ///
@@ -854,22 +865,15 @@ pub fn image_space(image: Vec<u8>) -> ImageSpace {
     let root = *header.current_root().expect("a root");
     let mirrored =
         |m: &chonkfs_format::MirrorRef| m.copies.iter().map(|c| blocks(c.len)).sum::<u64>();
-    let mut metadata = mirrored(&root.alloc);
-    if let Some(table_ref) = root.meta {
-        metadata += mirrored(&table_ref);
-        let table = chonkfs_format::MetaPageTable::decode(
-            &store.read_mirrored(&table_ref).expect("page table"),
-        )
-        .expect("decode page table");
-        metadata += table
-            .blocks
-            .iter()
-            .flatten()
-            .map(|b| mirrored(&b.mirror))
-            .sum::<u64>();
-    }
     let data_end = store.data_end().expect("data end");
     let meta = Meta::open(Arc::new(store)).expect("open meta");
+    // Where the metadata lives comes from `Meta`, whose loader checked the
+    // page table (C-META-DECODE), not from a second parser here.
+    let metadata = std::iter::once(root.alloc)
+        .chain(meta.page_table().expect("page table"))
+        .chain(meta.block_mirrors().expect("blocks").into_iter().flatten())
+        .map(|m| mirrored(&m))
+        .sum::<u64>();
     let txn = meta.db().begin_read().expect("read txn");
     let mut data = 0;
     for row in txn

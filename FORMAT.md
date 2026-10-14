@@ -245,9 +245,15 @@ Reading one block therefore loads and hashes at most 20,480 bytes per copy and d
 
 A block that fails any step is an I/O error for the reader and a problem for `check`, which decodes both copies of every compressed block.
 
+### Upgrade
+`chonkfs create` (0.3.0 and later) sets `packed | compressed-meta`. Mounting or opening never sets the bit: an image without it keeps kind-2 page tables and raw blocks whatever this build does to it, so 0.2.0 keeps opening it. `chonkfs upgrade IMAGE` adds the bits the image lacks with one header-only commit and names, per bit, the oldest chonkfs that can still open the image (`packed`: 0.2.0, `compressed-meta`: 0.3.0). After it, blocks are stored compressed as they change; `chonkfs squeeze --compact` converts the rest at once. There is no downgrade.
+
 ### What chonkfs 0.3.0 writes (informative, not part of the contract)
+Reference image: `tests/fixtures/images/0.3.0/fs-meta.chonk` (the 0.2.0 recipe on an image with both bits; read by `crates/chonkfs-core/tests/golden.rs`).
 - Every page table written to an image with the bit is kind 3; an image without it gets kind 2 and raw 16,384-byte blocks, exactly as 0.2.0 writes them.
 - Unless the volume's level is `none`, each changed block is compressed with zstd at level 3 (one frame, no dictionary) and kept only if that saves at least one 4 KiB extent block (stored length ≤ 12,288), else stored raw. Transform 0 only.
+- **Relocation** (`squeeze --compact`) moves a block by copying its stored bytes, as they are, to two new extents that both end below the point it is moving blocks from; a block for which the free space there has no room for both copies stays where it is. So the copies of one image can be any mix of lengths.
+- **Recompression.** `squeeze --compact` on an image with the bit, at a level other than `none`, rewrites compressed every block stored raw whose compressed form would save a 4 KiB extent block (an upgraded image's blocks, or blocks written at level `none`).
 
 ## Commit protocol
 1. New extents go to free gaps or `data_end`; nothing referenced by any root in the ring is overwritten.

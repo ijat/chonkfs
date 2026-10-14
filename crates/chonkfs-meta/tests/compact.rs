@@ -203,3 +203,93 @@ fn compact_then_commit_survives_power_loss_at_every_write() {
     }
     eprintln!("compact: {images} crash images over {total} crash points");
 }
+
+fn enable_compressed_meta(image: Vec<u8>) -> Vec<u8> {
+    let disk = SimDisk::from_image(image);
+    let (store, _) = Store::open(
+        disk.clone(),
+        OpenOptions {
+            writable: true,
+            ..OpenOptions::default()
+        },
+    )
+    .unwrap();
+    store
+        .enable_features(chonkfs_format::FeatureSet {
+            incompat: chonkfs_format::INCOMPAT_COMPRESSED_META,
+            ..chonkfs_format::FeatureSet::default()
+        })
+        .unwrap();
+    store.close().unwrap();
+    disk.image()
+}
+
+/// `Meta::recompress` on an upgraded image (raw blocks in a kind-2 table,
+/// the bit set since): the next commit stores every block that compresses
+/// compressed, and a second call finds nothing. Images without the bit are
+/// left alone (I-NOUPGRADE).
+#[test]
+fn recompress_converts_an_upgraded_image_in_one_commit() {
+    let img = thinned_image();
+    let (_, mut meta) = open(img.clone(), true);
+    assert_eq!(meta.recompress().unwrap(), 0, "no bit, no recompression");
+    drop(meta);
+
+    let (disk, mut meta) = open(enable_compressed_meta(img), true);
+    let before = meta.block_mirrors().unwrap();
+    let blocks = before.iter().flatten().count();
+    assert!(
+        before
+            .iter()
+            .flatten()
+            .all(|m| m.copies[0].len == 16 * 1024),
+        "raw before"
+    );
+    let marked = meta.recompress().unwrap();
+    // The rows are text: nearly every block compresses.
+    assert!(marked > blocks / 2, "{marked} of {blocks}");
+    meta.commit().unwrap();
+    let report = meta.verify().unwrap();
+    assert!(report.is_ok(), "{:?}", report.problems);
+    // At least those (the commit's own boundary may rewrite one more).
+    let coded = report.coded_blocks;
+    assert!(coded >= marked, "{coded} < {marked}");
+    assert_eq!(meta.recompress().unwrap(), 0, "nothing left");
+    check_rows(&meta);
+
+    let store = meta.close().unwrap();
+    Arc::into_inner(store).unwrap().close().unwrap();
+    let (_, mut meta) = open(disk.image(), false);
+    assert!(!meta.repaired_on_open());
+    assert_eq!(meta.verify().unwrap().coded_blocks, coded);
+    check_rows(&meta);
+}
+
+/// Level `none` keeps metadata raw, so there is nothing to recompress.
+#[test]
+fn recompress_leaves_level_none_images_raw() {
+    let opts = CreateOptions {
+        features: chonkfs_format::FeatureSet {
+            incompat: chonkfs_format::INCOMPAT_COMPRESSED_META,
+            ..chonkfs_format::FeatureSet::default()
+        },
+        settings: chonkfs_format::Settings {
+            level: chonkfs_format::Level::None,
+            ..chonkfs_format::Settings::default()
+        },
+        ..CreateOptions::default()
+    };
+    let store = Arc::new(Store::create(SimDisk::new(), opts).unwrap());
+    let mut meta = Meta::create(store).unwrap();
+    let txn = meta.begin_write().unwrap();
+    {
+        let mut t = txn.open_table(ROWS).unwrap();
+        for k in 0..ALL {
+            t.insert(k, row(k).as_str()).unwrap();
+        }
+    }
+    txn.commit().unwrap();
+    meta.commit().unwrap();
+    assert_eq!(meta.recompress().unwrap(), 0);
+    assert_eq!(meta.verify().unwrap().coded_blocks, 0);
+}

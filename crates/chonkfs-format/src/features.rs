@@ -34,12 +34,13 @@ pub const KNOWN: FeatureSet = FeatureSet {
     incompat: INCOMPAT_PACKED | INCOMPAT_COMPRESSED_META,
 };
 
-/// The bits `chonkfs create` sets on a new image (0.2.0 and later). Existing
-/// images only gain them through an explicit upgrade, never by being opened.
+/// The bits `chonkfs create` sets on a new image: every bit this build
+/// knows (0.3.0: `packed | compressed-meta`). Existing images only gain
+/// them through an explicit upgrade, never by being opened.
 pub const CREATE_FEATURES: FeatureSet = FeatureSet {
     compat: 0,
     ro_compat: 0,
-    incompat: INCOMPAT_PACKED,
+    incompat: INCOMPAT_PACKED | INCOMPAT_COMPRESSED_META,
 };
 
 /// How a reader may use an image, given its feature bits.
@@ -155,9 +156,7 @@ mod tests {
         assert_eq!(INCOMPAT_COMPRESSED_META, 2);
         assert_eq!(KNOWN.incompat, 3);
         assert_eq!((KNOWN.compat, KNOWN.ro_compat), (0, 0));
-        // Until `create` sets `compressed-meta` (0.3.0), it sets a subset.
-        assert!(KNOWN.contains(&CREATE_FEATURES));
-        assert_eq!(CREATE_FEATURES.incompat, INCOMPAT_PACKED);
+        assert_eq!(CREATE_FEATURES, KNOWN);
     }
 
     #[test]
@@ -190,7 +189,10 @@ mod tests {
 
     #[test]
     fn set_algebra() {
-        let packed = CREATE_FEATURES;
+        let packed = FeatureSet {
+            incompat: INCOMPAT_PACKED,
+            ..FeatureSet::default()
+        };
         let other = FeatureSet {
             compat: 1 << 2,
             ro_compat: 1 << 4,
@@ -211,7 +213,7 @@ mod tests {
     #[test]
     fn describe_names_known_bits_and_shows_unknown_ones() {
         assert_eq!(FeatureSet::default().describe(), "none");
-        assert_eq!(CREATE_FEATURES.describe(), "packed");
+        assert_eq!(CREATE_FEATURES.describe(), "packed, compressed-meta");
         let odd = FeatureSet {
             compat: 1,
             ro_compat: 2,
@@ -226,7 +228,7 @@ mod tests {
             ..FeatureSet::default()
         };
         assert_eq!(both.describe(), "packed, compressed-meta, incompat 0x8");
-        assert!(both.has_compressed_meta() && !CREATE_FEATURES.has_compressed_meta());
+        assert!(both.has_compressed_meta() && !odd.has_compressed_meta());
     }
 
     #[test]

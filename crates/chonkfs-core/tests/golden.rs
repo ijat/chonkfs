@@ -8,6 +8,11 @@
 //! ways a user then changes squeezed data (write, truncate, unlink); a copy of
 //! the 0.1.0 image is upgraded in place and squeezed.
 //!
+//! The 0.3.0 image (`fs-meta.chonk`) is the 0.2.0 recipe on an image with
+//! `compressed-meta`: compressed metadata blocks in a kind-3 page table. A
+//! copy of the 0.2.0 image stays kind 2 and raw when written (I-NOUPGRADE),
+//! and converts fully after `chonkfs upgrade` and one `squeeze --compact`.
+//!
 //! Regenerate the current version's fixture (only when FORMAT.md changes in
 //! the same commit): `CHONKFS_REGEN_FIXTURES=1 cargo test -p chonkfs-core --test golden`.
 //! Each fixture regenerates only at the version that made it.
@@ -21,7 +26,10 @@ use std::sync::Arc;
 
 use chonkfs_core::testing::{fixture, ref_problems, reopen};
 use chonkfs_core::{ManualClock, SqueezeOptions, Volume, fsck};
-use chonkfs_format::{CREATE_FEATURES, CodecId, Level, Mapping};
+use chonkfs_format::{
+    CREATE_FEATURES, CodecId, FeatureSet, INCOMPAT_COMPRESSED_META, INCOMPAT_PACKED, Level,
+    Mapping, MetaPageTable,
+};
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{OpenOptions, Store};
@@ -280,6 +288,13 @@ fn packed_fixture_path() -> PathBuf {
 
 const MIB: usize = 1 << 20;
 
+/// The features 0.2.0 gave every image it created.
+const PACKED_ONLY: FeatureSet = FeatureSet {
+    compat: 0,
+    ro_compat: 0,
+    incompat: INCOMPAT_PACKED,
+};
+
 /// fsck's counts of the packed fixture, checked by hand against the recipe:
 /// 15 files (8 of the golden tree, `b` and `c` of `dups`, five in `big`), 7
 /// directories; 16 kind-1 extents (the rewritten first MiB of `three-mib`),
@@ -419,8 +434,7 @@ fn reads_0_2_0_fs_packed() {
     let h = store.header().unwrap();
     assert_eq!(h.image_uuid, UUID);
     assert_eq!(h.creator_version, "0.2.0");
-    assert_eq!(store.features().unwrap(), CREATE_FEATURES);
-    assert!(store.features().unwrap().is_packed());
+    assert_eq!(store.features().unwrap(), PACKED_ONLY);
 
     // fsck: clean, with the counts of this exact image.
     let mut meta = Meta::open(Arc::new(store)).unwrap();
@@ -558,4 +572,229 @@ fn an_upgraded_0_1_0_image_squeezes_clean() {
         33 + 18 + 1 + 65536 + 65537 + 200 * 1024 + (SPARSE_TAIL + 100)
     );
     assert!(s.chunk_mappings > 0 && s.packs > 0);
+}
+
+// ---- 0.3.0: fs-meta ----
+
+fn meta_fixture_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/images/0.3.0")
+        .join("fs-meta.chonk")
+}
+
+/// How an image stores its metadata: the page table's kind (2 or 3), the
+/// blocks holding data and how many of them are compressed. Also checks
+/// that it opens without redb repair and verifies clean.
+fn metadata_shape(image: Vec<u8>) -> (u16, usize, usize) {
+    let (store, _) = Store::open(
+        SimDisk::from_image(image),
+        OpenOptions {
+            writable: false,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let store = Arc::new(store);
+    let mut meta = Meta::open(store.clone()).unwrap();
+    assert!(!meta.repaired_on_open());
+    let table = meta.page_table().unwrap().unwrap();
+    let table = MetaPageTable::decode(&store.read_mirrored(&table).unwrap()).unwrap();
+    let r = meta.verify_with(&[]).unwrap();
+    // Only metadata is known here: file data shows up as unreferenced.
+    assert!(
+        r.problems
+            .iter()
+            .all(|p| p.contains("referenced by nothing")),
+        "{:#?}",
+        r.problems
+    );
+    (if table.coded { 3 } else { 2 }, r.blocks, r.coded_blocks)
+}
+
+/// Opens `image` writable as `Meta` and asks how many raw blocks a compact
+/// would still rewrite compressed (none on a converted image).
+fn raw_blocks_left_to_compress(image: Vec<u8>) -> usize {
+    let (store, _) = Store::open(
+        SimDisk::from_image(image),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let mut meta = Meta::open(Arc::new(store)).unwrap();
+    meta.recompress().unwrap()
+}
+
+#[test]
+fn reads_0_3_0_fs_meta() {
+    let path = meta_fixture_path();
+    if std::env::var_os("CHONKFS_REGEN_FIXTURES").is_some() && env!("CARGO_PKG_VERSION") == "0.3.0"
+    {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, build_packed(true)).unwrap();
+    }
+    let img = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+
+    // Header: written by 0.3.0 with both bits, closed cleanly.
+    let (store, report) = Store::open(
+        SimDisk::from_image(img.clone()),
+        OpenOptions {
+            writable: false,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    assert!(report.was_clean);
+    let h = store.header().unwrap();
+    assert_eq!(h.image_uuid, UUID);
+    assert_eq!(h.creator_version, "0.3.0");
+    assert_eq!(
+        store.features().unwrap(),
+        FeatureSet {
+            incompat: INCOMPAT_PACKED | INCOMPAT_COMPRESSED_META,
+            ..FeatureSet::default()
+        }
+    );
+
+    // fsck: clean, with the counts of the 0.2.0 recipe it shares.
+    let mut meta = Meta::open(Arc::new(store)).unwrap();
+    assert!(!meta.repaired_on_open());
+    let r = fsck(&mut meta).unwrap();
+    assert!(r.is_ok(), "{:#?}", r.problems);
+    let s = &r.stats;
+    assert_eq!(
+        (s.files, s.dirs, s.symlinks, s.specials),
+        PACKED_FILES_DIRS_LINKS_SPECIALS
+    );
+    assert_eq!(
+        (s.extents, s.chunk_mappings, s.chunks, s.chunk_refs),
+        PACKED_MAPPINGS_CHUNKS
+    );
+    assert_eq!(s.packs, PACKED_PACKS);
+    assert_eq!(s.dedup_saved_bytes, PACKED_DEDUP_SAVED);
+    assert_eq!(s.file_bytes, PACKED_FILE_BYTES);
+    // Compressed metadata: a kind-3 table, at least one compressed block,
+    // and every block that would compress is (the compact converted it).
+    assert!(r.metadata.coded_blocks > 0, "{:?}", r.metadata);
+    drop(meta);
+    let (kind, blocks, coded) = metadata_shape(img.clone());
+    assert_eq!(kind, 3);
+    assert!(coded > 0 && coded <= blocks, "{coded} of {blocks}");
+    assert_eq!(raw_blocks_left_to_compress(img.clone()), 0);
+
+    // The tree equals a fresh build of the same recipe that never squeezed.
+    let v = open_read_only(img.clone());
+    let plain = open_read_only(build_packed(false));
+    assert!(snapshot(&v) == snapshot(&plain));
+    assert!(ref_problems(&v).is_empty());
+    drop(v);
+
+    // Opens writable and keeps working: a new file, close, fsck.
+    let clock = Arc::new(ManualClock::new(chonkfs_core::testing::START));
+    let (disk, v) = reopen(img, &clock);
+    let data = lookup(&v, ROOT, "data");
+    file_with(&v, data.ino, "added", &pattern(8, 70_000));
+    v.close().unwrap();
+    let r = chonkfs_core::testing::verify_image(disk.image());
+    assert!(r.is_ok(), "{:#?}", r.problems);
+    assert_eq!(r.stats.files, PACKED_FILES_DIRS_LINKS_SPECIALS.0 + 1);
+    assert_eq!(metadata_shape(disk.image()).0, 3);
+}
+
+/// Writes to `img` the way a user would (a new file, an edit, a delete)
+/// and closes it; returns the image.
+fn write_and_close(img: Vec<u8>) -> Vec<u8> {
+    let clock = Arc::new(ManualClock::new(chonkfs_core::testing::START));
+    let (disk, v) = reopen(img, &clock);
+    let data = lookup(&v, ROOT, "data");
+    let new = file_with(&v, data.ino, "added", &pattern(8, 70_000));
+    put(&v, new, 70_000, &pattern(9, 5000));
+    let dups = lookup(&v, ROOT, "dups");
+    let c = lookup(&v, dups.ino, "c");
+    v.unlink(&CTX, dups.ino, b"c").unwrap();
+    v.forget(c.ino, 1);
+    v.commit_now().unwrap();
+    v.close().unwrap();
+    disk.image()
+}
+
+/// I-NOUPGRADE: a 0.2.0 image written and closed by this build keeps its
+/// features, a kind-2 page table and raw blocks: 0.2.0 can still open it.
+#[test]
+fn working_on_a_0_2_0_image_keeps_its_metadata_raw() {
+    let img = std::fs::read(packed_fixture_path()).unwrap();
+    assert_eq!(metadata_shape(img.clone()).0, 2);
+    let img = write_and_close(img);
+    let (store, _) = Store::open(
+        SimDisk::from_image(img.clone()),
+        OpenOptions {
+            writable: false,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    assert_eq!(store.features().unwrap(), PACKED_ONLY);
+    drop(store);
+    let (kind, blocks, coded) = metadata_shape(img.clone());
+    assert_eq!((kind, coded), (2, 0), "{blocks} blocks");
+    // Even a compact (which recompresses on images with the bit) leaves it so.
+    let clock = Arc::new(ManualClock::new(chonkfs_core::testing::START));
+    let (disk, v) = reopen(img, &clock);
+    v.compact().unwrap();
+    assert_eq!(metadata_shape(disk.image()).0, 2);
+    assert_eq!(metadata_shape(disk.image()).2, 0);
+    let r = chonkfs_core::testing::verify_image(disk.image());
+    assert!(r.is_ok(), "{:#?}", r.problems);
+}
+
+/// Upgrade path: a copy of the 0.2.0 image gains `compressed-meta` (what
+/// `chonkfs upgrade` does), is written to, and one compact converts every
+/// block that compresses; the tree is unchanged and fsck is clean.
+#[test]
+fn an_upgraded_0_2_0_image_compresses_its_metadata_in_one_compact() {
+    let img = std::fs::read(packed_fixture_path()).unwrap();
+    let disk = SimDisk::from_image(img);
+    let (store, _) = Store::open(
+        disk.clone(),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    store
+        .enable_features(CREATE_FEATURES.difference(&store.features().unwrap()))
+        .unwrap();
+    store.close().unwrap();
+    // Upgraded, not yet written: the kind-2 table still loads.
+    let (kind, blocks, coded) = metadata_shape(disk.image());
+    assert_eq!((kind, coded), (2, 0));
+    assert!(raw_blocks_left_to_compress(disk.image()) > 0);
+
+    let img = write_and_close(disk.image());
+    // Written: blocks the writes changed are compressed, the rest not yet.
+    let (kind, _, coded_before) = metadata_shape(img.clone());
+    assert_eq!(kind, 3);
+    let raw_left = raw_blocks_left_to_compress(img.clone());
+    assert!(
+        coded_before > 0 && raw_left > 0,
+        "{coded_before} {raw_left}"
+    );
+    let tree = snapshot(&open_read_only(img.clone()));
+
+    let clock = Arc::new(ManualClock::new(chonkfs_core::testing::START));
+    let (disk, v) = reopen(img, &clock);
+    v.compact().unwrap();
+    let img = disk.image();
+    let (kind, after_blocks, coded) = metadata_shape(img.clone());
+    assert_eq!(kind, 3);
+    println!(
+        "compressed blocks {coded_before} + {raw_left} raw -> {coded} of {after_blocks} (was {blocks})"
+    );
+    assert!(coded > 0);
+    assert_eq!(raw_blocks_left_to_compress(img.clone()), 0);
+    assert!(snapshot(&open_read_only(img.clone())) == tree);
+    let r = chonkfs_core::testing::verify_image(img);
+    assert!(r.is_ok(), "{:#?}", r.problems);
 }

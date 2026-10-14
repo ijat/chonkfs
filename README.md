@@ -75,7 +75,7 @@ chonkfs eject /Volumes/work    # unmount and wait until the image is closed
 chonkfs check work.chonk       # verify headers, every metadata copy, allocator, database, file system
 chonkfs squeeze work.chonk     # unmounted: compress, pack and deduplicate everything now (--threads N)
 chonkfs squeeze --compact work.chonk   # ...and shrink the file to its live data; keeps only the newest rollback slot
-chonkfs upgrade work.chonk     # image made by chonkfs 0.1.0: enable the features of this version (--dry-run to look)
+chonkfs upgrade work.chonk     # image made by an older chonkfs: enable the features of this version (--dry-run to look)
 ```
 
 `chonkfs mount` runs in the background and prints `mounted …` once the volume is live; `--foreground` serves in the terminal (Ctrl-C unmounts), `--readonly` refuses all changes, `--sync` makes every change durable before it returns (much slower), `--no-squeeze` turns off background squeeze. Logs go to `~/Library/Logs/chonkfs/`.
@@ -84,7 +84,7 @@ Every command says what it is doing: results on stdout, steps (`• …`) and pr
 
 While a writable volume is mounted and has had no requests for 30 s, chonkfs squeezes files that haven't changed for 5 minutes: compresses, packs and deduplicates them, at most 64 MiB per pass, using half the cores. Any request stops a pass before its next step; what it finished stays. Each pass that changed something is one commit, so it takes one of the 8 rollback slots. Squeezing never changes anything you can see (names, sizes, times, contents); a write to a squeezed file turns the touched 1 MiB (at most) back into plain blocks until it is squeezed again.
 
-Space comes back in steps: deleting or squeezing frees the old data only once the 8 rollback slots have moved past it, so the file shrinks as later commits happen. `chonkfs squeeze --compact` gives it back at once by dropping every rollback slot but the newest (it says so), and leaves up to about 1 MB of slack. `chonkfs create` makes images with the `packed` feature that squeeze needs; `chonkfs upgrade` adds it to an image from chonkfs 0.1.0, after which chonkfs 0.1.x can no longer open it (there is no downgrade, so keep a copy if you may need one).
+Space comes back in steps: deleting or squeezing frees the old data only once the 8 rollback slots have moved past it, so the file shrinks as later commits happen. `chonkfs squeeze --compact` gives it back at once by dropping every rollback slot but the newest (it says so), and leaves up to about 1 MB of slack. `chonkfs create` makes images with the `packed` feature that squeeze needs and, since 0.3.0, `compressed-meta`, which stores the metadata compressed too. `chonkfs upgrade` adds what an older image lacks and says which older chonkfs can no longer open it afterwards (0.1.x for `packed`, 0.2.x for `compressed-meta`); there is no downgrade, so keep a copy if you may need one. On an upgraded image metadata is compressed as it changes, and `chonkfs squeeze --compact` converts the rest at once.
 
 ### When your data reaches the disk
 

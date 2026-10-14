@@ -100,6 +100,17 @@ pub(crate) fn run(path: &Path, rollback: usize) -> Result<bool> {
                 v.stored_len,
                 v.copies_checked
             );
+            if header.features.has_compressed_meta() && v.blocks > 0 {
+                crate::out!(
+                    "metadata  {} of {} blocks compressed, {} smaller",
+                    v.coded_blocks,
+                    v.blocks,
+                    crate::ui::ratio(
+                        v.blocks as u64 * 2 * u64::from(chonkfs_meta::BLOCK_SIZE),
+                        v.blocks_stored_len
+                    )
+                );
+            }
             if fs.stats.has_file_system {
                 print_stats(&fs.stats);
                 if header.features.is_packed() {

@@ -78,9 +78,16 @@ impl Coding {
     /// Reads block `index` (either copy, checksum-verified) and decodes it.
     pub(crate) fn read(&self, store: &Store, index: u64, b: &MetaBlock) -> Result<Vec<u8>> {
         // Before reading: the limits bound what the read loads.
-        self.check(b).map_err(|detail| bad(index, detail))?;
-        let stored = store.read_mirrored(&b.mirror)?;
+        let stored = self.read_stored(store, index, b)?;
         self.decode(index, b, &stored)
+    }
+
+    /// Reads block `index`'s stored bytes (either copy, checksum-verified)
+    /// without decoding them, for relocation, which copies them as they
+    /// are. The limits are checked first, as for [`read`](Self::read).
+    pub(crate) fn read_stored(&self, store: &Store, index: u64, b: &MetaBlock) -> Result<Vec<u8>> {
+        self.check(b).map_err(|detail| bad(index, detail))?;
+        Ok(store.read_mirrored(&b.mirror)?)
     }
 
     /// Turns one copy's verified stored bytes into block `index`'s page:

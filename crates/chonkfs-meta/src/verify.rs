@@ -24,6 +24,10 @@ pub struct VerifyReport {
     /// block and of the page table, each rounded up to the extent block
     /// (the allocator state is the store's, not counted).
     pub stored_len: u64,
+    /// The part of `stored_len` the blocks take (both copies, no page
+    /// table): against `blocks` × 2 × [`BLOCK_SIZE`](crate::BLOCK_SIZE) it
+    /// gives the metadata compression ratio.
+    pub blocks_stored_len: u64,
     /// Extent copies verified (both copies of every mirrored structure).
     pub copies_checked: usize,
     /// One line per problem found.
@@ -94,13 +98,20 @@ impl Meta {
                 }
             }
             report.coded_blocks = coded.len();
-            report.stored_len = pages
-                .root()
+            let occupied = |m: &MirrorRef| {
+                m.copies
+                    .iter()
+                    .map(|c| u64::from(c.len).div_ceil(EXTENT_BLOCK) * EXTENT_BLOCK)
+                    .sum::<u64>()
+            };
+            report.blocks_stored_len = pages
+                .blocks()
                 .iter()
-                .chain(pages.blocks().iter().flatten().map(|b| &b.mirror))
-                .flat_map(|m| m.copies.iter())
-                .map(|c| u64::from(c.len).div_ceil(EXTENT_BLOCK) * EXTENT_BLOCK)
+                .flatten()
+                .map(|b| occupied(&b.mirror))
                 .sum();
+            report.stored_len =
+                report.blocks_stored_len + pages.root().as_ref().map_or(0, occupied);
         }
         if let Some(root) = self.store.header()?.current_root() {
             mirror("allocator state", &root.alloc);

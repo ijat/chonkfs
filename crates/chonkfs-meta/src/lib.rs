@@ -14,6 +14,7 @@ mod verify;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use chonkfs_format::MirrorRef;
 use chonkfs_store::Store;
 use redb::{
     CompactionError, Database, Durability, ReadableDatabase, TableDefinition, WriteTransaction,
@@ -174,15 +175,17 @@ impl Meta {
         self.commit_inner(None)
     }
 
-    /// Like [`commit`](Self::commit), and also rewrites every metadata block
-    /// that has a copy at offset `above` or higher, so the allocator can put
-    /// them in free gaps lower down (the page table and the allocator state
-    /// are placed again by every commit anyway). Used to free the tail of the
+    /// Like [`commit`](Self::commit), and also moves every metadata block
+    /// that has a copy at offset `above` or higher into free gaps that end
+    /// at or below `above` (the page table and the allocator state are
+    /// placed again by every commit anyway). Used to free the tail of the
     /// image for truncation.
     ///
-    /// Nothing guarantees success: copies move only if a gap that ends at or
-    /// below `above` fits them, so callers make room first. Whatever is left
-    /// at or above `above` stays valid where it is.
+    /// A block moves only if the gaps below `above` have room for both its
+    /// copies, and its stored bytes are copied as they are; otherwise it
+    /// stays, valid, where it is. So no block's copies ever end up higher
+    /// than its highest copy was (I-DOWN), whatever their sizes; callers
+    /// make room first and pick `above` so that most blocks fit.
     pub fn commit_relocating(&self, above: u64) -> Result<u64> {
         self.commit_inner(Some(above))
     }
@@ -198,8 +201,8 @@ impl Meta {
         let root = tracing::trace_span!("meta.flush").in_scope(|| {
             let mut pages = self.backend.pages()?;
             if let Some(above) = relocate_above {
-                let moved = pages.mark_relocating(above)?;
-                tracing::debug!(moved, above, "relocating metadata blocks");
+                let marked = pages.mark_relocating(above);
+                tracing::debug!(marked, above, "relocating metadata blocks");
             }
             pages.flush()
         })?;
@@ -253,6 +256,37 @@ impl Meta {
     /// its own free pages included (not what the image stores).
     pub fn logical_len(&self) -> Result<u64> {
         Ok(self.backend.pages()?.len_for_verify())
+    }
+
+    /// Locations of the metadata blocks as of the last flush, by block
+    /// index (`None` = a hole), for callers that plan where blocks can move
+    /// ([`commit_relocating`](Self::commit_relocating)) or measure the space
+    /// metadata takes. Entries passed the page-table limits when they were
+    /// loaded or written.
+    pub fn block_mirrors(&self) -> Result<Vec<Option<MirrorRef>>> {
+        Ok(self
+            .backend
+            .pages()?
+            .blocks()
+            .iter()
+            .map(|b| b.map(|b| b.mirror))
+            .collect())
+    }
+
+    /// Where the page table of the last flush (or of the loaded root) lives.
+    pub fn page_table(&self) -> Result<Option<MirrorRef>> {
+        Ok(self.backend.pages()?.root())
+    }
+
+    /// Makes the next commit store compressed every metadata block that is
+    /// stored raw but compresses by at least one 4 KiB extent block, so one
+    /// `squeeze --compact` converts an upgraded image fully. Does nothing on
+    /// an image without `compressed-meta` or at level `none` (I-NOUPGRADE).
+    /// Returns how many blocks the commit will rewrite. Offline only (it
+    /// needs `&mut`): the rewritten blocks land wherever the allocator puts
+    /// them, so the caller relocates afterwards.
+    pub fn recompress(&mut self) -> Result<usize> {
+        self.backend.pages()?.mark_recompressing()
     }
 
     /// Runs redb's own compaction, which moves its pages down and shrinks

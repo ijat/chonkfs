@@ -23,8 +23,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, TryLockError};
 
 use chonkfs_format::{
-    DATA_START, ExtentMapping, ExtentRef, HEADER_SIZE, Mapping, MetaPageTable, MirrorRef, Range,
-    decode_extmap_key, decode_pack_key, extmap_key, pack_key,
+    BLOCK_SIZE as EXTENT_BLOCK, DATA_START, ExtentMapping, ExtentRef, HEADER_SIZE, Mapping,
+    MirrorRef, Range, decode_extmap_key, decode_pack_key, extmap_key, pack_key,
 };
 use chonkfs_store::Store;
 use chonkfs_vfs::VfsError;
@@ -322,7 +322,8 @@ impl Shared {
     }
 
     /// The passes of [`Volume::compact`], with `self` the only owner: redb's
-    /// own compaction first, then relocation passes.
+    /// own compaction and the recompression of raw metadata blocks first,
+    /// then relocation passes.
     ///
     /// redb's compaction goes first (C-COMPACT-ORDER): it shrinks redb's
     /// file and rewrites many metadata blocks, so the passes must see the
@@ -352,6 +353,11 @@ impl Shared {
             after = report.meta_len_after,
             "redb compaction"
         );
+        // Blocks stored raw that would compress (an upgraded image) are
+        // rewritten compressed by the same commit, before the passes
+        // measure anything: they change size.
+        let recompressed = self.meta.recompress()?;
+        tracing::debug!(recompressed, "metadata blocks to store compressed");
         // Flush what redb rewrote, so the first pass's `drop_history` can
         // release the old copies before anything is measured.
         self.commit_compacting(None)?;
@@ -368,7 +374,7 @@ impl Shared {
                 self.commit_compacting(None)?;
                 store.drop_history()?;
             }
-            self.commit_compacting(metadata_threshold(store)?)?;
+            self.commit_compacting(metadata_threshold(&self.meta)?)?;
             // And let go of what that moved, so the end can be measured: a
             // commit trims only space that is already free.
             store.drop_history()?;
@@ -469,77 +475,80 @@ fn file_len(store: &Store) -> Result<u64> {
     Ok(store.data_end()? + HEADER_SIZE as u64)
 }
 
-/// Where `commit_relocating` should start moving metadata blocks, given the
-/// image's metadata and free gaps now; `None` if no block can move down.
-fn metadata_threshold(store: &Store) -> Result<Option<u64>> {
-    let Some(root) = store.meta_root()? else {
-        return Ok(None);
-    };
-    let table = MetaPageTable::decode(&store.read_mirrored(&root)?)?;
-    let blocks: Vec<&MirrorRef> = table.blocks.iter().flatten().map(|b| &b.mirror).collect();
-    Ok(threshold(&blocks, &store.alloc_state()?.free))
+/// Where `commit_relocating` should start moving metadata blocks, given
+/// where the blocks are as of the last commit and the free gaps now; `None`
+/// if no block can move down.
+fn metadata_threshold(meta: &chonkfs_meta::Meta) -> Result<Option<u64>> {
+    let blocks: Vec<MirrorRef> = meta.block_mirrors()?.into_iter().flatten().collect();
+    Ok(threshold(&blocks, &meta.store().alloc_state()?.free))
 }
 
-/// The lowest `above` such that the blocks with a copy at or above it fit,
-/// first fit, into free gaps that end at or below it, or `None`.
+/// The lowest `above` such that every block with a copy at or above it
+/// moves below it, or `None`. A heuristic since compressed metadata: the
+/// store enforces that blocks only move down (`commit_relocating` moves a
+/// block only if both its copies fit below `above`), so a wrong guess can
+/// only leave blocks where they are, never move one up.
 ///
-/// `commit_relocating(above)` rewrites every such block (both copies), and
-/// the allocator takes the lowest gap that fits each copy; so if the gaps
-/// below `above` have room for all of them, every rewritten copy lands below
-/// `above`: metadata only ever moves down. Room is counted in whole copy
-/// slots per gap, which is exactly what first fit uses up for equal-sized
-/// copies. Lowering `above` adds blocks and takes gaps away, so the blocks
-/// that fit form a prefix of the highest ones: the scan stops at the first
-/// that doesn't. The page table and the allocator state are written after
-/// the blocks and don't take their room.
-fn threshold(blocks: &[&MirrorRef], free: &[Range]) -> Option<u64> {
-    let slot = blocks
+/// The guess is a simulation of what `commit_relocating(above)` does: the
+/// blocks with a copy at or above `above`, highest first (ties in block
+/// order), each copy rounded up to whole extent blocks and placed first fit
+/// into the free gaps, cut off at `above` (an allocation must end at or
+/// below it). With copies of different sizes a count of slots per gap can't
+/// tell whether they fit (a small copy takes part of a gap a big one
+/// needed), so it places them. The page table and the allocator state are
+/// written after the blocks and don't take their room.
+///
+/// Lowering `above` adds blocks and takes gaps away, so the candidates
+/// (every block's highest offset) are assumed to fit as a prefix from the
+/// top and searched by bisection: O(log B × (B × G)) for B blocks and G
+/// gaps. First fit isn't strictly monotone, so the bisection may stop short
+/// of the true lowest `above`; the compaction loop's next pass gets
+/// another try.
+fn threshold(blocks: &[MirrorRef], free: &[Range]) -> Option<u64> {
+    let round = |len: u32| u64::from(len).div_ceil(EXTENT_BLOCK) * EXTENT_BLOCK;
+    // The flush's order: highest top first; the stable sort keeps block
+    // order for ties.
+    let mut order: Vec<(u64, [u64; 2])> = blocks
         .iter()
-        .flat_map(|m| m.copies.iter())
-        .map(|c| u64::from(c.len).div_ceil(4096) * 4096)
-        .max()?;
-    let mut highs: Vec<(u64, u64)> = blocks
-        .iter()
-        .filter_map(|m| {
-            let hi = m.copies.iter().map(|c| c.offset).max()?;
-            Some((hi, m.copies.len() as u64))
+        .map(|m| {
+            let [a, b] = &m.copies;
+            (a.offset.max(b.offset), [round(a.len), round(b.len)])
         })
         .collect();
-    highs.sort_unstable_by(|a, b| b.cmp(a));
-    // Free gaps by end, with running slot counts.
+    order.sort_by(|a, b| b.0.cmp(&a.0));
     let mut gaps: Vec<(u64, u64)> = free
         .iter()
         .filter(|r| r.offset >= DATA_START)
-        .map(|r| (r.offset + r.len, r.len / slot))
+        .map(|r| (r.offset, r.len))
         .collect();
     gaps.sort_unstable();
-    let mut room = Vec::with_capacity(gaps.len());
-    let mut total = 0u64;
-    for (end, slots) in &gaps {
-        total += slots;
-        room.push((*end, total));
+    // Candidates: each distinct top, with how many blocks reach it.
+    let mut candidates: Vec<(u64, usize)> = Vec::new();
+    for (i, &(top, _)) in order.iter().enumerate() {
+        match candidates.last_mut() {
+            Some(last) if last.0 == top => last.1 = i + 1,
+            _ => candidates.push((top, i + 1)),
+        }
     }
-    let room_below = |above: u64| {
-        let n = room.partition_point(|(end, _)| *end <= above);
-        n.checked_sub(1).map_or(0, |i| room[i].1)
+    let fits = |&(above, n): &(u64, usize)| {
+        let mut room: Vec<(u64, u64)> = gaps
+            .iter()
+            .take_while(|(off, _)| *off < above)
+            .map(|&(off, len)| (off, len.min(above - off)))
+            .collect();
+        order[..n].iter().flat_map(|(_, sizes)| sizes).all(|&size| {
+            match room.iter_mut().find(|(_, len)| *len >= size) {
+                Some((off, len)) => {
+                    *off += size;
+                    *len -= size;
+                    true
+                }
+                None => false,
+            }
+        })
     };
-    let mut best = None;
-    let mut need = 0u64;
-    let mut i = 0;
-    while let Some(&(above, _)) = highs.get(i) {
-        // Every block with this same highest offset moves together.
-        while let Some(&(hi, copies)) = highs.get(i)
-            && hi == above
-        {
-            need += copies;
-            i += 1;
-        }
-        if room_below(above) < need {
-            break;
-        }
-        best = Some(above);
-    }
-    best
+    let fitting = candidates.partition_point(fits);
+    fitting.checked_sub(1).map(|k| candidates[k].0)
 }
 
 #[cfg(test)]
@@ -581,29 +590,66 @@ mod tests {
             block(base + 104 * SLOT, base + 105 * SLOT),
             block(base + 106 * SLOT, base + 107 * SLOT),
         ];
-        let refs: Vec<&MirrorRef> = blocks.iter().collect();
         let free = [gap(base, 4 * SLOT + 4096)];
         // The two highest blocks fit below the higher one's top copy...
-        assert_eq!(threshold(&refs, &free), Some(base + 105 * SLOT));
+        assert_eq!(threshold(&blocks, &free), Some(base + 105 * SLOT));
         // ...all four fit with room for eight copies.
         let free = [gap(base, 8 * SLOT)];
-        assert_eq!(threshold(&refs, &free), Some(base + 101 * SLOT));
+        assert_eq!(threshold(&blocks, &free), Some(base + 101 * SLOT));
         // No gap below anything: nothing moves.
-        assert_eq!(threshold(&refs, &[gap(base + 200 * SLOT, 8 * SLOT)]), None);
+        assert_eq!(
+            threshold(&blocks, &[gap(base + 200 * SLOT, 8 * SLOT)]),
+            None
+        );
         // Small gaps hold no copy.
-        assert_eq!(threshold(&refs, &[gap(base, SLOT - 4096)]), None);
+        assert_eq!(threshold(&blocks, &[gap(base, SLOT - 4096)]), None);
         assert_eq!(threshold(&[], &free), None);
+    }
+
+    fn sized(len: u32, a: u64, b: u64) -> MirrorRef {
+        let mut m = block(a, b);
+        m.copies.iter_mut().for_each(|c| c.len = len);
+        m
+    }
+
+    /// Compressed blocks: copies of 4, 8, 12 or 16 KiB. Free bytes are not
+    /// room: three 12 KiB gaps hold 36 KiB, but no 16 KiB copy.
+    #[test]
+    fn copies_of_different_sizes_are_placed_not_counted() {
+        let base = DATA_START;
+        let k = 4096;
+        let gaps = [
+            gap(base, 3 * k),
+            gap(base + 4 * k, 3 * k),
+            gap(base + 8 * k, 3 * k),
+        ];
+        let raw = [sized(16 * 1024, base + 100 * SLOT, base + 101 * SLOT)];
+        assert_eq!(threshold(&raw, &gaps), None);
+        // Two 8 KiB copies take two of the gaps' fronts; the 4 KiB pair
+        // below them then finds the rest.
+        let mixed = [
+            sized(8 * 1024, base + 100 * SLOT, base + 101 * SLOT),
+            sized(4 * 1024, base + 90 * SLOT, base + 91 * SLOT),
+            sized(12 * 1024, base + 80 * SLOT, base + 81 * SLOT),
+        ];
+        assert_eq!(threshold(&mixed, &gaps), Some(base + 91 * SLOT));
+        // With one bigger gap the 12 KiB pair fits too.
+        let roomy = [
+            gap(base, 3 * k),
+            gap(base + 4 * k, 3 * k),
+            gap(base + 8 * k, 9 * k),
+        ];
+        assert_eq!(threshold(&mixed, &roomy), Some(base + 81 * SLOT));
     }
 
     #[test]
     fn a_gap_above_the_threshold_does_not_count() {
         let base = DATA_START;
         let blocks = [block(base + 10 * SLOT, base + 50 * SLOT)];
-        let refs: Vec<&MirrorRef> = blocks.iter().collect();
         // Room for two copies, but it ends past the block's top copy.
-        assert_eq!(threshold(&refs, &[gap(base + 49 * SLOT, SLOT)]), None);
+        assert_eq!(threshold(&blocks, &[gap(base + 49 * SLOT, SLOT)]), None);
         assert_eq!(
-            threshold(&refs, &[gap(base + 20 * SLOT, 2 * SLOT)]),
+            threshold(&blocks, &[gap(base + 20 * SLOT, 2 * SLOT)]),
             Some(base + 50 * SLOT)
         );
     }

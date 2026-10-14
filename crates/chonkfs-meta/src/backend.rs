@@ -17,11 +17,11 @@
 //! is therefore only meaningful between redb transactions (see
 //! [`crate::Meta::commit`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use chonkfs_format::{Level, MetaBlock, MetaPageTable, MirrorRef};
+use chonkfs_format::{CodecId, Level, MetaBlock, MetaPageTable, MirrorRef};
 use chonkfs_store::Store;
 
 use crate::coding::Coding;
@@ -40,6 +40,10 @@ pub(crate) struct Pages {
     blocks: Vec<Option<MetaBlock>>,
     /// Blocks changed since the last flush, always `BLOCK` bytes long.
     dirty: BTreeMap<u64, Vec<u8>>,
+    /// Clean blocks the next flush moves below `moving_limit` if there is
+    /// room, copying their stored bytes (see [`mark_relocating`](Self::mark_relocating)).
+    moving: BTreeSet<u64>,
+    moving_limit: u64,
     /// Current logical length.
     len: u64,
     /// Committed blocks cut off by a shrink, freed at the next flush.
@@ -56,6 +60,8 @@ impl Pages {
             coding: Coding::builtin(),
             blocks: Vec::new(),
             dirty: BTreeMap::new(),
+            moving: BTreeSet::new(),
+            moving_limit: 0,
             len: 0,
             dropped: Vec::new(),
             root: None,
@@ -102,6 +108,8 @@ impl Pages {
             coding,
             blocks: table.blocks,
             dirty: BTreeMap::new(),
+            moving: BTreeSet::new(),
+            moving_limit: 0,
             len: table.logical_len,
             dropped: Vec::new(),
             root: Some(root),
@@ -126,6 +134,7 @@ impl Pages {
 
     pub(crate) fn has_changes(&self) -> bool {
         !self.dirty.is_empty()
+            || !self.moving.is_empty()
             || !self.dropped.is_empty()
             || self.blocks.len() as u64 != self.len.div_ceil(BLOCK)
     }
@@ -200,25 +209,64 @@ impl Pages {
         Ok(())
     }
 
-    /// Marks dirty every block with a copy at offset `above` or higher, so the
-    /// next [`flush`](Self::flush) rewrites it through the allocator (first fit,
-    /// which prefers gaps near the front). Returns how many blocks it marked.
-    pub(crate) fn mark_relocating(&mut self, above: u64) -> Result<usize> {
-        let high: Vec<usize> = self
+    /// Marks every clean block with a copy at offset `above` or higher for
+    /// relocation: the next [`flush`](Self::flush) copies its stored bytes
+    /// (no decoding, no re-encoding) to two new extents that both end at or
+    /// below `above`, or leaves the block where it is if the free gaps there
+    /// have no room for both (`Store::write_mirrored_below`). So a block
+    /// only ever moves down (I-DOWN), whatever the sizes of the copies
+    /// competing for the gaps. Blocks changed since the last flush are left
+    /// to the flush's normal write. Returns how many blocks it marked.
+    pub(crate) fn mark_relocating(&mut self, above: u64) -> usize {
+        let high: Vec<u64> = self
             .blocks
             .iter()
             .enumerate()
             .filter_map(|(idx, m)| {
                 let m = &m.as_ref()?.mirror;
-                m.copies.iter().any(|c| c.offset >= above).then_some(idx)
+                m.copies
+                    .iter()
+                    .any(|c| c.offset >= above)
+                    .then_some(idx as u64)
             })
-            .filter(|idx| !self.dirty.contains_key(&(*idx as u64)))
+            .filter(|idx| !self.dirty.contains_key(idx))
             .collect();
-        for &idx in &high {
-            let data = self.block(idx as u64)?;
-            self.dirty.insert(idx as u64, data);
+        self.moving.extend(&high);
+        self.moving_limit = above;
+        high.len()
+    }
+
+    /// Marks changed every block stored raw that would now be stored
+    /// compressed, so the next flush rewrites it compressed: an image that
+    /// gained `compressed-meta` through an upgrade, or was written at level
+    /// `none`, ends fully converted. Nothing on an image without the bit or
+    /// at level `none`. Returns how many blocks it marked.
+    ///
+    /// Encodes each candidate once to decide (the flush encodes it again,
+    /// with the same result: encoding is deterministic), so a block that
+    /// doesn't compress is never rewritten: rewriting it would only move it,
+    /// possibly up.
+    pub(crate) fn mark_recompressing(&mut self) -> Result<usize> {
+        let header = self.store.header()?;
+        if !header.features.has_compressed_meta() || header.settings.level == Level::None {
+            return Ok(0);
         }
-        Ok(high.len())
+        let raw: Vec<u64> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, b)| b.as_ref()?.is_raw().then_some(idx as u64))
+            .filter(|idx| !self.dirty.contains_key(idx))
+            .collect();
+        let mut marked = 0;
+        for idx in raw {
+            let page = self.block(idx)?;
+            if self.coding.encode(&page, true)?.0 != CodecId::RAW {
+                self.dirty.insert(idx, page);
+                marked += 1;
+            }
+        }
+        Ok(marked)
     }
 
     /// Writes dirty blocks and a new page table; returns the table's
@@ -248,6 +296,7 @@ impl Pages {
             self.store.free_mirrored(&old)?;
         }
         self.blocks.resize(self.len.div_ceil(BLOCK) as usize, None);
+        self.relocate()?;
         for (idx, data) in std::mem::take(&mut self.dirty) {
             let slot = &mut self.blocks[idx as usize];
             if let Some(old) = slot.take() {
@@ -276,6 +325,41 @@ impl Pages {
         let root = self.store.write_mirrored(&encoded)?;
         self.root = Some(root);
         Ok(root)
+    }
+}
+
+impl Pages {
+    /// The relocation half of a flush: moves each block marked by
+    /// [`mark_relocating`](Self::mark_relocating) below the limit, highest
+    /// first (those pin the end of the image), before the changed blocks
+    /// take any gap.
+    fn relocate(&mut self) -> Result<()> {
+        let limit = self.moving_limit;
+        let mut order: Vec<(u64, u64, MetaBlock)> = std::mem::take(&mut self.moving)
+            .into_iter()
+            // Changed since it was marked (content wins), or cut off by a
+            // shrink: not a relocation any more.
+            .filter(|idx| !self.dirty.contains_key(idx))
+            .filter_map(|idx| {
+                let b = self.blocks.get(idx as usize).copied().flatten()?;
+                let top = b.mirror.copies.iter().map(|c| c.offset).max()?;
+                Some((top, idx, b))
+            })
+            .collect();
+        order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut moved = 0usize;
+        for (_, idx, old) in order {
+            let stored = self.coding.read_stored(&self.store, idx, &old)?;
+            if let Some(mirror) = self.store.write_mirrored_below(&stored, limit)? {
+                self.store.free_mirrored(&old.mirror)?;
+                if let Some(slot) = self.blocks.get_mut(idx as usize) {
+                    *slot = Some(MetaBlock { mirror, ..old });
+                }
+                moved += 1;
+            }
+        }
+        tracing::debug!(moved, limit, "metadata blocks relocated");
+        Ok(())
     }
 }
 

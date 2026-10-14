@@ -13,12 +13,14 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use chonkfs_core::testing::{
-    Fixture, committed_sequence, fixture_with, force_commit, image_space, is_bg_dirty, is_dirty,
-    mappings, namespace_rows, pack_file_as, pack_rows, ref_problems, reopen, set_race_hook,
-    verify_image, while_squeezing,
+    Fixture, committed_sequence, fixture_featured, fixture_with, force_commit, image_space,
+    is_bg_dirty, is_dirty, mappings, namespace_rows, pack_file_as, pack_rows, ref_problems, reopen,
+    set_race_hook, verify_image, while_squeezing,
 };
 use chonkfs_core::{CompactReport, CoreError, SqueezeOptions, Volume};
-use chonkfs_format::{CodecId, Level, Mapping, ROOT_RING_LEN};
+use chonkfs_format::{
+    CREATE_FEATURES, CodecId, FeatureSet, INCOMPAT_PACKED, Level, Mapping, ROOT_RING_LEN,
+};
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{OpenOptions, Store, StoreError};
 use chonkfs_vfs::{Filesystem, Ino, VfsError};
@@ -581,4 +583,66 @@ fn compact_after_deleting_a_wide_tree_reaches_its_fixed_point_at_once() {
     );
     let (second, _) = compact_image(image);
     assert_fixed_point(&first, &second, "deleted");
+}
+
+/// `(compressed blocks, raw blocks a compact would still compress)` of a
+/// committed image, opened writable as `Meta` alone.
+fn metadata_compression(image: Vec<u8>) -> (usize, usize) {
+    let (store, _) = Store::open(
+        SimDisk::from_image(image),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let mut meta = chonkfs_meta::Meta::open(Arc::new(store)).unwrap();
+    let coded = meta.verify_with(&[]).unwrap().coded_blocks;
+    (coded, meta.recompress().unwrap())
+}
+
+/// An image made before `compressed-meta` (raw blocks), upgraded: one
+/// compact stores every block that compresses compressed (redb's own
+/// compaction rewrites only some of them), and a second compact is still
+/// within the fixed point.
+#[test]
+fn one_compact_converts_an_upgraded_image_and_reaches_its_fixed_point() {
+    let f = fixture_featured(
+        false,
+        FeatureSet {
+            incompat: INCOMPAT_PACKED,
+            ..FeatureSet::default()
+        },
+    );
+    wide_squeezed_tree(&f.vol);
+    let tree = snapshot(&f.vol);
+    let disk = f.disk.clone();
+    f.vol.close().unwrap();
+    // What `chonkfs upgrade` does.
+    let disk = SimDisk::from_image(disk.image());
+    let (store, _) = Store::open(
+        disk.clone(),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    store
+        .enable_features(CREATE_FEATURES.difference(&store.features().unwrap()))
+        .unwrap();
+    store.close().unwrap();
+    let img = disk.image();
+    let (coded, raw) = metadata_compression(img.clone());
+    assert_eq!(coded, 0);
+    assert!(raw > 50, "{raw} raw blocks that compress");
+
+    let (first, image) = compact_image(img);
+    let (coded, raw) = metadata_compression(image.clone());
+    println!("upgraded: {coded} blocks compressed, {raw} left");
+    assert!(coded > 50 && raw == 0, "{coded} compressed, {raw} left");
+    let (second, image) = compact_image(image);
+    assert_fixed_point(&first, &second, "upgraded");
+    let (_, v) = reopen(image, &f.clock);
+    assert_eq!(snapshot(&v), tree);
 }
