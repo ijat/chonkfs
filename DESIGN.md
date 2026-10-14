@@ -230,8 +230,8 @@ Crates (verified in a scratch build, 2026-10-14; details and licences: DECISIONS
 ## 10. Milestones
 1. ~~Spikes R1 + R2: decide the mount layer~~ **Done:** macFUSE FSKit backend (see DECISIONS.md).
 2. ~~**Core store:** container, headers, redb backend, allocator, commit, crash-test harness, `create`/`check`. No compression yet.~~ **Done.**
-3. ~~**VFS + libfuse adapter:** full read/write, passes basic POSIX tests; then benchmark (R2).~~ **Done** (pending review and merge): `chonkfs-vfs`, `chonkfs-core`, `chonkfs-mount-fuse`, `chonkfs mount`/`eject`, fsck; benchmark recorded, R2 stays open (§9).
-4. ~~**Codec pipeline:** detection, packs, dedup, zstd/LZMA, squeeze, compaction.~~ **Done** (pending review and merge): `chonkfs-codec`, packed images (`packed` feature, FORMAT.md), squeeze (offline, background, repack, relocation, `--compact`), `chonkfs upgrade`; benchmark: DECISIONS.md → Milestone 4 — benchmark. Deferred within M4: dictionaries (D5), FastCDC (D3), write-time dedup (D4), hot/warm tiers, `.chonkrules`, the host-disk cache.
+3. ~~**VFS + libfuse adapter:** full read/write, passes basic POSIX tests; then benchmark (R2).~~ **Done** (merged): `chonkfs-vfs`, `chonkfs-core`, `chonkfs-mount-fuse`, `chonkfs mount`/`eject`, fsck; benchmark recorded, R2 stays open (§9).
+4. ~~**Codec pipeline:** detection, packs, dedup, zstd/LZMA, squeeze, compaction.~~ **Done** (merged): `chonkfs-codec`, packed images (`packed` feature, FORMAT.md), squeeze (offline, background, repack, relocation, `--compact`), `chonkfs upgrade`; benchmark: DECISIONS.md → Milestone 4 — benchmark. Deferred within M4: dictionaries (D5), FastCDC (D3), write-time dedup (D4), hot/warm tiers, `.chonkrules`, the host-disk cache.
 4b. **Sync-friendly split images:** ~512 MB slices, active vs sealed slices, per-slice throttled/scheduled squeeze, sync-safe handoff (DECISIONS.md → Sync-friendly mode).
 5. **Safety:** Reed-Solomon recovery data, scrub, rollback, fuzzing.
 6. **App:** double-click, menu bar, `info` stats, first-run extension setup.

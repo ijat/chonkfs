@@ -115,7 +115,8 @@ typedef int (*ck_dir_add_fn)(void *cookie, const uint8_t *name, size_t len, uint
 /* ---- Exported by Rust (src/ffi.rs) ---------------------------------------- */
 
 int ck_case_insensitive(void *ud);
-void ck_init(void *ud, uint64_t capable_darwin, uint64_t want_darwin, int reply_buf_cleared,
+void ck_init(void *ud, uint32_t proto_major, uint32_t proto_minor, uint64_t capable_ext,
+	     uint64_t want_ext, uint64_t capable_darwin, uint64_t want_darwin, int reply_buf_cleared,
 	     int case_insensitive_accepted);
 void ck_destroy(void *ud);
 int ck_lookup(void *ud, uint64_t parent, const uint8_t *name, size_t len, struct ck_entry *out);
