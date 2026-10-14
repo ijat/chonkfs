@@ -39,6 +39,10 @@ macFUSE's FSKit backend is the bottleneck: Apple's own FSKit module (exFAT image
 ## Mount backends (2026-10-13; DESIGN.md §3 → "Backends and the native FSKit swap")
 User decision: stay on macFUSE; the code is ready for an own FSKit extension. `MountBackend` = `ServingBackend` (FUSE) | `SystemBackend` (`fskit`, a stub that says it needs the paid program); `chonkfs mount --backend` (hidden, default `fuse`); the quarantine overlay is `chonkfs_core::InheritedXattrs`, a `Filesystem` decorator, so adapters carry no policy. Gates after the change: `cargo test --workspace` 349 / 0 / 41 with FUSE, 345 / 0 / 41 stub; fmt and clippy clean; gated mount suites (e2e 2, mount 13, posix 21, smoke 4) 5 consecutive clean runs.
 
+## CLI output and status (2026-10-14, merged)
+Progress bars and step lines for `squeeze`, `--compact`, `check`; descriptive `create`/`mount`/`eject`; global `-q`/`-v`; new `chonkfs status` (reads the status file each mount daemon rewrites every 2 s). DECISIONS.md → "CLI output, progress and `chonkfs status`".
+Gates: fmt and clippy clean (real and stub); `cargo test --workspace` 577 / 0 / 43 with FUSE, 573 / 0 / 43 stub; gated mount suites (posix 21, e2e 2, mount 15, smoke 4) 5 consecutive clean runs. Open: Finder doesn't list chonkfs mounts because they are nonlocal (no `-o local`); test of `-o local` under FSKit handed to another agent.
+
 ## Next
 1. ~~Check CI on `main` at e7ca499~~ green (first CI run with the C dependencies).
 2. Then, user decides: the M3 follow-ups below (request count, mutation cost), milestone 4b (sync-friendly split images), 5 (safety: recovery data, scrub, fuzzing), or the M4 follow-ups under Open items.

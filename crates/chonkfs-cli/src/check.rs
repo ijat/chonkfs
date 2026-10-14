@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use chonkfs_core::{FsStats, fsck};
+use chonkfs_core::{FsStats, Progress, fsck_with};
 use chonkfs_format::{Level, VolumeState};
 use chonkfs_meta::{Meta, MetaError};
 use chonkfs_store::{FileBacking, OpenOptions, Store};
@@ -24,9 +24,9 @@ pub(crate) fn run(path: &Path, rollback: usize) -> Result<bool> {
     let header = store.header()?;
     let mut problems = Vec::new();
 
-    println!("image     {}", path.display());
-    println!("uuid      {}", hex(&header.image_uuid));
-    println!(
+    crate::out!("image     {}", path.display());
+    crate::out!("uuid      {}", hex(&header.image_uuid));
+    crate::out!(
         "commit    {} (opened from {:?}{})",
         header.sequence,
         report.slot,
@@ -36,14 +36,14 @@ pub(crate) fn run(path: &Path, rollback: usize) -> Result<bool> {
             String::new()
         }
     );
-    println!(
+    crate::out!(
         "state     {}",
         match header.state {
             VolumeState::Clean => "closed cleanly",
             VolumeState::Open => "open, or not closed cleanly (last commit is intact)",
         }
     );
-    println!(
+    crate::out!(
         "settings  level {}, {}, recovery {}%",
         match header.settings.level {
             Level::None => "none",
@@ -57,23 +57,24 @@ pub(crate) fn run(path: &Path, rollback: usize) -> Result<bool> {
         },
         header.settings.recovery_percent
     );
-    println!("features  {}", header.features.describe());
-    println!(
+    crate::out!("features  {}", header.features.describe());
+    crate::out!(
         "versions  created by {}, last written by {}",
-        header.creator_version, header.writer_version
+        header.creator_version,
+        header.writer_version
     );
-    println!("roots     {} kept for rollback", header.roots.len());
+    crate::out!("roots     {} kept for rollback", header.roots.len());
 
     for (slot, res) in store.header_copies()? {
         match res {
-            Ok(seq) => println!("header    {slot:?}: commit {seq}"),
+            Ok(seq) => crate::out!("header    {slot:?}: commit {seq}"),
             Err(why) => {
                 // After a single commit one start slot is legitimately empty.
                 let expected_empty = header.sequence == 1
                     && slot != chonkfs_format::HeaderSlot::for_sequence(1)
                     && slot != chonkfs_format::HeaderSlot::Tail;
                 if expected_empty {
-                    println!("header    {slot:?}: not written yet");
+                    crate::out!("header    {slot:?}: not written yet");
                 } else {
                     problems.push(format!("header copy {slot:?}: {why}"));
                 }
@@ -87,24 +88,36 @@ pub(crate) fn run(path: &Path, rollback: usize) -> Result<bool> {
             if meta.repaired_on_open() {
                 problems.push("metadata needed repair on open".into());
             }
-            let fs = fsck(&mut meta)?;
+            let progress = Progress::new();
+            crate::step!("verifying every table and checksum-reading every extent");
+            let fs = crate::ui::ui()
+                .track("check", &progress, || fsck_with(&mut meta, Some(&progress)))?;
             let v = &fs.metadata;
-            println!(
+            crate::out!(
                 "metadata  {} bytes in {} blocks, {} extent copies verified",
-                v.logical_len, v.blocks, v.copies_checked
+                v.logical_len,
+                v.blocks,
+                v.copies_checked
             );
             if fs.stats.has_file_system {
                 print_stats(&fs.stats);
                 if header.features.is_packed() {
                     print_packed(&fs.stats);
                 }
+                let image = store.data_end()?;
+                crate::out!(
+                    "size      {} of files in a {} image ({} smaller)",
+                    crate::ui::bytes(fs.stats.file_bytes),
+                    crate::ui::bytes(image),
+                    crate::ui::ratio(fs.stats.file_bytes, image)
+                );
             }
             problems.extend(fs.problems);
         }
         Err(MetaError::Missing) => problems.push("image has no metadata store".into()),
         Err(e) => problems.push(format!("metadata: {e}")),
     }
-    println!(
+    crate::out!(
         "space     {} bytes in extents, {} reusable",
         store.data_end()?,
         store.free_bytes()?
@@ -117,9 +130,10 @@ pub(crate) fn run(path: &Path, rollback: usize) -> Result<bool> {
     }
 
     if problems.is_empty() {
-        println!("OK");
+        crate::out!("OK");
         Ok(true)
     } else {
+        // Problems are what `check` is for: printed even with `-q`.
         for p in &problems {
             println!("PROBLEM   {p}");
         }
@@ -128,18 +142,25 @@ pub(crate) fn run(path: &Path, rollback: usize) -> Result<bool> {
 }
 
 fn print_stats(s: &FsStats) {
-    println!(
+    crate::out!(
         "files     {} files, {} directories, {} symlinks, {} other",
-        s.files, s.dirs, s.symlinks, s.specials
+        s.files,
+        s.dirs,
+        s.symlinks,
+        s.specials
     );
-    println!(
+    crate::out!(
         "data      {} bytes in {} extents ({} bytes stored), {} extended attributes, {} unlinked",
-        s.file_bytes, s.extents, s.stored_bytes, s.xattrs, s.orphans
+        s.file_bytes,
+        s.extents,
+        s.stored_bytes,
+        s.xattrs,
+        s.orphans
     );
 }
 
 fn print_packed(s: &FsStats) {
-    println!(
+    crate::out!(
         "packed    {} packs ({} bytes stored, {} raw, {} live), {} chunks, {} references, \
          {} bytes saved by sharing",
         s.packs,

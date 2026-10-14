@@ -34,6 +34,7 @@ use crate::backend;
 use crate::preflight;
 use crate::profile::Profile;
 use crate::registry::{self, Entry, Liveness, Registration};
+use crate::status::StatusWriter;
 
 /// How long a background parent waits for its child's `READY`.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -118,7 +119,11 @@ fn mount_by_system(b: &dyn SystemBackend, args: &Args) -> Result<u8> {
     b.check_available()?;
     let target = resolve(args)?;
     b.mount(&target.image, &mount_options(&target, args))?;
-    announce(&target.image, &target.mountpoint, false);
+    announce(
+        &target.image,
+        &target.mountpoint,
+        &Report::Describe(Vec::new()),
+    );
     Ok(0)
 }
 
@@ -192,6 +197,15 @@ fn background(args: &Args) -> Result<u8> {
         .with_context(|| format!("can't open log file {}", log.display()))?;
 
     let mut cmd = Command::new(std::env::current_exe().context("can't find own executable")?);
+    match crate::ui::ui().verbosity() {
+        crate::ui::Verbosity::Quiet => {
+            cmd.arg("-q");
+        }
+        crate::ui::Verbosity::Normal => {}
+        crate::ui::Verbosity::Verbose(n) => {
+            cmd.arg(format!("-{}", "v".repeat(usize::from(n))));
+        }
+    }
     cmd.arg("mount")
         .arg(&target.image)
         .arg(&target.mountpoint)
@@ -228,6 +242,12 @@ fn background(args: &Args) -> Result<u8> {
             }
         }
     }
+    crate::step!(
+        "mounting {} at {} (serving process logs to {})",
+        target.image.display(),
+        target.mountpoint.display(),
+        log.display()
+    );
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -252,11 +272,14 @@ fn background(args: &Args) -> Result<u8> {
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
             Ok(Ok(line)) if line == READY => {
-                println!(
+                crate::out!(
                     "mounted {} at {}",
                     target.image.display(),
                     target.mountpoint.display()
                 );
+                for line in description(args, &target.mountpoint, Some(&log)) {
+                    crate::out!("{line}");
+                }
                 // The child keeps serving on its own; dropping `child`
                 // neither waits for nor signals it.
                 return Ok(0);
@@ -361,7 +384,15 @@ fn serve(backend: &'static dyn ServingBackend, args: &Args, detached: bool) -> R
         uuid,
         args.read_only,
     );
+    let status = StatusWriter::start(volume.clone(), &entry);
     let phase = Arc::new(Mutex::new(Phase::Mounting));
+    // A background mount's parent describes the mount; in the foreground the
+    // serving process does.
+    let report = if detached {
+        Report::Ready
+    } else {
+        Report::Describe(description(args, &target.mountpoint, None))
+    };
     let watcher = {
         let phase = phase.clone();
         let mountpoint = target.mountpoint.clone();
@@ -374,7 +405,7 @@ fn serve(backend: &'static dyn ServingBackend, args: &Args, detached: bool) -> R
                 &image,
                 entry,
                 &phase,
-                detached,
+                &report,
             )
         })
     };
@@ -393,6 +424,10 @@ fn serve(backend: &'static dyn ServingBackend, args: &Args, detached: bool) -> R
         Phase::Done,
     );
     let _ = watcher.join();
+    // It holds a reference to the volume: stop it before closing.
+    if let Some(status) = status {
+        status.stop();
+    }
 
     // The mount is gone (or never was); close even if serving failed, so the
     // image is marked clean whenever its last commit succeeds.
@@ -602,7 +637,7 @@ fn announce_when_mounted(
     image: &Path,
     entry: Entry,
     phase: &Mutex<Phase>,
-    detached: bool,
+    report: &Report,
 ) {
     loop {
         let mounted = fs::metadata(mountpoint).is_ok_and(|m| m.dev() != parent_dev);
@@ -617,7 +652,7 @@ fn announce_when_mounted(
                     // Without an entry `eject` can't find this mount: unmount
                     // again instead of serving it.
                     error!("{e:#}; unmounting");
-                    if detached {
+                    if matches!(report, Report::Ready) {
                         let _ = report_child_error(e);
                     }
                     drop(phase);
@@ -625,7 +660,7 @@ fn announce_when_mounted(
                     return;
                 }
             };
-            announce(image, mountpoint, detached);
+            announce(image, mountpoint, report);
             *phase = Phase::Ready(registration);
             return;
         }
@@ -634,23 +669,77 @@ fn announce_when_mounted(
     }
 }
 
-fn announce(image: &Path, mountpoint: &Path, detached: bool) {
+/// What a new mount does besides serving, for the user who mounted it: one
+/// line each.
+fn description(args: &Args, mountpoint: &Path, log: Option<&Path>) -> Vec<String> {
+    let mut lines = Vec::new();
+    let commits = if args.sync {
+        "before every change returns (--sync)".to_owned()
+    } else {
+        "about 1 s after activity stops, at least every 5 s while busy, and on eject".to_owned()
+    };
+    lines.push(format!("commits   {commits}"));
+    let squeeze = if args.read_only {
+        "off (read-only)".to_owned()
+    } else {
+        match args.squeeze {
+            None => "off (--no-squeeze)".to_owned(),
+            Some(s) => {
+                let o = s.options();
+                format!(
+                    "on: {} once the volume has been idle for {}",
+                    crate::status::files_after(o.cold_age),
+                    crate::ui::duration(o.idle)
+                )
+            }
+        }
+    };
+    lines.push(format!("squeeze   {squeeze}"));
+    if let Some(log) = log {
+        lines.push(format!("log       {}", log.display()));
+    }
+    lines.push(format!(
+        "see       chonkfs status {m}; eject with: chonkfs eject {m}",
+        m = mountpoint.display()
+    ));
+    lines
+}
+
+/// How the serving process reports that the volume is mounted.
+enum Report {
+    /// `READY` on stdout, for the parent of a background mount (D11).
+    Ready,
+    /// "mounted … at …" and these description lines, for the user.
+    Describe(Vec<String>),
+}
+
+fn announce(image: &Path, mountpoint: &Path, report: &Report) {
     info!(image = %image.display(), mountpoint = %mountpoint.display(), "mounted");
     if REPORTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    let mut out = std::io::stdout().lock();
-    let _ = if detached {
-        writeln!(out, "{READY}")
-    } else {
-        writeln!(
-            out,
-            "mounted {} at {}",
-            image.display(),
-            mountpoint.display()
-        )
-    };
-    let _ = out.flush();
+    match report {
+        Report::Ready => {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{READY}");
+            let _ = out.flush();
+        }
+        Report::Describe(lines) => {
+            // Unconditional, like READY: tests and scripts wait for it.
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(
+                out,
+                "mounted {} at {}",
+                image.display(),
+                mountpoint.display()
+            );
+            let _ = out.flush();
+            drop(out);
+            for line in lines {
+                crate::out!("{line}");
+            }
+        }
+    }
 }
 
 /// Asks the backend to unmount what this process serves. If it can't, the

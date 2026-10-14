@@ -23,7 +23,7 @@ use crate::locks::InodeLocks;
 use crate::pipeline::Pipeline;
 use crate::refs::Refs;
 use crate::schema::{SUPER, Tables, View};
-use crate::squeeze::{Activity, BackgroundSqueeze, Squeezer};
+use crate::squeeze::{Activity, BackgroundSqueeze, BackgroundStatus, Squeezer};
 
 /// Who owns the root directory of a new volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,11 +382,23 @@ impl Volume {
     /// squeeze service (`Filesystem::init`). A read-only volume needs
     /// neither.
     pub(crate) fn start(&self) -> Result<()> {
-        if self.shared.read_only {
-            return Ok(());
+        if !self.shared.read_only {
+            self.committer.start(self.shared.clone())?;
         }
-        self.committer.start(self.shared.clone())?;
+        // On a read-only volume this only records why it isn't running.
         self.squeezer.start(self.shared.clone())
+    }
+
+    /// What the background squeeze service is doing, for a status display.
+    pub fn background_squeeze(&self) -> BackgroundStatus {
+        self.squeezer.status(&self.shared.activity)
+    }
+
+    /// The image's latest commit number and where its data ends (the file
+    /// is about that long), for a status display.
+    pub fn image_position(&self) -> Result<(u64, u64)> {
+        let store = self.shared.meta.store();
+        Ok((store.header()?.sequence, store.data_end()?))
     }
 
     /// Ends the session (`Filesystem::destroy`): stops the background

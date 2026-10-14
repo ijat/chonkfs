@@ -44,13 +44,13 @@ mod scan;
 mod service;
 mod worker;
 
-pub use self::service::BackgroundSqueeze;
 pub(crate) use self::service::{Activity, Squeezer};
+pub use self::service::{BackgroundSqueeze, BackgroundState, BackgroundStatus};
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 use chonkfs_codec::CodecRegistry;
@@ -59,6 +59,7 @@ use chonkfs_vfs::VfsError;
 
 use crate::commit::not_in_epoch;
 use crate::error::{CoreError, Result, vfs};
+use crate::progress::{Progress, Unit};
 use crate::volume::{Shared, Volume};
 
 use self::plan::Planner;
@@ -90,6 +91,10 @@ pub struct SqueezeOptions {
     /// commits once at its end if it changed anything. Each commit takes a
     /// slot of the rollback ring.
     pub commit_every: u64,
+    /// Where to publish live progress (phases `"squeezing"`, counting input
+    /// bytes read against an estimate of the raw bytes, and `"repacking"`),
+    /// with the running report.
+    pub progress: Option<Arc<Progress>>,
 }
 
 impl Default for SqueezeOptions {
@@ -101,6 +106,7 @@ impl Default for SqueezeOptions {
             level: None,
             input_budget: None,
             commit_every: u64::MAX,
+            progress: None,
         }
     }
 }
@@ -316,6 +322,13 @@ impl<'a> Engine<'a> {
     }
 
     fn run(mut self) -> Result<SqueezeReport> {
+        if let Some(p) = &self.opts.progress {
+            p.phase(
+                "squeezing",
+                Some(scan::raw_bytes(self.shared)?),
+                Unit::Bytes,
+            );
+        }
         let mut planned = 0u64;
         let mut files = scan::Scan::new();
         'scan: while let Some(file) = files.next(self.shared, self.planner.cutoff())? {
@@ -333,6 +346,9 @@ impl<'a> Engine<'a> {
                     continue;
                 };
                 planned += data.len();
+                if let Some(p) = &self.opts.progress {
+                    p.set_done(planned);
+                }
                 if self.planner.must_settle(&data) {
                     self.drain()?;
                     self.planner.settled();
@@ -356,6 +372,9 @@ impl<'a> Engine<'a> {
     /// after every squeeze unit has applied (so no unit of this pass still
     /// relies on where a chunk is). Counts toward the input budget.
     fn repack(&mut self, planned: &mut u64) -> Result<()> {
+        if let Some(p) = &self.opts.progress {
+            p.phase("repacking", None, Unit::Bytes);
+        }
         let mut repacker = repack::Repacker::new(self.shared);
         for (pack, chunks) in repack::candidates(self.shared, self.first_new_pack)? {
             if self.opts.input_budget.is_some_and(|b| *planned >= b) {
@@ -364,6 +383,9 @@ impl<'a> Engine<'a> {
             self.check_stop()?;
             let (units, read) = repacker.add_pack(pack, &chunks, &mut self.report)?;
             *planned += read;
+            if let Some(p) = &self.opts.progress {
+                p.add_done(read);
+            }
             for unit in units {
                 self.submit(Work::Repack(unit))?;
             }
@@ -518,6 +540,9 @@ impl<'a> Engine<'a> {
 
     /// Counts `bytes` toward the next commit, and commits at the boundary.
     fn after_apply(&mut self, bytes: u64) -> Result<()> {
+        if let Some(p) = &self.opts.progress {
+            p.squeeze(&self.report);
+        }
         self.since_commit += bytes;
         if self.since_commit >= self.opts.commit_every
             && self.shared.bg_dirty.load(Ordering::Acquire)

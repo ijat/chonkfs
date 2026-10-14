@@ -19,7 +19,26 @@ pub(crate) fn run(path: &Path, settings: Settings) -> Result<()> {
         let _ = std::fs::remove_file(path);
     }
     res?;
-    println!("created {}", path.display());
+    let len = std::fs::metadata(path).map_or(0, |m| m.len());
+    crate::out!("created {} ({})", path.display(), crate::ui::bytes(len));
+    crate::out!(
+        "settings  compression {}, {}, features {}",
+        match settings.level {
+            chonkfs_format::Level::None => "none",
+            chonkfs_format::Level::Balanced => "balanced",
+            chonkfs_format::Level::Max => "max",
+        },
+        if settings.case_sensitive {
+            "case-sensitive"
+        } else {
+            "case-insensitive"
+        },
+        CREATE_FEATURES.describe()
+    );
+    crate::step!(
+        "writes are stored as they come; data is compressed later, in the background of a \
+         mount once the volume is idle (or now: eject, then `chonkfs squeeze`)"
+    );
     Ok(())
 }
 

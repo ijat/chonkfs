@@ -114,3 +114,19 @@ fn units<T: Rows>(extmap: &T, ino: u64, size: u64) -> Result<Option<Vec<u64>>> {
     }
     Ok(Some(starts))
 }
+
+/// File bytes still stored raw (kind-1 rows), over the whole volume: what a
+/// full pass would read at most, as a progress estimate. One read
+/// transaction; only worth it when someone shows progress.
+pub(super) fn raw_bytes(shared: &Shared) -> Result<u64> {
+    let txn = shared.read_txn()?;
+    let extmap = txn.open_table(EXTMAP)?;
+    let mut total = 0u64;
+    for item in extmap.range::<&[u8]>((Bound::<&[u8]>::Unbounded, Bound::Unbounded))? {
+        let (_, v) = item?;
+        if let Mapping::Direct(m) = Mapping::decode(v.value())? {
+            total = total.saturating_add(u64::from(m.logical_len));
+        }
+    }
+    Ok(total)
+}

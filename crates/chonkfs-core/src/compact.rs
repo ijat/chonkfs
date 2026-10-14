@@ -33,6 +33,7 @@ use redb::ReadableTable;
 use crate::commit::{Committer, not_in_epoch};
 use crate::data::Fresh;
 use crate::error::{CoreError, Result, vfs};
+use crate::progress::{Progress, Unit};
 use crate::release::release;
 use crate::schema::{EXTMAP, PACK, Tables, find_pack, open_optional};
 use crate::squeeze::Squeezer;
@@ -150,6 +151,12 @@ impl Volume {
     /// image at its last commit, which is consistent: every pass commits
     /// whole moves only.
     pub fn compact(self) -> Result<CompactReport> {
+        self.compact_with(None)
+    }
+
+    /// [`compact`](Self::compact), publishing its passes to `progress`
+    /// (phase `"compacting"`, counting passes, with a note per pass).
+    pub fn compact_with(self, progress: Option<&Progress>) -> Result<CompactReport> {
         if self.committer.was_started() {
             // Served a mount: refuse, but don't leave the image looking crashed.
             let closed = self.close();
@@ -168,7 +175,7 @@ impl Volume {
         }
         shared.check_failed()?;
         let mut report = CompactReport::default();
-        if let Err(e) = shared.compact_passes(&mut report) {
+        if let Err(e) = shared.compact_passes(&mut report, progress) {
             // Every pass commits whole moves only: close at the last commit
             // (a failed commit makes this fail too, leaving that commit).
             let vol = Volume {
@@ -310,8 +317,15 @@ impl Shared {
     }
 
     /// The passes of [`Volume::compact`], with `self` the only owner.
-    fn compact_passes(&self, report: &mut CompactReport) -> Result<()> {
+    fn compact_passes(
+        &self,
+        report: &mut CompactReport,
+        progress: Option<&Progress>,
+    ) -> Result<()> {
         let store = self.meta.store();
+        if let Some(p) = progress {
+            p.phase("compacting", None, Unit::Items);
+        }
         self.commit_now()?;
         report.len_before = file_len(store)?;
         let mut end = store.data_end()?;
@@ -337,6 +351,13 @@ impl Shared {
             report.passes = pass;
             self.race_point("compact:pass");
             let now = store.data_end()?;
+            if let Some(p) = progress {
+                p.set_done(u64::from(pass));
+                p.note(format!(
+                    "pass {pass}: {} extents moved, data ends at {now} bytes",
+                    moved.extents_moved
+                ));
+            }
             tracing::debug!(
                 pass,
                 moved = moved.extents_moved,

@@ -9,6 +9,8 @@ mod preflight;
 mod profile;
 mod registry;
 mod squeeze;
+mod status;
+mod ui;
 mod upgrade;
 
 use std::path::PathBuf;
@@ -27,6 +29,12 @@ use tracing_subscriber::util::SubscriberInitExt;
     about = "A folder that takes up half the space and still works like a folder"
 )]
 struct Cli {
+    /// More detail: -v logs what chonkfs does, -vv and -vvv much more.
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    verbose: u8,
+    /// Print errors only: no progress, no results.
+    #[arg(short, long, global = true, conflicts_with = "verbose")]
+    quiet: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -146,6 +154,12 @@ enum Command {
         #[arg(long, hide = true, requires = "foreground")]
         detached_child: bool,
     },
+    /// Show the mounted chonkfs volumes: where, since when, how big, and
+    /// what background squeeze is doing.
+    Status {
+        /// Mount point or image file of one mount (default: all mounts).
+        target: Option<PathBuf>,
+    },
     /// Unmount a mounted image and wait until the image is closed. Exit
     /// status 1 means files on it are still open.
     Eject {
@@ -179,12 +193,19 @@ impl From<Level> for chonkfs_format::Level {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    // A serving process logs mounts and unmounts; other commands stay quiet.
-    let default_filter = match cli.command {
-        Command::Mount {
-            foreground: true, ..
-        } => "info",
-        _ => "warn",
+    let verbosity = ui::Verbosity::from_flags(cli.verbose, cli.quiet);
+    ui::init(verbosity);
+    // A serving process logs mounts, unmounts and background squeeze passes
+    // at its normal verbosity; other commands show warnings, plus what `-v`
+    // asks for.
+    let default_filter = match (&cli.command, verbosity) {
+        (
+            Command::Mount {
+                foreground: true, ..
+            },
+            ui::Verbosity::Normal,
+        ) => "info",
+        _ => verbosity.log_filter(),
     };
     // Only the serving process profiles; a background mount's parent passes
     // `--profile` on to its child.
@@ -197,7 +218,7 @@ fn main() -> ExitCode {
         _ => None,
     };
     let log = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
+        .with_writer(ui::LogWriter)
         .with_filter(
             tracing_subscriber::EnvFilter::try_from_env("CHONKFS_LOG")
                 .unwrap_or_else(|_| default_filter.into()),
@@ -272,6 +293,7 @@ fn main() -> ExitCode {
             detached_child,
             backend,
         }),
+        Command::Status { target } => status::run(target.as_deref()),
         Command::Eject {
             target,
             force,

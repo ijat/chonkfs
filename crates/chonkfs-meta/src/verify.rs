@@ -48,6 +48,16 @@ impl Meta {
     /// Run it on a quiescent image: no operation may be between writing an
     /// extent and committing the metadata that references it.
     pub fn verify_with(&mut self, extra: &[(&'static str, ExtentRef)]) -> Result<VerifyReport> {
+        self.verify_reporting(extra, &mut |_, _| {})
+    }
+
+    /// [`verify_with`](Self::verify_with), calling `read(done, total)` after
+    /// each extent it checksum-reads, in bytes (for a progress display).
+    pub fn verify_reporting(
+        &mut self,
+        extra: &[(&'static str, ExtentRef)],
+        read: &mut dyn FnMut(u64, u64),
+    ) -> Result<VerifyReport> {
         let mut report = VerifyReport::default();
         let mut live: Vec<(&'static str, ExtentRef)> = Vec::new();
         let mut mirror = |what: &'static str, m: &MirrorRef| {
@@ -69,11 +79,15 @@ impl Meta {
         }
         live.extend_from_slice(extra);
 
+        let total: u64 = live.iter().map(|(_, e)| u64::from(e.len)).sum();
+        let mut done = 0u64;
         for (what, e) in &live {
             report.copies_checked += 1;
             if let Err(err) = self.store.read_extent(e) {
                 report.problems.push(format!("{what}: {err}"));
             }
+            done += u64::from(e.len);
+            read(done, total);
         }
 
         // Live extents, then free ranges, as half-open intervals by offset.

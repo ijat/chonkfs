@@ -25,6 +25,7 @@ mod node;
 mod open;
 mod orphan;
 mod pipeline;
+mod progress;
 mod refs;
 mod release;
 mod schema;
@@ -38,7 +39,10 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use compact::{CompactReport, RelocateReport};
 pub use data::{FILE_BLOCK, MAX_FILE_SIZE, MAX_IO};
 pub use error::{CoreError, Result};
-pub use fsck::{FsStats, FsckReport, fsck};
+pub use fsck::{FsStats, FsckReport, fsck, fsck_with};
 pub use inherit::InheritedXattrs;
-pub use squeeze::{BackgroundSqueeze, SqueezeOptions, SqueezeReport};
+pub use progress::{Progress, ProgressState, Unit};
+pub use squeeze::{
+    BackgroundSqueeze, BackgroundState, BackgroundStatus, SqueezeOptions, SqueezeReport,
+};
 pub use volume::{Owner, Volume, VolumeOptions};

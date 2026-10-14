@@ -60,6 +60,11 @@ pub(crate) fn run(target: &Path, force: bool, timeout: Duration) -> Result<u8> {
 
 fn eject_live(entry: &Entry, force: bool, timeout: Duration) -> Result<u8> {
     let mp = &entry.mountpoint;
+    crate::step!(
+        "unmounting {}{}",
+        mp.display(),
+        if force { " (forced)" } else { "" }
+    );
     match umount(mp, force)? {
         Umount::Done => {}
         Umount::Busy => {
@@ -78,9 +83,20 @@ fn eject_live(entry: &Entry, force: bool, timeout: Duration) -> Result<u8> {
 
     // The daemon closes the image after the kernel unmounted it, then
     // removes its entry and exits.
+    crate::step!(
+        "waiting for chonkfs (pid {}) to commit and close {}",
+        entry.pid,
+        entry.image.display()
+    );
+    let started = Instant::now();
     match entry.wait_released(Instant::now() + timeout, POLL) {
         Release::Closed => {
-            println!("ejected {}", mp.display());
+            crate::out!(
+                "ejected {} ({} closed cleanly in {})",
+                mp.display(),
+                entry.image.display(),
+                crate::ui::duration(started.elapsed())
+            );
             Ok(0)
         }
         Release::TimedOut => bail!(

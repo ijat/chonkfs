@@ -541,7 +541,7 @@ fn squeeze_packs_the_data_and_the_image_stays_clean() {
         both(&o)
     );
     assert!(
-        out.contains("data      20000 bytes in 1 units ->"),
+        out.contains("data      19.53 KiB in 1 units ->"),
         "{}",
         both(&o)
     );
@@ -751,7 +751,7 @@ fn squeeze_compact_shrinks_the_file_and_discards_the_rollback_history() {
     assert!(out.contains("older roots discarded"), "{}", both(&o));
     let after = std::fs::metadata(&img).unwrap().len();
     assert!(after < before, "{after} >= {before}");
-    assert!(out.contains(&format!(" -> {after} bytes")), "{}", both(&o));
+    assert!(out.contains(&format!("({after} bytes, ")), "{}", both(&o));
 
     let o = chonkfs(&["check"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
@@ -761,4 +761,98 @@ fn squeeze_compact_shrinks_the_file_and_discards_the_rollback_history() {
     assert_eq!(o.status.code(), Some(2), "{}", both(&o));
     assert!(stderr(&o).contains("not available"), "{}", both(&o));
     assert_eq!(read_the_file(&img), bytes);
+}
+
+#[test]
+fn quiet_prints_only_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    let o = chonkfs(&["-q", "create"], &img);
+    assert!(o.status.success(), "{}", both(&o));
+    assert!(o.stdout.is_empty() && o.stderr.is_empty(), "{}", both(&o));
+    write_a_file(&img);
+    for args in [&["squeeze", "-q"][..], &["check", "--quiet"]] {
+        let o = chonkfs(args, &img);
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {}", both(&o));
+        assert!(
+            o.stdout.is_empty() && o.stderr.is_empty(),
+            "{args:?}: {}",
+            both(&o)
+        );
+    }
+    let o = chonkfs(&["-q", "check"], &dir.path().join("missing"));
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    assert!(stderr(&o).starts_with("chonkfs: "), "{}", both(&o));
+    let o = chonkfs(&["-q", "-v", "check"], &img);
+    assert_eq!(o.status.code(), Some(2), "conflicting flags: {}", both(&o));
+}
+
+#[test]
+fn steps_go_to_stderr_and_results_to_stdout() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    let o = chonkfs(&["create"], &img);
+    assert!(
+        stdout(&o).contains("\nsettings  compression balanced"),
+        "{}",
+        both(&o)
+    );
+    assert!(
+        stderr(&o).contains("• writes are stored as they come"),
+        "{}",
+        both(&o)
+    );
+    write_a_file(&img);
+
+    let o = chonkfs(&["squeeze", "--compact"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let (out, err) = (stdout(&o), stderr(&o));
+    assert!(err.contains("• squeezing "), "{}", both(&o));
+    assert!(err.contains("• squeeze took "), "{}", both(&o));
+    assert!(err.contains("• compact took "), "{}", both(&o));
+    assert!(!out.contains('•'), "{}", both(&o));
+    assert!(
+        out.contains("data      19.53 KiB in 1 units -> "),
+        "{}",
+        both(&o)
+    );
+
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(
+        stdout(&o).contains("\nsize      19.53 KiB of files in a "),
+        "{}",
+        both(&o)
+    );
+    assert!(stderr(&o).contains("• check took "), "{}", both(&o));
+}
+
+#[test]
+fn status_without_mounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let status = |target: Option<&Path>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chonkfs"));
+        cmd.arg("status").env("HOME", &home);
+        if let Some(t) = target {
+            cmd.arg(t);
+        }
+        run(&mut cmd)
+    };
+    let o = status(None);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert_eq!(
+        stdout(&o),
+        "no chonkfs volumes are mounted\n",
+        "{}",
+        both(&o)
+    );
+    let o = status(Some(&dir.path().join("mnt")));
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    assert!(
+        stderr(&o).contains("no chonkfs mount is serving"),
+        "{}",
+        both(&o)
+    );
 }

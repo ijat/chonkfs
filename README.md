@@ -70,6 +70,7 @@ Rough expectation for a typical 200 GB dev folder: about **half the size**. That
 cargo build --release          # binary: target/release/chonkfs (needs macFUSE's headers to build the mount support)
 chonkfs create work.chonk      # new empty image
 chonkfs mount work.chonk       # mounts at /Volumes/work; or: chonkfs mount work.chonk ~/some/empty/dir
+chonkfs status                 # what each mounted volume is doing: size, background squeeze, totals
 chonkfs eject /Volumes/work    # unmount and wait until the image is closed
 chonkfs check work.chonk       # verify headers, every metadata copy, allocator, database, file system
 chonkfs squeeze work.chonk     # unmounted: compress, pack and deduplicate everything now (--threads N)
@@ -78,6 +79,8 @@ chonkfs upgrade work.chonk     # image made by chonkfs 0.1.0: enable the feature
 ```
 
 `chonkfs mount` runs in the background and prints `mounted …` once the volume is live; `--foreground` serves in the terminal (Ctrl-C unmounts), `--readonly` refuses all changes, `--sync` makes every change durable before it returns (much slower), `--no-squeeze` turns off background squeeze. Logs go to `~/Library/Logs/chonkfs/`.
+
+Every command says what it is doing: results on stdout, steps (`• …`) and progress on stderr. On a terminal, `squeeze`, `--compact` and `check` show a live bar (bytes done, rate, ETA, ratio so far); piped or in a log they print a progress line every 5 s instead. `-q` prints errors only (and `check`'s problems); `-v`, `-vv`, `-vvv` add info, debug and trace logs (`CHONKFS_LOG=<tracing filter>` overrides). `chonkfs status [MOUNTPOINT|IMAGE]` reads a status file each mount rewrites every 2 s: image size, last commit, whether background squeeze is waiting (and for how long), running (with its progress), up to date, off or stopped by an error, and what it squeezed so far; it never touches the mount itself, so it can't hang on a stuck one.
 
 While a writable volume is mounted and has had no requests for 30 s, chonkfs squeezes files that haven't changed for 5 minutes: compresses, packs and deduplicates them, at most 64 MiB per pass, using half the cores. Any request stops a pass before its next step; what it finished stays. Each pass that changed something is one commit, so it takes one of the 8 rollback slots. Squeezing never changes anything you can see (names, sizes, times, contents); a write to a squeezed file turns the touched 1 MiB (at most) back into plain blocks until it is squeezed again.
 

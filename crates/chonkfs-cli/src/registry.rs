@@ -23,6 +23,8 @@ use rustix::process::{Pid, test_kill_process};
 /// Suffix of committed entries; temp files use another name, so a reader never
 /// sees a half-written entry.
 const SUFFIX: &str = "mount";
+/// Suffix of a daemon's status file, next to its entry.
+const STATUS_SUFFIX: &str = "status";
 
 /// One registered mount.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,8 +187,16 @@ impl Entry {
         }
     }
 
-    /// Removes a stale entry; already gone is fine.
+    /// Where the daemon publishes its status for `chonkfs status`.
+    pub fn status_path(&self) -> Result<PathBuf> {
+        Ok(dir()?.join(format!("{}.{STATUS_SUFFIX}", self.id)))
+    }
+
+    /// Removes a stale entry (and its status file); already gone is fine.
     pub fn remove(&self) -> Result<()> {
+        if let Ok(status) = self.status_path() {
+            let _ = fs::remove_file(status);
+        }
         let path = self.path(&dir()?);
         match fs::remove_file(&path) {
             Err(e) if e.kind() != ErrorKind::NotFound => {

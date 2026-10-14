@@ -13,7 +13,7 @@ const FIRST_VERSION: &str = "0.2.0";
 pub(crate) fn run(path: &Path, dry_run: bool) -> Result<u8> {
     let add = features_to_add(path)?;
     if add.is_empty() {
-        println!(
+        crate::out!(
             "nothing to do: {} already has every feature this chonkfs sets",
             path.display()
         );
@@ -22,9 +22,9 @@ pub(crate) fn run(path: &Path, dry_run: bool) -> Result<u8> {
     let names = add.describe();
     let consequence = format!("chonkfs older than {FIRST_VERSION} will no longer open this image");
     if dry_run {
-        println!("would enable {names} on {}", path.display());
-        println!("{consequence}");
-        println!("dry run: nothing was written");
+        crate::out!("would enable {names} on {}", path.display());
+        crate::out!("{consequence}");
+        crate::out!("dry run: nothing was written");
         return Ok(0);
     }
 
@@ -39,8 +39,8 @@ pub(crate) fn run(path: &Path, dry_run: bool) -> Result<u8> {
     )?;
     store.enable_features(add)?;
     store.close()?;
-    println!("enabled {names} on {}", path.display());
-    println!("{consequence}");
+    crate::out!("enabled {names} on {}", path.display());
+    crate::out!("{consequence}");
     Ok(0)
 }
 

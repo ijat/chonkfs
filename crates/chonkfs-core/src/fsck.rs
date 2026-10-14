@@ -35,6 +35,7 @@ use redb::{
 
 use crate::error::Result;
 use crate::pipeline::{Pipeline, check_ids};
+use crate::progress::{Progress, Unit};
 use crate::schema::{
     CHUNK, DIRENT, EXTMAP, INODE, ORPHAN, PACK, SUPER, SYMLINK, XATTR, open_optional,
 };
@@ -119,6 +120,16 @@ impl FsckReport {
 /// system" and still gets the metadata check. `Err` means the check itself
 /// couldn't run (the store or redb failed outside a table scan).
 pub fn fsck(meta: &mut Meta) -> Result<FsckReport> {
+    fsck_with(meta, None)
+}
+
+/// [`fsck`], publishing to `progress`: phase `"scanning tables"`, then
+/// `"reading data"` (bytes checksum-read of every extent, metadata copies and
+/// file data).
+pub fn fsck_with(meta: &mut Meta, progress: Option<&Progress>) -> Result<FsckReport> {
+    if let Some(p) = progress {
+        p.phase("scanning tables", None, Unit::Items);
+    }
     let case_sensitive = meta.store().header()?.settings.case_sensitive;
     let data_end = meta.store().data_end()?;
     let packed = meta.store().features()?.is_packed();
@@ -133,7 +144,14 @@ pub fn fsck(meta: &mut Meta) -> Result<FsckReport> {
         extents,
         ..
     } = scan;
-    let mut metadata = meta.verify_with(&extents)?;
+    if let Some(p) = progress {
+        p.phase("reading data", None, Unit::Bytes);
+    }
+    let mut metadata = meta.verify_reporting(&extents, &mut |done, total| {
+        if let Some(p) = progress {
+            p.set_total_done(total, done);
+        }
+    })?;
     for p in std::mem::take(&mut metadata.problems) {
         problems.add(p);
     }

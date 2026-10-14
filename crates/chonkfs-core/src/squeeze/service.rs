@@ -29,9 +29,10 @@ use chonkfs_vfs::VfsError;
 
 use crate::commit::Signal;
 use crate::error::{CoreError, Result};
+use crate::progress::{Progress, ProgressState};
 use crate::volume::Shared;
 
-use super::{SqueezeOptions, Stop};
+use super::{SqueezeOptions, SqueezeReport, Stop};
 
 /// Settings of the background squeeze service of a mounted volume
 /// ([`VolumeOptions::background_squeeze`](crate::VolumeOptions)).
@@ -70,6 +71,112 @@ impl Default for BackgroundSqueeze {
 /// Shortest time between the end of one pass and the start of the next, so
 /// zero durations can't make the service spin.
 const MIN_PASS_GAP: Duration = Duration::from_millis(100);
+
+/// What the background squeeze of a mounted volume is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackgroundState {
+    /// Not running, and why.
+    Off(&'static str),
+    /// Waiting for the volume to be idle: a pass starts in `ready_in` unless
+    /// a request arrives first.
+    Waiting {
+        /// Time left until the next pass may start.
+        ready_in: Duration,
+    },
+    /// A pass is running.
+    Running,
+    /// A pass failed: the service stopped for this mount (see the log).
+    Failed(String),
+}
+
+/// A snapshot of the background squeeze service
+/// ([`Volume::background_squeeze`](crate::Volume::background_squeeze)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundStatus {
+    /// What it is doing now.
+    pub state: BackgroundState,
+    /// Its settings; `None` when the mount turned it off.
+    pub config: Option<BackgroundSqueeze>,
+    /// Time since the volume last served a request other than `statfs`.
+    pub idle_for: Duration,
+    /// Passes started.
+    pub passes: u64,
+    /// Passes that ran to their end.
+    pub completed: u64,
+    /// Passes a request stopped early.
+    pub interrupted: u64,
+    /// Commits the service made.
+    pub commits: u64,
+    /// What all passes since the mount did, summed (interrupted passes
+    /// included: what they applied stays).
+    pub totals: SqueezeReport,
+    /// Extents relocation moved down, over all passes.
+    pub extents_moved: u64,
+    /// Time since the last pass ended, if one did.
+    pub since_last_pass: Option<Duration>,
+    /// The last pass ran to its end and found nothing to do: everything cold
+    /// enough is squeezed.
+    pub caught_up: bool,
+    /// Progress of the running pass.
+    pub current: Option<ProgressState>,
+}
+
+/// The service's state as its thread last recorded it.
+#[derive(Debug)]
+struct Live {
+    state: LiveState,
+    totals: SqueezeReport,
+    extents_moved: u64,
+    last_pass_end: Option<Instant>,
+    caught_up: bool,
+}
+
+#[derive(Debug)]
+enum LiveState {
+    Off(&'static str),
+    /// Waiting; the earliest start, on the activity clock.
+    Waiting {
+        not_before: Duration,
+    },
+    Running,
+    Failed(String),
+}
+
+impl Default for Live {
+    fn default() -> Self {
+        Self {
+            state: LiveState::Off("not started"),
+            totals: SqueezeReport::default(),
+            extents_moved: 0,
+            last_pass_end: None,
+            caught_up: false,
+        }
+    }
+}
+
+/// Adds what one pass did to the running totals.
+fn add_report(t: &mut SqueezeReport, r: &SqueezeReport) {
+    t.files_seen += r.files_seen;
+    t.files_squeezed += r.files_squeezed;
+    t.units += r.units;
+    t.bytes_in += r.bytes_in;
+    t.bytes_stored += r.bytes_stored;
+    t.packs += r.packs;
+    t.dedup_hits += r.dedup_hits;
+    t.dedup_bytes += r.dedup_bytes;
+    t.zero_units += r.zero_units;
+    t.skipped_changed += r.skipped_changed;
+    t.skipped_layout += r.skipped_layout;
+    t.skipped_damaged += r.skipped_damaged;
+    t.poisoned_chunks += r.poisoned_chunks;
+    t.failed_packs += r.failed_packs;
+    t.repacked_chunks += r.repacked_chunks;
+    t.repacked_bytes += r.repacked_bytes;
+    t.repack_packs += r.repack_packs;
+    t.repack_stored_bytes += r.repack_stored_bytes;
+    t.repack_packs_freed += r.repack_packs_freed;
+    t.commits += r.commits;
+}
 
 /// When the volume last served a request other than `statfs`.
 ///
@@ -133,6 +240,9 @@ pub(crate) struct Squeezer {
     signal: Arc<Signal>,
     thread: Mutex<Option<JoinHandle<()>>>,
     stats: Arc<Stats>,
+    live: Arc<Mutex<Live>>,
+    /// Progress of the running pass.
+    progress: Arc<Progress>,
     /// Codecs packs are encoded with instead of the volume's (a test's slow
     /// codec); `None` in normal use.
     codecs: Mutex<Option<Arc<CodecRegistry>>>,
@@ -147,7 +257,44 @@ impl Squeezer {
             signal: Arc::default(),
             thread: Mutex::default(),
             stats: Arc::default(),
+            live: Arc::default(),
+            progress: Arc::default(),
             codecs: Mutex::default(),
+        }
+    }
+
+    /// What the service is doing; `activity` is the volume's request clock.
+    pub(crate) fn status(&self, activity: &Activity) -> BackgroundStatus {
+        let now = activity.now();
+        let last = activity.last();
+        let live = lock(&self.live);
+        let state = match &live.state {
+            LiveState::Off(why) => BackgroundState::Off(why),
+            LiveState::Waiting { not_before } => {
+                let idle = self.config.as_ref().map_or(Duration::ZERO, |c| c.idle);
+                let ready = last.saturating_add(idle).max(*not_before);
+                BackgroundState::Waiting {
+                    ready_in: ready.saturating_sub(now),
+                }
+            }
+            LiveState::Running => BackgroundState::Running,
+            LiveState::Failed(e) => BackgroundState::Failed(e.clone()),
+        };
+        let current = matches!(state, BackgroundState::Running).then(|| self.progress.snapshot());
+        let s = &self.stats;
+        BackgroundStatus {
+            state,
+            config: self.config.clone(),
+            idle_for: now.saturating_sub(last),
+            passes: s.passes.load(Ordering::Acquire),
+            completed: s.completed.load(Ordering::Acquire),
+            interrupted: s.interrupted.load(Ordering::Acquire),
+            commits: s.commits.load(Ordering::Acquire),
+            totals: live.totals.clone(),
+            extents_moved: live.extents_moved,
+            since_last_pass: live.last_pass_end.map(|t| t.elapsed()),
+            caught_up: live.caught_up,
+            current,
         }
     }
 
@@ -155,12 +302,16 @@ impl Squeezer {
     /// with the `packed` feature). At most one thread per volume.
     pub(crate) fn start(&self, shared: Arc<Shared>) -> Result<()> {
         let Some(config) = self.config.clone() else {
+            lock(&self.live).state = LiveState::Off("turned off for this mount");
             return Ok(());
         };
         if shared.read_only {
+            lock(&self.live).state = LiveState::Off("the volume is read-only");
             return Ok(());
         }
         if !shared.packed {
+            lock(&self.live).state =
+                LiveState::Off("the image lacks the packed feature (run `chonkfs upgrade`)");
             tracing::info!(
                 "background squeeze off: the image lacks the packed feature (`chonkfs upgrade`)"
             );
@@ -172,6 +323,8 @@ impl Squeezer {
         }
         let signal = self.signal.clone();
         let stats = self.stats.clone();
+        let live = self.live.clone();
+        let progress = self.progress.clone();
         let codecs = self
             .codecs
             .lock()
@@ -185,12 +338,15 @@ impl Squeezer {
                     config: &config,
                     signal: &signal,
                     stats: &stats,
+                    live: &live,
+                    progress: &progress,
                     codecs: codecs.as_deref().unwrap_or(shared.pipeline.codecs()),
                 };
                 if catch_unwind(AssertUnwindSafe(|| service.run())).is_err() {
                     // A bug in a pass: stop squeezing, keep serving (D20).
                     // Everything a pass changes is whole per transaction.
                     stats.failed.store(true, Ordering::Release);
+                    lock(&live).state = LiveState::Failed("the squeeze thread panicked".into());
                     tracing::error!("background squeeze panicked; stopped for this mount");
                 }
             })
@@ -260,6 +416,8 @@ struct Service<'a> {
     config: &'a BackgroundSqueeze,
     signal: &'a Signal,
     stats: &'a Stats,
+    live: &'a Mutex<Live>,
+    progress: &'a Arc<Progress>,
     codecs: &'a CodecRegistry,
 }
 
@@ -272,6 +430,7 @@ impl Service<'_> {
         activity.stamp();
         let mut not_before = Duration::ZERO;
         loop {
+            lock(self.live).state = LiveState::Waiting { not_before };
             let last = activity.last();
             let ready = last.saturating_add(self.config.idle).max(not_before);
             let now = activity.now();
@@ -284,7 +443,14 @@ impl Service<'_> {
             // Ends the pass early on a request since `last`, or on stop.
             let stop = || self.signal.raised() || activity.last() != last;
             self.stats.passes.fetch_add(1, Ordering::AcqRel);
-            let gap = match self.pass(&stop) {
+            lock(self.live).state = LiveState::Running;
+            let ended = self.pass(&stop);
+            {
+                let mut live = lock(self.live);
+                live.last_pass_end = Some(Instant::now());
+                live.caught_up = matches!(ended, Ok(Ended::Nothing));
+            }
+            let gap = match ended {
                 Ok(Ended::Changed) => {
                     self.stats.completed.fetch_add(1, Ordering::AcqRel);
                     // There may be more: go on after another idle period.
@@ -313,6 +479,7 @@ impl Service<'_> {
                 Err(e) => {
                     self.stats.failed.store(true, Ordering::Release);
                     tracing::error!(error = %e, "background squeeze failed; stopped for this mount");
+                    lock(self.live).state = LiveState::Failed(e.to_string());
                     return;
                 }
             };
@@ -332,14 +499,27 @@ impl Service<'_> {
             input_budget: Some(self.config.pass_budget),
             // One commit per pass, at its end (I-RING).
             commit_every: u64::MAX,
+            progress: Some(self.progress.clone()),
         };
-        let squeezed = shared.squeeze_pass(&opts, self.codecs, stop)?;
+        self.progress.reset();
+        let squeezed = shared.squeeze_pass(&opts, self.codecs, stop);
+        // An interrupted pass keeps what it applied: count that too, from
+        // the report it published so far.
+        let did = match &squeezed {
+            Ok(r) => Some(r.clone()),
+            Err(_) => self.progress.snapshot().squeeze,
+        };
+        if let Some(r) = did {
+            add_report(&mut lock(self.live).totals, &r);
+        }
+        let squeezed = squeezed?;
         let used = squeezed.bytes_in.saturating_add(squeezed.repacked_bytes);
         let relocated = match self.config.pass_budget.checked_sub(used) {
             Some(left) if left > 0 => Some(shared.relocate_pass(stop, Some(left))?),
             _ => None,
         };
         let moved = relocated.as_ref().map_or(0, |r| r.extents_moved);
+        lock(self.live).extents_moved += moved;
         // Also captures what an interrupted earlier pass left uncommitted.
         let changed = shared.bg_dirty.load(Ordering::Acquire);
         if changed {
@@ -366,4 +546,10 @@ impl Service<'_> {
         );
         Ok(Ended::Changed)
     }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Plain status data: a panicked holder can't leave it inconsistent in a
+    // way that matters.
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }

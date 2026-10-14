@@ -7,11 +7,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use chonkfs_core::{CompactReport, SqueezeOptions, SqueezeReport, Volume, VolumeOptions};
+use chonkfs_core::{CompactReport, Progress, SqueezeOptions, SqueezeReport, Volume, VolumeOptions};
+use chonkfs_format::ROOT_RING_LEN;
 use chonkfs_meta::Meta;
 use chonkfs_store::{FileBacking, OpenOptions, Store};
 
-use crate::preflight;
+use crate::{preflight, ui};
 
 pub(crate) fn run(path: &Path, threads: Option<usize>, compact: bool) -> Result<u8> {
     // Refuse before any writable open: a writable store marks the image open,
@@ -53,7 +54,15 @@ pub(crate) fn run(path: &Path, threads: Option<usize>, compact: bool) -> Result<
     if let Some(n) = threads {
         opts.threads = n;
     }
-    let squeezed = volume.squeeze(&opts);
+    let progress = Arc::new(Progress::new());
+    opts.progress = Some(progress.clone());
+    crate::step!(
+        "squeezing {} with {} thread{}",
+        path.display(),
+        opts.threads,
+        if opts.threads == 1 { "" } else { "s" }
+    );
+    let squeezed = ui::ui().track("squeeze", &progress, || volume.squeeze(&opts));
     let report = match squeezed {
         Ok(r) => r,
         Err(e) => {
@@ -65,23 +74,40 @@ pub(crate) fn run(path: &Path, threads: Option<usize>, compact: bool) -> Result<
     };
     print(path, &report);
     if compact {
-        let compacted = volume
-            .compact()
+        crate::step!("compacting: dropping rollback history and moving data down");
+        let compacted = ui::ui()
+            .track("compact", &progress, || {
+                volume.compact_with(Some(&progress))
+            })
             .with_context(|| format!("compacting {} failed", path.display()))?;
         print_compact(&compacted);
     } else {
+        crate::step!("closing (one commit)");
         volume.close()?;
+        crate::step!(
+            "the replaced raw data stays in the file for the rollback history until \
+             {ROOT_RING_LEN} more commits; `chonkfs squeeze --compact` gives the space back now"
+        );
     }
     Ok(0)
 }
 
 fn print_compact(r: &CompactReport) {
-    println!(
-        "compacted {} passes, {} extents ({} bytes) moved down",
-        r.passes, r.extents_moved, r.bytes_moved
+    crate::out!(
+        "compacted {} pass{}, {} extents ({}) moved down",
+        r.passes,
+        if r.passes == 1 { "" } else { "es" },
+        r.extents_moved,
+        ui::bytes(r.bytes_moved)
     );
-    println!("file      {} -> {} bytes", r.len_before, r.len_after);
-    println!(
+    crate::out!(
+        "file      {} -> {} ({} bytes, {} smaller)",
+        ui::bytes(r.len_before),
+        ui::bytes(r.len_after),
+        r.len_after,
+        ui::bytes(r.len_before.saturating_sub(r.len_after))
+    );
+    crate::out!(
         "rollback  {} older roots discarded: the image now keeps only its newest commit, \
          so there is nothing to roll back to",
         r.roots_discarded
@@ -89,26 +115,37 @@ fn print_compact(r: &CompactReport) {
 }
 
 fn print(path: &Path, r: &SqueezeReport) {
-    println!("squeezed  {}", path.display());
-    println!(
+    crate::out!("squeezed  {}", path.display());
+    crate::out!(
         "files     {} looked at, {} squeezed",
-        r.files_seen, r.files_squeezed
+        r.files_seen,
+        r.files_squeezed
     );
-    println!(
-        "data      {} bytes in {} units -> {} bytes in {} packs{}",
-        r.bytes_in,
+    crate::out!(
+        "data      {} in {} units -> {} in {} packs ({})",
+        ui::bytes(r.bytes_in),
         r.units,
-        r.bytes_stored,
+        ui::bytes(r.bytes_stored),
         r.packs,
-        ratio(r)
+        ui::ratio(r.bytes_in, r.bytes_stored)
     );
-    println!(
-        "dedup     {} units ({} bytes) share data stored once; {} units of zeros are holes",
-        r.dedup_hits, r.dedup_bytes, r.zero_units
+    crate::out!(
+        "dedup     {} units ({}) share data stored once; {} units of zeros are holes",
+        r.dedup_hits,
+        ui::bytes(r.dedup_bytes),
+        r.zero_units
     );
+    if r.repacked_chunks > 0 {
+        crate::out!(
+            "repack    {} chunks ({}) moved out of mostly dead packs; {} packs freed",
+            r.repacked_chunks,
+            ui::bytes(r.repacked_bytes),
+            r.repack_packs_freed
+        );
+    }
     let skipped = r.skipped_changed + r.skipped_layout + r.skipped_damaged;
     if skipped + r.poisoned_chunks + r.failed_packs > 0 {
-        println!(
+        crate::out!(
             "skipped   {} changed, {} odd layout, {} unreadable, {} damaged chunks, {} failed packs",
             r.skipped_changed,
             r.skipped_layout,
@@ -117,13 +154,5 @@ fn print(path: &Path, r: &SqueezeReport) {
             r.failed_packs
         );
     }
-    println!("commits   {}", r.commits);
-}
-
-/// `, 3.21x`: file bytes squeezed (dedup and holes included) per byte stored.
-fn ratio(r: &SqueezeReport) -> String {
-    if r.bytes_stored == 0 {
-        return String::new();
-    }
-    format!(", {:.2}x", r.bytes_in as f64 / r.bytes_stored as f64)
+    crate::out!("commits   {}", r.commits);
 }
