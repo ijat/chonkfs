@@ -375,21 +375,8 @@ fn pid_exists(pid: i32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, MutexGuard, PoisonError};
-
     use super::*;
-
-    /// Held while a child process is being spawned and for the whole of a
-    /// test that releases an entry lock and then checks for it. Tests run in
-    /// parallel threads, and a spawned child briefly holds copies of every
-    /// descriptor open at that moment, `flock`s included, until it execs: a
-    /// lock released in that window still looks held. Serialising the two
-    /// removes the window.
-    static SPAWN: Mutex<()> = Mutex::new(());
-
-    fn spawn_guard() -> MutexGuard<'static, ()> {
-        SPAWN.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+    use crate::test_support::spawn_guard;
 
     fn spawn_true() -> Result<std::process::Child> {
         let _guard = spawn_guard();

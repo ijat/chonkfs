@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 chonkfs-core.workspace = true
+chonkfs-finder.workspace = true
 chonkfs-format.workspace = true
 chonkfs-meta.workspace = true
 chonkfs-mount-fuse.workspace = true

@@ -856,3 +856,62 @@ fn status_without_mounts() {
         both(&o)
     );
 }
+
+fn finder(command: &str) -> Output {
+    run(Command::new(env!("CARGO_BIN_EXE_chonkfs")).args(["finder", command]))
+}
+
+/// The tests never run as root: install and uninstall must refuse, say how
+/// to run them with sudo, and leave /Library/Filesystems as it was.
+#[test]
+fn finder_install_and_uninstall_need_root_and_change_nothing() {
+    let bundle = Path::new("/Library/Filesystems/chonkfs-finder.fs");
+    let before = std::fs::symlink_metadata(bundle)
+        .ok()
+        .map(|m| m.modified().ok());
+    for command in ["install", "uninstall"] {
+        let o = finder(command);
+        assert_eq!(o.status.code(), Some(2), "{command}: {}", both(&o));
+        assert!(o.stdout.is_empty(), "{command}: {}", both(&o));
+        if cfg!(target_os = "macos") {
+            let sudo = format!(" finder {command}");
+            assert!(
+                stderr(&o).contains("sudo /") && stderr(&o).contains(&sudo),
+                "{command}: {}",
+                both(&o)
+            );
+        }
+    }
+    let after = std::fs::symlink_metadata(bundle)
+        .ok()
+        .map(|m| m.modified().ok());
+    assert_eq!(before, after);
+}
+
+#[test]
+fn finder_status_names_the_state() {
+    let o = finder("status");
+    let code = o.status.code();
+    assert!(matches!(code, Some(0 | 1)), "{}", both(&o));
+    let first = stdout(&o).lines().next().unwrap_or_default().to_owned();
+    let states = [
+        "installed",
+        "not installed",
+        "outdated",
+        "unsafe",
+        "unsupported",
+    ];
+    assert!(
+        states
+            .iter()
+            .any(|s| first.starts_with(&format!("finder    {s}"))),
+        "{}",
+        both(&o)
+    );
+    assert_eq!(
+        code == Some(0),
+        first == "finder    installed",
+        "{}",
+        both(&o)
+    );
+}

@@ -4,6 +4,7 @@ mod backend;
 mod check;
 mod create;
 mod eject;
+mod finder;
 mod mount;
 mod preflight;
 mod profile;
@@ -172,6 +173,26 @@ enum Command {
         #[arg(long, default_value_t = 60)]
         timeout: u64,
     },
+    /// Finder support: install, remove or check the small file system
+    /// bundle that lets Finder list mounted chonkfs volumes (sidebar,
+    /// desktop, eject). Installing and removing need `sudo`.
+    Finder {
+        #[command(subcommand)]
+        command: FinderCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FinderCommand {
+    /// Install the bundle into /Library/Filesystems (run with sudo).
+    /// macOS runs its probe as root for blank 4 KiB disks; the probe reads
+    /// no disk data and only checks the mount list.
+    Install,
+    /// Remove the bundle (run with sudo).
+    Uninstall,
+    /// Say whether the bundle is installed and current. Exit status 0 if
+    /// it is, 1 otherwise.
+    Status,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -299,6 +320,11 @@ fn main() -> ExitCode {
             force,
             timeout,
         } => eject::run(&target, force, Duration::from_secs(timeout)),
+        Command::Finder { command } => match command {
+            FinderCommand::Install => finder::install(),
+            FinderCommand::Uninstall => finder::uninstall(),
+            FinderCommand::Status => finder::status(),
+        },
     };
     match res {
         Ok(code) => ExitCode::from(code),
@@ -306,5 +332,22 @@ fn main() -> ExitCode {
             eprintln!("chonkfs: {e:#}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod test_support {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    /// Held while a unit test spawns a child process, and for the whole of a
+    /// test that releases a lock and then checks for it. Tests run in
+    /// parallel threads, and a spawned child briefly holds copies of every
+    /// descriptor open at that moment, `flock`s included, until it execs: a
+    /// lock released in that window still looks held. One guard for the whole
+    /// test binary, so every spawning test serialises with every lock test.
+    static SPAWN: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn spawn_guard() -> MutexGuard<'static, ()> {
+        SPAWN.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
