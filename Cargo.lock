@@ -241,6 +241,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "chonkfs-finder"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "libc",
+]
+
+[[package]]
 name = "chonkfs-format"
 version = "0.2.0"
 dependencies = [

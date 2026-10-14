@@ -1,0 +1,36 @@
+[package]
+name = "chonkfs-finder"
+description = "Finder support: the DiskArbitration probe bundle that lists chonkfs volumes mounted with macFUSE's `local` option"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "chonkfs_finder"
+path = "src/lib.rs"
+
+# DiskArbitration runs this as root; it must stay small and link only system
+# libraries, so the crate depends on no workspace crate.
+[[bin]]
+name = "chonkfs-finder-probe"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+blake3.workspace = true
+
+# Not `workspace = true`: the workspace forbids `unsafe`, and this crate needs
+# it for one `getfsstat` call. Mirrors chonkfs-mount-fuse's table.
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+undocumented_unsafe_blocks = "deny"

@@ -14,6 +14,7 @@ repository = "https://github.com/ijat/chonkfs"
 [workspace.dependencies]
 chonkfs-codec = { path = "crates/chonkfs-codec" }
 chonkfs-core = { path = "crates/chonkfs-core" }
+chonkfs-finder = { path = "crates/chonkfs-finder" }
 chonkfs-format = { path = "crates/chonkfs-format" }
 chonkfs-store = { path = "crates/chonkfs-store" }
 chonkfs-meta = { path = "crates/chonkfs-meta" }
@@ -30,6 +31,8 @@ clap = { version = "4.6.7", features = ["derive"] }
 # Progress bars and spinners for the CLI (stderr, TTY only).
 indicatif = "0.18.6"
 infer = { version = "0.22.0", default-features = false, features = ["alloc"] }
+# Only for chonkfs-finder's `getfsstat` call (macOS); already in the lock.
+libc = "0.2.190"
 # `static` is required: without it the build script links any pkg-config
 # liblzma >= 5.8 (Homebrew's dylib on a Mac) instead of the bundled xz.
 liblzma = { version = "0.4.8", features = ["static"] }
