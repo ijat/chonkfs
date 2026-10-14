@@ -3,7 +3,9 @@
 //! The workload commits redb transactions and store commits; every crash
 //! image must open with redb at a store commit the workload made (or the one
 //! in flight), with the exact table contents of that round, no redb repair,
-//! and every rollback root intact.
+//! and every rollback root intact. Two shapes: two transactions per round,
+//! and 150 per round, so most are non-durable inside redb and some of the
+//! periodic durable ones ([`chonkfs_meta::DURABLE_EVERY`]) land mid-round.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
@@ -19,39 +21,74 @@ const T: TableDefinition<u64, &[u8]> = TableDefinition::new("test");
 const ROUND: TableDefinition<&str, u32> = TableDefinition::new("round");
 const ROUNDS: u32 = 6;
 
-fn value(key: u64) -> Vec<u8> {
-    vec![key as u8; (key as usize * 37) % 3000]
+/// How a round is cut into transactions.
+#[derive(Clone, Copy)]
+struct Shape {
+    /// Keys a round inserts.
+    keys: u64,
+    /// Keys per insert transaction.
+    per_txn: u64,
+    /// Key of a round's first insert is `round × stride`.
+    stride: u64,
+    /// Values are shorter than this.
+    max_len: usize,
 }
 
-/// Table contents after `round`: 20 keys per round, rounds older than
-/// three back deleted.
-fn model(round: u32) -> BTreeMap<u64, Vec<u8>> {
+/// Two transactions per round: 20 inserts, then the deletes.
+const TWO: Shape = Shape {
+    keys: 20,
+    per_txn: 20,
+    stride: 100,
+    max_len: 3000,
+};
+
+/// 150 transactions per round: 149 single-key inserts, then the deletes.
+const MANY: Shape = Shape {
+    keys: 149,
+    per_txn: 1,
+    stride: 1000,
+    max_len: 300,
+};
+
+fn value(shape: Shape, key: u64) -> Vec<u8> {
+    vec![key as u8; (key as usize * 37) % shape.max_len]
+}
+
+fn keys(shape: Shape, r: u32) -> impl Iterator<Item = u64> {
+    (0..shape.keys).map(move |i| u64::from(r) * shape.stride + i)
+}
+
+/// Table contents after `round`: `shape.keys` keys per round, rounds older
+/// than three back deleted.
+fn model(shape: Shape, round: u32) -> BTreeMap<u64, Vec<u8>> {
     let first = round.saturating_sub(2).max(1);
     (first..=round)
-        .flat_map(|r| (0..20).map(move |i| u64::from(r) * 100 + i))
-        .map(|k| (k, value(k)))
+        .flat_map(|r| keys(shape, r))
+        .map(|k| (k, value(shape, k)))
         .collect()
 }
 
-/// One round, split over two redb transactions, then one store commit.
-fn round(meta: &Meta, r: u32) -> chonkfs_meta::Result<()> {
-    let txn = meta.begin_write()?;
-    {
-        let mut t = txn.open_table(T).map_err(redb::Error::from)?;
-        for i in 0..20 {
-            let k = u64::from(r) * 100 + i;
-            t.insert(k, value(k).as_slice())
-                .map_err(redb::Error::from)?;
+/// One round: the inserts in transactions of `shape.per_txn` keys, then one
+/// transaction of deletes, then one store commit.
+fn round(meta: &Meta, shape: Shape, r: u32) -> chonkfs_meta::Result<()> {
+    let all: Vec<u64> = keys(shape, r).collect();
+    for part in all.chunks(shape.per_txn as usize) {
+        let txn = meta.begin_write()?;
+        {
+            let mut t = txn.open_table(T).map_err(redb::Error::from)?;
+            for &k in part {
+                t.insert(k, value(shape, k).as_slice())
+                    .map_err(redb::Error::from)?;
+            }
         }
+        txn.commit().map_err(redb::Error::from)?;
     }
-    txn.commit().map_err(redb::Error::from)?;
     let txn = meta.begin_write()?;
     {
         let mut t = txn.open_table(T).map_err(redb::Error::from)?;
         if r > 3 {
-            for i in 0..20 {
-                t.remove(u64::from(r - 3) * 100 + i)
-                    .map_err(redb::Error::from)?;
+            for k in keys(shape, r - 3) {
+                t.remove(k).map_err(redb::Error::from)?;
             }
         }
         txn.open_table(ROUND)
@@ -65,12 +102,12 @@ fn round(meta: &Meta, r: u32) -> chonkfs_meta::Result<()> {
 }
 
 /// Returns the last round whose store commit succeeded (0 = created).
-fn workload(disk: &Arc<SimDisk>) -> Option<u32> {
+fn workload(disk: &Arc<SimDisk>, shape: Shape) -> Option<u32> {
     let store = Arc::new(Store::create(disk.clone(), CreateOptions::default()).ok()?);
     let meta = Meta::create(store).ok()?;
     let mut committed = 0;
     for r in 1..=ROUNDS {
-        if round(&meta, r).is_err() {
+        if round(&meta, shape, r).is_err() {
             return Some(committed);
         }
         committed = r;
@@ -82,7 +119,7 @@ fn workload(disk: &Arc<SimDisk>) -> Option<u32> {
 }
 
 /// Checks contents; returns the round found.
-fn verify(meta: &mut Meta) -> u32 {
+fn verify(meta: &mut Meta, shape: Shape) -> u32 {
     assert!(!meta.repaired_on_open(), "redb needed repair");
     let read = meta.db().begin_read().unwrap();
     let r = match read.open_table(ROUND) {
@@ -103,7 +140,11 @@ fn verify(meta: &mut Meta) -> u32 {
         Err(e) => panic!("{e}"),
     };
     drop(read);
-    let want = if r == 0 { BTreeMap::new() } else { model(r) };
+    let want = if r == 0 {
+        BTreeMap::new()
+    } else {
+        model(shape, r)
+    };
     assert!(got == want, "round {r}: table contents differ");
     let report = meta.verify().unwrap();
     assert!(report.is_ok(), "{:?}", report.problems);
@@ -121,14 +162,14 @@ fn open_meta(img: &[u8], opts: OpenOptions) -> Result<Option<(Meta, Arc<SimDisk>
     Ok(Some((Meta::open(Arc::new(store)).unwrap(), disk)))
 }
 
-fn check_image(img: &[u8], committed: Option<u32>) {
+fn check_image(img: &[u8], shape: Shape, committed: Option<u32>) {
     let (mut meta, _) = match (open_meta(img, OpenOptions::default()), committed) {
         (Ok(Some(m)), _) => m,
         (Ok(None) | Err(StoreError::NoValidHeader), None) => return,
         (Ok(None), c) => panic!("metadata missing after round {c:?}"),
         (Err(e), c) => panic!("image after round {c:?} doesn't open: {e}"),
     };
-    let got = verify(&mut meta);
+    let got = verify(&mut meta, shape);
     let last = committed.unwrap_or(0);
     assert!(
         got == last || got == last + 1,
@@ -148,7 +189,7 @@ fn check_image(img: &[u8], committed: Option<u32>) {
             break; // older than Meta::create
         }
         let mut old = Meta::open(Arc::new(store)).unwrap();
-        let r = verify(&mut old);
+        let r = verify(&mut old, shape);
         assert!(r <= prev, "rollback {k} went forward");
         prev = r;
     }
@@ -162,29 +203,40 @@ fn check_image(img: &[u8], committed: Option<u32>) {
     )
     .unwrap()
     .unwrap();
-    round(&meta, got + 1).unwrap();
+    round(&meta, shape, got + 1).unwrap();
     let store = meta.close().unwrap();
     Arc::into_inner(store).unwrap().close().unwrap();
     let (mut meta, _) = open_meta(&disk.image(), OpenOptions::default())
         .unwrap()
         .unwrap();
-    assert_eq!(verify(&mut meta), got + 1);
+    assert_eq!(verify(&mut meta, shape), got + 1);
 }
 
-#[test]
-fn redb_survives_power_cut_at_every_write() {
+fn power_cut_at_every_write(shape: Shape) {
     let clean = SimDisk::new();
-    assert_eq!(workload(&clean), Some(ROUNDS));
+    assert_eq!(workload(&clean, shape), Some(ROUNDS));
     let total = clean.ops();
     let mut images = 0;
     for n in 0..total {
         let disk = SimDisk::new();
         disk.crash_at(n);
-        let committed = workload(&disk);
+        let committed = workload(&disk, shape);
         for img in disk.crash_images() {
-            check_image(&img, committed);
+            check_image(&img, shape, committed);
             images += 1;
         }
     }
     eprintln!("checked {images} crash images over {total} crash points");
+}
+
+#[test]
+fn redb_survives_power_cut_at_every_write() {
+    power_cut_at_every_write(TWO);
+}
+
+/// Most transactions are non-durable inside redb; each store commit must
+/// still capture all of them (the boundary commit) and nothing else.
+#[test]
+fn redb_survives_power_cut_with_many_transactions_per_commit() {
+    power_cut_at_every_write(MANY);
 }

@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Test hooks (the durable-commit interval) for this and other crates' tests.
+testing = []
+
 [dependencies]
 chonkfs-format.workspace = true
 chonkfs-store.workspace = true
@@ -15,6 +19,7 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+chonkfs-meta = { path = ".", features = ["testing"] }
 chonkfs-store = { workspace = true, features = ["testing"] }
 proptest.workspace = true
 

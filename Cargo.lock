@@ -256,6 +256,7 @@ name = "chonkfs-meta"
 version = "0.2.0"
 dependencies = [
  "chonkfs-format",
+ "chonkfs-meta",
  "chonkfs-store",
  "proptest",
  "redb",

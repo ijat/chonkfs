@@ -10,8 +10,8 @@ mod backend;
 mod error;
 mod verify;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use chonkfs_store::Store;
 use redb::{Database, Durability, ReadableDatabase, TableDefinition, WriteTransaction};
@@ -28,6 +28,19 @@ pub const SCHEMA_VERSION: u64 = 1;
 
 const SCHEMA: TableDefinition<&str, u64> = TableDefinition::new("chonkfs.schema");
 
+/// Every this-many-th write transaction on a handle is durable inside redb;
+/// the others are `Durability::None`.
+///
+/// A non-durable redb commit skips redb's own durability work (the
+/// two-phase header write and the allocator-state record), which is most of
+/// a small transaction's cost. Nothing reaches the image before the next
+/// [`Meta::commit`] anyway, and that publishes everything first. The periodic
+/// durable commit is there so redb can reuse pages freed from its last
+/// durable root: until one happens it must keep them, and the metadata (and
+/// so the image) would grow by every page a long commit window touches.
+/// A counter, not a clock, so image bytes depend only on the operations.
+pub const DURABLE_EVERY: u64 = 64;
+
 /// The metadata database of an open image.
 #[derive(Debug)]
 pub struct Meta {
@@ -35,6 +48,14 @@ pub struct Meta {
     backend: Backend,
     store: Arc<Store>,
     repaired: bool,
+    /// Write transactions begun on this handle (aborted ones included).
+    begun: AtomicU64,
+    /// `begun` at the last boundary commit (see `publish`).
+    published: AtomicU64,
+    /// [`DURABLE_EVERY`], or what a test set; never 0.
+    durable_every: u64,
+    /// Serialises [`Meta::commit`]s: one boundary commit and flush at a time.
+    commit_lock: Mutex<()>,
 }
 
 impl Meta {
@@ -48,12 +69,7 @@ impl Meta {
         let db = redb::Builder::new()
             .create_with_backend(backend.clone())
             .map_err(db_err)?;
-        let meta = Self {
-            db,
-            backend,
-            store,
-            repaired: false,
-        };
+        let meta = Self::assemble(db, backend, store, false);
         let txn = meta.begin_write()?;
         txn.open_table(SCHEMA)
             .map_err(db_err)?
@@ -91,12 +107,33 @@ impl Meta {
                 supported: SCHEMA_VERSION,
             });
         }
-        Ok(Self {
+        Ok(Self::assemble(
             db,
             backend,
             store,
-            repaired: repaired.load(Ordering::Relaxed),
-        })
+            repaired.load(Ordering::Relaxed),
+        ))
+    }
+
+    fn assemble(db: Database, backend: Backend, store: Arc<Store>, repaired: bool) -> Self {
+        Self {
+            db,
+            backend,
+            store,
+            repaired,
+            begun: AtomicU64::new(0),
+            published: AtomicU64::new(0),
+            durable_every: DURABLE_EVERY,
+            commit_lock: Mutex::new(()),
+        }
+    }
+
+    /// Makes every `every`-th write transaction durable instead of every
+    /// [`DURABLE_EVERY`]-th; 1 makes all of them durable (the behaviour
+    /// before batching), for comparison tests.
+    #[cfg(feature = "testing")]
+    pub fn set_durable_every(&mut self, every: std::num::NonZeroU64) {
+        self.durable_every = every.get();
     }
 
     /// The database, for read transactions and table definitions.
@@ -117,12 +154,21 @@ impl Meta {
 
     /// Starts a write transaction. Its commit is atomic inside redb but
     /// reaches the image only with the next [`Meta::commit`].
+    ///
+    /// Every [`DURABLE_EVERY`]-th call on this handle is durable inside redb
+    /// (with quick repair, which saves redb's allocator state); the others
+    /// are not. That only changes what redb does in memory: [`Meta::commit`]
+    /// makes all of them durable before it flushes.
     pub fn begin_write(&self) -> Result<WriteTransaction> {
         let mut txn = self.db.begin_write().map_err(db_err)?;
-        txn.set_durability(Durability::Immediate).map_err(db_err)?;
-        // Saves redb's allocator state with every commit, so a reopen
-        // doesn't have to rebuild it by walking every tree.
-        txn.set_quick_repair(true);
+        // Counted while holding redb's writer slot, so the order is the
+        // order the transactions run in (I-DET), whatever the threads.
+        let n = self.begun.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_multiple_of(self.durable_every) {
+            make_boundary(&mut txn)?;
+        } else {
+            txn.set_durability(Durability::None).map_err(db_err)?;
+        }
         Ok(txn)
     }
 
@@ -146,9 +192,12 @@ impl Meta {
     }
 
     fn commit_inner(&self, relocate_above: Option<u64>) -> Result<u64> {
+        let _serial = self.commit_lock.lock().map_err(|_| MetaError::Poisoned)?;
+        // Not under the pages mutex: the boundary commit writes pages.
         // Holding redb's single writer slot keeps it from writing pages while
-        // they are flushed, so the flush captures a transaction boundary.
-        let quiesce = self.db.begin_write().map_err(db_err)?;
+        // they are flushed, so the flush captures the boundary (a durable
+        // commit; no other can be in flight).
+        let quiesce = self.publish()?;
         let root = tracing::trace_span!("meta.flush").in_scope(|| {
             let mut pages = self.backend.pages()?;
             if let Some(above) = relocate_above {
@@ -162,10 +211,45 @@ impl Meta {
         Ok(seq)
     }
 
-    /// Closes redb (which records its allocator state on the way out) and,
-    /// if writable, commits that final state. Returns the store so the caller
-    /// can close it.
+    /// The boundary before every flush: one empty durable commit with quick
+    /// repair. It makes every transaction committed so far durable inside
+    /// redb, so our pages hold a complete redb commit that needs no repair
+    /// on open. Without it a flush would capture only the last durable
+    /// commit and lose the non-durable ones after it.
+    ///
+    /// Skipped when no write transaction began since the last boundary:
+    /// redb is still at that durable commit, and an empty commit would only
+    /// rewrite pages (so a commit with nothing to do keeps writing nothing).
+    ///
+    /// Returns a transaction that holds redb's writer slot; the caller
+    /// flushes under it and aborts it.
+    fn publish(&self) -> Result<WriteTransaction> {
+        let mut txn = self.db.begin_write().map_err(db_err)?;
+        // Read under the writer slot, where `begin_write` counts.
+        let begun = self.begun.load(Ordering::Relaxed);
+        if begun == self.published.load(Ordering::Relaxed) {
+            return Ok(txn);
+        }
+        tracing::trace_span!("meta.publish").in_scope(|| {
+            make_boundary(&mut txn)?;
+            txn.commit().map_err(db_err)
+        })?;
+        self.published.store(begun, Ordering::Relaxed);
+        self.db.begin_write().map_err(db_err)
+    }
+
+    /// Makes the boundary commit, closes redb (which records its allocator
+    /// state on the way out) and, if writable, commits that final state.
+    /// Returns the store so the caller can close it.
+    ///
+    /// A failed boundary commit is returned before anything is flushed; the
+    /// image keeps its last commit. (redb's own close commit only logs a
+    /// failure, so it can't stand in for the boundary.)
     pub fn close(self) -> Result<Arc<Store>> {
+        // `self` is owned, so no commit can run alongside: no lock needed.
+        if self.store.is_writable() {
+            self.publish()?.abort().map_err(db_err)?;
+        }
         let Self {
             db, backend, store, ..
         } = self;
@@ -176,4 +260,12 @@ impl Meta {
         }
         Ok(store)
     }
+}
+
+/// Makes `txn` durable inside redb, with quick repair: redb then saves its
+/// allocator state, so a reopen doesn't rebuild it by walking every tree.
+fn make_boundary(txn: &mut WriteTransaction) -> Result<()> {
+    txn.set_durability(Durability::Immediate).map_err(db_err)?;
+    txn.set_quick_repair(true);
+    Ok(())
 }
