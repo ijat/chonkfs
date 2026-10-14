@@ -5,7 +5,9 @@
 //! with stdout piped and stderr going to a log file. The child detaches with
 //! `setsid`, opens and mounts the image, and reports exactly one line on
 //! stdout: `READY` once the mount is live and registered, or `ERROR: <why>`.
-//! The parent turns that into `mounted …` (exit 0) or the error (exit 2).
+//! Before `READY` it may write one `FINDER: <text>` line (whether Finder
+//! lists the volume). The parent turns that into `mounted …` (exit 0) or the
+//! error (exit 2).
 //!
 //! The serving process exits only after the kernel unmounted the volume
 //! (I-EXIT): the backend handles SIGINT/SIGTERM/SIGHUP by unmounting, so this
@@ -31,6 +33,7 @@ use rustix::process::{Pid, Signal, kill_process};
 use tracing::{error, info, warn};
 
 use crate::backend;
+use crate::finder;
 use crate::preflight;
 use crate::profile::Profile;
 use crate::registry::{self, Entry, Liveness, Registration};
@@ -46,6 +49,8 @@ const POLL: Duration = Duration::from_millis(20);
 const READY: &str = "READY";
 /// Prefix of the child's failure line.
 const ERROR_PREFIX: &str = "ERROR: ";
+/// Prefix of the child's optional Finder line, written before `READY`.
+const FINDER_PREFIX: &str = "FINDER: ";
 
 /// Parsed `chonkfs mount` arguments.
 #[derive(Debug, Clone)]
@@ -67,6 +72,8 @@ pub(crate) struct Args {
     pub detached_child: bool,
     /// Name of the mount backend (`backend::by_name`).
     pub backend: String,
+    /// `--no-finder`: never ask Finder to list the volume.
+    pub no_finder: bool,
 }
 
 /// `chonkfs mount`'s background squeeze settings; `None` fields take the
@@ -118,7 +125,7 @@ pub(crate) fn run(args: &Args) -> Result<u8> {
 fn mount_by_system(b: &dyn SystemBackend, args: &Args) -> Result<u8> {
     b.check_available()?;
     let target = resolve(args)?;
-    b.mount(&target.image, &mount_options(&target, args))?;
+    b.mount(&target.image, &mount_options(&target, args, false))?;
     announce(
         &target.image,
         &target.mountpoint,
@@ -127,13 +134,14 @@ fn mount_by_system(b: &dyn SystemBackend, args: &Args) -> Result<u8> {
     Ok(0)
 }
 
-/// The backend-neutral mount options for `target`.
-fn mount_options(target: &Target, args: &Args) -> MountOptions {
+/// The backend-neutral mount options for `target`; `local` per
+/// [`finder::FinderMode::local`].
+fn mount_options(target: &Target, args: &Args, local: bool) -> MountOptions {
     MountOptions {
         mountpoint: target.mountpoint.clone(),
         volume_name: target.stem.clone(),
         read_only: args.read_only,
-        local: false,
+        local,
         attr_timeout: Duration::from_secs(1),
         entry_timeout: Duration::from_secs(1),
     }
@@ -218,6 +226,9 @@ fn background(args: &Args) -> Result<u8> {
     if args.sync {
         cmd.arg("--sync");
     }
+    if args.no_finder {
+        cmd.arg("--no-finder");
+    }
     if let Some(ms) = args.settle_ms {
         cmd.arg(format!("--settle-ms={ms}"));
     }
@@ -269,6 +280,7 @@ fn background(args: &Args) -> Result<u8> {
     });
 
     let deadline = Instant::now() + READY_TIMEOUT;
+    let mut finder_line = None;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
@@ -278,7 +290,9 @@ fn background(args: &Args) -> Result<u8> {
                     target.image.display(),
                     target.mountpoint.display()
                 );
-                for line in description(args, &target.mountpoint, Some(&log)) {
+                let lines =
+                    description(args, &target.mountpoint, Some(&log), finder_line.as_deref());
+                for line in lines {
                     crate::out!("{line}");
                 }
                 // The child keeps serving on its own; dropping `child`
@@ -289,6 +303,9 @@ fn background(args: &Args) -> Result<u8> {
                 if let Some(msg) = line.strip_prefix(ERROR_PREFIX) {
                     reap(&mut child);
                     bail!("{msg}");
+                }
+                if let Some(text) = line.strip_prefix(FINDER_PREFIX) {
+                    finder_line = Some(text.to_owned());
                 }
                 // Anything else (e.g. from the system's mount helper, which
                 // inherits stdout) isn't part of the protocol.
@@ -378,6 +395,21 @@ fn serve(backend: &'static dyn ServingBackend, args: &Args, detached: bool) -> R
         })
         .unwrap_or_default();
     let (volume, uuid) = open_volume(&target.image, args)?;
+    // Decided on the owned volume before anything else holds it, so a refusal
+    // only has to close it.
+    let finder = match finder::mode_for(&volume, args.no_finder, args.read_only) {
+        Ok(mode) => mode,
+        Err(e) => {
+            if let Err(close) = volume.close() {
+                error!("{close:#}; the image is consistent as of its last commit");
+            }
+            return Err(e.context(
+                "can't prepare the volume for Finder; mount with --no-finder to skip Finder support",
+            ));
+        }
+    };
+    info!(mode = ?finder, "finder");
+    let finder_line = finder.line();
     let volume = Arc::new(volume);
     let entry = Entry::new(
         target.image.clone(),
@@ -390,9 +422,16 @@ fn serve(backend: &'static dyn ServingBackend, args: &Args, detached: bool) -> R
     // A background mount's parent describes the mount; in the foreground the
     // serving process does.
     let report = if detached {
-        Report::Ready
+        Report::Ready {
+            finder: finder_line,
+        }
     } else {
-        Report::Describe(description(args, &target.mountpoint, None))
+        Report::Describe(description(
+            args,
+            &target.mountpoint,
+            None,
+            finder_line.as_deref(),
+        ))
     };
     let watcher = {
         let phase = phase.clone();
@@ -411,7 +450,7 @@ fn serve(backend: &'static dyn ServingBackend, args: &Args, detached: bool) -> R
         })
     };
 
-    let opts = mount_options(&target, args);
+    let opts = mount_options(&target, args, finder.local());
     info!(image = %target.image.display(), mountpoint = %target.mountpoint.display(), backend = backend.name(), "mounting");
     // Mount-wide policy wraps the volume here, so backends carry none.
     let fs: Arc<dyn Filesystem> = Arc::new(InheritedXattrs::new(
@@ -653,7 +692,7 @@ fn announce_when_mounted(
                     // Without an entry `eject` can't find this mount: unmount
                     // again instead of serving it.
                     error!("{e:#}; unmounting");
-                    if matches!(report, Report::Ready) {
+                    if matches!(report, Report::Ready { .. }) {
                         let _ = report_child_error(e);
                     }
                     drop(phase);
@@ -671,8 +710,13 @@ fn announce_when_mounted(
 }
 
 /// What a new mount does besides serving, for the user who mounted it: one
-/// line each.
-fn description(args: &Args, mountpoint: &Path, log: Option<&Path>) -> Vec<String> {
+/// line each. `finder` is the serving process's Finder line, if any.
+fn description(
+    args: &Args,
+    mountpoint: &Path,
+    log: Option<&Path>,
+    finder: Option<&str>,
+) -> Vec<String> {
     let mut lines = Vec::new();
     let commits = if args.sync {
         "before every change returns (--sync)".to_owned()
@@ -696,6 +740,9 @@ fn description(args: &Args, mountpoint: &Path, log: Option<&Path>) -> Vec<String
         }
     };
     lines.push(format!("squeeze   {squeeze}"));
+    if let Some(finder) = finder {
+        lines.push(format!("finder    {finder}"));
+    }
     if let Some(log) = log {
         lines.push(format!("log       {}", log.display()));
     }
@@ -708,8 +755,12 @@ fn description(args: &Args, mountpoint: &Path, log: Option<&Path>) -> Vec<String
 
 /// How the serving process reports that the volume is mounted.
 enum Report {
-    /// `READY` on stdout, for the parent of a background mount (D11).
-    Ready,
+    /// `READY` on stdout, for the parent of a background mount (D11),
+    /// after a `FINDER:` line if there is one.
+    Ready {
+        /// The Finder line (single line).
+        finder: Option<String>,
+    },
     /// "mounted … at …" and these description lines, for the user.
     Describe(Vec<String>),
 }
@@ -720,8 +771,11 @@ fn announce(image: &Path, mountpoint: &Path, report: &Report) {
         return;
     }
     match report {
-        Report::Ready => {
+        Report::Ready { finder } => {
             let mut out = std::io::stdout().lock();
+            if let Some(finder) = finder {
+                let _ = writeln!(out, "{FINDER_PREFIX}{}", finder.replace('\n', " "));
+            }
             let _ = writeln!(out, "{READY}");
             let _ = out.flush();
         }

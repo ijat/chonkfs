@@ -1233,7 +1233,9 @@ fn names_case_unicode_and_lengths() {
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn case_sensitive_image_keeps_case_distinct_but_unicode_equivalent() {
-    let Some(v) = Vol::with(&["--case-sensitive"], &[]) else {
+    // --no-finder: the root must hold exactly the two files written here
+    // (a listed mount adds .metadata_never_index and .fseventsd).
+    let Some(v) = Vol::with(&["--case-sensitive"], &["--no-finder"]) else {
         return;
     };
     let mp = v.mp.clone();

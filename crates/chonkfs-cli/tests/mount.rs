@@ -55,8 +55,9 @@ fn background_mount_round_trip_survives_remount() {
     let mp = env.mountpoint();
 
     // The parent has exited once `chonkfs mount` returned; the volume keeps
-    // working (A9).
-    let o = env.mount_bg(&img, &mp, &[]);
+    // working (A9). --no-finder keeps the file and directory counts below
+    // exact (a listed mount adds its marker files).
+    let o = env.mount_bg(&img, &mp, &["--no-finder"]);
     assert!(text(&o.stdout).contains(" at "), "{o:?}");
     assert_eq!(env.registry_entries().len(), 1);
     write_file(mp.join("a.txt"), b"hello".to_vec());
@@ -101,7 +102,7 @@ fn background_mount_round_trip_survives_remount() {
         "unmounted mount point is empty"
     );
 
-    env.mount_bg(&img, &mp, &[]);
+    env.mount_bg(&img, &mp, &["--no-finder"]);
     assert_eq!(read_file(mp.join("a.txt")), b"hello");
     assert_eq!(read_file(mp.join("d/b.bin")), pattern(300_000, 1));
     // Eject by image path works too.
@@ -936,4 +937,98 @@ fn an_untouched_mount_goes_idle_enough_for_background_squeeze() {
         squeezed && packs_of(&env, &img) > 0,
         "A1: squeeze never started on an untouched mount; requests: {ops:#?}"
     );
+}
+
+/// Whether `path` exists (bounded: it may be inside a mount).
+fn exists(path: PathBuf) -> bool {
+    within("stat", move || fs::symlink_metadata(path).is_ok())
+}
+
+fn has_markers(mp: &Path) -> (bool, bool) {
+    (
+        exists(mp.join(".metadata_never_index")),
+        exists(mp.join(".fseventsd/no_log")),
+    )
+}
+
+/// A default mount is listed in Finder exactly when `chonkfs finder status`
+/// says the bundle is installed: then the markers exist, fseventsd keeps no
+/// log, and the probe recognises the mount's placeholder disk. Without the
+/// bundle, or with `--no-finder`, the volume gets no markers.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn finder_mode_follows_bundle_state() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let status = env.chonkfs(&["finder", "status"]);
+    let installed = match status.status.code() {
+        Some(0) => true,
+        Some(1) => false,
+        _ => panic!("finder status: {status:?}"),
+    };
+
+    let img = env.image("finder");
+    let mp = env.mountpoint();
+    let o = env.mount_bg(&img, &mp, &[]);
+    let out = text(&o.stdout);
+    if installed {
+        assert!(out.contains("\nfinder    listed"), "{out}");
+        assert_eq!(has_markers(&mp), (true, true), "{out}");
+        write_file(mp.join("touch.txt"), b"x".to_vec());
+        std::thread::sleep(Duration::from_secs(3));
+        let events = within("list .fseventsd", {
+            let dir = mp.join(".fseventsd");
+            move || {
+                fs::read_dir(dir).map(|d| {
+                    d.map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(events, ["no_log"]);
+        let mounts = within("mount list", chonkfs_finder::probe::mounts).unwrap();
+        let canonical = mp.canonicalize().unwrap();
+        let record = mounts
+            .iter()
+            .find(|m| m.on == canonical.as_os_str().as_encoded_bytes())
+            .unwrap_or_else(|| panic!("no mount record for {}", canonical.display()));
+        let disk = record
+            .from
+            .strip_prefix(b"/dev/")
+            .unwrap_or_else(|| panic!("source {:?}", text(&record.from)));
+        let args = [
+            "t".into(),
+            "-p".into(),
+            std::ffi::OsString::from(text(disk)),
+        ];
+        assert_eq!(
+            chonkfs_finder::probe::verdict(&args, &mounts),
+            chonkfs_finder::probe::Verdict::Recognized,
+            "{record:?}"
+        );
+    } else {
+        assert!(out.contains("\nfinder    not listed: "), "{out}");
+        assert_eq!(has_markers(&mp), (false, false), "{out}");
+    }
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    env.assert_check_clean(&img);
+
+    let img = env.image("nofinder");
+    let mp = env.mountpoint();
+    let o = env.mount_bg(&img, &mp, &["--no-finder"]);
+    let out = text(&o.stdout);
+    assert!(
+        out.contains("\nfinder    not listed (--no-finder)"),
+        "{out}"
+    );
+    assert_eq!(has_markers(&mp), (false, false), "{out}");
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    env.assert_check_clean(&img);
 }

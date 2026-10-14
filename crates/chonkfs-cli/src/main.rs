@@ -151,6 +151,11 @@ enum Command {
         /// extension).
         #[arg(long, hide = true, default_value = backend::DEFAULT)]
         backend: String,
+        /// Don't ask Finder to list the volume (sidebar, desktop); Go →
+        /// Computer still shows it. Without it, chonkfs asks whenever Finder
+        /// support is installed (`chonkfs finder status`).
+        #[arg(long)]
+        no_finder: bool,
         /// Internal: the serving child of a background mount.
         #[arg(long, hide = true, requires = "foreground")]
         detached_child: bool,
@@ -294,6 +299,7 @@ fn main() -> ExitCode {
             squeeze_threads,
             profile: profile_path,
             backend,
+            no_finder,
             detached_child,
         } => mount::run(&mount::Args {
             image,
@@ -313,6 +319,7 @@ fn main() -> ExitCode {
             profile,
             detached_child,
             backend,
+            no_finder,
         }),
         Command::Status { target } => status::run(target.as_deref()),
         Command::Eject {
