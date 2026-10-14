@@ -605,6 +605,11 @@ fn compactable(v: &Volume, known: &mut Vec<Tree>) {
 #[test]
 fn compact_survives_power_loss_at_every_write_including_between_its_commits() {
     let op = |vol: Volume, ctx: &mut Ctx<'_>| {
+        // As after `squeeze --compact`'s squeeze: the last redb commit is a
+        // boundary with nothing begun since (the open's orphan purge begins
+        // a transaction), so only `Meta::compact`'s own boundary covers
+        // redb's compaction commits, which record no allocator state.
+        let _ = try_force_commit(&vol);
         let r = vol.compact();
         if !ctx.disk.crashed() {
             let r = r.unwrap();
@@ -612,6 +617,9 @@ fn compact_survives_power_loss_at_every_write_including_between_its_commits() {
                 r.passes >= 2 && r.extents_moved > 0 && r.roots_discarded > 0,
                 "{r:?}"
             );
+            // redb's own compaction ran and shrank its file, so the sweep
+            // covers its writes and the boundary commit after them.
+            assert!(r.meta_len_after < r.meta_len_before, "{r:?}");
         }
         0
     };

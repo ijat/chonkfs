@@ -94,9 +94,10 @@ pub(crate) fn run(path: &Path, rollback: usize) -> Result<bool> {
                 .track("check", &progress, || fsck_with(&mut meta, Some(&progress)))?;
             let v = &fs.metadata;
             crate::out!(
-                "metadata  {} bytes in {} blocks, {} extent copies verified",
+                "metadata  {} bytes in {} blocks, {} bytes stored (both copies), {} extent copies verified",
                 v.logical_len,
                 v.blocks,
+                v.stored_len,
                 v.copies_checked
             );
             if fs.stats.has_file_system {

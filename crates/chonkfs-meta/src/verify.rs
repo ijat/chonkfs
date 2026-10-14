@@ -16,6 +16,10 @@ pub struct VerifyReport {
     pub logical_len: u64,
     /// Metadata blocks holding data (holes excluded).
     pub blocks: usize,
+    /// Bytes the metadata occupies in the image: both copies of every
+    /// block and of the page table, each rounded up to the extent block
+    /// (the allocator state is the store's, not counted).
+    pub stored_len: u64,
     /// Extent copies verified (both copies of every mirrored structure).
     pub copies_checked: usize,
     /// One line per problem found.
@@ -73,6 +77,13 @@ impl Meta {
                 report.blocks += 1;
                 mirror("metadata block", m);
             }
+            report.stored_len = pages
+                .root()
+                .iter()
+                .chain(pages.blocks().iter().flatten())
+                .flat_map(|m| m.copies.iter())
+                .map(|c| u64::from(c.len).div_ceil(EXTENT_BLOCK) * EXTENT_BLOCK)
+                .sum();
         }
         if let Some(root) = self.store.header()?.current_root() {
             mirror("allocator state", &root.alloc);

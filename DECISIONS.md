@@ -587,3 +587,23 @@ E4 instrument: the copy-in profile (`bench/results/2026-10-14-fu-a-profile/copy-
 **Gated suites, 5 consecutive clean rounds** (`CHONKFS_REQUIRE_FUSE=1 CHONKFS_MOUNT_TESTS=1 CHONKFS_FSX=<fsx 0.3.2>`, one at a time, `--ignored --test-threads=1`): e2e 2, mount 15, posix 21, smoke 4 passed per round, 0 failures. Workspace gates at c9afe43: fmt and clippy `-D warnings` clean (FUSE and stub), `cargo test --workspace` 581 / 0 / 44 ignored (FUSE), 577 / 0 / 44 (stub).
 
 Also recorded: `chonkfs-squeeze` ×1: squeeze + compact 10.01 s, image 97,918,976 B, packs 60.11 MiB (5.21×), copy-in 286.77 s; after `rm -rf` + compact 11,575,296 B (M4: 8.9–9.6 MB; step 4 addresses this). Commits during copy-in 57–59 (M4: 52), the 5 s cadence over a longer copy.
+
+## Follow-ups — redb compaction in `squeeze --compact` (2026-10-14)
+Orchestration task `followups-m3m4`, step 4 (plan D6, Revision 1 rule for step 4).
+- **Decision.** `chonkfs squeeze --compact` runs redb's own compaction first: `Volume::compact` → `Meta::compact` (`Database::compact()`, then one **unconditional** empty Immediate + quick-repair commit), then a store commit, then the relocation passes as before. Offline only (`&mut Meta`); never from the background service, `Volume::relocate` or a mount. A redb refusal (live read transaction, savepoint) returns an error with nothing changed; any other redb error leaves "no last boundary" recorded, so the next commit or the close makes one before it flushes.
+- **Why the boundary is unconditional.** redb 4.3.0's compaction commits bypass `Meta::begin_write` (so the skip guard `begun == published` would see nothing new) and call `skip_allocator_state_record()` (`redb-4.3.0/src/db.rs`, `Database::compact` and `drain_pending_free_pages`). A flush right after them captures a header with no allocator state, and the image needs redb repair on open. Mutation check: the skip-guarded `publish` in place of the unconditional boundary fails `chonkfs-meta/tests/compact.rs` ("power cut at write 13: redb needed repair") and `crash_squeeze::compact_survives_…` ("root 0: redb needed repair").
+- **Why first (C-COMPACT-ORDER).** It shrinks redb's file and rewrites many blocks; the passes must see the final metadata size, and dropped blocks must not be pending at the last commit.
+- **Measured** (SimDisk, debug = release; `crates/chonkfs-core/tests/compact.rs`):
+
+  | | before (no redb compaction) | after |
+  |---|---:|---:|
+  | 3,000 files / 200 dirs, squeezed: image after one compact | 3,391,488 B | 2,932,736 B (−13.5 %) |
+  | same, second compact moves the file by | +8,192 B | −65,536 B (bound ≤ 64 KiB: **at the bound**) |
+  | same tree deleted, closed: image after one compact | 503,808 B | 274,432 B = a fresh compacted image |
+  | deleted: second compact moves the file by | | 0 B |
+  | redb logical length, populated / deleted | — | 2,584,576 → 2,330,624 / 135,168 → 45,056 |
+  | compact.rs rm-rf (golden tree): `len_after` | 405,504 B | 274,432 B |
+
+  The populated second compact gains exactly 64 KiB: the closing commit (redb's own close commit, after the last pass) rewrites a few blocks (here blocks 140, 141 and the page table) at the top of the file, and their old copies leave a 32 KiB gap below them that only a later commit can use. The sketch's extra close cycle was not added: the plan adds it only if the fixed-point test fails, and it passes (deterministically: same bytes in 8 debug runs and in release).
+- **`chonkfs check`** prints the stored metadata next to redb's logical length: `metadata  <logical> bytes in <n> blocks, <stored> bytes stored (both copies), …`, where stored = both copies of every block and of the page table, 4 KiB-rounded (the allocator state is the store's). `squeeze --compact` prints `metadata  redb file <before> -> <after>`; `CompactReport` gains `meta_len_before`/`meta_len_after`.
+- `CompactReport.roots_discarded` is now counted before the redb-compaction commit (it adds a root of its own), so it still means "the history the image had".

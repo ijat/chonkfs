@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chonkfs_store::Store;
-use redb::{Database, Durability, ReadableDatabase, TableDefinition, WriteTransaction};
+use redb::{
+    CompactionError, Database, Durability, ReadableDatabase, TableDefinition, WriteTransaction,
+};
 
 pub use crate::backend::BLOCK_SIZE;
 use crate::backend::{Backend, Pages};
@@ -244,6 +246,59 @@ impl Meta {
             #[cfg(feature = "testing")]
             self.hooks.after_boundary();
         }
+    }
+
+    /// Logical length of redb's file: what redb has allocated, holes and
+    /// its own free pages included (not what the image stores).
+    pub fn logical_len(&self) -> Result<u64> {
+        Ok(self.backend.pages()?.len_for_verify())
+    }
+
+    /// Runs redb's own compaction, which moves its pages down and shrinks
+    /// its file, then makes a quick-repair boundary commit. Returns whether
+    /// redb moved anything. Offline only (it needs `&mut`); the store
+    /// commit is the caller's.
+    ///
+    /// The boundary is unconditional, not `publish`'s skip-guarded one:
+    /// redb's compaction commits bypass [`begin_write`](Self::begin_write)
+    /// (so `begun == published` would skip it) and record no allocator
+    /// state (`redb-4.3.0/src/db.rs`, `Database::compact`), so a flush
+    /// right after them would capture an image that needs repair on open.
+    ///
+    /// Refused, with nothing changed, on a read-only store, and by redb
+    /// while a read transaction or a savepoint lives.
+    pub fn compact(&mut self) -> Result<bool> {
+        if !self.store.is_writable() {
+            return Err(MetaError::Store(chonkfs_store::StoreError::ReadOnly));
+        }
+        let compacted = match self.db.compact() {
+            Ok(c) => c,
+            // Refusals: redb checks these before it writes anything.
+            Err(
+                e @ (CompactionError::PersistentSavepointExists
+                | CompactionError::EphemeralSavepointExists
+                | CompactionError::TransactionInProgress),
+            ) => return Err(db_err(e)),
+            Err(e) => {
+                // redb may have committed some compaction transactions (no
+                // allocator state): there is no last boundary any more, so
+                // the next publish (a commit or the close) must make one.
+                self.published.store(u64::MAX, Ordering::Relaxed);
+                return Err(db_err(e));
+            }
+        };
+        // Until the boundary below commits, the same holds.
+        self.published.store(u64::MAX, Ordering::Relaxed);
+        let mut txn = self.db.begin_write().map_err(db_err)?;
+        let begun = self.begun.load(Ordering::Relaxed);
+        tracing::trace_span!("meta.publish").in_scope(|| {
+            make_boundary(&mut txn)?;
+            txn.commit().map_err(db_err)
+        })?;
+        self.published.store(begun, Ordering::Relaxed);
+        #[cfg(feature = "testing")]
+        self.hooks.after_boundary();
+        Ok(compacted)
     }
 
     /// Makes the boundary commit, closes redb (which records its allocator

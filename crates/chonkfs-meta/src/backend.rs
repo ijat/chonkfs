@@ -101,7 +101,7 @@ impl Pages {
         self.root
     }
 
-    /// Logical length (for verification).
+    /// Logical length of redb's file.
     pub(crate) fn len_for_verify(&self) -> u64 {
         self.len
     }

@@ -73,6 +73,11 @@ pub struct CompactReport {
     pub len_after: u64,
     /// Older roots discarded (the rollback history the image had).
     pub roots_discarded: u64,
+    /// Logical length of the metadata database before redb's own
+    /// compaction, and after it (holes and redb's free pages included).
+    pub meta_len_before: u64,
+    /// See `meta_len_before`.
+    pub meta_len_after: u64,
 }
 
 /// A live extent and the row that names it.
@@ -169,7 +174,7 @@ impl Volume {
         } = self;
         drop(squeezer);
         drop(committer);
-        let shared = Arc::try_unwrap(shared).map_err(|_| CoreError::InUse)?;
+        let mut shared = Arc::try_unwrap(shared).map_err(|_| CoreError::InUse)?;
         if shared.read_only {
             return vfs(VfsError::ReadOnly);
         }
@@ -316,24 +321,44 @@ impl Shared {
         })
     }
 
-    /// The passes of [`Volume::compact`], with `self` the only owner.
+    /// The passes of [`Volume::compact`], with `self` the only owner: redb's
+    /// own compaction first, then relocation passes.
+    ///
+    /// redb's compaction goes first (C-COMPACT-ORDER): it shrinks redb's
+    /// file and rewrites many metadata blocks, so the passes must see the
+    /// metadata at its final size, and it must not leave its dropped blocks
+    /// pending at the last commit, where they would pin the space the
+    /// closing commit's page table and allocator state then take.
     fn compact_passes(
-        &self,
+        &mut self,
         report: &mut CompactReport,
         progress: Option<&Progress>,
     ) -> Result<()> {
-        let store = self.meta.store();
         if let Some(p) = progress {
             p.phase("compacting", None, Unit::Items);
         }
         self.commit_now()?;
-        report.len_before = file_len(store)?;
+        report.len_before = file_len(self.meta.store())?;
+        // The history the image had: the commit below adds a root of ours.
+        report.roots_discarded = self.meta.store().header()?.roots.len().saturating_sub(1) as u64;
+        report.meta_len_before = self.meta.logical_len()?;
+        // No read transaction lives here (sole owner, no squeeze snapshot),
+        // so redb doesn't refuse; if it does, nothing changed.
+        let shrunk = tracing::debug_span!("redb.compact").in_scope(|| self.meta.compact())?;
+        report.meta_len_after = self.meta.logical_len()?;
+        tracing::debug!(
+            shrunk,
+            before = report.meta_len_before,
+            after = report.meta_len_after,
+            "redb compaction"
+        );
+        // Flush what redb rewrote, so the first pass's `drop_history` can
+        // release the old copies before anything is measured.
+        self.commit_compacting(None)?;
+        let store = self.meta.store();
         let mut end = store.data_end()?;
         for pass in 1..=MAX_COMPACT_PASSES {
-            let dropped = store.drop_history()?;
-            if pass == 1 {
-                report.roots_discarded = dropped as u64;
-            }
+            store.drop_history()?;
             let moved = self.relocate_pass(&crate::squeeze::never, None)?;
             report.extents_moved += moved.extents_moved;
             report.bytes_moved += moved.bytes_moved;

@@ -748,6 +748,7 @@ fn squeeze_compact_shrinks_the_file_and_discards_the_rollback_history() {
         both(&o)
     );
     assert!(out.contains("\ncompacted "), "{}", both(&o));
+    assert!(out.contains("\nmetadata  redb file "), "{}", both(&o));
     assert!(out.contains("older roots discarded"), "{}", both(&o));
     let after = std::fs::metadata(&img).unwrap().len();
     assert!(after < before, "{after} >= {before}");
@@ -756,6 +757,23 @@ fn squeeze_compact_shrinks_the_file_and_discards_the_rollback_history() {
     let o = chonkfs(&["check"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
     assert!(stdout(&o).contains("closed cleanly"), "{}", both(&o));
+    // Stored metadata: whole 16 KiB blocks, both copies, plus the page table.
+    let line = stdout(&o)
+        .lines()
+        .find(|l| l.starts_with("metadata  "))
+        .map(str::to_owned)
+        .unwrap_or_default();
+    let words: Vec<&str> = line.split_whitespace().collect();
+    assert!(
+        words.len() > 8 && words[5] == "blocks," && words[7] == "bytes" && words[8] == "stored",
+        "{line}"
+    );
+    let blocks: u64 = words[4].parse().unwrap();
+    let stored: u64 = words[6].parse().unwrap();
+    assert!(
+        stored > 2 * 16_384 * blocks && stored <= 2 * 16_384 * (blocks + 2),
+        "{line}"
+    );
     assert!(stdout(&o).contains("roots     1 kept"), "{}", both(&o));
     let o = chonkfs(&["check", "--rollback", "1"], &img);
     assert_eq!(o.status.code(), Some(2), "{}", both(&o));
