@@ -1,0 +1,13 @@
+chonkfs	1	mount	0.36	0
+chonkfs	1	copy-in	249.45	0
+chonkfs	1	find-1	12.22	0
+chonkfs	1	find-2	12.07	0
+chonkfs	1	stat-all	17.02	0
+chonkfs	1	read-all	126.62	0
+chonkfs	1	rg	8.28	0
+chonkfs	1	git-status	0.46	0
+chonkfs	1	typecheck	7.66	0
+chonkfs	1	vite-build	6.64	0
+chonkfs	1	rm-rf	69.08	0
+chonkfs	1	eject	0.12	0
+chonkfs	1	check	0.25	0
