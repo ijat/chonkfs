@@ -1,13 +1,13 @@
-//! What a small metadata write transaction costs, durable every time
-//! against durable every [`DURABLE_EVERY`]-th.
+//! What a small metadata write transaction costs: one-phase commits (the
+//! default) against quick repair on every transaction (the behaviour before).
 //!
 //! This is a measurement, not a regression test: it is `#[ignore]` and
-//! needs `CHONKFS_MEASURE=1`. It fails if batching doesn't at least halve the
-//! cost, the bar the batching decision rests on (DECISIONS.md → Follow-ups,
-//! D5).
+//! needs `CHONKFS_MEASURE=1`. It fails if one-phase commits don't at least
+//! halve the cost, the bar the decision rests on (DECISIONS.md → Follow-ups
+//! — metadata transactions). Run it in a release build:
 //!
 //! ```text
-//! CHONKFS_MEASURE=1 cargo test -p chonkfs-meta --test txn_cost -- --ignored --nocapture
+//! CHONKFS_MEASURE=1 cargo test --release -p chonkfs-meta --test txn_cost -- --ignored --nocapture
 //! ```
 //!
 //! Instrument (wall clock, `std::time::Instant`): a 40,000-row table in a
@@ -17,20 +17,19 @@
 //! transactions that each update one existing row (96-byte value), then one
 //! [`Meta::commit`]. Reported per transaction: the mean of the transactions
 //! alone, and the mean with the round's [`Meta::commit`] spread over them,
-//! which for `DURABLE_EVERY` includes the boundary commit that makes the
-//! non-durable ones durable. The gate uses the second.
+//! which for the default includes the quick-repair boundary commit before
+//! the flush. The gate uses the second.
 //!
-//! Sanity check of the instrument: with `every = 1` the transactions are
-//! the pre-batching behaviour (all durable with quick repair), so their
-//! mean must land near the planner probe's 68.7 us (release build).
+//! Sanity check of the instrument: quick repair on every transaction is the
+//! behaviour before, so its mean must land near the planner probe's
+//! 66–69 us (release build).
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chonkfs_meta::{DURABLE_EVERY, Meta};
+use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{CreateOptions, Store};
 
@@ -44,10 +43,10 @@ struct Cost {
     with_commit: Duration,
 }
 
-fn measure(every: u64) -> Cost {
+fn measure(quick_repair_each: bool) -> Cost {
     let store = Arc::new(Store::create(SimDisk::new(), CreateOptions::default()).unwrap());
     let mut meta = Meta::create(store).unwrap();
-    meta.set_durable_every(NonZeroU64::new(every).unwrap());
+    meta.set_quick_repair_each(quick_repair_each);
     let txn = meta.begin_write().unwrap();
     {
         let mut t = txn.open_table(T).unwrap();
@@ -86,27 +85,27 @@ fn measure(every: u64) -> Cost {
 
 #[test]
 #[ignore = "measurement; needs CHONKFS_MEASURE=1"]
-fn batching_halves_the_transaction_cost() {
+fn one_phase_commits_halve_the_transaction_cost() {
     if std::env::var_os("CHONKFS_MEASURE").is_none() {
         panic!("set CHONKFS_MEASURE=1 to run this measurement");
     }
     let us = |d: Duration| d.as_secs_f64() * 1e6;
-    let one = measure(1);
-    let batched = measure(DURABLE_EVERY);
+    let before = measure(true);
+    let one_phase = measure(false);
     for (name, c) in [
-        ("K = 1 (every transaction durable)".to_string(), &one),
-        (format!("K = {DURABLE_EVERY}"), &batched),
+        ("quick repair each (before)", &before),
+        ("one-phase + boundary (default)", &one_phase),
     ] {
         println!(
-            "{name:<36} txn {:>8.1} us   txn + commit share {:>8.1} us",
+            "{name:<32} txn {:>8.1} us   txn + commit share {:>8.1} us",
             us(c.txn),
             us(c.with_commit)
         );
     }
-    let ratio = batched.with_commit.as_secs_f64() / one.with_commit.as_secs_f64();
-    println!("K = {DURABLE_EVERY} / K = 1 (with commit): {ratio:.3}");
+    let ratio = one_phase.with_commit.as_secs_f64() / before.with_commit.as_secs_f64();
+    println!("default / quick repair each (with commit): {ratio:.3}");
     assert!(
         ratio <= 0.5,
-        "batching saves too little: {ratio:.3} of the K = 1 cost"
+        "one-phase commits save too little: {ratio:.3} of the cost before"
     );
 }

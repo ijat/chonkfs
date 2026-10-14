@@ -28,19 +28,6 @@ pub const SCHEMA_VERSION: u64 = 1;
 
 const SCHEMA: TableDefinition<&str, u64> = TableDefinition::new("chonkfs.schema");
 
-/// Every this-many-th write transaction on a handle is durable inside redb;
-/// the others are `Durability::None`.
-///
-/// A non-durable redb commit skips redb's own durability work (the
-/// two-phase header write and the allocator-state record), which is most of
-/// a small transaction's cost. Nothing reaches the image before the next
-/// [`Meta::commit`] anyway, and that publishes everything first. The periodic
-/// durable commit is there so redb can reuse pages freed from its last
-/// durable root: until one happens it must keep them, and the metadata (and
-/// so the image) would grow by every page a long commit window touches.
-/// A counter, not a clock, so image bytes depend only on the operations.
-pub const DURABLE_EVERY: u64 = 64;
-
 /// The metadata database of an open image.
 #[derive(Debug)]
 pub struct Meta {
@@ -48,14 +35,15 @@ pub struct Meta {
     backend: Backend,
     store: Arc<Store>,
     repaired: bool,
-    /// Write transactions begun on this handle (aborted ones included).
+    /// Write transactions begun on this handle (aborted ones included),
+    /// counted under redb's writer slot. Only `publish` reads it.
     begun: AtomicU64,
-    /// `begun` at the last boundary commit (see `publish`).
+    /// `begun` as read under the writer slot of the last boundary commit.
     published: AtomicU64,
-    /// [`DURABLE_EVERY`], or what a test set; never 0.
-    durable_every: u64,
     /// Serialises [`Meta::commit`]s: one boundary commit and flush at a time.
     commit_lock: Mutex<()>,
+    #[cfg(feature = "testing")]
+    hooks: testing::Hooks,
 }
 
 impl Meta {
@@ -123,17 +111,10 @@ impl Meta {
             repaired,
             begun: AtomicU64::new(0),
             published: AtomicU64::new(0),
-            durable_every: DURABLE_EVERY,
             commit_lock: Mutex::new(()),
+            #[cfg(feature = "testing")]
+            hooks: testing::Hooks::default(),
         }
-    }
-
-    /// Makes every `every`-th write transaction durable instead of every
-    /// [`DURABLE_EVERY`]-th; 1 makes all of them durable (the behaviour
-    /// before batching), for comparison tests.
-    #[cfg(feature = "testing")]
-    pub fn set_durable_every(&mut self, every: std::num::NonZeroU64) {
-        self.durable_every = every.get();
     }
 
     /// The database, for read transactions and table definitions.
@@ -155,20 +136,30 @@ impl Meta {
     /// Starts a write transaction. Its commit is atomic inside redb but
     /// reaches the image only with the next [`Meta::commit`].
     ///
-    /// Every [`DURABLE_EVERY`]-th call on this handle is durable inside redb
-    /// (with quick repair, which saves redb's allocator state); the others
-    /// are not. That only changes what redb does in memory: [`Meta::commit`]
-    /// makes all of them durable before it flushes.
+    /// The transaction is durable inside redb with a one-phase commit and
+    /// no quick repair: redb skips the allocator-state record and the
+    /// second header flush, which is most of a small transaction's cost,
+    /// yet pages it frees are reusable by the next transaction, so the
+    /// metadata doesn't grow. The allocator state comes back with the
+    /// quick-repair boundary [`Meta::commit`] makes before every flush.
+    ///
+    /// Not `Durability::None`: redb can't reuse pages a non-durable commit
+    /// frees from its last durable root until the next durable one, and a
+    /// window of them leaves its file (and the stored metadata) larger for
+    /// good (DECISIONS.md → Follow-ups — metadata transactions).
     pub fn begin_write(&self) -> Result<WriteTransaction> {
         let mut txn = self.db.begin_write().map_err(db_err)?;
-        // Counted while holding redb's writer slot, so the order is the
-        // order the transactions run in (I-DET), whatever the threads.
-        let n = self.begun.fetch_add(1, Ordering::Relaxed) + 1;
-        if n.is_multiple_of(self.durable_every) {
+        // Counted while holding redb's writer slot, so `publish` reading it
+        // under the slot knows exactly whether anything began since its
+        // boundary.
+        self.begun.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "testing")]
+        if self.hooks.quick_repair_each {
             make_boundary(&mut txn)?;
-        } else {
-            txn.set_durability(Durability::None).map_err(db_err)?;
+            return Ok(txn);
         }
+        // redb's default, said explicitly so nobody "optimises" it to None.
+        txn.set_durability(Durability::Immediate).map_err(db_err)?;
         Ok(txn)
     }
 
@@ -195,8 +186,7 @@ impl Meta {
         let _serial = self.commit_lock.lock().map_err(|_| MetaError::Poisoned)?;
         // Not under the pages mutex: the boundary commit writes pages.
         // Holding redb's single writer slot keeps it from writing pages while
-        // they are flushed, so the flush captures the boundary (a durable
-        // commit; no other can be in flight).
+        // they are flushed, so the flush captures the boundary (I-CAPTURE).
         let quiesce = self.publish()?;
         let root = tracing::trace_span!("meta.flush").in_scope(|| {
             let mut pages = self.backend.pages()?;
@@ -211,31 +201,43 @@ impl Meta {
         Ok(seq)
     }
 
-    /// The boundary before every flush: one empty durable commit with quick
-    /// repair. It makes every transaction committed so far durable inside
-    /// redb, so our pages hold a complete redb commit that needs no repair
-    /// on open. Without it a flush would capture only the last durable
-    /// commit and lose the non-durable ones after it.
+    /// Returns a transaction holding redb's writer slot, taken while redb's
+    /// last commit is a quick-repair boundary with nothing begun after it.
+    /// The caller flushes under it and aborts it.
     ///
-    /// Skipped when no write transaction began since the last boundary:
-    /// redb is still at that durable commit, and an empty commit would only
-    /// rewrite pages (so a commit with nothing to do keeps writing nothing).
+    /// The boundary is one empty durable commit with quick repair: it
+    /// records redb's allocator state, which the one-phase commits of
+    /// [`begin_write`](Self::begin_write) delete, so the flushed pages are a
+    /// complete redb commit that needs no repair on open.
     ///
-    /// Returns a transaction that holds redb's writer slot; the caller
-    /// flushes under it and aborts it.
+    /// Committing the boundary releases the writer slot, and a writer's
+    /// one-phase commit can land before it is taken again; flushing then
+    /// would capture a commit without allocator state. So it loops until
+    /// the slot it takes has seen no `begin_write` since the boundary. No
+    /// cap: inside core no writer can run during a commit (the epoch lock),
+    /// and a cap could only fail the commit.
+    ///
+    /// No boundary at all when nothing began since the last one: redb is
+    /// still at it, and an empty commit would only rewrite pages (so a
+    /// commit with nothing to do keeps writing nothing).
     fn publish(&self) -> Result<WriteTransaction> {
-        let mut txn = self.db.begin_write().map_err(db_err)?;
-        // Read under the writer slot, where `begin_write` counts.
-        let begun = self.begun.load(Ordering::Relaxed);
-        if begun == self.published.load(Ordering::Relaxed) {
-            return Ok(txn);
+        loop {
+            let mut txn = self.db.begin_write().map_err(db_err)?;
+            // Read under the writer slot, where `begin_write` counts: exact.
+            let begun = self.begun.load(Ordering::Relaxed);
+            if begun == self.published.load(Ordering::Relaxed) {
+                return Ok(txn);
+            }
+            tracing::trace_span!("meta.publish").in_scope(|| {
+                make_boundary(&mut txn)?;
+                txn.commit().map_err(db_err)
+            })?;
+            // The `begun` read under this boundary's slot, not an earlier
+            // one: a transaction that slipped in before it is covered.
+            self.published.store(begun, Ordering::Relaxed);
+            #[cfg(feature = "testing")]
+            self.hooks.after_boundary();
         }
-        tracing::trace_span!("meta.publish").in_scope(|| {
-            make_boundary(&mut txn)?;
-            txn.commit().map_err(db_err)
-        })?;
-        self.published.store(begun, Ordering::Relaxed);
-        self.db.begin_write().map_err(db_err)
     }
 
     /// Makes the boundary commit, closes redb (which records its allocator
@@ -268,4 +270,66 @@ fn make_boundary(txn: &mut WriteTransaction) -> Result<()> {
     txn.set_durability(Durability::Immediate).map_err(db_err)?;
     txn.set_quick_repair(true);
     Ok(())
+}
+
+/// Test hooks, compiled only with the `testing` feature.
+#[cfg(feature = "testing")]
+mod testing {
+    use std::fmt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::Meta;
+
+    /// A test's callback at a named point in `Meta`'s commit protocol.
+    pub type RaceHook = Box<dyn Fn(&'static str) + Send + Sync>;
+
+    #[derive(Default)]
+    pub(crate) struct Hooks {
+        /// Every write transaction is Immediate + quick repair (the
+        /// behaviour before one-phase commits), for comparison tests.
+        pub(crate) quick_repair_each: bool,
+        race_hook: Option<RaceHook>,
+        boundaries: AtomicU64,
+    }
+
+    impl Hooks {
+        /// Counts a boundary commit, then calls the race hook in the gap
+        /// between it and the next `begin_write` of `publish`.
+        pub(crate) fn after_boundary(&self) {
+            self.boundaries.fetch_add(1, Ordering::Relaxed);
+            if let Some(hook) = &self.race_hook {
+                hook("meta:after-boundary");
+            }
+        }
+    }
+
+    impl fmt::Debug for Hooks {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Hooks")
+                .field("quick_repair_each", &self.quick_repair_each)
+                .field("race_hook", &self.race_hook.is_some())
+                .field("boundaries", &self.boundaries)
+                .finish()
+        }
+    }
+
+    impl Meta {
+        /// Makes every write transaction Immediate with quick repair, the
+        /// behaviour before one-phase commits, so tests can compare.
+        pub fn set_quick_repair_each(&mut self, on: bool) {
+            self.hooks.quick_repair_each = on;
+        }
+
+        /// Calls `hook` right after every boundary commit, in the gap
+        /// before `publish` takes redb's writer slot again
+        /// (`"meta:after-boundary"`), so a test can widen that window.
+        pub fn set_race_hook(&mut self, hook: impl Fn(&'static str) + Send + Sync + 'static) {
+            self.hooks.race_hook = Some(Box::new(hook));
+        }
+
+        /// Boundary commits made on this handle so far.
+        pub fn boundaries(&self) -> u64 {
+            self.hooks.boundaries.load(Ordering::Relaxed)
+        }
+    }
 }

@@ -524,3 +524,29 @@ Found while planning the M3/M4 follow-ups (orchestration task `followups-m3m4`).
 - **The rm-rf residue.** On the planner's probe tree (38,887 files), the space left after `rm -rf` + `squeeze --compact` was mostly free space the final commit leaves untrimmed (`check`: reusable), not redb pages; a second compact took it from 25.1 MB to 2.4 MB. UNVERIFIED for the bench tree (the M4 run recorded no `check` output after rm + compact) until the Phase B checkpoint measures it.
 - **NOTICE scope.** The `NOTICE` file covers the native code compiled into the binary: libzstd's BSD-3 text verbatim (zstd-sys 2.1.1+zstd.1.5.7), plus statements for liblzma (0BSD, xz 5.8.4) and BLAKE3 (CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception, used under CC0-1.0). The full notices for the Rust crates (MIT/Apache-2.0) are NOT included yet: no binary has been distributed. Add them when binaries are first distributed.
 - **Linux build of the new code** needs no work: CI run 38560376796 at 66eed70 passed fmt, clippy and test on macos-latest and ubuntu-latest.
+
+## Follow-ups — metadata transactions (2026-10-14)
+Orchestration task `followups-m3m4`, step 2 (plan Revision 1). Supersedes the plan's D5 ("durable every K = 64 transactions, the rest `Durability::None`"), which was built, measured and dropped before merge.
+- **Decision (R1-D1).** Every metadata write transaction (`Meta::begin_write`) is a one-phase durable redb commit: `Durability::Immediate`, quick repair off, two-phase off (redb 4.3.0's defaults, `transactions.rs:982-989`). Before every flush, `Meta::commit`/`close` make one empty Immediate + quick-repair commit (the boundary) and flush while holding redb's writer slot. The boundary is repeated until the slot taken after it has seen no `begin_write` since (a counter read under the slot); it is skipped when nothing began since the last one. No `Durability::None` anywhere in `crates/*/src`.
+- **Why not `Durability::None`.** redb can't reuse a page of its last durable root until the next durable commit, so a window of non-durable commits keeps the old copy of every durable-root page it touched. A squeeze apply transaction rewrites a whole pack's extent rows, so windows of them raise redb's high-water mark; redb trims only a free tail and chonkfs stores every non-zero block, so the extra blocks stay stored until a redb compaction (and mounted volumes are never compacted). Measured: +40 % stored metadata after squeeze + compact on 3,300 files at K = 64 (133 vs 95 blocks), +42 % at K = 16, +13 % even at K = 2; `core/tests/compact.rs`'s rm-rf slack test failed too.
+- **Why a one-phase commit reclaims.** It takes redb's normal durable-commit path (same freed-page processing and post-commit epilogue), and only skips the allocator-state record (which it deletes) and the second header flush. The boundary puts the allocator state back, and a flush only ever captures a boundary, so redb's one-phase checksum recovery is never exercised on chonkfs images.
+- **The gap race.** Committing the boundary releases redb's writer slot; a one-phase commit landing before `publish` takes it again leaves a header whose commit has no allocator state, and a flush then needs redb repair on open. Hence the retry loop. Core can't hit it (mutations hold the epoch read lock, `Meta::commit` runs under the write lock); `Meta`'s contract holds anyway, tested by `chonkfs-meta/tests/commit_race.rs` with the gap widened by a test hook (fails "redb needed repair" 3/3 without the loop).
+- **Designs measured** (planner probe on a copy of the WIP; release, SimDisk; blocks = non-hole 16 KiB metadata blocks):
+
+  | | before: QR every txn | A: None + QR every 64th | B: A + background txns QR | **C: one-phase + boundary (chosen)** |
+  |---|---:|---:|---:|---:|
+  | single-row txn + commit share, µs | 66.4–67.3 | 19.5–19.7 | 19.5–19.7 | 28.4–28.9 |
+  | fill, µs per txn, 13.2k files | 94.7–96.6 | ≈ B | 46.4–47.3 | 56.3–57.0 |
+  | blocks after squeeze + compact, 3.3k / 13.2k / 36.3k files | 95 / 282 / 671 | 133 / 342 / 730 | 95 / 282 / 673 | 93 / 280 / 670 |
+  | blocks after fill, same scales | 65 / 234 / 623 | 72 / 241 / 630 | 72 / 241 / 630 | 63 / 231 / 621 |
+  | compact.rs rm-rf slack (limit 320 KiB) | 176 KiB | 368 KiB FAIL | 432 KiB FAIL | 208 KiB |
+
+  B wins ≈ 1.5 % more copy-in speed (extrapolated, below the bench's ±2 % spread) but fails the compact.rs bound without a second boundary, and needs a class split and the K counter. K = 1 gives no gain.
+- **Measured on the merged code** (step 2 tests; release, SimDisk):
+  - cost (`chonkfs-meta/tests/txn_cost.rs`, single-row update on a 40,000-row table, `Meta::commit` share included, two runs): quick repair each 69.4 / 69.9 µs (transaction alone 66.1 / 66.4), one-phase + boundary 29.3 / 29.8 µs (26.8 / 27.0); ratio 0.422 / 0.427 (gate ≤ 0.5);
+  - space (`chonkfs-core/tests/meta_space.rs`, 3,300 files, squeeze 2 threads + compact): after fill 63 vs 64 blocks (2,105,344 vs 2,138,112 B stored), after squeeze + compact 93 vs 95 (3,096,576 vs 3,153,920 B); gate ≤ 1.02×;
+  - compact.rs rm-rf slack 212,992 B (limit 327,680), debug and release;
+  - race (`commit_race.rs`): 10 consecutive runs clean; with the widened gap 5–14 of 50 commits per run retried the boundary.
+  - Production effect is step 3's to measure (bench E1/E4); UNVERIFIED until then.
+- `crates/chonkfs-core/tests/compact.rs`: the rm-rf test's residue is now `saturating_sub`: the compacted image's metadata (180,224 B) can end below the uncompacted empty fixture's (188,416 B), which underflowed in debug and wrapped (passing vacuously) in release. Bounds unchanged.
+- **Follow-on rule for step 4:** redb's `Database::compact()` commits bypass `begin_write` and record no allocator state, so `Meta::compact()` must make an unconditional quick-repair commit after it (not the skip-guarded `publish`).

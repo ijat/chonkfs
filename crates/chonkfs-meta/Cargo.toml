@@ -8,7 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-# Test hooks (the durable-commit interval) for this and other crates' tests.
+# Test hooks (quick repair on every transaction, a race point, boundary
+# count) for this and other crates' tests.
 testing = []
 
 [dependencies]

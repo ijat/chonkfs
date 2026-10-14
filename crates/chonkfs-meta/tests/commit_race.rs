@@ -1,19 +1,19 @@
 //! Store commits racing a writer (I-CAPTURE, I-COVER).
 //!
-//! One thread commits single-row write transactions while another calls
-//! [`Meta::commit`] over and over. Most of the writer's transactions are
-//! non-durable inside redb, and every [`chonkfs_meta::DURABLE_EVERY`]-th is
-//! durable; either may run right up to a commit. After every commit, a copy
-//! of the image must open without redb repair, hold a prefix of the
-//! writer's rows, and hold every row whose transaction finished before the
-//! commit began.
+//! One thread commits single-row write transactions (one-phase inside redb,
+//! no allocator state) while another calls [`Meta::commit`] over and over;
+//! a transaction may run right up to a commit, or land in the gap after a
+//! boundary commit, which `Meta::commit` must then repeat. After every
+//! commit, a copy of the image must open without redb repair, hold a prefix
+//! of the writer's rows, and hold every row whose transaction finished
+//! before the commit began.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
@@ -67,18 +67,23 @@ impl Drop for Unblock<'_> {
     }
 }
 
-fn race(durable_every: u64) {
+/// Runs the race; `gap` widens the window between a boundary commit and the
+/// writer slot `Meta::commit` takes next. Returns how many commits retried
+/// the boundary (made more than one).
+fn race(gap: Option<Duration>) -> usize {
     let disk = SimDisk::new();
     let store = Arc::new(Store::create(disk.clone(), CreateOptions::default()).unwrap());
     let mut meta = Meta::create(store).unwrap();
-    meta.set_durable_every(NonZeroU64::new(durable_every).unwrap());
+    if let Some(gap) = gap {
+        meta.set_race_hook(move |_| thread::sleep(gap));
+    }
     let per = TXNS / COMMITS as u64;
     // Transactions finished, and how far the writer may go: it stays at
     // most two windows ahead, so every commit races a running writer
     // without the committer's checks falling far behind.
     let done = AtomicU64::new(0);
     let allowed = AtomicU64::new(0);
-    thread::scope(|s| {
+    let retried = thread::scope(|s| {
         let writer = s.spawn(|| {
             for key in 0..TXNS {
                 while key >= allowed.load(Ordering::Acquire) {
@@ -96,7 +101,7 @@ fn race(durable_every: u64) {
         // If a check below panics, let the writer finish so the scope can
         // join it and report the panic.
         let _unblock = Unblock(&allowed);
-        let mut raced = 0;
+        let (mut raced, mut retried) = (0, 0);
         for i in 0..COMMITS as u64 {
             allowed.store(TXNS.min((i + 2) * per), Ordering::Release);
             while done.load(Ordering::Acquire) < (i + 1) * per {
@@ -104,9 +109,14 @@ fn race(durable_every: u64) {
                 thread::yield_now();
             }
             let before = done.load(Ordering::Acquire);
+            let boundaries = meta.boundaries();
             meta.commit().unwrap();
             let after = done.load(Ordering::Acquire);
             raced += usize::from(after > before);
+            // A commit makes no boundary when nothing began since the last
+            // one, one normally, and another for every writer that slipped
+            // in after one.
+            retried += usize::from(meta.boundaries() - boundaries > 1);
             let rows = committed_rows(disk.image());
             assert!(
                 rows >= before,
@@ -119,24 +129,34 @@ fn race(durable_every: u64) {
                 "commit has rows not yet begun: {rows} > {after} + 1"
             );
         }
-        eprintln!("{raced} of {COMMITS} commits overlapped a writer transaction");
+        eprintln!(
+            "{raced} of {COMMITS} commits overlapped a writer transaction, \
+             {retried} retried the boundary"
+        );
         // A run where the writer never got in during a commit tests nothing.
         assert!(raced > 0, "no commit raced the writer");
+        retried
     });
     assert_eq!(done.load(Ordering::Acquire), TXNS);
     let store = meta.close().unwrap();
     Arc::into_inner(store).unwrap().close().unwrap();
     assert_eq!(committed_rows(disk.image()), TXNS, "close lost rows");
+    retried
 }
 
+/// (c1) Default timing.
 #[test]
 fn commits_racing_a_writer_capture_a_prefix() {
-    race(chonkfs_meta::DURABLE_EVERY);
+    race(None);
 }
 
-/// Durable transactions as often as possible short of all of them, so many
-/// commits meet one.
+/// (c2) A writer's commit lands in the gap after a boundary commit, so
+/// `Meta::commit` must make another boundary before it flushes.
 #[test]
-fn commits_racing_frequent_durable_transactions_capture_a_prefix() {
-    race(2);
+fn commits_retry_the_boundary_when_a_writer_slips_in() {
+    // A run without a retry tests nothing.
+    assert!(
+        race(Some(Duration::from_micros(150))) > 0,
+        "no commit retried"
+    );
 }

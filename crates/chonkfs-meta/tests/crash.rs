@@ -4,8 +4,8 @@
 //! image must open with redb at a store commit the workload made (or the one
 //! in flight), with the exact table contents of that round, no redb repair,
 //! and every rollback root intact. Two shapes: two transactions per round,
-//! and 150 per round, so most are non-durable inside redb and some of the
-//! periodic durable ones ([`chonkfs_meta::DURABLE_EVERY`]) land mid-round.
+//! and 150 per round, one-phase commits inside redb that each store commit
+//! must capture through its quick-repair boundary.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
@@ -234,7 +234,7 @@ fn redb_survives_power_cut_at_every_write() {
     power_cut_at_every_write(TWO);
 }
 
-/// Most transactions are non-durable inside redb; each store commit must
+/// Many one-phase transactions per store commit; each store commit must
 /// still capture all of them (the boundary commit) and nothing else.
 #[test]
 fn redb_survives_power_cut_with_many_transactions_per_commit() {
