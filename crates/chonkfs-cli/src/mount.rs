@@ -133,6 +133,7 @@ fn mount_options(target: &Target, args: &Args) -> MountOptions {
         mountpoint: target.mountpoint.clone(),
         volume_name: target.stem.clone(),
         read_only: args.read_only,
+        local: false,
         attr_timeout: Duration::from_secs(1),
         entry_timeout: Duration::from_secs(1),
     }

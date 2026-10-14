@@ -377,7 +377,8 @@ pub(crate) fn safe_volume_name(name: &str) -> String {
 }
 
 /// The argument vector for `fuse_session_new` (plan D24): FSKit backend,
-/// volume name, `ro` when read-only. No `fsname=` (ignored, P15) and no
+/// volume name, `ro` when read-only, `local` when asked for (the caller
+/// decides; the adapter adds no policy). No `fsname=` (ignored, P15) and no
 /// `default_permissions` (no effect, P5).
 pub(crate) fn mount_args(opts: &MountOptions) -> Result<Vec<CString>, MountError> {
     let mut args = vec![
@@ -390,6 +391,10 @@ pub(crate) fn mount_args(opts: &MountOptions) -> Result<Vec<CString>, MountError
     if opts.read_only {
         args.push("-o".to_owned());
         args.push("ro".to_owned());
+    }
+    if opts.local {
+        args.push("-o".to_owned());
+        args.push("local".to_owned());
     }
     args.into_iter()
         .map(|a| {
@@ -708,6 +713,7 @@ mod tests {
             mountpoint: PathBuf::from("/tmp/m"),
             volume_name: name.into(),
             read_only,
+            local: false,
             attr_timeout: Duration::from_secs(1),
             entry_timeout: Duration::from_secs(1),
         }
@@ -734,6 +740,28 @@ mod tests {
         );
         let ro = mount_args(&opts("x", true)).map(strings);
         assert!(ro.is_ok_and(|a| a.ends_with(&["-o".to_owned(), "ro".to_owned()])));
+    }
+
+    #[test]
+    fn mount_args_mark_local_volumes() {
+        let mut o = opts("Photos", false);
+        o.local = true;
+        let args = mount_args(&o).map(strings);
+        assert_eq!(
+            args,
+            Ok(vec![
+                "chonkfs".to_owned(),
+                "-o".into(),
+                "backend=fskit".into(),
+                "-o".into(),
+                "volname=Photos".into(),
+                "-o".into(),
+                "local".into(),
+            ])
+        );
+        o.read_only = true;
+        let both = mount_args(&o).map(strings);
+        assert!(both.is_ok_and(|a| a[5..] == ["-o", "ro", "-o", "local"]));
     }
 
     #[test]

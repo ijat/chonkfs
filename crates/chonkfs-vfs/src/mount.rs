@@ -17,6 +17,12 @@ pub struct MountOptions {
     pub volume_name: String,
     /// Refuse all changes at the mount, whatever the volume says.
     pub read_only: bool,
+    /// Ask the system to treat the volume as a local disk rather than a
+    /// server volume. On macOS that is what lets Finder list it (given a
+    /// DiskArbitration probe that recognises it), and it brings Spotlight,
+    /// fseventsd and the Trash with it. Backends without such a notion
+    /// ignore it.
+    pub local: bool,
     /// How long the kernel may cache attributes, for backends that honour it.
     pub attr_timeout: Duration,
     /// How long the kernel may cache name lookups, for backends that honour it.

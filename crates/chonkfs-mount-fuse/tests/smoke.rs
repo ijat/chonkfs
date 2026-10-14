@@ -213,6 +213,7 @@ fn mount(image: &Image) -> Mounted {
         mountpoint: mnt.clone(),
         volume_name: "chonkfs-smoke".into(),
         read_only: false,
+        local: false,
         attr_timeout: Duration::from_secs(1),
         entry_timeout: Duration::from_secs(1),
     };
