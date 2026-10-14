@@ -1,0 +1,89 @@
+chonkfs bundles third-party C code. This file reproduces the notices that code
+requires. Any binary distribution of chonkfs must include it.
+
+chonkfs itself is licensed under either Apache-2.0 or MIT (LICENSE-APACHE,
+LICENSE-MIT).
+
+
+================================================================================
+libzstd 1.5.7 (bundled by the zstd-sys 2.1.1+zstd.1.5.7 crate)
+================================================================================
+
+libzstd is offered under both the BSD license below and GPLv2. chonkfs uses it
+under the BSD license. The text that follows is the LICENSE file of the bundled
+source, unchanged.
+
+BSD License
+
+For Zstandard software
+
+Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+ * Neither the name Facebook, nor Meta, nor the names of its contributors may
+   be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+================================================================================
+liblzma from XZ Utils 5.8.4 (bundled by the liblzma-sys 0.4.9 crate)
+================================================================================
+
+Only the liblzma library sources (and XZ Utils' tuklib_cpucores.c and
+tuklib_physmem.c helpers) are compiled in; the command-line tools are not.
+Every one of those source files carries "SPDX-License-Identifier: 0BSD" and
+XZ Utils' COPYING states that liblzma is under the BSD Zero Clause License
+(0BSD), which requires no notice. Its text is given here for reference.
+
+Permission to use, copy, modify, and/or distribute this
+software for any purpose with or without fee is hereby granted.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL
+WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL
+THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR
+CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
+NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
+CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+
+================================================================================
+BLAKE3 C and assembly implementations (bundled by the blake3 1.8.7 crate)
+================================================================================
+
+The blake3 crate declares "CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH
+LLVM-exception". chonkfs uses it under CC0-1.0 (public domain dedication),
+which requires no notice. The licence texts are LICENSE_CC0, LICENSE_A2 and
+LICENSE_A2LLVM in the crate.
+
+
+================================================================================
+Not bundled
+================================================================================
+
+macFUSE's libfuse is linked dynamically and is not distributed with chonkfs.
+
+The Rust crates chonkfs depends on are licensed under MIT and/or Apache-2.0
+(and similar permissive terms). Their full notices will be added to this file
+when chonkfs binaries are first distributed.
