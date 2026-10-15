@@ -66,8 +66,9 @@ enum Command {
     },
     /// Enable the features of this chonkfs version on an existing image (only
     /// `create` and this command ever set feature bits; mounting never does).
-    /// After it, chonkfs older than 0.2.0 can no longer open the image. The
-    /// image must not be mounted.
+    /// After it, older chonkfs can no longer open the image (it says which,
+    /// per feature: `packed` needs 0.2.0, `compressed-meta` 0.3.0). There is
+    /// no downgrade: keep a copy first. The image must not be mounted.
     Upgrade {
         /// Image to upgrade.
         path: PathBuf,

@@ -75,7 +75,7 @@ chonkfs eject /Volumes/work    # unmount and wait until the image is closed
 chonkfs check work.chonk       # verify headers, every metadata copy, allocator, database, file system
 chonkfs squeeze work.chonk     # unmounted: compress, pack and deduplicate everything now (--threads N)
 chonkfs squeeze --compact work.chonk   # ...and shrink the file to its live data; keeps only the newest rollback slot
-chonkfs upgrade work.chonk     # image made by chonkfs 0.1.0: enable the features of this version (--dry-run to look)
+chonkfs upgrade work.chonk     # image made by an older chonkfs: enable the features of this version (--dry-run to look)
 ```
 
 `chonkfs mount` runs in the background and prints `mounted …` once the volume is live; `--foreground` serves in the terminal (Ctrl-C unmounts), `--readonly` refuses all changes, `--sync` makes every change durable before it returns (much slower), `--no-squeeze` turns off background squeeze. Logs go to `~/Library/Logs/chonkfs/`.
@@ -84,7 +84,7 @@ Every command says what it is doing: results on stdout, steps (`• …`) and pr
 
 While a writable volume is mounted and has had no requests for 30 s, chonkfs squeezes files that haven't changed for 5 minutes: compresses, packs and deduplicates them, at most 64 MiB per pass, using half the cores. Any request stops a pass before its next step; what it finished stays. Each pass that changed something is one commit, so it takes one of the 8 rollback slots. Squeezing never changes anything you can see (names, sizes, times, contents); a write to a squeezed file turns the touched 1 MiB (at most) back into plain blocks until it is squeezed again.
 
-Space comes back in steps: deleting or squeezing frees the old data only once the 8 rollback slots have moved past it, so the file shrinks as later commits happen. `chonkfs squeeze --compact` gives it back at once by dropping every rollback slot but the newest (it says so), and leaves up to about 1 MB of slack. `chonkfs create` makes images with the `packed` feature that squeeze needs; `chonkfs upgrade` adds it to an image from chonkfs 0.1.0, after which chonkfs 0.1.x can no longer open it (there is no downgrade, so keep a copy if you may need one).
+Space comes back in steps: deleting or squeezing frees the old data only once the 8 rollback slots have moved past it, so the file shrinks as later commits happen. `chonkfs squeeze --compact` gives it back at once by dropping every rollback slot but the newest (it says so), and leaves up to about 1 MB of slack. `chonkfs create` makes images with the `packed` feature that squeeze needs and, since 0.3.0, `compressed-meta`, which stores the metadata compressed too. `chonkfs upgrade` adds what an older image lacks and says which older chonkfs can no longer open it afterwards (0.1.x for `packed`, 0.2.x for `compressed-meta`); there is no downgrade, so keep a copy if you may need one. On an upgraded image metadata is compressed as it changes, and `chonkfs squeeze --compact` converts the rest at once.
 
 ### When your data reaches the disk
 
@@ -108,7 +108,7 @@ If the chonkfs process dies without unmounting (for example `kill -9`), macOS ca
 
 ### Performance today
 
-Compression, measured on that same tree after `chonkfs squeeze --compact` (milestone 4, pending review): 325 MB of files become a **97 MB image, 3.3× smaller** (the files alone squeeze 5.2×; metadata is 26% of the image and is not compressed yet), squeeze plus compaction took 8.3 s on 10 cores, and reads are as fast as from an unsqueezed volume. Unsqueezed, the image is 1.4× the data. Details: [`DECISIONS.md`](DECISIONS.md) → Milestone 4 — benchmark.
+Compression, measured on that same tree after `chonkfs squeeze --compact` (0.3.0 build, median of 3): 325 MB of files become an **80 MB image, 4.06× smaller** (the files alone squeeze 5.2× and take 63 MB; the metadata, compressed 2.1× since 0.3.0, takes 14 MB; milestone 4 without metadata compression gave 97 MB, 3.3×), squeeze plus compaction took 9.4 s on 10 cores, and reads are as fast as from an unsqueezed volume. After `rm -rf` of the whole tree, `squeeze --compact` shrinks the image to 100 KiB. Unsqueezed, the image is 1.4× the data. Details: [`DECISIONS.md`](DECISIONS.md) → Milestone 4 — benchmark and Follow-ups — Phase B results.
 
 First measurement against APFS (a 36,069-file React/Vite tree, 325 MB, copied in and then scanned, searched, type-checked and built; median of 3): `tsc` 2.3x slower, `vite build` 3.9x, `rg` 11.7x, `git status` 11.5x, copy-in 33x, `rm -rf` 30x, `find` 47x, `du` 95x. Every call crosses FSKit (about 145 µs per `stat` against 1.4 µs on APFS); the profile shows where the time goes (DECISIONS.md → Pre-M4 profile) and nothing has been tuned since. Details: [`DECISIONS.md`](DECISIONS.md) → Milestone 3 — benchmark vs APFS; method in [`bench/README.md`](bench/README.md).
 

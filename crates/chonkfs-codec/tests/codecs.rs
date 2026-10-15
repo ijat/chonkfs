@@ -103,6 +103,25 @@ fn zstd_frames_record_the_content_size() {
     );
 }
 
+/// The fast level (metadata blocks) makes one frame with the content size,
+/// deterministically, that the ordinary zstd decoder reads back.
+#[test]
+fn zstd_fast_frames_round_trip_deterministically() {
+    let data = text(16384);
+    let frame = Zstd.compress_fast(&data).unwrap();
+    assert_eq!(frame, Zstd.compress_fast(&data).unwrap());
+    assert!(frame.len() < data.len());
+    assert_eq!(
+        zstd::zstd_safe::get_frame_content_size(&frame).unwrap(),
+        Some(16384)
+    );
+    assert_eq!(Zstd.decompress(&frame, data.len()).unwrap(), data);
+    assert!(matches!(
+        Zstd.compress_fast(&vec![0; MAX_PACK_RAW_LEN as usize + 1]),
+        Err(CodecError::TooLarge)
+    ));
+}
+
 /// Every codec refuses a length above the pack limit before allocating for it.
 #[test]
 fn oversized_lengths_are_refused_up_front() {

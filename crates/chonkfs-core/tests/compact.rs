@@ -13,12 +13,14 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use chonkfs_core::testing::{
-    Fixture, committed_sequence, fixture_with, force_commit, image_space, is_bg_dirty, is_dirty,
-    mappings, namespace_rows, pack_file_as, pack_rows, ref_problems, reopen, set_race_hook,
-    verify_image, while_squeezing,
+    Fixture, committed_sequence, fixture_featured, fixture_with, force_commit, image_space,
+    is_bg_dirty, is_dirty, mappings, namespace_rows, pack_file_as, pack_rows, ref_problems, reopen,
+    set_race_hook, verify_image, while_squeezing,
 };
 use chonkfs_core::{CompactReport, CoreError, SqueezeOptions, Volume};
-use chonkfs_format::{CodecId, Level, Mapping, ROOT_RING_LEN};
+use chonkfs_format::{
+    CREATE_FEATURES, CodecId, FeatureSet, INCOMPAT_PACKED, Level, Mapping, ROOT_RING_LEN,
+};
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{OpenOptions, Store, StoreError};
 use chonkfs_vfs::{Filesystem, Ino, VfsError};
@@ -454,4 +456,220 @@ fn compact_refuses_a_volume_that_served_a_session() {
         Store::open(SimDisk::from_image(disk.image()), OpenOptions::default()).unwrap();
     assert!(open.was_clean);
     assert!(store.header().unwrap().roots.len() > 1);
+}
+
+// ---- the compaction fixed point (I-COMPACT-FIX) ----
+
+/// How far a second `compact` right after the first may move the file.
+const FIXED_POINT: u64 = 64 * 1024;
+const TREE_DIRS: u64 = 200;
+const TREE_FILES_PER_DIR: u64 = 15;
+
+/// A tree big enough that redb has a lot to shrink once it is deleted:
+/// `TREE_DIRS` directories of small text files, squeezed and committed.
+fn wide_squeezed_tree(v: &Volume) {
+    for d in 0..TREE_DIRS {
+        let dir = mkdir(v, ROOT, &format!("d{d}"));
+        for f in 0..TREE_FILES_PER_DIR {
+            let seed = d * TREE_FILES_PER_DIR + f;
+            file_with(
+                v,
+                dir,
+                &format!("f{f}.txt"),
+                &text(seed % 50, 200 + (seed as usize * 131) % 6000),
+            );
+        }
+        if d % 20 == 19 {
+            v.commit_now().unwrap();
+        }
+    }
+    v.commit_now().unwrap();
+    let r = v
+        .squeeze(&SqueezeOptions {
+            threads: 2,
+            ..SqueezeOptions::default()
+        })
+        .unwrap();
+    assert!(r.packs > 0, "{r:?}");
+}
+
+/// Compacts the closed or committed `image` again; returns the report and
+/// the compacted image.
+fn compact_image(image: Vec<u8>) -> (CompactReport, Vec<u8>) {
+    let clock = Arc::new(chonkfs_core::ManualClock::new(chonkfs_core::testing::START));
+    let (disk, v) = reopen(image, &clock);
+    let report = v.compact().unwrap();
+    let image = disk.image();
+    assert_eq!(report.len_after, image.len() as u64);
+    let verified = verify_image(image.clone());
+    assert!(verified.is_ok(), "{:?}", verified.problems);
+    (report, image)
+}
+
+/// Non-hole metadata blocks of a committed image, checking that it opens
+/// without redb repair.
+fn metadata_blocks(image: Vec<u8>) -> u64 {
+    metadata_shape(image).0
+}
+
+/// Non-hole metadata blocks and redb's logical length in a committed
+/// image, checking that it opens without redb repair.
+fn metadata_shape(image: Vec<u8>) -> (u64, u64) {
+    let (store, _) = Store::open(
+        SimDisk::from_image(image),
+        OpenOptions {
+            writable: false,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let mut meta = chonkfs_meta::Meta::open(Arc::new(store)).unwrap();
+    assert!(!meta.repaired_on_open(), "redb needed repair");
+    let r = meta.verify().unwrap();
+    (r.blocks as u64, r.logical_len)
+}
+
+/// The report's `meta_len_after` is redb's length in the closed image,
+/// and that file is no longer than its non-hole blocks plus a few pages:
+/// the passes' transactions regrow redb's file after its compaction (it
+/// has no free page left, so redb doubles it), and the second compaction
+/// at the close must trim that again.
+fn assert_meta_trimmed(report: &CompactReport, image: Vec<u8>, what: &str) {
+    let (blocks, len) = metadata_shape(image);
+    assert_eq!(report.meta_len_after, len, "{what}: report vs closed image");
+    assert!(
+        len <= blocks * chonkfs_meta::BLOCK_SIZE as u64 + 4 * chonkfs_meta::BLOCK_SIZE as u64,
+        "{what}: closed redb file {len} B for {blocks} non-hole blocks: regrown with holes"
+    );
+}
+
+fn assert_fixed_point(first: &CompactReport, second: &CompactReport, what: &str) {
+    println!("{what}: first {first:?}, second {second:?}");
+    assert_eq!(second.len_before, first.len_after, "{what}");
+    assert!(
+        first.len_after.abs_diff(second.len_after) <= FIXED_POINT,
+        "{what}: a second compact moved the file {} -> {} (more than {FIXED_POINT})",
+        first.len_after,
+        second.len_after
+    );
+}
+
+#[test]
+fn a_second_compact_finds_nothing_to_gain() {
+    let f = quiet();
+    wide_squeezed_tree(&f.vol);
+    let tree = snapshot(&f.vol);
+    let disk = f.disk.clone();
+    let first = f.vol.compact().unwrap();
+    assert!(first.meta_len_after <= first.meta_len_before, "{first:?}");
+    assert_meta_trimmed(&first, disk.image(), "populated");
+    let (second, image) = compact_image(disk.image());
+    // Margin: since the close compacts redb a second time (review fix round 1), the second
+    // compact moves the file 49,152 B on this tree (1,269,760 -> 1,220,608; 24,576 B before),
+    // against the FIXED_POINT bound of 64 KiB. The cause: the close's last flush places the
+    // rewritten blocks' new copies first-fit while the old ones are still pinned.
+    assert_fixed_point(&first, &second, "populated");
+    metadata_blocks(image.clone());
+    let (_, v) = reopen(image, &f.clock);
+    assert_eq!(snapshot(&v), tree);
+}
+
+#[test]
+fn compact_after_deleting_a_wide_tree_reaches_its_fixed_point_at_once() {
+    // What a fresh image comes to.
+    let empty = quiet();
+    force_commit(&empty.vol);
+    let empty_disk = empty.disk.clone();
+    let fresh = empty.vol.compact().unwrap().len_after;
+    metadata_blocks(empty_disk.image());
+
+    let f = quiet();
+    wide_squeezed_tree(&f.vol);
+    for name in names(&f.vol, ROOT) {
+        remove_tree(&f.vol, ROOT, &name);
+    }
+    assert_eq!(names(&f.vol, ROOT), Vec::<String>::new());
+    let disk = f.disk.clone();
+    f.vol.close().unwrap();
+
+    let (first, image) = compact_image(disk.image());
+    assert!(
+        first.meta_len_after < first.meta_len_before,
+        "redb gave its free pages back: {first:?}"
+    );
+    assert_meta_trimmed(&first, image.clone(), "deleted");
+    let blocks = metadata_blocks(image.clone());
+    let space = image_space(image.clone());
+    assert_eq!(space.data, 0, "{space:?}");
+    let bound = fresh + FIXED_POINT + 2 * 16 * 1024 * blocks;
+    println!("after rm + compact: fresh {fresh}, {blocks} metadata blocks, {space:?}");
+    assert!(
+        first.len_after <= bound,
+        "deleted tree compacts to {} > fresh {fresh} + {FIXED_POINT} + 2 x 16 KiB x {blocks} blocks",
+        first.len_after
+    );
+    let (second, _) = compact_image(image);
+    assert_fixed_point(&first, &second, "deleted");
+}
+
+/// `(compressed blocks, raw blocks a compact would still compress)` of a
+/// committed image, opened writable as `Meta` alone.
+fn metadata_compression(image: Vec<u8>) -> (usize, usize) {
+    let (store, _) = Store::open(
+        SimDisk::from_image(image),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let mut meta = chonkfs_meta::Meta::open(Arc::new(store)).unwrap();
+    let coded = meta.verify_with(&[]).unwrap().coded_blocks;
+    (coded, meta.recompress().unwrap())
+}
+
+/// An image made before `compressed-meta` (raw blocks), upgraded: one
+/// compact stores every block that compresses compressed (redb's own
+/// compaction rewrites only some of them), and a second compact is still
+/// within the fixed point.
+#[test]
+fn one_compact_converts_an_upgraded_image_and_reaches_its_fixed_point() {
+    let f = fixture_featured(
+        false,
+        FeatureSet {
+            incompat: INCOMPAT_PACKED,
+            ..FeatureSet::default()
+        },
+    );
+    wide_squeezed_tree(&f.vol);
+    let tree = snapshot(&f.vol);
+    let disk = f.disk.clone();
+    f.vol.close().unwrap();
+    // What `chonkfs upgrade` does.
+    let disk = SimDisk::from_image(disk.image());
+    let (store, _) = Store::open(
+        disk.clone(),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    store
+        .enable_features(CREATE_FEATURES.difference(&store.features().unwrap()))
+        .unwrap();
+    store.close().unwrap();
+    let img = disk.image();
+    let (coded, raw) = metadata_compression(img.clone());
+    assert_eq!(coded, 0);
+    assert!(raw > 50, "{raw} raw blocks that compress");
+
+    let (first, image) = compact_image(img);
+    let (coded, raw) = metadata_compression(image.clone());
+    println!("upgraded: {coded} blocks compressed, {raw} left");
+    assert!(coded > 50 && raw == 0, "{coded} compressed, {raw} left");
+    let (second, image) = compact_image(image);
+    assert_fixed_point(&first, &second, "upgraded");
+    let (_, v) = reopen(image, &f.clock);
+    assert_eq!(snapshot(&v), tree);
 }

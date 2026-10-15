@@ -21,19 +21,26 @@ pub struct FeatureSet {
 /// build can't read that data or keep its reference counts, so it must refuse.
 pub const INCOMPAT_PACKED: u64 = 1 << 0;
 
+/// `incompat` bit 1, `compressed-meta` (chonkfs 0.3.0): metadata blocks may
+/// be stored compressed or transformed, and the page table is record kind 3,
+/// which names each block's codec and transform. An older build would hand
+/// the stored bytes to redb as pages, so it must refuse.
+pub const INCOMPAT_COMPRESSED_META: u64 = 1 << 1;
+
 /// What this build understands.
 pub const KNOWN: FeatureSet = FeatureSet {
     compat: 0,
     ro_compat: 0,
-    incompat: INCOMPAT_PACKED,
+    incompat: INCOMPAT_PACKED | INCOMPAT_COMPRESSED_META,
 };
 
-/// The bits `chonkfs create` sets on a new image (0.2.0 and later). Existing
-/// images only gain them through an explicit upgrade, never by being opened.
+/// The bits `chonkfs create` sets on a new image: every bit this build
+/// knows (0.3.0: `packed | compressed-meta`). Existing images only gain
+/// them through an explicit upgrade, never by being opened.
 pub const CREATE_FEATURES: FeatureSet = FeatureSet {
     compat: 0,
     ro_compat: 0,
-    incompat: INCOMPAT_PACKED,
+    incompat: INCOMPAT_PACKED | INCOMPAT_COMPRESSED_META,
 };
 
 /// How a reader may use an image, given its feature bits.
@@ -92,6 +99,12 @@ impl FeatureSet {
         self.incompat & INCOMPAT_PACKED != 0
     }
 
+    /// Whether the `compressed-meta` feature is set: metadata blocks may be
+    /// stored compressed, and the page table may be record kind 3.
+    pub fn has_compressed_meta(&self) -> bool {
+        self.incompat & INCOMPAT_COMPRESSED_META != 0
+    }
+
     /// The set in words for `check` and `upgrade`: feature names, bits this
     /// build doesn't name as `<set> 0x…`, or `none`.
     pub fn describe(&self) -> String {
@@ -99,10 +112,13 @@ impl FeatureSet {
         if self.incompat & INCOMPAT_PACKED != 0 {
             parts.push("packed".to_owned());
         }
+        if self.has_compressed_meta() {
+            parts.push("compressed-meta".to_owned());
+        }
         for (set, bits, named) in [
             ("compat", self.compat, 0),
             ("ro_compat", self.ro_compat, 0),
-            ("incompat", self.incompat, INCOMPAT_PACKED),
+            ("incompat", self.incompat, KNOWN.incompat),
         ] {
             if bits & !named != 0 {
                 parts.push(format!("{set} {:#x}", bits & !named));
@@ -137,20 +153,27 @@ mod tests {
     #[test]
     fn feature_bits_are_pinned_forever() {
         assert_eq!(INCOMPAT_PACKED, 1);
-        assert_eq!(KNOWN.incompat, 1);
+        assert_eq!(INCOMPAT_COMPRESSED_META, 2);
+        assert_eq!(KNOWN.incompat, 3);
         assert_eq!((KNOWN.compat, KNOWN.ro_compat), (0, 0));
         assert_eq!(CREATE_FEATURES, KNOWN);
     }
 
     #[test]
-    fn packed_images_are_read_write_and_other_incompat_bits_are_refused() {
-        let packed = FeatureSet {
-            incompat: INCOMPAT_PACKED,
-            ..FeatureSet::default()
-        };
-        assert_eq!(packed.access(&KNOWN), Access::ReadWrite);
-        // Every incompat bit but 0 is unknown to this build.
-        for bit in 1..64 {
+    fn known_images_are_read_write_and_other_incompat_bits_are_refused() {
+        for incompat in [
+            INCOMPAT_PACKED,
+            INCOMPAT_COMPRESSED_META,
+            INCOMPAT_PACKED | INCOMPAT_COMPRESSED_META,
+        ] {
+            let image = FeatureSet {
+                incompat,
+                ..FeatureSet::default()
+            };
+            assert_eq!(image.access(&KNOWN), Access::ReadWrite);
+        }
+        // Every incompat bit but 0 and 1 is unknown to this build.
+        for bit in 2..64 {
             let image = FeatureSet {
                 incompat: INCOMPAT_PACKED | (1 << bit),
                 ..FeatureSet::default()
@@ -166,7 +189,10 @@ mod tests {
 
     #[test]
     fn set_algebra() {
-        let packed = CREATE_FEATURES;
+        let packed = FeatureSet {
+            incompat: INCOMPAT_PACKED,
+            ..FeatureSet::default()
+        };
         let other = FeatureSet {
             compat: 1 << 2,
             ro_compat: 1 << 4,
@@ -187,7 +213,7 @@ mod tests {
     #[test]
     fn describe_names_known_bits_and_shows_unknown_ones() {
         assert_eq!(FeatureSet::default().describe(), "none");
-        assert_eq!(CREATE_FEATURES.describe(), "packed");
+        assert_eq!(CREATE_FEATURES.describe(), "packed, compressed-meta");
         let odd = FeatureSet {
             compat: 1,
             ro_compat: 2,
@@ -197,6 +223,12 @@ mod tests {
             odd.describe(),
             "packed, compat 0x1, ro_compat 0x2, incompat 0x4"
         );
+        let both = FeatureSet {
+            incompat: INCOMPAT_PACKED | INCOMPAT_COMPRESSED_META | 8,
+            ..FeatureSet::default()
+        };
+        assert_eq!(both.describe(), "packed, compressed-meta, incompat 0x8");
+        assert!(both.has_compressed_meta() && !odd.has_compressed_meta());
     }
 
     #[test]

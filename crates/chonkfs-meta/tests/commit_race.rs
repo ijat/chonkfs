@@ -51,7 +51,7 @@ fn committed_rows(image: Vec<u8>) -> u64 {
     let mut meta = Meta::open(Arc::new(store)).unwrap();
     assert!(!meta.repaired_on_open(), "redb needed repair");
     let n = {
-        let read = meta.db().begin_read().unwrap();
+        let read = meta.db().unwrap().begin_read().unwrap();
         match read.open_table(T) {
             Ok(t) => {
                 let n = t.len().unwrap();
@@ -108,19 +108,19 @@ struct Progress {
 }
 
 impl Progress {
-    /// Whether the writer is inside a transaction it hasn't finished: past
-    /// the start, waiting for the slot or holding it.
-    fn writer_inside(&self) -> bool {
-        self.started.load(Ordering::Acquire) > self.done.load(Ordering::Acquire)
-    }
-
-    /// Lets the writer start one more transaction, then waits for it to ask
-    /// for the slot. Returns the number of the transaction it is inside.
+    /// Lets the writer start one more transaction, then waits until it has
+    /// started it (it is about to ask for the slot, or has it). Returns that
+    /// transaction's number, counted from 1 like `started` and `done`.
+    ///
+    /// Counted from `started`, not `done`: a transaction already started
+    /// may have committed inside redb (before what the caller is checking)
+    /// without being counted done yet. The one this waits for started after
+    /// the call, so it began after whatever the caller just did.
     fn wait_for_writer(&self, what: &str) -> u64 {
-        let done = self.done.load(Ordering::Acquire);
-        self.allowed.fetch_max(done + 2, Ordering::AcqRel);
-        wait_until(what, || self.started.load(Ordering::Acquire) > done);
-        self.started.load(Ordering::Acquire)
+        let started = self.started.load(Ordering::Acquire);
+        self.allowed.fetch_max(started + 1, Ordering::AcqRel);
+        wait_until(what, || self.started.load(Ordering::Acquire) > started);
+        started + 1
     }
 }
 
@@ -158,11 +158,19 @@ fn race(force: Force) -> usize {
                 }
             }
             (Force::Flush, "meta:before-flush") => {
-                progress.wait_for_writer("the writer to ask for the slot (flush)");
+                // The slot is held here, so only a transaction that
+                // committed before it was taken, and isn't counted yet, may
+                // still be counted: at most one more than now.
+                let done = progress.done.load(Ordering::Acquire);
+                // Room for two more: a writer that isn't blocked shows.
+                progress.allowed.fetch_max(done + 3, Ordering::AcqRel);
+                wait_until("the writer to ask for the slot (flush)", || {
+                    progress.started.load(Ordering::Acquire) > done
+                });
                 // Time for a writer that isn't blocked to finish.
                 thread::sleep(Duration::from_micros(500));
                 assert!(
-                    progress.writer_inside(),
+                    progress.done.load(Ordering::Acquire) <= done + 1,
                     "the writer finished a transaction while the flush held the slot"
                 );
             }
@@ -201,10 +209,13 @@ fn race(force: Force) -> usize {
             // worth of transactions. The commit starts only once it has
             // finished one, so there is always something to publish, and the
             // rest of its window runs beside the commit.
+            // Counted from `started` (see `wait_for_writer`): the transaction
+            // waited for began after the last commit, so it is new.
+            let floor = started.load(Ordering::Acquire);
             let finished = done.load(Ordering::Acquire);
             allowed.store(TXNS.min(finished + WINDOW), Ordering::Release);
             wait_until("the writer to finish a transaction", || {
-                done.load(Ordering::Acquire) > finished
+                done.load(Ordering::Acquire) > floor
             });
             let before = done.load(Ordering::Acquire);
             let started_before = started.load(Ordering::Acquire);

@@ -1,7 +1,9 @@
 //! Power loss at every write and sync of every M4 operation: squeeze (two
 //! threads, one commit or several), a pass that repacks, a relocation pass,
-//! `drop_history`, `compact`, and writes, truncates and unlinks into packed
-//! files.
+//! `drop_history`, `compact` (also of an image upgraded to compressed
+//! metadata, which rewrites its raw blocks compressed), and writes,
+//! truncates and unlinks into packed files. Images get `compressed-meta`
+//! as `create` makes them, so every flush stores compressed blocks.
 //!
 //! Each scenario starts from a closed base image, opens it writable on a
 //! `SimDisk`, and cuts power at the n-th mutating call of the operation (D21:
@@ -35,11 +37,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chonkfs_core::testing::{
-    drop_history, force_commit, mappings, orphans, pack_file_as, ref_problems, reopen,
-    set_race_hook, try_force_commit, verify_image,
+    Fixture, drop_history, fixture, fixture_featured, force_commit, mappings, orphans,
+    pack_file_as, ref_problems, reopen, set_race_hook, try_force_commit, verify_image,
 };
 use chonkfs_core::{ManualClock, SqueezeOptions, Volume, fsck};
-use chonkfs_format::{CodecId, Level, Mapping, ROOT_RING_LEN};
+use chonkfs_format::{
+    CREATE_FEATURES, CodecId, FeatureSet, INCOMPAT_PACKED, Level, Mapping, ROOT_RING_LEN,
+};
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{Backing, OpenOptions, Store};
@@ -106,7 +110,20 @@ impl Scenario {
         setup: impl FnOnce(&Volume, &mut Vec<Tree>),
         op: &OpFn,
     ) -> Self {
-        let f = fixture(false);
+        Self::on(name, rolling, fixture(false), |img| img, setup, op)
+    }
+
+    /// Like [`new`](Self::new), on `f` instead of a new image, with
+    /// `finish` applied to the base image (an upgrade, say) before anything
+    /// runs on it.
+    fn on(
+        name: &'static str,
+        rolling: bool,
+        f: Fixture,
+        finish: impl FnOnce(Vec<u8>) -> Vec<u8>,
+        setup: impl FnOnce(&Volume, &mut Vec<Tree>),
+        op: &OpFn,
+    ) -> Self {
         let mut known = vec![snapshot(&f.vol)];
         setup(&f.vol, &mut known);
         f.vol.commit_now().unwrap();
@@ -117,7 +134,7 @@ impl Scenario {
         // the top of the file, where it blocks trimming).
         let mut sc = Self {
             name,
-            base: f.disk.image(),
+            base: finish(f.disk.image()),
             states: vec![tree],
             known,
             rolling,
@@ -605,6 +622,11 @@ fn compactable(v: &Volume, known: &mut Vec<Tree>) {
 #[test]
 fn compact_survives_power_loss_at_every_write_including_between_its_commits() {
     let op = |vol: Volume, ctx: &mut Ctx<'_>| {
+        // As after `squeeze --compact`'s squeeze: the last redb commit is a
+        // boundary with nothing begun since (the open's orphan purge begins
+        // a transaction), so only `Meta::compact`'s own boundary covers
+        // redb's compaction commits, which record no allocator state.
+        let _ = try_force_commit(&vol);
         let r = vol.compact();
         if !ctx.disk.crashed() {
             let r = r.unwrap();
@@ -612,6 +634,9 @@ fn compact_survives_power_loss_at_every_write_including_between_its_commits() {
                 r.passes >= 2 && r.extents_moved > 0 && r.roots_discarded > 0,
                 "{r:?}"
             );
+            // redb's own compaction ran and shrank its file, so the sweep
+            // covers its writes and the boundary commit after them.
+            assert!(r.meta_len_after < r.meta_len_before, "{r:?}");
         }
         0
     };
@@ -623,6 +648,93 @@ fn compact_survives_power_loss_at_every_write_including_between_its_commits() {
         "rings seen: {:?}",
         sweep.rings
     );
+}
+
+/// Sets the bits a new image gets on a committed image (what `chonkfs
+/// upgrade` does).
+fn upgrade(image: Vec<u8>) -> Vec<u8> {
+    let disk = SimDisk::from_image(image);
+    let (store, _) = Store::open(
+        disk.clone(),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    store
+        .enable_features(CREATE_FEATURES.difference(&store.features().unwrap()))
+        .unwrap();
+    store.close().unwrap();
+    disk.image()
+}
+
+/// Compressed blocks of the image's newest root, and raw blocks a compact
+/// would still rewrite compressed.
+fn metadata_compression(image: Vec<u8>) -> (usize, usize) {
+    let (store, _) = Store::open(
+        SimDisk::from_image(image),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let mut meta = Meta::open(Arc::new(store)).unwrap();
+    let coded = meta.verify_with(&[]).unwrap().coded_blocks;
+    (coded, meta.recompress().unwrap())
+}
+
+/// Golden tree and a few hundred small files in a few directories,
+/// squeezed, nothing deleted: redb's own compaction has little to move, so
+/// most raw blocks reach the compact unchanged and only the recompression
+/// rewrites them.
+fn kept_tree(v: &Volume, known: &mut Vec<Tree>) {
+    golden_tree(v);
+    for d in 0..6u64 {
+        let dir = mkdir(v, ROOT, &format!("k{d}"));
+        for i in 0..50u64 {
+            file_with(
+                v,
+                dir,
+                &format!("f{i}"),
+                &text(i % 7, 200 + 37 * i as usize),
+            );
+        }
+    }
+    commit(v, known);
+    let r = v.squeeze(&squeeze_opts(2, u64::MAX)).unwrap();
+    assert!(r.packs > 0, "{r:?}");
+    commit(v, known);
+}
+
+#[test]
+fn compact_of_an_upgraded_image_survives_power_loss_while_it_recompresses() {
+    let op = |vol: Volume, ctx: &mut Ctx<'_>| {
+        let _ = try_force_commit(&vol);
+        let r = vol.compact();
+        if !ctx.disk.crashed() {
+            r.unwrap();
+            let (coded, raw) = metadata_compression(ctx.disk.image());
+            assert!(coded > 0 && raw == 0, "{coded} compressed, {raw} left");
+        }
+        0
+    };
+    let packed_only = FeatureSet {
+        incompat: INCOMPAT_PACKED,
+        ..FeatureSet::default()
+    };
+    let sc = Scenario::on(
+        "compact-upgraded",
+        false,
+        fixture_featured(false, packed_only),
+        upgrade,
+        kept_tree,
+        &op,
+    );
+    let (coded, raw) = metadata_compression(sc.base.clone());
+    assert!(coded == 0 && raw > 0, "base: {coded} compressed, {raw} raw");
+    assert_survives(&sc, &op);
 }
 
 // ---- user operations on packed files ----

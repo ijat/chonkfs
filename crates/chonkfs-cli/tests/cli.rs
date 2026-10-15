@@ -419,14 +419,19 @@ fn features_of(img: &Path) -> chonkfs_format::FeatureSet {
 }
 
 #[test]
-fn create_sets_the_packed_feature_and_check_says_so() {
+fn create_sets_the_packed_and_compressed_meta_features_and_check_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let img = dir.path().join("a.chonk");
     created(&img);
     assert_eq!(features_of(&img), chonkfs_format::CREATE_FEATURES);
     let o = chonkfs(&["check"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
-    assert!(stdout(&o).contains("\nfeatures  packed\n"), "{}", both(&o));
+    assert!(
+        stdout(&o).contains("\nfeatures  packed, compressed-meta\n"),
+        "{}",
+        both(&o)
+    );
+    assert!(stdout(&o).contains(" blocks compressed, "), "{}", both(&o));
     assert!(stdout(&o).ends_with("OK\n"), "{}", both(&o));
 }
 
@@ -448,12 +453,17 @@ fn upgrade_dry_run_writes_nothing() {
     let before = std::fs::read(&img).unwrap();
     let o = chonkfs(&["upgrade", "--dry-run"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
-    assert!(stdout(&o).contains("would enable packed"), "{}", both(&o));
     assert!(
-        stdout(&o).contains("chonkfs older than 0.2.0 will no longer open this image"),
+        stdout(&o).contains("would enable packed, compressed-meta"),
         "{}",
         both(&o)
     );
+    for line in [
+        "packed: chonkfs older than 0.2.0 will no longer open this image",
+        "compressed-meta: chonkfs older than 0.3.0 will no longer open this image",
+    ] {
+        assert!(stdout(&o).contains(line), "{}", both(&o));
+    }
     assert!(std::fs::read(&img).unwrap() == before, "the file changed");
     assert!(features_of(&img).is_empty());
 }
@@ -465,16 +475,25 @@ fn upgrade_sets_the_bit_once() {
     make_v1_image(&img);
     let o = chonkfs(&["upgrade"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
-    assert!(stdout(&o).contains("enabled packed"), "{}", both(&o));
     assert!(
-        stdout(&o).contains("older than 0.2.0 will no longer open"),
+        stdout(&o).contains("enabled packed, compressed-meta"),
+        "{}",
+        both(&o)
+    );
+    assert!(
+        stdout(&o).contains("older than 0.2.0 will no longer open")
+            && stdout(&o).contains("older than 0.3.0 will no longer open"),
         "{}",
         both(&o)
     );
     assert_eq!(features_of(&img), chonkfs_format::CREATE_FEATURES);
     let o = chonkfs(&["check"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
-    assert!(stdout(&o).contains("\nfeatures  packed\n"), "{}", both(&o));
+    assert!(
+        stdout(&o).contains("\nfeatures  packed, compressed-meta\n"),
+        "{}",
+        both(&o)
+    );
 
     // Second run: nothing to do, and nothing written.
     let before = std::fs::read(&img).unwrap();
@@ -748,6 +767,7 @@ fn squeeze_compact_shrinks_the_file_and_discards_the_rollback_history() {
         both(&o)
     );
     assert!(out.contains("\ncompacted "), "{}", both(&o));
+    assert!(out.contains("\nmetadata  redb file "), "{}", both(&o));
     assert!(out.contains("older roots discarded"), "{}", both(&o));
     let after = std::fs::metadata(&img).unwrap().len();
     assert!(after < before, "{after} >= {before}");
@@ -756,6 +776,31 @@ fn squeeze_compact_shrinks_the_file_and_discards_the_rollback_history() {
     let o = chonkfs(&["check"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
     assert!(stdout(&o).contains("closed cleanly"), "{}", both(&o));
+    // Stored metadata: both copies of every block, compressed (so less than
+    // whole 16 KiB blocks), plus the page table.
+    let line = stdout(&o)
+        .lines()
+        .find(|l| l.starts_with("metadata  "))
+        .map(str::to_owned)
+        .unwrap_or_default();
+    let words: Vec<&str> = line.split_whitespace().collect();
+    assert!(
+        words.len() > 8 && words[5] == "blocks," && words[7] == "bytes" && words[8] == "stored",
+        "{line}"
+    );
+    let blocks: u64 = words[4].parse().unwrap();
+    let stored: u64 = words[6].parse().unwrap();
+    assert!(stored < 2 * 16_384 * blocks, "{line}");
+    let ratio = stdout(&o)
+        .lines()
+        .find(|l| l.starts_with("metadata  ") && l.contains("blocks compressed"))
+        .map(str::to_owned)
+        .unwrap_or_default();
+    assert!(
+        ratio.ends_with("x smaller") && ratio.contains(&format!(" of {blocks} blocks")),
+        "{}",
+        both(&o)
+    );
     assert!(stdout(&o).contains("roots     1 kept"), "{}", both(&o));
     let o = chonkfs(&["check", "--rollback", "1"], &img);
     assert_eq!(o.status.code(), Some(2), "{}", both(&o));

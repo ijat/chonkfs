@@ -1,0 +1,8 @@
+chonkfs	0	source_counts	files=36069 dirs=3918 links=1485 bytes=325126914
+chonkfs	1	image_bytes_after_copy	apparent=450580480 allocated_kib=442852
+chonkfs	1	tree_counts	files=36069 dirs=3918 links=1485 bytes=325126914
+chonkfs	1	content_md5	identical
+chonkfs	1	symlink_targets	identical
+chonkfs	1	commits	copy_in=50 total=70 (header sequence 5 -> 55 after copy-in -> 75 after eject)
+chonkfs	1	image_bytes_final	apparent=486862848 allocated_kib=475620
+chonkfs	1	check	rc=0: OK

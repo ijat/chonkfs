@@ -17,7 +17,10 @@ mod wire;
 
 pub use error::{FormatError, Result};
 pub use extent::{Checksum, ExtentRef, MirrorRef};
-pub use features::{Access, CREATE_FEATURES, FeatureSet, INCOMPAT_PACKED, KNOWN as KNOWN_FEATURES};
+pub use features::{
+    Access, CREATE_FEATURES, FeatureSet, INCOMPAT_COMPRESSED_META, INCOMPAT_PACKED,
+    KNOWN as KNOWN_FEATURES,
+};
 pub use fs::{
     ChunkMapping, CodecId, DIRENT_TABLE, DirentRecord, EXTMAP_TABLE, ExtentMapping, FIRST_INO,
     FileKind, INODE_TABLE, InodeRecord, MAX_FILE_SIZE, MAX_INO, MAX_MAPPED_EXTENT_LEN,
@@ -38,7 +41,9 @@ pub use packed::{
     CHUNK_TABLE, ChunkId, ChunkRecord, FIRST_PACK_ID, MAX_PACK_RAW_LEN, MAX_PACK_STORED_LEN,
     MAX_XZ_DECODER_MEMORY, MIN_CHUNK_MAPPING_SPACING, NEXT_PACK_KEY, PACK_TABLE, PackRecord,
 };
-pub use record::{AllocState, MetaPageTable, PendingFree, Range, RecordKind};
+pub use record::{
+    AllocState, MAX_META_STORED_LEN, MetaBlock, MetaPageTable, PendingFree, Range, RecordKind,
+};
 
 /// Allocation unit for extents. Every extent starts on a block boundary.
 pub const BLOCK_SIZE: u64 = 4096;

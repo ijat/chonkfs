@@ -1,6 +1,6 @@
 # chonkfs on-disk format
 
-Spec for format **v1** (chonkfs 0.1.0, milestones 2–3: container, metadata store and the file system on top of it) plus the feature bit `packed` (chonkfs 0.2.0, milestone 4). Nothing has been released, so v1 grew in place: the file-system tables below are part of v1, with no feature bit and no schema bump. Everything `packed` adds is in [Feature `packed`](#feature-packed-chonkfs-020); an image without the bit never has any of it. The code in `crates/chonkfs-format` is the reference; any change to either updates both in the same commit, adds a feature bit (DECISIONS.md → Versioning & upgrades) and a golden fixture under `tests/fixtures/images/<version>/`.
+Spec for format **v1** (chonkfs 0.1.0, milestones 2–3: container, metadata store and the file system on top of it) plus the feature bits `packed` (chonkfs 0.2.0, milestone 4) and `compressed-meta` (chonkfs 0.3.0, [below](#feature-compressed-meta-chonkfs-030)). Nothing has been released, so v1 grew in place: the file-system tables below are part of v1, with no feature bit and no schema bump. Everything `packed` adds is in [Feature `packed`](#feature-packed-chonkfs-020); an image without the bit never has any of it. The code in `crates/chonkfs-format` is the reference; any change to either updates both in the same commit, adds a feature bit (DECISIONS.md → Versioning & upgrades) and a golden fixture under `tests/fixtures/images/<version>/`.
 
 ## Conventions
 - All integers little-endian. Offsets and lengths in bytes.
@@ -53,6 +53,7 @@ A reader refuses an image with unknown `incompat` bits, opens it read-only only 
 | Set | Bit | Name | Meaning |
 |---|---|---|---|
 | `incompat` | 0 (`1 << 0`) | `packed` | The image may hold kind-2 extent mappings, the `fs.chunk` and `fs.pack` tables, `next_pack`, and compressed packs (see [Feature `packed`](#feature-packed-chonkfs-020)). An older build can't read that data, can't keep its reference counts, and must refuse the image. |
+| `incompat` | 1 (`1 << 1`) | `compressed-meta` | Metadata blocks may be stored compressed or transformed, and the metadata page table is record kind 3 (see [Feature `compressed-meta`](#feature-compressed-meta-chonkfs-030)). An older build would hand the stored bytes to redb as pages, so it must refuse the image. |
 
 `compat` and `ro_compat` have no bits yet. Bits are assigned once and never reused. chonkfs 0.2.0 sets `packed` on every image it creates; a 0.1.0 image has no bits.
 
@@ -63,9 +64,10 @@ Envelope (8 bytes): `kind u16`, `flags u16` (reserved, zero), `len u32` = payloa
 |---|---|---|
 | 1 | allocator state | `count u64` + free ranges `(slice_id u32, offset u64, len u64)`, sorted, coalesced; `count u64` + pending frees `(freed_in u64, slice_id u32, offset u64, len u64)`, oldest first |
 | 2 | metadata page table | `logical_len u64`, `block_size u32` (16384 in v1), `count u64` = ⌈logical_len / block_size⌉, then `count` × `MirrorRef` (all zero = hole, reads as zeros) |
+| 3 | coded metadata page table (feature `compressed-meta`) | `logical_len u64`, `block_size u32` (16384), `count u64` = ⌈logical_len / block_size⌉, then `count` × (`codec u16`, `transform u16`, `MirrorRef`), 100 bytes each. An all-zero entry is a hole; a hole with a nonzero codec or transform is invalid. Limits and decoding: [Feature `compressed-meta`](#feature-compressed-meta-chonkfs-030) |
 
 ## Metadata
-The metadata store is a **redb 4.3.0** database file (redb's own format, pinned; a redb format change needs a feature bit and a migration). Its logical bytes are split into 16 KiB blocks, each stored as a mirrored extent of at most `block_size` bytes (a longer one is invalid) and listed in the page table; block `i` covers `[i·16384, (i+1)·16384)`.
+The metadata store is a **redb 4.3.0** database file (redb's own format, pinned; a redb format change needs a feature bit and a migration). Its logical bytes are split into 16 KiB blocks, each stored as a mirrored extent of 1 to `block_size` bytes (any other length is invalid; a shorter block is padded with zeros) and listed in the page table; block `i` covers `[i·16384, (i+1)·16384)`. Both copies of a block have the same length. With feature `compressed-meta`, a block may be stored compressed instead ([below](#feature-compressed-meta-chonkfs-030)).
 
 Tables (v1):
 | Table | Key → value | Meaning |
@@ -125,8 +127,8 @@ Readers ignore the reserved bytes.
 | Codec id | Meaning |
 |---|---|
 | 0 | raw: the extent holds the bytes as they are (`logical_len ≤ extent.len`; bytes past `logical_len` are ignored) |
-| 1 | zstd (feature `packed`): one or more zstd frames, no dictionary. Packs only |
-| 2 | xz (feature `packed`): one xz stream. Packs only |
+| 1 | zstd: one or more zstd frames, no dictionary. In packs (feature `packed`) and in metadata blocks (feature `compressed-meta`, [below](#feature-compressed-meta-chonkfs-030)); 0.3.0 writes it for metadata blocks |
+| 2 | xz: one xz stream. In packs (feature `packed`) and in metadata blocks (feature `compressed-meta`); no chonkfs version writes it for metadata blocks yet |
 
 | Transform id | Meaning |
 |---|---|
@@ -218,6 +220,40 @@ The format allows more than the writer uses; a reader must accept the former. Re
 - **Packs.** Files of at most 64 KiB share *solid* packs (one open pack per detected content class; a pack closes at 256 KiB of raw bytes or 1,024 files); a larger file's cell is one chunk in a pack of its own. A chunk whose compressed form isn't smaller is stored with codec 0. Identical chunks (same BLAKE3) are stored once, whichever file they came from.
 - **Writes.** Foreground writes are always kind-1 raw blocks. A write that touches a kind-2 mapping rewrites its whole range (≤ 1 MiB) as raw blocks; a truncate through a kind-2 mapping keeps the chunk reference and shortens `logical_len`.
 - **Reclaim.** Dropping a kind-2 mapping decrements its chunk; at 0 the chunk row goes and its `len` leaves the pack's `live_bytes`; at 0 the pack row goes and its extent is freed after the commit. Squeeze rewrites packs with at most half their bytes live (repack). `chonkfs squeeze --compact` (offline) also relocates extents and metadata blocks downwards and truncates the file; it ends with a header-only commit that keeps one root in the ring, so the older roots, and the space only they referenced, are gone.
+
+## Feature `compressed-meta` (chonkfs 0.3.0)
+Incompat bit 1. Metadata blocks may be stored compressed (and, later, transformed), and the page table is record kind 3, which names each block's codec and transform. A reader accepts a kind-2 page table on an image with the bit (an upgraded image keeps one until its metadata next changes) and treats a kind-3 table on an image without the bit as corruption.
+
+### Limits
+Checked for every entry of the page table when it is loaded, before any block is read through it; `chonkfs check` applies the same checks, so the two accept and refuse the same tables. Kind-2 entries are codec 0 with transform 0.
+
+| Entry | Each copy's length |
+|---|---|
+| codec 0, transform 0 (raw) | 1 to 16,384 |
+| codec ≠ 0, transform 0 (compressed) | 1 to 16,383: strictly less than a block |
+| transform ≠ 0 | 1 to 20,480 (`MAX_META_STORED_LEN`: a block plus 4 KiB for the transform) |
+
+- Both copies of a block have the same length.
+- The codec and transform must be ones the reader has (codec ids as in [File system](#file-system): 0 raw, 1 zstd, 2 xz; transform 0 none); an unknown id refuses the table ("needs a newer chonkfs").
+
+Reading one block therefore loads and hashes at most 20,480 bytes per copy and decodes at most 16,384.
+
+### Decoding contract
+1. Read a copy and verify its checksum (the second copy if the first fails).
+2. Undo the transform, producing at most 20,480 bytes.
+3. Codec 0: the result is the block, 1 to 16,384 bytes, padded with zeros to 16,384. Any other codec: decode to **exactly 16,384 bytes**, consuming the whole input; anything shorter, longer or followed by trailing bytes is corruption, and a decoder never produces more than 16,384 bytes (the pack codecs' contract, [above](#codecs-and-decoding-contract), with `raw_len` = 16,384).
+
+A block that fails any step is an I/O error for the reader and a problem for `check`, which decodes both copies of every compressed block.
+
+### Upgrade
+`chonkfs create` (0.3.0 and later) sets `packed | compressed-meta`. Mounting or opening never sets the bit: an image without it keeps kind-2 page tables and raw blocks whatever this build does to it, so 0.2.0 keeps opening it. `chonkfs upgrade IMAGE` adds the bits the image lacks with one header-only commit and names, per bit, the oldest chonkfs that can still open the image (`packed`: 0.2.0, `compressed-meta`: 0.3.0). After it, blocks are stored compressed as they change; `chonkfs squeeze --compact` converts the rest at once. There is no downgrade.
+
+### What chonkfs 0.3.0 writes (informative, not part of the contract)
+Reference image: `tests/fixtures/images/0.3.0/fs-meta.chonk` (the 0.2.0 recipe on an image with both bits; read by `crates/chonkfs-core/tests/golden.rs`).
+- Every page table written to an image with the bit is kind 3; an image without it gets kind 2 and raw 16,384-byte blocks, exactly as 0.2.0 writes them.
+- Unless the volume's level is `none`, each changed block is compressed with zstd at level 3 (one frame, no dictionary) and kept only if that saves at least one 4 KiB extent block (stored length ≤ 12,288), else stored raw. Transform 0 only.
+- **Relocation** (`squeeze --compact`) moves a block by copying its stored bytes, as they are, to two new extents that both end below the point it is moving blocks from; a block for which the free space there has no room for both copies stays where it is. So the copies of one image can be any mix of lengths.
+- **Recompression.** `squeeze --compact` on an image with the bit, at a level other than `none`, rewrites compressed every block stored raw whose compressed form would save a 4 KiB extent block (an upgraded image's blocks, or blocks written at level `none`).
 
 ## Commit protocol
 1. New extents go to free gaps or `data_end`; nothing referenced by any root in the ring is overwritten.

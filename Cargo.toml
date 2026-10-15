@@ -5,7 +5,7 @@ members = ["crates/*"]
 exclude = ["spikes"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
@@ -49,8 +49,12 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 unicase = "=2.9.0"
 unicode-normalization = "=0.1.24"
 uuid = { version = "1.28.0", features = ["v4"] }
-# libzstd is bundled and built with `cc` (no pkg-config).
-zstd = "0.14.2"
+# libzstd is bundled and built with `cc` (no pkg-config). No default
+# features: `legacy` would let the decoder accept the pre-1.0 frame formats
+# (v0.1-v0.7), which chonkfs never wrote, from untrusted images; `arrays`
+# and `zdict_builder` are unused (DECISIONS.md → Follow-ups — metadata
+# compression).
+zstd = { version = "0.14.2", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

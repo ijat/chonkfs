@@ -23,4 +23,4 @@ pub use policy::{Encoded, encode};
 pub use raw::Raw;
 pub use transform::{Identity, Transform, TransformRegistry};
 pub use xz::Xz;
-pub use zstd::Zstd;
+pub use zstd::{FAST_LEVEL, Zstd};

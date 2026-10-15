@@ -13,6 +13,7 @@ repository.workspace = true
 testing = []
 
 [dependencies]
+chonkfs-codec.workspace = true
 chonkfs-format.workspace = true
 chonkfs-store.workspace = true
 redb.workspace = true

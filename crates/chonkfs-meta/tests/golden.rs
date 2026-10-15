@@ -97,7 +97,7 @@ fn reads_0_1_0_basic() {
     assert!(!meta.repaired_on_open());
     let report = meta.verify().unwrap();
     assert!(report.is_ok(), "{:?}", report.problems);
-    let read = meta.db().begin_read().unwrap();
+    let read = meta.db().unwrap().begin_read().unwrap();
     let t = read.open_table(ROWS).unwrap();
     for k in 0..300 {
         assert_eq!(t.get(k).unwrap().unwrap().value(), row(k));

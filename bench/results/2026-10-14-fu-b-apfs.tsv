@@ -1,0 +1,10 @@
+apfs	1	copy-in	8.43	0
+apfs	1	find-1	0.34	0
+apfs	1	find-2	0.33	0
+apfs	1	stat-all	0.23	0
+apfs	1	read-all	4.37	0
+apfs	1	rg	1.05	0
+apfs	1	git-status	0.12	0
+apfs	1	typecheck	3.36	0
+apfs	1	vite-build	1.60	0
+apfs	1	rm-rf	2.68	0

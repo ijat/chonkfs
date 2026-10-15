@@ -7,7 +7,8 @@
 #   chonkfs          fresh image per run, `mount --no-squeeze` (commits ~1 s after activity stops, <= 5 s while busy)
 #   chonkfs-sync     fresh image per run, `mount --no-squeeze --sync` (commit before every change returns); copy-in only
 #   chonkfs-squeeze  fresh image per run: copy-in, eject, `squeeze --compact` (timed), remount with
-#                    --no-squeeze, the remaining steps, rm-rf, eject, `squeeze --compact` again (compact-after-rm)
+#                    --no-squeeze, the remaining steps, rm-rf, eject, `squeeze --compact` again (compact-after-rm),
+#                    then `chonkfs check` on the emptied image (meta key check_after_rm_compact)
 # Every chonkfs mount passes --no-squeeze so background squeeze can't run during a timed step.
 # stdout: TSV  kind, run, step, seconds, exit code
 # meta:   TSV  kind, run, key, value  -> appended to $BENCH_META (if set) and echoed to stderr
@@ -241,6 +242,7 @@ for RUN in $(seq 1 "$RUNS"); do
     read_steps
     eject_image eject
     squeeze_step compact-after-rm image_after_rm_compact
+    check_meta check_after_rm_compact || VERIFY_FAILED=1
   else
     if [ "$KIND" = chonkfs-sync ]; then run_steps copy-only; else run_steps full; fi
     eject_image eject

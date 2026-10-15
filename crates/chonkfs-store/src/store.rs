@@ -433,6 +433,29 @@ impl Store {
         Ok(MirrorRef { copies: [a, b] })
     }
 
+    /// Writes two copies of `data` in free gaps that end at or below `limit`,
+    /// or neither: `None` (and nothing changed) if the gaps have no room for
+    /// both. Never appends. This is what makes "metadata only moves down"
+    /// a property of the store, whatever the sizes of the copies being
+    /// moved (DECISIONS.md → D9). If a write fails, both copies' space goes
+    /// back to the allocator.
+    pub fn write_mirrored_below(&self, data: &[u8], limit: u64) -> Result<Option<MirrorRef>> {
+        let Some(a) = self.write_extent_below(data, limit)? else {
+            return Ok(None);
+        };
+        match self.write_extent_below(data, limit) {
+            Ok(Some(b)) => Ok(Some(MirrorRef { copies: [a, b] })),
+            Ok(None) => {
+                self.give_back(a.offset, u64::from(a.len));
+                Ok(None)
+            }
+            Err(e) => {
+                self.give_back(a.offset, u64::from(a.len));
+                Err(e)
+            }
+        }
+    }
+
     /// Returns a range that was allocated for a write that failed.
     ///
     /// Best effort: a poisoned store is finished anyway, and a failure to
@@ -1095,6 +1118,64 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn write_mirrored_below_places_both_copies_under_the_limit_or_neither() {
+        let (_disk, store) = new_store();
+        make_gap(&store);
+        let before = snapshot(&store);
+        let gap = first_gap(&before);
+        // Below the end of the gap (two blocks) there is room for one
+        // 5000-byte copy, not two: nothing is written, not even the copy
+        // that would fit.
+        assert_eq!(
+            store
+                .write_mirrored_below(&[7; 5000], gap + 2 * BLOCK_SIZE)
+                .unwrap(),
+            None
+        );
+        assert_eq!(snapshot(&store), before);
+        // Two one-block copies fit, but not below a limit inside the gap.
+        assert_eq!(
+            store
+                .write_mirrored_below(&[7; 4096], gap + BLOCK_SIZE)
+                .unwrap(),
+            None
+        );
+        assert_eq!(snapshot(&store), before);
+
+        let m = store
+            .write_mirrored_below(&[7; 4096], gap + 2 * BLOCK_SIZE)
+            .unwrap()
+            .expect("fits");
+        assert_eq!(
+            m.copies.map(|c| c.offset),
+            [gap, gap + BLOCK_SIZE],
+            "both in the gap"
+        );
+        assert_eq!(store.read_mirrored(&m).unwrap(), vec![7; 4096]);
+        assert_eq!(store.data_end().unwrap(), before.1, "no append");
+    }
+
+    #[test]
+    fn a_failed_mirrored_write_below_gives_both_copies_back() {
+        for failing in [0, 1] {
+            let (disk, store) = new_store();
+            make_gap(&store);
+            let before = snapshot(&store);
+            disk.fail_write(failing, ErrorKind::Other);
+            store
+                .write_mirrored_below(&[7; 4096], u64::MAX)
+                .unwrap_err();
+            assert_eq!(snapshot(&store), before, "write {failing} failed");
+            assert!(
+                store
+                    .write_mirrored_below(&[7; 4096], u64::MAX)
+                    .unwrap()
+                    .is_some()
+            );
+        }
     }
 
     #[test]

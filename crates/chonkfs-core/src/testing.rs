@@ -67,6 +67,17 @@ pub fn fixture_v1(case_sensitive: bool) -> Fixture {
     build(case_sensitive, FeatureSet::default(), |_| {})
 }
 
+/// Like [`fixture`], with the given feature bits instead of the ones a new
+/// image gets: an image as an older chonkfs made it (0.2.0: `packed` only),
+/// for tests of upgrades and of what an old image does and doesn't gain.
+///
+/// # Panics
+///
+/// On any setup failure; this is test scaffolding.
+pub fn fixture_featured(case_sensitive: bool, features: FeatureSet) -> Fixture {
+    build(case_sensitive, features, |_| {})
+}
+
 /// Like [`fixture`], with `tune` applied to the volume options (commit
 /// timing, `sync`); the clock stays the fixture's.
 ///
@@ -155,7 +166,7 @@ pub fn reopen_with(
 /// If the database can't be read.
 #[allow(clippy::expect_used)]
 pub fn stored_inode(vol: &Volume, ino: u64) -> Option<InodeRecord> {
-    let txn = vol.shared.meta.db().begin_read().expect("read txn");
+    let txn = vol.shared.read_txn().expect("read txn");
     let t = txn.open_table(INODE).expect("inode table");
     let row = t.get(inode_key(ino).as_slice()).expect("get");
     row.map(|v| InodeRecord::decode(v.value()).expect("decode"))
@@ -203,7 +214,7 @@ pub fn set_next_ino(vol: &Volume, next: u64) {
 /// If the database can't be read.
 #[allow(clippy::expect_used)]
 pub fn orphans(vol: &Volume) -> Vec<u64> {
-    let txn = vol.shared.meta.db().begin_read().expect("read txn");
+    let txn = vol.shared.read_txn().expect("read txn");
     let t = txn.open_table(ORPHAN).expect("orphan table");
     list_orphans(&t).expect("list")
 }
@@ -230,7 +241,7 @@ pub fn has_listing(vol: &Volume, fh: chonkfs_vfs::Fh) -> bool {
 /// If the database can't be read or a row doesn't decode.
 #[allow(clippy::expect_used)]
 pub fn mappings(vol: &Volume, ino: u64) -> Vec<(u64, Mapping)> {
-    let txn = vol.shared.meta.db().begin_read().expect("read txn");
+    let txn = vol.shared.read_txn().expect("read txn");
     let t = txn.open_table(EXTMAP).expect("extmap table");
     let range = inode_range(ino);
     t.range::<&[u8]>(bounds(&range))
@@ -250,7 +261,7 @@ pub fn mappings(vol: &Volume, ino: u64) -> Vec<(u64, Mapping)> {
 /// If the database can't be read.
 #[allow(clippy::expect_used)]
 pub fn extmap_row(vol: &Volume, ino: u64, offset: u64) -> Option<Vec<u8>> {
-    let txn = vol.shared.meta.db().begin_read().expect("read txn");
+    let txn = vol.shared.read_txn().expect("read txn");
     let t = txn.open_table(EXTMAP).expect("extmap table");
     let row = t.get(extmap_key(ino, offset).as_slice()).expect("get");
     row.map(|v| v.value().to_vec())
@@ -429,7 +440,7 @@ pub fn while_squeezing<T>(vol: &Volume, body: impl FnOnce() -> T) -> T {
 /// If the database can't be read.
 #[allow(clippy::expect_used)]
 pub fn namespace_rows(vol: &Volume) -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
-    let txn = vol.shared.meta.db().begin_read().expect("read txn");
+    let txn = vol.shared.read_txn().expect("read txn");
     let mut out = Vec::new();
     for (name, def) in [
         ("inode", INODE),
@@ -601,7 +612,7 @@ pub fn pack_file_as(vol: &Volume, ino: u64, codec: Option<CodecId>) {
 /// If the database can't be read or a row doesn't decode.
 #[allow(clippy::expect_used)]
 pub fn pack_rows(vol: &Volume) -> Vec<(u64, PackRecord)> {
-    let txn = vol.shared.meta.db().begin_read().expect("read txn");
+    let txn = vol.shared.read_txn().expect("read txn");
     let t = txn.open_table(PACK).expect("pack table");
     t.iter()
         .expect("iter")
@@ -622,7 +633,7 @@ pub fn pack_rows(vol: &Volume) -> Vec<(u64, PackRecord)> {
 /// If the database can't be read or a row doesn't decode.
 #[allow(clippy::expect_used)]
 pub fn chunk_rows(vol: &Volume) -> Vec<(ChunkId, ChunkRecord)> {
-    let txn = vol.shared.meta.db().begin_read().expect("read txn");
+    let txn = vol.shared.read_txn().expect("read txn");
     let t = txn.open_table(CHUNK).expect("chunk table");
     t.iter()
         .expect("iter")
@@ -647,7 +658,7 @@ pub fn chunk_rows(vol: &Volume) -> Vec<(ChunkId, ChunkRecord)> {
 #[allow(clippy::expect_used)]
 pub fn ref_problems(vol: &Volume) -> Vec<String> {
     use std::collections::BTreeMap;
-    let txn = vol.shared.meta.db().begin_read().expect("read txn");
+    let txn = vol.shared.read_txn().expect("read txn");
     let extmap = txn.open_table(EXTMAP).expect("extmap table");
     let mut refs: BTreeMap<ChunkId, u64> = BTreeMap::new();
     for row in extmap.iter().expect("iter") {
@@ -693,7 +704,7 @@ pub fn ref_problems(vol: &Volume) -> Vec<String> {
 /// If the database can't be read.
 #[allow(clippy::expect_used)]
 pub fn next_pack(vol: &Volume) -> Option<u64> {
-    let txn = vol.shared.meta.db().begin_read().expect("read txn");
+    let txn = vol.shared.read_txn().expect("read txn");
     let t = txn.open_table(SUPER).expect("super table");
     t.get(NEXT_PACK_KEY).expect("get").map(|v| v.value())
 }
@@ -854,18 +865,16 @@ pub fn image_space(image: Vec<u8>) -> ImageSpace {
     let root = *header.current_root().expect("a root");
     let mirrored =
         |m: &chonkfs_format::MirrorRef| m.copies.iter().map(|c| blocks(c.len)).sum::<u64>();
-    let mut metadata = mirrored(&root.alloc);
-    if let Some(table_ref) = root.meta {
-        metadata += mirrored(&table_ref);
-        let table = chonkfs_format::MetaPageTable::decode(
-            &store.read_mirrored(&table_ref).expect("page table"),
-        )
-        .expect("decode page table");
-        metadata += table.blocks.iter().flatten().map(mirrored).sum::<u64>();
-    }
     let data_end = store.data_end().expect("data end");
     let meta = Meta::open(Arc::new(store)).expect("open meta");
-    let txn = meta.db().begin_read().expect("read txn");
+    // Where the metadata lives comes from `Meta`, whose loader checked the
+    // page table (C-META-DECODE), not from a second parser here.
+    let metadata = std::iter::once(root.alloc)
+        .chain(meta.page_table().expect("page table"))
+        .chain(meta.block_mirrors().expect("blocks").into_iter().flatten())
+        .map(|m| mirrored(&m))
+        .sum::<u64>();
+    let txn = meta.db().expect("meta").begin_read().expect("read txn");
     let mut data = 0;
     for row in txn
         .open_table(EXTMAP)

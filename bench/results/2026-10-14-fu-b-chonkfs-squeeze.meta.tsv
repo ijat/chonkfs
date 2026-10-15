@@ -1,0 +1,49 @@
+chonkfs-squeeze	0	source_counts	files=36069 dirs=3918 links=1485 bytes=325126914
+chonkfs-squeeze	1	image_bytes_after_copy	apparent=450686976 allocated_kib=442568
+chonkfs-squeeze	1	image_after_squeeze.report	squeezed  /private/var/folders/7m/qdg9l16d2bn67x7p0pbxxqjc0000gn/T/chonkfs-bench.ak357b/bench-1.chonk;files     36182 looked at, 36182 squeezed;data      313.34 MiB in 36285 units -> 60.11 MiB in 950 packs (5.21x);dedup     8036 units (17.19 MiB) share data stored once; 0 units of zeros are holes;commits   1;compacted 2 passes, 950 extents (60.11 MiB) moved down;metadata  redb file 25.05 MiB -> 28.17 MiB (logical, before relocation);file      507.08 MiB -> 76.52 MiB (80236544 bytes, 430.56 MiB smaller);rollback  7 older roots discarded: the image now keeps only its newest commit, so there is nothing to roll back to;
+chonkfs-squeeze	1	image_after_squeeze	apparent=80236544 allocated_kib=94380
+chonkfs-squeeze	1	ratio_source_over_image	325126914 / 80236544 = 4.052
+chonkfs-squeeze	1	check_after_squeeze	rc=0: OK
+chonkfs-squeeze	1	check_after_squeeze.lines	roots 1 kept for rollback;metadata 14807040 bytes in 904 blocks, 14188544 bytes stored (both copies), 2762 extent copies verified;metadata 904 of 904 blocks compressed, 2.12x smaller;data 328565706 bytes in 0 extents (0 bytes stored), 0 extended attributes, 0 unlinked;packed 950 packs (63031597 bytes stored, 310541548 raw, 310541548 live), 28249 chunks, 36285 references, 18024158 bytes saved by sharing;space 80232448 bytes in extents, 1097728 reusable;
+chonkfs-squeeze	1	tree_counts	files=36069 dirs=3918 links=1485 bytes=325126914
+chonkfs-squeeze	1	content_md5	identical
+chonkfs-squeeze	1	symlink_targets	identical
+chonkfs-squeeze	1	image_after_rm_compact.report	squeezed  /private/var/folders/7m/qdg9l16d2bn67x7p0pbxxqjc0000gn/T/chonkfs-bench.ak357b/bench-1.chonk;files     0 looked at, 0 squeezed;data      0 B in 0 units -> 0 B in 0 packs (-);dedup     0 units (0 B) share data stored once; 0 units of zeros are holes;commits   0;compacted 2 passes, 0 extents (0 B) moved down;metadata  redb file 4.90 MiB -> 44.00 KiB (logical, before relocation);file      153.46 MiB -> 100.00 KiB (102400 bytes, 153.36 MiB smaller);rollback  7 older roots discarded: the image now keeps only its newest commit, so there is nothing to roll back to;
+chonkfs-squeeze	1	image_after_rm_compact	apparent=102400 allocated_kib=128
+chonkfs-squeeze	1	check_after_rm_compact	rc=0: OK
+chonkfs-squeeze	1	check_after_rm_compact.lines	roots 1 kept for rollback;metadata 61440 bytes in 4 blocks, 40960 bytes stored (both copies), 12 extent copies verified;metadata 4 of 4 blocks compressed, 4.00x smaller;data 0 bytes in 0 extents (0 bytes stored), 0 extended attributes, 0 unlinked;packed 0 packs (0 bytes stored, 0 raw, 0 live), 0 chunks, 0 references, 0 bytes saved by sharing;space 98304 bytes in extents, 40960 reusable;
+chonkfs-squeeze	1	commits	copy_in=50 total=104 (header sequence 5 -> 55 after copy-in -> 109 after eject)
+chonkfs-squeeze	1	image_bytes_final	apparent=102400 allocated_kib=128
+chonkfs-squeeze	1	check	rc=0: OK
+chonkfs-squeeze	2	image_bytes_after_copy	apparent=451153920 allocated_kib=442864
+chonkfs-squeeze	2	image_after_squeeze.report	squeezed  /private/var/folders/7m/qdg9l16d2bn67x7p0pbxxqjc0000gn/T/chonkfs-bench.ak357b/bench-2.chonk;files     36182 looked at, 36182 squeezed;data      313.34 MiB in 36285 units -> 60.11 MiB in 950 packs (5.21x);dedup     8036 units (17.19 MiB) share data stored once; 0 units of zeros are holes;commits   1;compacted 2 passes, 950 extents (60.11 MiB) moved down;metadata  redb file 25.05 MiB -> 28.17 MiB (logical, before relocation);file      507.37 MiB -> 76.51 MiB (80228352 bytes, 430.86 MiB smaller);rollback  7 older roots discarded: the image now keeps only its newest commit, so there is nothing to roll back to;
+chonkfs-squeeze	2	image_after_squeeze	apparent=80228352 allocated_kib=94372
+chonkfs-squeeze	2	ratio_source_over_image	325126914 / 80228352 = 4.052
+chonkfs-squeeze	2	check_after_squeeze	rc=0: OK
+chonkfs-squeeze	2	check_after_squeeze.lines	roots 1 kept for rollback;metadata 14807040 bytes in 904 blocks, 14180352 bytes stored (both copies), 2762 extent copies verified;metadata 904 of 904 blocks compressed, 2.12x smaller;data 328565706 bytes in 0 extents (0 bytes stored), 0 extended attributes, 0 unlinked;packed 950 packs (63031597 bytes stored, 310541548 raw, 310541548 live), 28249 chunks, 36285 references, 18024158 bytes saved by sharing;space 80224256 bytes in extents, 1097728 reusable;
+chonkfs-squeeze	2	tree_counts	files=36069 dirs=3918 links=1485 bytes=325126914
+chonkfs-squeeze	2	content_md5	identical
+chonkfs-squeeze	2	symlink_targets	identical
+chonkfs-squeeze	2	image_after_rm_compact.report	squeezed  /private/var/folders/7m/qdg9l16d2bn67x7p0pbxxqjc0000gn/T/chonkfs-bench.ak357b/bench-2.chonk;files     0 looked at, 0 squeezed;data      0 B in 0 units -> 0 B in 0 packs (-);dedup     0 units (0 B) share data stored once; 0 units of zeros are holes;commits   0;compacted 2 passes, 0 extents (0 B) moved down;metadata  redb file 5.22 MiB -> 44.00 KiB (logical, before relocation);file      155.45 MiB -> 100.00 KiB (102400 bytes, 155.36 MiB smaller);rollback  7 older roots discarded: the image now keeps only its newest commit, so there is nothing to roll back to;
+chonkfs-squeeze	2	image_after_rm_compact	apparent=102400 allocated_kib=128
+chonkfs-squeeze	2	check_after_rm_compact	rc=0: OK
+chonkfs-squeeze	2	check_after_rm_compact.lines	roots 1 kept for rollback;metadata 61440 bytes in 4 blocks, 40960 bytes stored (both copies), 12 extent copies verified;metadata 4 of 4 blocks compressed, 4.00x smaller;data 0 bytes in 0 extents (0 bytes stored), 0 extended attributes, 0 unlinked;packed 0 packs (0 bytes stored, 0 raw, 0 live), 0 chunks, 0 references, 0 bytes saved by sharing;space 98304 bytes in extents, 40960 reusable;
+chonkfs-squeeze	2	commits	copy_in=50 total=105 (header sequence 5 -> 55 after copy-in -> 110 after eject)
+chonkfs-squeeze	2	image_bytes_final	apparent=102400 allocated_kib=128
+chonkfs-squeeze	2	check	rc=0: OK
+chonkfs-squeeze	3	image_bytes_after_copy	apparent=451637248 allocated_kib=442856
+chonkfs-squeeze	3	image_after_squeeze.report	squeezed  /private/var/folders/7m/qdg9l16d2bn67x7p0pbxxqjc0000gn/T/chonkfs-bench.ak357b/bench-3.chonk;files     36182 looked at, 36182 squeezed;data      313.34 MiB in 36285 units -> 60.11 MiB in 950 packs (5.21x);dedup     8036 units (17.19 MiB) share data stored once; 0 units of zeros are holes;commits   1;compacted 2 passes, 950 extents (60.11 MiB) moved down;metadata  redb file 25.10 MiB -> 28.17 MiB (logical, before relocation);file      507.25 MiB -> 76.54 MiB (80261120 bytes, 430.71 MiB smaller);rollback  7 older roots discarded: the image now keeps only its newest commit, so there is nothing to roll back to;
+chonkfs-squeeze	3	image_after_squeeze	apparent=80261120 allocated_kib=94404
+chonkfs-squeeze	3	ratio_source_over_image	325126914 / 80261120 = 4.050
+chonkfs-squeeze	3	check_after_squeeze	rc=0: OK
+chonkfs-squeeze	3	check_after_squeeze.lines	roots 1 kept for rollback;metadata 14807040 bytes in 904 blocks, 14204928 bytes stored (both copies), 2762 extent copies verified;metadata 904 of 904 blocks compressed, 2.11x smaller;data 328565706 bytes in 0 extents (0 bytes stored), 0 extended attributes, 0 unlinked;packed 950 packs (63031597 bytes stored, 310541548 raw, 310541548 live), 28249 chunks, 36285 references, 18024158 bytes saved by sharing;space 80257024 bytes in extents, 1105920 reusable;
+chonkfs-squeeze	3	tree_counts	files=36069 dirs=3918 links=1485 bytes=325126914
+chonkfs-squeeze	3	content_md5	identical
+chonkfs-squeeze	3	symlink_targets	identical
+chonkfs-squeeze	3	image_after_rm_compact.report	squeezed  /private/var/folders/7m/qdg9l16d2bn67x7p0pbxxqjc0000gn/T/chonkfs-bench.ak357b/bench-3.chonk;files     0 looked at, 0 squeezed;data      0 B in 0 units -> 0 B in 0 packs (-);dedup     0 units (0 B) share data stored once; 0 units of zeros are holes;commits   0;compacted 2 passes, 0 extents (0 B) moved down;metadata  redb file 4.81 MiB -> 44.00 KiB (logical, before relocation);file      153.70 MiB -> 100.00 KiB (102400 bytes, 153.60 MiB smaller);rollback  7 older roots discarded: the image now keeps only its newest commit, so there is nothing to roll back to;
+chonkfs-squeeze	3	image_after_rm_compact	apparent=102400 allocated_kib=128
+chonkfs-squeeze	3	check_after_rm_compact	rc=0: OK
+chonkfs-squeeze	3	check_after_rm_compact.lines	roots 1 kept for rollback;metadata 61440 bytes in 4 blocks, 40960 bytes stored (both copies), 12 extent copies verified;metadata 4 of 4 blocks compressed, 4.00x smaller;data 0 bytes in 0 extents (0 bytes stored), 0 extended attributes, 0 unlinked;packed 0 packs (0 bytes stored, 0 raw, 0 live), 0 chunks, 0 references, 0 bytes saved by sharing;space 98304 bytes in extents, 40960 reusable;
+chonkfs-squeeze	3	commits	copy_in=55 total=109 (header sequence 5 -> 60 after copy-in -> 114 after eject)
+chonkfs-squeeze	3	image_bytes_final	apparent=102400 allocated_kib=128
+chonkfs-squeeze	3	check	rc=0: OK
