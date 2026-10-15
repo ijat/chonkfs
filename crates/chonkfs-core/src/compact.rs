@@ -529,7 +529,7 @@ fn threshold(blocks: &[MirrorRef], free: &[Range]) -> Option<u64> {
             (a.offset.max(b.offset), [round(a.len), round(b.len)])
         })
         .collect();
-    order.sort_by(|a, b| b.0.cmp(&a.0));
+    order.sort_by_key(|&(end, _)| std::cmp::Reverse(end));
     let mut gaps: Vec<(u64, u64)> = free
         .iter()
         .filter(|r| r.offset >= DATA_START)

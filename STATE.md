@@ -57,7 +57,7 @@ Gates: fmt and clippy clean (real and stub); `cargo test --workspace` 577 / 0 / 
 
 ## Next
 1. ~~Check CI on `main` at e7ca499~~ green (first CI run with the C dependencies).
-2. ~~M3/M4 follow-ups~~ done in `followups-m3m4` (merged a5b7852); the rest are deferred with reasons (below). Check CI on `main` at a5b7852.
+2. ~~M3/M4 follow-ups~~ done in `followups-m3m4` (merged a5b7852); the rest are deferred with reasons (below). CI was red from 4650d40 to 093ec38 (2026-10-15): rustc 1.99's new clippy lints (`chunks_exact_to_as_chunks`, `unnecessary_sort_by`), and a 1-in-~100 `Locked` in `process_crash` on Linux (`spawn` returns before the child's close-on-exec fds are closed; the guard now holds until the child's first line; 0/400 after, rust:1.99 container under load). Fixed, and the toolchain is pinned in `rust-toolchain.toml` (1.92.0, CI installs it). The same residual window exists in `chonkfs-cli/tests/cli.rs` and `registry.rs` tests (not seen failing). Check CI on the fix commit.
 3. Then, user decides: milestone 4b (sync-friendly split images), 5 (safety: recovery data, scrub, fuzzing, plus the M3 security-review hardening), a bulk-import task (`chonkfs import`, bypasses FUSE), or re-running copy-in on an idle machine to settle E1. Finder visibility is shelved until a macFUSE fix (see "Shelved" above).
 4. Constraints that still hold: I-COHERENT (squeeze changes no visible attribute), and every new mapping kind needs its own caps and read bound in FORMAT.md, enforced by the decoder and the reader and checked by fsck.
 

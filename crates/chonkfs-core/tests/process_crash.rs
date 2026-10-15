@@ -267,7 +267,11 @@ fn model_states(ops: &[Op]) -> Vec<Tree> {
 /// and a spawned child briefly holds copies of every descriptor open at that
 /// moment, `flock`s included, until it execs. A sibling test that has just
 /// closed its image and reopens it in that window gets `Locked`. Serialising
-/// the spawn and the locking opens removes the window.
+/// the spawn and the locking opens removes the window, provided the guard
+/// outlives the exec: on Linux `spawn` can return before the child's
+/// close-on-exec descriptors are closed (the vfork parent resumes at the
+/// exec's `mm` switch, which comes first), so [`run_child`] keeps the guard
+/// until the child writes its first line (seen 1 in ~100 runs before).
 static SPAWN: Mutex<()> = Mutex::new(());
 
 fn spawn_guard() -> MutexGuard<'static, ()> {
@@ -317,20 +321,24 @@ fn open_image(path: &Path, writable: bool) -> Meta {
 /// Runs the child `test` to its death, with its job in `env`; returns the
 /// last operation count it reported committed.
 fn run_child(test: &str, env: &str, path: &Path, seed: u64) -> usize {
-    let mut child = {
+    let (mut child, stdout) = {
         let _guard = spawn_guard();
-        Command::new(std::env::current_exe().unwrap())
+        let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture", "--test-threads=1"])
             .env(env, format!("{}|{seed}", path.display()))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap()
+            .unwrap();
+        // The harness's first line comes after the exec has finished, so the
+        // child no longer holds this process's descriptors.
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        stdout.read_line(&mut String::new()).unwrap();
+        (child, stdout)
     };
-    let stdout = child.stdout.take().unwrap();
     let reader = std::thread::spawn(move || {
         let mut committed = 0;
-        for line in BufReader::new(stdout).lines() {
+        for line in stdout.lines() {
             let line = line.unwrap();
             if let Some(n) = line.strip_prefix("committed ") {
                 committed = committed.max(n.parse::<usize>().unwrap());

@@ -74,7 +74,12 @@ fn row(k: u64, round: u64) -> Vec<u8> {
 /// the fast level, then the round-trip decode `Coding::encode` does.
 fn encode_cost() -> (Duration, f64) {
     let rows: Vec<u8> = (0..400).flat_map(|k| row(k, 0)).collect();
-    let pages: Vec<&[u8]> = rows.chunks_exact(16 * 1024).collect();
+    let pages: Vec<&[u8]> = rows
+        .as_chunks::<{ 16 * 1024 }>()
+        .0
+        .iter()
+        .map(|p| p.as_slice())
+        .collect();
     let (mut stored, mut took) = (0, Duration::ZERO);
     for _ in 0..50 {
         for page in &pages {

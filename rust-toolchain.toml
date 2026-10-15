@@ -1,0 +1,5 @@
+# One toolchain for local builds and CI, so a new stable release can't turn
+# main red with fresh lints. Bump deliberately, together with rust-version.
+[toolchain]
+channel = "1.92.0"
+components = ["rustfmt", "clippy"]
