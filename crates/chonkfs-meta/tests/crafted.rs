@@ -168,7 +168,7 @@ fn an_untouched_coded_image_checks_clean_and_is_compressed() {
         raw_equivalent,
         raw_equivalent as f64 / report.stored_len as f64
     );
-    let read = meta.db().begin_read().unwrap();
+    let read = meta.db().unwrap().begin_read().unwrap();
     let t = read.open_table(ROWS).unwrap();
     for k in 0..COUNT {
         assert_eq!(t.get(k).unwrap().unwrap().value(), row(k));

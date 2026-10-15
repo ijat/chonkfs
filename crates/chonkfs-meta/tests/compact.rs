@@ -1,7 +1,7 @@
-//! `Meta::compact`: redb's own compaction shrinks its file, the image it
-//! leaves needs no repair at any power cut (the boundary after redb's
-//! compaction commits, which carry no allocator state), and a refusal
-//! changes nothing.
+//! `Meta::compact`: redb's own compaction shrinks its file and the file
+//! stays shrunk, the image it leaves needs no repair at any power cut
+//! (redb's close after its compaction commits, which carry no allocator
+//! state, is the boundary), and a refusal changes nothing.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use chonkfs_format::{MetaPageTable, MirrorRef};
 use chonkfs_meta::{Meta, MetaError};
 use chonkfs_store::testing::SimDisk;
-use chonkfs_store::{CreateOptions, OpenOptions, Store, StoreError};
+use chonkfs_store::{Backing, CreateOptions, OpenOptions, Store, StoreError};
 use redb::{ReadableDatabase, ReadableTableMetadata, TableDefinition};
 
 const ROWS: TableDefinition<u64, &str> = TableDefinition::new("rows");
@@ -23,7 +23,7 @@ fn row(k: u64) -> String {
 }
 
 fn check_rows(meta: &Meta) {
-    let read = meta.db().begin_read().unwrap();
+    let read = meta.db().unwrap().begin_read().unwrap();
     let t = read.open_table(ROWS).unwrap();
     assert_eq!(t.len().unwrap(), KEEP.end - KEEP.start);
     for k in KEEP {
@@ -133,7 +133,7 @@ fn compact_is_refused_while_a_read_transaction_lives_and_changes_nothing() {
     let before = meta.logical_len().unwrap();
     let boundaries = meta.boundaries();
     let blocks = block_copies(meta.store());
-    let read = meta.db().begin_read().unwrap();
+    let read = meta.db().unwrap().begin_read().unwrap();
     let r = meta.compact();
     assert!(
         matches!(r, Err(MetaError::Db(redb::Error::TransactionInProgress))),
@@ -202,6 +202,140 @@ fn compact_then_commit_survives_power_loss_at_every_write() {
         }
     }
     eprintln!("compact: {images} crash images over {total} crash points");
+}
+
+/// A redb compaction that fails partway (not a refusal) may already have
+/// committed some of its transactions, which record no allocator state, so
+/// whatever follows must not flush redb's file as it is (I-CAPTURE). Here
+/// the failure is an I/O error: both copies of one metadata block stop
+/// verifying, which compaction meets when it writes a page into that clean
+/// block (read-modify-write); each block in turn. redb then fails every
+/// later call (it latches I/O errors), so the close fails before it
+/// flushes and the image keeps its last commit. (`Meta::compact` also
+/// records that there is no last boundary, for the errors that don't
+/// latch; see the comment there for why no test reaches that case.)
+#[test]
+fn a_failed_compaction_never_flushes_redb_without_its_allocator_state() {
+    let base = thinned_image();
+    let blocks = block_copies(open(base.clone(), true).1.store());
+    let mut failed = 0;
+    for (i, block) in blocks.iter().enumerate() {
+        let Some(block) = block else { continue };
+        let (disk, mut meta) = open(base.clone(), true);
+        let saved: Vec<(u64, Vec<u8>)> = block
+            .copies
+            .iter()
+            .map(|c| {
+                let mut bytes = vec![0; c.len as usize];
+                disk.read_at(c.offset, &mut bytes).unwrap();
+                disk.write_at(c.offset, &vec![0xa5; c.len as usize])
+                    .unwrap();
+                (c.offset, bytes)
+            })
+            .collect();
+        let r = meta.compact();
+        // Compaction does no store I/O, so the copies are still where they
+        // were: put them back for the reopen below.
+        for (offset, bytes) in saved {
+            disk.write_at(offset, &bytes).unwrap();
+        }
+        match r {
+            Ok(_) => continue,
+            Err(MetaError::Db(redb::Error::TransactionInProgress)) => panic!("block {i}: {r:?}"),
+            Err(_) => failed += 1,
+        }
+        // redb is broken: the close fails before it flushes, and the
+        // committed image needs no repair (`open` checks).
+        assert!(meta.close().is_err(), "block {i}: the close flushed");
+        let (_, again) = open(disk.image(), false);
+        check_rows(&again);
+    }
+    assert!(failed > 0, "no block made compaction fail");
+    println!("compaction failed on {failed} of {} blocks", blocks.len());
+}
+
+const WIDE: TableDefinition<u64, &[u8]> = TableDefinition::new("wide");
+const WIDE_ROWS: u64 = 60_000;
+/// Pages redb's close and the next commit may add after compaction.
+const REGROWTH_SLACK: u64 = 4 * chonkfs_meta::BLOCK_SIZE as u64;
+
+fn wide_row(k: u64, generation: u64) -> Vec<u8> {
+    (0..4u64)
+        .flat_map(|i| chonkfs_format::Checksum::of(&(k * 31 + i + generation).to_le_bytes()).0)
+        .take(120)
+        .collect()
+}
+
+/// A closed image whose redb holds `WIDE_ROWS` rows, then all of them
+/// rewritten in one transaction with every third deleted (as a squeeze
+/// apply might): about half of redb's file is free, the rest in use.
+fn rewritten_image() -> Vec<u8> {
+    let disk = SimDisk::new();
+    let store = Arc::new(Store::create(disk.clone(), CreateOptions::default()).unwrap());
+    let meta = Meta::create(store).unwrap();
+    for batch in 0..WIDE_ROWS / 1000 {
+        let txn = meta.begin_write().unwrap();
+        {
+            let mut t = txn.open_table(WIDE).unwrap();
+            for k in batch * 1000..(batch + 1) * 1000 {
+                t.insert(k, wide_row(k, 0).as_slice()).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+    }
+    meta.commit().unwrap();
+    let txn = meta.begin_write().unwrap();
+    {
+        let mut t = txn.open_table(WIDE).unwrap();
+        for k in 0..WIDE_ROWS {
+            if k % 3 == 0 {
+                t.remove(k).unwrap();
+            } else {
+                t.insert(k, wide_row(k, 1).as_slice()).unwrap();
+            }
+        }
+    }
+    txn.commit().unwrap();
+    meta.commit().unwrap();
+    let store = meta.close().unwrap();
+    Arc::into_inner(store).unwrap().close().unwrap();
+    disk.image()
+}
+
+/// Logical length and non-hole blocks of redb's file, as last flushed.
+fn shape(meta: &mut Meta) -> (u64, u64) {
+    let r = meta.verify().unwrap();
+    assert!(r.is_ok(), "{:?}", r.problems);
+    (r.logical_len, r.blocks as u64)
+}
+
+/// redb's compaction leaves no free page, so an ordinary commit right
+/// after it made redb double its file and pin the new end (33.7 MB →
+/// 16.1 MB → 32.2 MB, kept through the close). Compaction must leave the
+/// file at what its pages take, through the store commit and the close.
+#[test]
+fn compact_leaves_no_regrown_file_through_commit_and_close() {
+    let (disk, mut meta) = open(rewritten_image(), true);
+    let (before, _) = shape(&mut meta);
+    assert!(meta.compact().unwrap());
+    let compacted = meta.logical_len().unwrap();
+    meta.commit().unwrap();
+    let (len, blocks) = shape(&mut meta);
+    println!("redb file {before} -> {compacted}; committed {len}, {blocks} blocks");
+    assert!(compacted < before, "{before} -> {compacted}");
+    assert!(
+        len <= blocks * chonkfs_meta::BLOCK_SIZE as u64 + REGROWTH_SLACK,
+        "committed redb file {len} B for {blocks} non-hole blocks: regrown with holes"
+    );
+    let (store, closed) = meta.close_with_len().unwrap();
+    assert!(
+        closed <= compacted + REGROWTH_SLACK,
+        "closed redb file {closed} > compacted {compacted} + {REGROWTH_SLACK}"
+    );
+    Arc::into_inner(store).unwrap().close().unwrap();
+    // `open` checks that it needs no repair.
+    let (_, mut again) = open(disk.image(), false);
+    assert_eq!(shape(&mut again).0, closed);
 }
 
 fn enable_compressed_meta(image: Vec<u8>) -> Vec<u8> {

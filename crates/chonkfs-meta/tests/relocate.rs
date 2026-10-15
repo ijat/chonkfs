@@ -31,7 +31,7 @@ fn add_rows(meta: &Meta, range: std::ops::Range<u64>) {
 }
 
 fn check_rows(meta: &Meta, count: u64) {
-    let read = meta.db().begin_read().unwrap();
+    let read = meta.db().unwrap().begin_read().unwrap();
     let t = read.open_table(ROWS).unwrap();
     assert_eq!(t.len().unwrap(), count);
     for k in 0..count {
@@ -256,7 +256,7 @@ struct Layout {
 }
 
 fn check_values(meta: &Meta, rows: &[(u64, Vec<u8>)]) {
-    let read = meta.db().begin_read().unwrap();
+    let read = meta.db().unwrap().begin_read().unwrap();
     let t = read.open_table(VALUES).unwrap();
     assert_eq!(t.len().unwrap(), rows.len() as u64);
     for (k, v) in rows {

@@ -230,6 +230,7 @@ fn working_on_a_0_1_0_image_adds_nothing_packed() {
     let mut meta = Meta::open(Arc::new(store)).unwrap();
     let tables: Vec<String> = meta
         .db()
+        .unwrap()
         .begin_read()
         .unwrap()
         .list_tables()
@@ -268,6 +269,7 @@ fn a_new_image_has_the_packed_tables() {
     let meta = Meta::open(Arc::new(store)).unwrap();
     let tables: Vec<String> = meta
         .db()
+        .unwrap()
         .begin_read()
         .unwrap()
         .list_tables()

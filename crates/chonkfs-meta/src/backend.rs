@@ -132,6 +132,12 @@ impl Pages {
         &self.blocks
     }
 
+    /// Whether a flush failed: blocks it had taken may now read as zeros,
+    /// so redb must not be reopened on them.
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     pub(crate) fn has_changes(&self) -> bool {
         !self.dirty.is_empty()
             || !self.moving.is_empty()

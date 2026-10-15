@@ -509,6 +509,12 @@ fn compact_image(image: Vec<u8>) -> (CompactReport, Vec<u8>) {
 /// Non-hole metadata blocks of a committed image, checking that it opens
 /// without redb repair.
 fn metadata_blocks(image: Vec<u8>) -> u64 {
+    metadata_shape(image).0
+}
+
+/// Non-hole metadata blocks and redb's logical length in a committed
+/// image, checking that it opens without redb repair.
+fn metadata_shape(image: Vec<u8>) -> (u64, u64) {
     let (store, _) = Store::open(
         SimDisk::from_image(image),
         OpenOptions {
@@ -519,7 +525,22 @@ fn metadata_blocks(image: Vec<u8>) -> u64 {
     .unwrap();
     let mut meta = chonkfs_meta::Meta::open(Arc::new(store)).unwrap();
     assert!(!meta.repaired_on_open(), "redb needed repair");
-    meta.verify().unwrap().blocks as u64
+    let r = meta.verify().unwrap();
+    (r.blocks as u64, r.logical_len)
+}
+
+/// The report's `meta_len_after` is redb's length in the closed image,
+/// and that file is no longer than its non-hole blocks plus a few pages:
+/// the passes' transactions regrow redb's file after its compaction (it
+/// has no free page left, so redb doubles it), and the second compaction
+/// at the close must trim that again.
+fn assert_meta_trimmed(report: &CompactReport, image: Vec<u8>, what: &str) {
+    let (blocks, len) = metadata_shape(image);
+    assert_eq!(report.meta_len_after, len, "{what}: report vs closed image");
+    assert!(
+        len <= blocks * chonkfs_meta::BLOCK_SIZE as u64 + 4 * chonkfs_meta::BLOCK_SIZE as u64,
+        "{what}: closed redb file {len} B for {blocks} non-hole blocks: regrown with holes"
+    );
 }
 
 fn assert_fixed_point(first: &CompactReport, second: &CompactReport, what: &str) {
@@ -541,6 +562,7 @@ fn a_second_compact_finds_nothing_to_gain() {
     let disk = f.disk.clone();
     let first = f.vol.compact().unwrap();
     assert!(first.meta_len_after <= first.meta_len_before, "{first:?}");
+    assert_meta_trimmed(&first, disk.image(), "populated");
     let (second, image) = compact_image(disk.image());
     assert_fixed_point(&first, &second, "populated");
     metadata_blocks(image.clone());
@@ -571,6 +593,7 @@ fn compact_after_deleting_a_wide_tree_reaches_its_fixed_point_at_once() {
         first.meta_len_after < first.meta_len_before,
         "redb gave its free pages back: {first:?}"
     );
+    assert_meta_trimmed(&first, image.clone(), "deleted");
     let blocks = metadata_blocks(image.clone());
     let space = image_space(image.clone());
     assert_eq!(space.data, 0, "{space:?}");

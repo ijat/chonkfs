@@ -35,7 +35,10 @@ const SCHEMA: TableDefinition<&str, u64> = TableDefinition::new("chonkfs.schema"
 /// The metadata database of an open image.
 #[derive(Debug)]
 pub struct Meta {
-    db: Database,
+    /// `None` only after [`compact`](Self::compact) closed redb and could
+    /// not open it again; every call then fails with
+    /// [`MetaError::Poisoned`] and nothing more is flushed.
+    db: Option<Database>,
     backend: Backend,
     store: Arc<Store>,
     repaired: bool,
@@ -81,12 +84,7 @@ impl Meta {
     pub fn open(store: Arc<Store>) -> Result<Self> {
         let root = store.meta_root()?.ok_or(MetaError::Missing)?;
         let backend = Backend::new(Pages::load(store.clone(), root)?);
-        let repaired = Arc::new(AtomicBool::new(false));
-        let flag = repaired.clone();
-        let db = redb::Builder::new()
-            .set_repair_callback(move |_| flag.store(true, Ordering::Relaxed))
-            .create_with_backend(backend.clone())
-            .map_err(db_err)?;
+        let (db, repaired) = open_db(&backend)?;
         let found = db
             .begin_read()
             .map_err(db_err)?
@@ -101,17 +99,12 @@ impl Meta {
                 supported: SCHEMA_VERSION,
             });
         }
-        Ok(Self::assemble(
-            db,
-            backend,
-            store,
-            repaired.load(Ordering::Relaxed),
-        ))
+        Ok(Self::assemble(db, backend, store, repaired))
     }
 
     fn assemble(db: Database, backend: Backend, store: Arc<Store>, repaired: bool) -> Self {
         Self {
-            db,
+            db: Some(db),
             backend,
             store,
             repaired,
@@ -124,8 +117,10 @@ impl Meta {
     }
 
     /// The database, for read transactions and table definitions.
-    pub fn db(&self) -> &Database {
-        &self.db
+    /// Fails only after a [`compact`](Self::compact) that couldn't reopen
+    /// redb.
+    pub fn db(&self) -> Result<&Database> {
+        self.db.as_ref().ok_or(MetaError::Poisoned)
     }
 
     /// The image this metadata lives in.
@@ -154,7 +149,7 @@ impl Meta {
     /// window of them leaves its file (and the stored metadata) larger for
     /// good (DECISIONS.md → Follow-ups — metadata transactions).
     pub fn begin_write(&self) -> Result<WriteTransaction> {
-        let mut txn = self.db.begin_write().map_err(db_err)?;
+        let mut txn = self.db()?.begin_write().map_err(db_err)?;
         // Counted while holding redb's writer slot, so `publish` reading it
         // under the slot knows exactly whether anything began since its
         // boundary.
@@ -234,7 +229,7 @@ impl Meta {
     /// allocator state), so the first publish always makes one.
     fn publish(&self) -> Result<WriteTransaction> {
         loop {
-            let mut txn = self.db.begin_write().map_err(db_err)?;
+            let mut txn = self.db()?.begin_write().map_err(db_err)?;
             // Read under the writer slot, where `begin_write` counts: exact.
             let begun = self.begun.load(Ordering::Relaxed);
             if begun == self.published.load(Ordering::Relaxed) {
@@ -290,23 +285,47 @@ impl Meta {
     }
 
     /// Runs redb's own compaction, which moves its pages down and shrinks
-    /// its file, then makes a quick-repair boundary commit. Returns whether
-    /// redb moved anything. Offline only (it needs `&mut`); the store
-    /// commit is the caller's.
+    /// its file, then closes redb and opens it again. Returns whether redb
+    /// moved anything. Offline only (it needs `&mut`); the store commit is
+    /// the caller's.
     ///
-    /// The boundary is unconditional, not `publish`'s skip-guarded one:
-    /// redb's compaction commits bypass [`begin_write`](Self::begin_write)
-    /// (so `begun == published` would skip it) and record no allocator
-    /// state (`redb-4.3.0/src/db.rs`, `Database::compact`), so a flush
-    /// right after them would capture an image that needs repair on open.
+    /// The close is the boundary. redb's compaction commits bypass
+    /// [`begin_write`](Self::begin_write) (so `publish`'s skip guard would
+    /// see nothing new) and record no allocator state
+    /// (`redb-4.3.0/src/db.rs`, `Database::compact`), so a flush right
+    /// after them would capture an image that needs repair on open.
+    /// redb's close records the allocator state in a quick-repair commit
+    /// that places its pages lowest-first and trims the file
+    /// (`ensure_allocator_state_table_and_trim`), which no public
+    /// transaction can do. An ordinary boundary instead finds no free page
+    /// (compaction leaves none), so redb doubles its file and lands the
+    /// boundary's pages near the new end, where they pin the doubled
+    /// length: measured 33.7 MB → 16.1 MB → 32.2 MB, kept through later
+    /// commits and the close. The close only logs a failure, so the reopen
+    /// checks for it: a reopen that had to repair leaves no last boundary,
+    /// and the next publish makes one.
+    ///
+    /// The next write transaction finds no free page either and grows the
+    /// file again (holes, mostly), so a caller that writes after this and
+    /// wants the closed image small compacts again just before
+    /// [`close`](Self::close), as `squeeze --compact` does.
     ///
     /// Refused, with nothing changed, on a read-only store, and by redb
-    /// while a read transaction or a savepoint lives.
+    /// while a read transaction or a savepoint lives; `Poisoned` after a
+    /// failed flush. If redb can't be opened again, every later call fails
+    /// with [`MetaError::Poisoned`] and the image keeps its last commit.
     pub fn compact(&mut self) -> Result<bool> {
         if !self.store.is_writable() {
             return Err(MetaError::Store(chonkfs_store::StoreError::ReadOnly));
         }
-        let compacted = match self.db.compact() {
+        // The reopen below reads every page (in redb's debug build); after
+        // a failed flush some read as zeros, and nothing can be flushed
+        // anyway.
+        if self.backend.pages()?.is_poisoned() {
+            return Err(MetaError::Poisoned);
+        }
+        let db = self.db.as_mut().ok_or(MetaError::Poisoned)?;
+        let compacted = match db.compact() {
             Ok(c) => c,
             // Refusals: redb checks these before it writes anything.
             Err(
@@ -318,22 +337,38 @@ impl Meta {
                 // redb may have committed some compaction transactions (no
                 // allocator state): there is no last boundary any more, so
                 // the next publish (a commit or the close) must make one.
+                // After an I/O error redb fails every later call (it
+                // latches the error), so that publish fails before anything
+                // is flushed anyway. This matters for the errors that don't
+                // latch (`StorageError::Corrupted`, say a B-tree cycle found
+                // by compaction's tree walk): redb keeps working, and a
+                // commit without this flag would flush its file as the
+                // compaction left it. No test produces one: a page crafted
+                // to be invalid makes redb's debug build fail or panic
+                // while opening, before any compaction (tests/compact.rs,
+                // `a_failed_compaction_…`, covers the I/O case).
                 self.published.store(u64::MAX, Ordering::Relaxed);
                 return Err(db_err(e));
             }
         };
-        // Until the boundary below commits, the same holds.
+        // Until the reopen below proves the close's commit landed, the same
+        // holds.
         self.published.store(u64::MAX, Ordering::Relaxed);
-        let mut txn = self.db.begin_write().map_err(db_err)?;
-        let begun = self.begun.load(Ordering::Relaxed);
-        tracing::trace_span!("meta.publish").in_scope(|| {
-            make_boundary(&mut txn)?;
-            txn.commit().map_err(db_err)
-        })?;
-        self.published.store(begun, Ordering::Relaxed);
-        #[cfg(feature = "testing")]
-        self.hooks.after_boundary();
-        Ok(compacted)
+        tracing::trace_span!("meta.reopen").in_scope(|| {
+            drop(self.db.take());
+            let (db, repaired) = open_db(&self.backend)?;
+            self.db = Some(db);
+            if repaired {
+                tracing::warn!("redb's close after compaction didn't record its state");
+            } else {
+                // Nothing can begin while `&mut self` is held.
+                self.published
+                    .store(self.begun.load(Ordering::Relaxed), Ordering::Relaxed);
+                #[cfg(feature = "testing")]
+                self.hooks.after_boundary();
+            }
+            Ok(compacted)
+        })
     }
 
     /// Makes the boundary commit, closes redb (which records its allocator
@@ -344,6 +379,13 @@ impl Meta {
     /// image keeps its last commit. (redb's own close commit only logs a
     /// failure, so it can't stand in for the boundary.)
     pub fn close(self) -> Result<Arc<Store>> {
+        self.close_with_len().map(|(store, _)| store)
+    }
+
+    /// [`close`](Self::close), also returning the logical length of redb's
+    /// file as closed (what the image's page table describes), for callers
+    /// that report it.
+    pub fn close_with_len(self) -> Result<(Arc<Store>, u64)> {
         // `self` is owned, so no commit can run alongside: no lock needed.
         if self.store.is_writable() {
             self.publish()?.abort().map_err(db_err)?;
@@ -352,12 +394,25 @@ impl Meta {
             db, backend, store, ..
         } = self;
         drop(db);
+        let len = backend.pages()?.len_for_verify();
         if store.is_writable() {
             let root = backend.pages()?.flush()?;
             store.commit(Some(root))?;
         }
-        Ok(store)
+        Ok((store, len))
     }
+}
+
+/// Opens redb on `backend`; also returns whether it had to repair the file
+/// (its last commit recorded no allocator state).
+fn open_db(backend: &Backend) -> Result<(Database, bool)> {
+    let repaired = Arc::new(AtomicBool::new(false));
+    let flag = repaired.clone();
+    let db = redb::Builder::new()
+        .set_repair_callback(move |_| flag.store(true, Ordering::Relaxed))
+        .create_with_backend(backend.clone())
+        .map_err(db_err)?;
+    Ok((db, repaired.load(Ordering::Relaxed)))
 }
 
 /// Makes `txn` durable inside redb, with quick repair: redb then saves its

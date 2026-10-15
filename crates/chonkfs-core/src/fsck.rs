@@ -135,7 +135,7 @@ pub fn fsck_with(meta: &mut Meta, progress: Option<&Progress>) -> Result<FsckRep
     let packed = meta.store().features()?.is_packed();
     let mut scan = Scan::new(case_sensitive, data_end, packed, meta.store().clone());
     {
-        let txn = meta.db().begin_read()?;
+        let txn = meta.db()?.begin_read()?;
         scan.run(&txn);
     }
     let Scan {

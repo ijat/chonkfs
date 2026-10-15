@@ -135,7 +135,7 @@ impl Shared {
 
     pub fn read_txn(&self) -> Result<ReadTransaction> {
         let _span = tracing::trace_span!("redb.begin_read").entered();
-        Ok(self.meta.db().begin_read()?)
+        Ok(self.meta.db()?.begin_read()?)
     }
 
     /// Runs `op` as one mutation: the epoch read lock, then exactly one redb
@@ -326,7 +326,7 @@ impl Volume {
     /// deleted when the image was last open, committing if there were any.
     /// Starts no threads.
     pub fn open(meta: Meta, opts: VolumeOptions) -> Result<Self> {
-        match meta.db().begin_read()?.open_table(SUPER) {
+        match meta.db()?.begin_read()?.open_table(SUPER) {
             Ok(_) => {}
             Err(TableError::TableDoesNotExist(_)) => return Err(CoreError::NoFileSystem),
             Err(e) => return Err(e.into()),

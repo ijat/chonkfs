@@ -127,8 +127,8 @@ Readers ignore the reserved bytes.
 | Codec id | Meaning |
 |---|---|
 | 0 | raw: the extent holds the bytes as they are (`logical_len ≤ extent.len`; bytes past `logical_len` are ignored) |
-| 1 | zstd (feature `packed`): one or more zstd frames, no dictionary. Packs only |
-| 2 | xz (feature `packed`): one xz stream. Packs only |
+| 1 | zstd: one or more zstd frames, no dictionary. In packs (feature `packed`) and in metadata blocks (feature `compressed-meta`, [below](#feature-compressed-meta-chonkfs-030)); 0.3.0 writes it for metadata blocks |
+| 2 | xz: one xz stream. In packs (feature `packed`) and in metadata blocks (feature `compressed-meta`); no chonkfs version writes it for metadata blocks yet |
 
 | Transform id | Meaning |
 |---|---|

@@ -51,7 +51,7 @@ fn committed_rows(image: Vec<u8>) -> u64 {
     let mut meta = Meta::open(Arc::new(store)).unwrap();
     assert!(!meta.repaired_on_open(), "redb needed repair");
     let n = {
-        let read = meta.db().begin_read().unwrap();
+        let read = meta.db().unwrap().begin_read().unwrap();
         match read.open_table(T) {
             Ok(t) => {
                 let n = t.len().unwrap();

@@ -127,7 +127,7 @@ fn workload(disk: &Arc<SimDisk>, shape: Shape, features: FeatureSet) -> Option<u
 /// Checks contents; returns the round found.
 fn verify(meta: &mut Meta, shape: Shape) -> u32 {
     assert!(!meta.repaired_on_open(), "redb needed repair");
-    let read = meta.db().begin_read().unwrap();
+    let read = meta.db().unwrap().begin_read().unwrap();
     let r = match read.open_table(ROUND) {
         Ok(t) => t.get("round").unwrap().map_or(0, |v| v.value()),
         Err(redb::TableError::TableDoesNotExist(_)) => 0,

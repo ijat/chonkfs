@@ -73,10 +73,11 @@ pub struct CompactReport {
     pub len_after: u64,
     /// Older roots discarded (the rollback history the image had).
     pub roots_discarded: u64,
-    /// Logical length of the metadata database before redb's own
-    /// compaction, and after it (holes and redb's free pages included).
+    /// Logical length of the metadata database (redb's file, holes and
+    /// redb's free pages included) before redb's own compaction.
     pub meta_len_before: u64,
-    /// See `meta_len_before`.
+    /// The same in the closed image: after the passes, the second redb
+    /// compaction and the close.
     pub meta_len_after: u64,
 }
 
@@ -193,7 +194,7 @@ impl Volume {
             }
             return Err(e);
         }
-        report.len_after = shared.close_compacted()?;
+        (report.len_after, report.meta_len_after) = shared.close_compacted()?;
         Ok(report)
     }
 }
@@ -327,9 +328,12 @@ impl Shared {
     ///
     /// redb's compaction goes first (C-COMPACT-ORDER): it shrinks redb's
     /// file and rewrites many metadata blocks, so the passes must see the
-    /// metadata at its final size, and it must not leave its dropped blocks
-    /// pending at the last commit, where they would pin the space the
-    /// closing commit's page table and allocator state then take.
+    /// metadata compacted, and it must not leave its dropped blocks pending
+    /// at the last commit, where they would pin the space the closing
+    /// commit's page table and allocator state then take. The passes' own
+    /// transactions grow redb's file again (compaction leaves it no free
+    /// page, so redb doubles it; the new part is holes, mostly), and
+    /// [`close_compacted`](Self::close_compacted) trims that.
     fn compact_passes(
         &mut self,
         report: &mut CompactReport,
@@ -346,11 +350,10 @@ impl Shared {
         // No read transaction lives here (sole owner, no squeeze snapshot),
         // so redb doesn't refuse; if it does, nothing changed.
         let shrunk = tracing::debug_span!("redb.compact").in_scope(|| self.meta.compact())?;
-        report.meta_len_after = self.meta.logical_len()?;
         tracing::debug!(
             shrunk,
             before = report.meta_len_before,
-            after = report.meta_len_after,
+            after = self.meta.logical_len()?,
             "redb compaction"
         );
         // Blocks stored raw that would compress (an upgraded image) are
@@ -404,8 +407,17 @@ impl Shared {
     }
 
     /// Closes a compacted volume (as `Volume::close`) so that the image
-    /// keeps one root and no free tail; returns the final file length.
-    fn close_compacted(self) -> Result<u64> {
+    /// keeps one root and no free tail; returns the final file length and
+    /// redb's logical length as closed.
+    ///
+    /// redb is compacted once more right before the close, after the last
+    /// write: the passes' transactions regrew its file (see
+    /// [`compact_passes`](Self::compact_passes)), and the close keeps that
+    /// length unless the pages pinning it move down (measured: 4.9 MB
+    /// compacted, 9.7 MB closed without this). Cheap here: only what the
+    /// passes wrote moves. A failure there still closes the image (at a
+    /// boundary, so it needs no repair), then fails.
+    fn close_compacted(mut self) -> Result<(u64, u64)> {
         self.check_failed()?;
         self.refs.clear();
         self.handles.clear();
@@ -413,12 +425,14 @@ impl Shared {
         // What the last pass left behind becomes free, so the closing
         // commit trims it off the end...
         self.meta.store().drop_history()?;
-        let store = self.meta.close()?;
+        let trimmed = tracing::debug_span!("redb.compact").in_scope(|| self.meta.compact());
+        let (store, meta_len) = self.meta.close_with_len()?;
         // ...and the closing commit's own predecessor goes too.
         store.drop_history()?;
         let len = file_len(&store)?;
         Arc::into_inner(store).ok_or(CoreError::InUse)?.close()?;
-        Ok(len)
+        trimmed?;
+        Ok((len, meta_len))
     }
 }
 

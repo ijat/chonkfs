@@ -8,7 +8,7 @@ use chonkfs_format::{BLOCK_SIZE as EXTENT_BLOCK, DATA_START, ExtentRef, MetaBloc
 
 use crate::Meta;
 use crate::coding::Coding;
-use crate::error::{Result, db_err};
+use crate::error::{MetaError, Result, db_err};
 
 /// What [`Meta::verify`] found. Problems are listed, not returned as errors,
 /// so `check` can report everything in one pass.
@@ -203,7 +203,13 @@ impl Meta {
             report
                 .problems
                 .push("redb integrity check skipped: metadata blocks don't decode".into());
-        } else if !self.db.check_integrity().map_err(db_err)? {
+        } else if !self
+            .db
+            .as_mut()
+            .ok_or(MetaError::Poisoned)?
+            .check_integrity()
+            .map_err(db_err)?
+        {
             report
                 .problems
                 .push("redb integrity check failed (it repaired in memory only)".into());

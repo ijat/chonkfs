@@ -101,7 +101,7 @@ fn print_compact(r: &CompactReport) {
         ui::bytes(r.bytes_moved)
     );
     crate::out!(
-        "metadata  redb file {} -> {} (logical, before relocation)",
+        "metadata  redb file {} -> {} (logical, as closed)",
         ui::bytes(r.meta_len_before),
         ui::bytes(r.meta_len_after)
     );
