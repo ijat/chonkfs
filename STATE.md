@@ -1,6 +1,6 @@
 # STATE — resume here
 
-_Last updated: 2026-10-15 (follow-ups task `followups-m3m4`: Phase B reviewed (2 rounds) and re-verified at 7aae57f, awaiting the merge decision, see the Follow-ups paragraph under Status). **Milestone 4 (codec pipeline) is merged into `main` (e7ca499) after code review (2 rounds, 0 blockers, 5 nits fixed).** CI green at e7ca499. Milestone 3 is merged (CI green at dd6ecd6). Orchestration task files: `~/.claude/orchestrations/chonkfs/m4-codec/`._
+_Last updated: 2026-10-15. **Follow-ups task `followups-m3m4` is merged into `main`: Phase A (4650d40: NOTICE, one-phase redb commits, INIT logging) and Phase B (a5b7852: redb compaction, metadata compression, format 0.3.0).** Image after `squeeze --compact` 80.1 MB (4.06×), 102 KB after rm -rf + compact. Task files: `~/.claude/orchestrations/chonkfs/followups-m3m4/`. Milestone 4 merged at e7ca499, milestone 3 at dd6ecd6._
 
 **Start a session from `~/Projects/chonkfs`** so CLAUDE.md and the project memory load. Nothing is mounted; wedge-2 leftovers stay until the next reboot (see "Shelved: Finder visibility").
 
@@ -57,8 +57,9 @@ Gates: fmt and clippy clean (real and stub); `cargo test --workspace` 577 / 0 / 
 
 ## Next
 1. ~~Check CI on `main` at e7ca499~~ green (first CI run with the C dependencies).
-2. Then, user decides: the M3 follow-ups below (request count, mutation cost), milestone 4b (sync-friendly split images), 5 (safety: recovery data, scrub, fuzzing), or the M4 follow-ups under Open items. Finder visibility is shelved until a macFUSE fix (see "Shelved" above).
-3. Constraints that still hold: I-COHERENT (squeeze changes no visible attribute), and every new mapping kind needs its own caps and read bound in FORMAT.md, enforced by the decoder and the reader and checked by fsck.
+2. ~~M3/M4 follow-ups~~ done in `followups-m3m4` (merged a5b7852); the rest are deferred with reasons (below). Check CI on `main` at a5b7852.
+3. Then, user decides: milestone 4b (sync-friendly split images), 5 (safety: recovery data, scrub, fuzzing, plus the M3 security-review hardening), a bulk-import task (`chonkfs import`, bypasses FUSE), or re-running copy-in on an idle machine to settle E1. Finder visibility is shelved until a macFUSE fix (see "Shelved" above).
+4. Constraints that still hold: I-COHERENT (squeeze changes no visible attribute), and every new mapping kind needs its own caps and read bound in FORMAT.md, enforced by the decoder and the reader and checked by fsck.
 
 ## Follow-ups from the M3 benchmark (numbers: DECISIONS.md)
 All candidate fixes are **UNVERIFIED**; the profile (above) reorders them: request count first, then mutation cost.
