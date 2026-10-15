@@ -564,6 +564,10 @@ fn a_second_compact_finds_nothing_to_gain() {
     assert!(first.meta_len_after <= first.meta_len_before, "{first:?}");
     assert_meta_trimmed(&first, disk.image(), "populated");
     let (second, image) = compact_image(disk.image());
+    // Margin: since the close compacts redb a second time (review fix round 1), the second
+    // compact moves the file 49,152 B on this tree (1,269,760 -> 1,220,608; 24,576 B before),
+    // against the FIXED_POINT bound of 64 KiB. The cause: the close's last flush places the
+    // rewritten blocks' new copies first-fit while the old ones are still pinned.
     assert_fixed_point(&first, &second, "populated");
     metadata_blocks(image.clone());
     let (_, v) = reopen(image, &f.clock);
