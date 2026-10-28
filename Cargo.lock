@@ -204,6 +204,7 @@ dependencies = [
  "redb",
  "rustix",
  "tempfile",
+ "thiserror",
  "tracing",
  "tracing-subscriber",
 ]

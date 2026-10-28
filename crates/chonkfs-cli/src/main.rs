@@ -1,9 +1,11 @@
-//! `chonkfs`: create, check, upgrade, squeeze, mount and eject chonkfs images.
+//! `chonkfs`: create, check, upgrade, import into, squeeze, mount and eject
+//! chonkfs images.
 
 mod backend;
 mod check;
 mod create;
 mod eject;
+mod import;
 mod mount;
 mod preflight;
 mod profile;
@@ -75,6 +77,24 @@ enum Command {
         /// Say what would change; write nothing.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Copy a file or folder into an image, much faster than copying it
+    /// into the mounted volume. The image must not be mounted.
+    ///
+    /// SOURCE lands as DEST/<its name> in the image, like `cp -R`, with its
+    /// permissions, owner, times, flags, extended attributes, symlinks and
+    /// hard links. The name must not exist yet. Sockets are skipped. Exit
+    /// status 1 means some items were skipped (warnings say which). If it
+    /// stops on an error, what was copied so far stays in the image.
+    Import {
+        /// Image to import into.
+        image: PathBuf,
+        /// File or folder on this computer to copy (symlinks are copied as
+        /// links, not followed).
+        source: PathBuf,
+        /// Existing folder in the image, from its root.
+        #[arg(default_value = "/")]
+        dest: String,
     },
     /// Compress, pack and deduplicate the file data of an image, now. The
     /// image must not be mounted. Nothing visible changes: names, sizes,
@@ -254,6 +274,11 @@ fn main() -> ExitCode {
         .map(|()| 0),
         Command::Check { path, rollback } => check::run(&path, rollback).map(|ok| u8::from(!ok)),
         Command::Upgrade { path, dry_run } => upgrade::run(&path, dry_run),
+        Command::Import {
+            image,
+            source,
+            dest,
+        } => import::run(&image, &source, &dest),
         Command::Squeeze {
             path,
             threads,

@@ -24,6 +24,12 @@ use chonkfs_store::{FileBacking, OpenOptions, Store};
 /// writing orphan purges) still fails in the writable open, which refuses
 /// those before it writes.
 pub(crate) fn probe(path: &Path) -> Result<FeatureSet> {
+    open_read_only(path).map(|(_, features)| features)
+}
+
+/// Like [`probe`], but hands over the volume, for refusals that depend on
+/// its contents. It holds the shared lock until dropped.
+pub(crate) fn open_read_only(path: &Path) -> Result<(Volume, FeatureSet)> {
     let backing =
         FileBacking::open(path, false).with_context(|| format!("can't open {}", path.display()))?;
     let (store, _) = Store::open(
@@ -36,6 +42,34 @@ pub(crate) fn probe(path: &Path) -> Result<FeatureSet> {
     .with_context(|| format!("can't open {}", path.display()))?;
     let features = store.features()?;
     let meta = Meta::open(Arc::new(store))?;
-    Volume::open(meta, VolumeOptions::default())?;
-    Ok(features)
+    Ok((Volume::open(meta, VolumeOptions::default())?, features))
+}
+
+/// Opens `path` for writing through store, metadata and volume, for a
+/// command that changes an unmounted image. Call [`probe`] or
+/// [`open_read_only`] first. Takes the exclusive lock, so a mounted image is
+/// refused. A failure after the store opened closes it again, so the refusal
+/// doesn't leave the image looking crashed.
+pub(crate) fn open_writable(path: &Path, opts: VolumeOptions) -> Result<Volume> {
+    let backing = FileBacking::open(path, true)
+        .with_context(|| format!("can't open {} for writing", path.display()))?;
+    let (store, _) = Store::open(
+        backing,
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .with_context(|| format!("can't open {}", path.display()))?;
+    let store = Arc::new(store);
+    let opened = Meta::open(store.clone())
+        .map_err(anyhow::Error::from)
+        .and_then(|meta| Ok(Volume::open(meta, opts)?));
+    if opened.is_err() {
+        // Nothing else holds the store now (meta and volume were dropped).
+        if let Some(store) = Arc::into_inner(store) {
+            let _ = store.close();
+        }
+    }
+    opened
 }
