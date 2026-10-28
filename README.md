@@ -69,6 +69,7 @@ Rough expectation for a typical 200 GB dev folder: about **half the size**. That
 ```sh
 cargo build --release          # binary: target/release/chonkfs (needs macFUSE's headers to build the mount support)
 chonkfs create work.chonk      # new empty image
+chonkfs import work.chonk ~/src/app   # unmounted: copy a folder in as /app, without going through a mount (optional DEST folder)
 chonkfs mount work.chonk       # mounts at /Volumes/work; or: chonkfs mount work.chonk ~/some/empty/dir
 chonkfs status                 # what each mounted volume is doing: size, background squeeze, totals
 chonkfs eject /Volumes/work    # unmount and wait until the image is closed
@@ -79,6 +80,8 @@ chonkfs upgrade work.chonk     # image made by an older chonkfs: enable the feat
 ```
 
 `chonkfs mount` runs in the background and prints `mounted …` once the volume is live; `--foreground` serves in the terminal (Ctrl-C unmounts), `--readonly` refuses all changes, `--sync` makes every change durable before it returns (much slower), `--no-squeeze` turns off background squeeze. Logs go to `~/Library/Logs/chonkfs/`.
+
+`chonkfs import IMAGE SOURCE [DEST]` copies a file or folder into an unmounted image as `DEST/<name>` (default `/`), like `cp -R` into the mounted volume would, but straight into the image instead of one FSKit round trip at a time: contents (zero blocks stay holes), permissions, owner, times, user flags, extended attributes, symlinks, hard links, fifos and device nodes. The name must be free; a refusal leaves the image untouched. Items it can't copy (unreadable, sockets, a name the image can't hold) are skipped with a warning and exit status 1. It commits every few seconds while it runs, so if it stops on an error, what it copied so far stays. The data lands unsqueezed; run `chonkfs squeeze` afterwards to compress it now.
 
 Every command says what it is doing: results on stdout, steps (`• …`) and progress on stderr. On a terminal, `squeeze`, `--compact` and `check` show a live bar (bytes done, rate, ETA, ratio so far); piped or in a log they print a progress line every 5 s instead. `-q` prints errors only (and `check`'s problems); `-v`, `-vv`, `-vvv` add info, debug and trace logs (`CHONKFS_LOG=<tracing filter>` overrides). `chonkfs status [MOUNTPOINT|IMAGE]` reads a status file each mount rewrites every 2 s: image size, last commit, whether background squeeze is waiting (and for how long), running (with its progress), up to date, off or stopped by an error, and what it squeezed so far; it never touches the mount itself, so it can't hang on a stuck one.
 

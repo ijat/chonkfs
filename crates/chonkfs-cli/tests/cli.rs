@@ -901,3 +901,48 @@ fn status_without_mounts() {
         both(&o)
     );
 }
+
+#[test]
+fn import_copies_a_folder_and_refuses_a_taken_name_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("i.chonk");
+    created(&img);
+    let src = dir.path().join("tree");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::write(src.join("sub/f.txt"), b"imported").unwrap();
+    let import = |dest: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_chonkfs"));
+        cmd.arg("import").arg(&img).arg(&src);
+        if let Some(d) = dest {
+            cmd.arg(d);
+        }
+        run(&mut cmd)
+    };
+
+    let o = import(None);
+    assert!(o.status.success(), "{}", both(&o));
+    assert!(
+        stdout(&o).contains("imported  1 files, 2 folders"),
+        "{}",
+        both(&o)
+    );
+
+    let before = std::fs::read(&img).unwrap();
+    let o = import(None);
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    assert!(
+        stderr(&o).contains("/tree already exists in the image"),
+        "{}",
+        both(&o)
+    );
+    let o = import(Some("/missing"));
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    assert_eq!(std::fs::read(&img).unwrap(), before, "a refusal wrote");
+
+    // Into a folder of the image: it lands as /tree/sub/tree.
+    let o = import(Some("/tree/sub"));
+    assert!(o.status.success(), "{}", both(&o));
+    let o = chonkfs(&["check"], &img);
+    assert!(o.status.success(), "{}", both(&o));
+    assert!(stdout(&o).contains("OK"), "{}", both(&o));
+}

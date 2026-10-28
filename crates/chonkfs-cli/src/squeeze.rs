@@ -7,10 +7,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use chonkfs_core::{CompactReport, Progress, SqueezeOptions, SqueezeReport, Volume, VolumeOptions};
+use chonkfs_core::{CompactReport, Progress, SqueezeOptions, SqueezeReport, VolumeOptions};
 use chonkfs_format::ROOT_RING_LEN;
-use chonkfs_meta::Meta;
-use chonkfs_store::{FileBacking, OpenOptions, Store};
 
 use crate::{preflight, ui};
 
@@ -25,30 +23,7 @@ pub(crate) fn run(path: &Path, threads: Option<usize>, compact: bool) -> Result<
             path.display()
         );
     }
-    let backing = FileBacking::open(path, true)
-        .with_context(|| format!("can't open {} for writing", path.display()))?;
-    let (store, _) = Store::open(
-        backing,
-        OpenOptions {
-            writable: true,
-            rollback: 0,
-        },
-    )
-    .with_context(|| format!("can't open {}", path.display()))?;
-    let store = Arc::new(store);
-    let volume = match Meta::open(store.clone())
-        .map_err(anyhow::Error::from)
-        .and_then(|meta| Ok(Volume::open(meta, VolumeOptions::default())?))
-    {
-        Ok(v) => v,
-        Err(e) => {
-            if let Some(store) = Arc::into_inner(store) {
-                let _ = store.close();
-            }
-            return Err(e);
-        }
-    };
-    drop(store);
+    let volume = preflight::open_writable(path, VolumeOptions::default())?;
 
     let mut opts = SqueezeOptions::default();
     if let Some(n) = threads {

@@ -367,15 +367,7 @@ fn serve(backend: &'static dyn ServingBackend, args: &Args, detached: bool) -> R
     refuse_registered(&target.mountpoint)?;
 
     let parent_dev = check_mountpoint(&target.mountpoint)?;
-    let inherited = quarantine_of(&target.image)?
-        .map(|value| {
-            info!(
-                image = %target.image.display(),
-                "the image is quarantined; its contents report the same quarantine"
-            );
-            vec![(QUARANTINE.as_bytes().to_vec(), value)]
-        })
-        .unwrap_or_default();
+    let inherited = inherited_xattrs(&target.image)?;
     let (volume, uuid) = open_volume(&target.image, args)?;
     let volume = Arc::new(volume);
     let entry = Entry::new(
@@ -496,10 +488,24 @@ const MAX_QUARANTINE_LEN: usize = 64 * 1024;
 
 /// "No such attribute": `ENOATTR` on the BSDs, `ENODATA` on Linux.
 #[cfg(target_vendor = "apple")]
-const NO_ATTRIBUTE: rustix::io::Errno = rustix::io::Errno::NOATTR;
+pub(crate) const NO_ATTRIBUTE: rustix::io::Errno = rustix::io::Errno::NOATTR;
 /// "No such attribute": `ENOATTR` on the BSDs, `ENODATA` on Linux.
 #[cfg(not(target_vendor = "apple"))]
-const NO_ATTRIBUTE: rustix::io::Errno = rustix::io::Errno::NODATA;
+pub(crate) const NO_ATTRIBUTE: rustix::io::Errno = rustix::io::Errno::NODATA;
+
+/// The extended attributes every item of `image` reports wherever its
+/// volume is served or written to (mount, import): its quarantine, if any.
+pub(crate) fn inherited_xattrs(image: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    Ok(quarantine_of(image)?
+        .map(|value| {
+            info!(
+                image = %image.display(),
+                "the image is quarantined; its contents report the same quarantine"
+            );
+            vec![(QUARANTINE.as_bytes().to_vec(), value)]
+        })
+        .unwrap_or_default())
+}
 
 /// The image file's own `com.apple.quarantine` value, if it has one.
 ///
