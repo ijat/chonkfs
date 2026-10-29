@@ -360,6 +360,56 @@ fn an_entry_naming_an_inode_above_the_maximum_is_an_io_error() {
     }
 }
 
+/// Adds a second entry "g" to the root of the base image and sets the root's
+/// `size` (its entry count) to `size`.
+fn root_with_two_rows(b: &Base, size: u64) -> Vec<u8> {
+    edit(&b.image, |t| {
+        let mut d = t.open_table(DIRENT).unwrap();
+        let rec = DirentRecord {
+            ino: b.ino,
+            kind: FileKind::File,
+            name: "g".into(),
+        };
+        d.insert(
+            dirent_key(ROOT_INO, &name_key("g", true)).as_slice(),
+            rec.encode().as_slice(),
+        )
+        .unwrap();
+        drop(d);
+        set_inode(t, ROOT_INO, |r| r.size = size);
+    })
+}
+
+fn list_root(vol: &Volume) -> Result<Vec<Vec<u8>>, VfsError> {
+    let fh = vol.opendir(&CTX, Ino::ROOT)?;
+    let mut names = Vec::new();
+    vol.readdir(Ino::ROOT, Some(fh), 0, &mut |e| {
+        names.push(e.name.clone());
+        true
+    })?;
+    Ok(names)
+}
+
+/// A directory holds `size` entries; a listing never collects more rows than
+/// that, whatever the tree claims.
+#[test]
+fn a_directory_with_more_rows_than_its_size_fails_to_list() {
+    let b = base();
+    let (_disk, vol) = open(root_with_two_rows(&b, 1));
+    assert!(is_io(&list_root(&vol)));
+}
+
+#[test]
+fn a_directory_whose_size_matches_its_rows_lists_them() {
+    let b = base();
+    let (_disk, vol) = open(root_with_two_rows(&b, 2));
+    let names = list_root(&vol).unwrap();
+    assert_eq!(
+        names,
+        [b".".to_vec(), b"..".to_vec(), b"f".to_vec(), b"g".to_vec()]
+    );
+}
+
 /// The security reviewer's case C, and a directory whose parent is out of
 /// range: nothing above the limits reaches `getattr`.
 #[test]

@@ -8,6 +8,7 @@
 //! extents of the container, located by `fs.extmap` mappings (see `data.rs`).
 
 mod cache;
+mod checked;
 mod clock;
 mod commit;
 mod compact;

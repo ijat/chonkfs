@@ -435,7 +435,7 @@ fn check_links<T: crate::schema::Rows>(w: &mut Working, inode: &T, dirs: &[u64])
 
 /// `.`, `..`, then the entries in name-key order; each `next` is its index + 1.
 fn snapshot_dir(v: &View, ino: u64, dir: &chonkfs_format::InodeRecord) -> Result<Vec<DirEntry>> {
-    let children = list_dir(&v.dirent, ino)?;
+    let children = list_dir(&v.dirent, ino, dir.size)?;
     let mut out = Vec::with_capacity(children.len() + 2);
     out.push(DirEntry {
         ino: Ino(ino),

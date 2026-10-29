@@ -56,6 +56,7 @@ use chonkfs_store::{Store, StoreError};
 use chonkfs_vfs::{Attr, Fh, Ino, VfsError};
 use redb::{ReadOnlyTable, ReadTransaction};
 
+use crate::checked::{Checked, KeyOrder};
 use crate::error::{CoreError, Result, vfs};
 use crate::inode::{Working, attr_of};
 use crate::pipeline;
@@ -117,8 +118,12 @@ pub(crate) fn mappings_in<T: Rows>(t: &T, ino: u64, from: u64, to: u64) -> Resul
         Bound::Included(lo.as_slice()),
         Bound::Excluded(hi.as_slice()),
     );
+    let order = KeyOrder::new(
+        format!("inode {ino}: extent map scan of [{from}, {to})"),
+        range,
+    );
     let mut out = Vec::new();
-    for item in t.range::<&[u8]>(range)? {
+    for item in Checked::new(t.range::<&[u8]>(range)?, order) {
         if out.len() as u64 >= most {
             return Err(CoreError::Corrupt(format!(
                 "inode {ino}: more than {most} mappings start in [{from}, {to}), closer than \
@@ -151,6 +156,8 @@ pub(crate) fn mapping_at_or_before<T: Rows>(t: &T, ino: u64, at: u64) -> Result<
     match t.range::<&[u8]>(range)?.next_back() {
         Some(item) => {
             let (k, v) = item?;
+            KeyOrder::new(format!("inode {ino}: extent map probe at {at}"), range)
+                .admit(k.value())?;
             Ok(Some(decode_row(ino, k.value(), v.value())?))
         }
         None => Ok(None),
