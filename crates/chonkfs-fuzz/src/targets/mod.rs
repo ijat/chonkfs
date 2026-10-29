@@ -9,7 +9,6 @@ mod rows;
 mod seal;
 pub(crate) mod sim;
 pub(crate) mod volume;
-mod walk;
 
 pub use header::header;
 pub use image::image;

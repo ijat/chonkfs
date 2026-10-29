@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use chonkfs_core::testing::START;
-use chonkfs_core::{ManualClock, SqueezeOptions, Volume, VolumeOptions, fsck};
+use chonkfs_core::{ManualClock, SqueezeOptions, Volume, VolumeOptions, bounded_walk, fsck};
 use chonkfs_format::{FeatureSet, KNOWN_FEATURES, Settings};
 use chonkfs_meta::seal_logical;
 use chonkfs_store::testing::SimDisk;
@@ -11,7 +11,6 @@ use chonkfs_store::{CreateOptions, Store};
 use chonkfs_vfs::{Ctx, Filesystem, SetAttr};
 
 use super::sim::open_meta;
-use super::walk::walk;
 
 /// Flag bit: names are case-sensitive (the header setting).
 pub(crate) const CASE_SENSITIVE: u8 = 1 << 0;
@@ -49,7 +48,7 @@ pub fn volume(data: &[u8]) {
     if let Some((_, mut meta)) = open_meta(image.clone(), false) {
         let _ = fsck(&mut meta);
         if let Ok(vol) = Volume::open(meta, options()) {
-            walk(&vol);
+            bounded_walk(&vol);
             let _ = vol.close();
         }
     }
@@ -96,13 +95,13 @@ pub fn seal(flags: u8, features: u8, logical: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn write_stage(vol: Volume, flags: u8) {
-    if let Some((ino, size)) = walk(&vol) {
+    if let Some((ino, size)) = bounded_walk(&vol).first_file {
         let shrink = SetAttr {
             size: Some(size / 2),
             ..SetAttr::default()
         };
         let _ = vol.setattr(&Ctx::default(), ino, None, &shrink);
-        walk(&vol);
+        bounded_walk(&vol);
     }
     if flags & SQUEEZE != 0 {
         let opts = SqueezeOptions {

@@ -65,6 +65,21 @@ impl Meta {
         self.verify_reporting(extra, &mut |_, _| {})
     }
 
+    /// Runs redb's integrity check alone: every page of the metadata
+    /// database, no file data (unlike [`verify`](Self::verify), which
+    /// checksum-reads every extent). `Ok(false)` means redb found damage (and repaired it in
+    /// memory only); an `Err` means the check could not run.
+    ///
+    /// On a crafted image redb may panic or abort here instead of
+    /// returning; callers that cannot afford that run it in a child process.
+    pub fn check_integrity(&mut self) -> Result<bool> {
+        self.db
+            .as_mut()
+            .ok_or(MetaError::Poisoned)?
+            .check_integrity()
+            .map_err(db_err)
+    }
+
     /// [`verify_with`](Self::verify_with), calling `read(done, total)` after
     /// each extent it checksum-reads, in bytes (for a progress display).
     pub fn verify_reporting(
@@ -203,13 +218,7 @@ impl Meta {
             report
                 .problems
                 .push("redb integrity check skipped: metadata blocks don't decode".into());
-        } else if !self
-            .db
-            .as_mut()
-            .ok_or(MetaError::Poisoned)?
-            .check_integrity()
-            .map_err(db_err)?
-        {
+        } else if !self.check_integrity()? {
             report
                 .problems
                 .push("redb integrity check failed (it repaired in memory only)".into());

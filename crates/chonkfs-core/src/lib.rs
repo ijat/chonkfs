@@ -34,6 +34,7 @@ mod squeeze;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod volume;
+pub mod walk;
 mod xattr;
 
 pub use clock::{Clock, ManualClock, SystemClock};
@@ -47,3 +48,4 @@ pub use squeeze::{
     BackgroundSqueeze, BackgroundState, BackgroundStatus, SqueezeOptions, SqueezeReport,
 };
 pub use volume::{Owner, Volume, VolumeOptions};
+pub use walk::{WalkReport, bounded_walk};
