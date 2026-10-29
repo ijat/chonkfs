@@ -203,8 +203,11 @@ enum Command {
         /// Image to screen (opened read-only; never modified).
         image: PathBuf,
         /// Also rehearse a writable open, one write and a commit in memory.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "rollback")]
         rehearse: bool,
+        /// Screen the root this many commits back instead of the newest.
+        #[arg(long, default_value_t = 0)]
+        rollback: usize,
     },
 }
 
@@ -347,7 +350,11 @@ fn main() -> ExitCode {
             force,
             timeout,
         } => eject::run(&target, force, Duration::from_secs(timeout)),
-        Command::Preflight { image, rehearse } => Ok(preflight::child::run(&image, rehearse)),
+        Command::Preflight {
+            image,
+            rehearse,
+            rollback,
+        } => Ok(preflight::child::run(&image, rehearse, rollback)),
     };
     match res {
         Ok(code) => ExitCode::from(code),

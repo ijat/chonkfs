@@ -129,6 +129,15 @@ impl Ui {
         self.write_err(&format!("• {line}\n"));
     }
 
+    /// Prints a warning line to stderr unless `-q`: something the user should
+    /// know that doesn't stop the command.
+    pub fn warning(&self, line: std::fmt::Arguments<'_>) {
+        if self.verbosity == Verbosity::Quiet {
+            return;
+        }
+        self.write_err(&format!("warning: {line}\n"));
+    }
+
     fn write_err(&self, text: &str) {
         self.bars.suspend(|| {
             let _ = io::stderr().lock().write_all(text.as_bytes());

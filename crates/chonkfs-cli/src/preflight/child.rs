@@ -1,4 +1,5 @@
-//! The child side of the preflight: `chonkfs __preflight IMAGE [--rehearse]`.
+//! The child side of the preflight: `chonkfs __preflight IMAGE [--rehearse |
+//! --rollback N]`.
 //!
 //! Runs the redb code paths a command is about to run on the image, so that
 //! if crafted or damaged metadata makes redb panic or abort, this
@@ -37,9 +38,11 @@ const DAMAGED_LINE: &str = "metadata damaged: redb integrity check failed; \
 /// ever exists in the rehearsal's memory.
 const PROBE_NAME: &[u8] = b".chonkfs-preflight-probe";
 
-/// Runs the preflight on `image` and returns the exit status.
-pub(crate) fn run(image: &Path, rehearse: bool) -> u8 {
-    match stages(image, rehearse) {
+/// Runs the preflight on the root of `image` that is `rollback` commits back
+/// (0 = the newest) and returns the exit status. A rehearsal only exists for
+/// the newest root, the only one a command writes.
+pub(crate) fn run(image: &Path, rehearse: bool, rollback: usize) -> u8 {
+    match stages(image, rehearse, rollback) {
         Ok(true) => 0,
         Ok(false) => {
             println!("{DAMAGED_LINE}");
@@ -53,9 +56,10 @@ pub(crate) fn run(image: &Path, rehearse: bool) -> u8 {
 }
 
 /// The stages of plan R1-D2; `Ok(false)` if redb's integrity check failed.
-fn stages(image: &Path, rehearse: bool) -> Result<bool> {
-    // 1. Read-only open (shared lock) and redb's integrity check.
-    let mut meta = Meta::open(Arc::new(super::open_store_read_only(image)?))?;
+fn stages(image: &Path, rehearse: bool, rollback: usize) -> Result<bool> {
+    // 1. Read-only open (shared lock) of the root the command will open, and
+    // redb's integrity check.
+    let mut meta = Meta::open(Arc::new(super::open_store_read_only(image, rollback)?))?;
     let sound = match meta.check_integrity() {
         Ok(sound) => sound,
         Err(e) => {

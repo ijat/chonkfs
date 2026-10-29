@@ -26,7 +26,7 @@ use crate::ui::Verbosity;
 /// child has no deadline (it reads every extent, so its time grows with the
 /// image); Ctrl-C reaches it, as it shares this process group.
 pub(crate) fn supervise(path: &Path, rollback: usize) -> Result<u8> {
-    match preflight::preflight(path, false)? {
+    match preflight::preflight_root(path, rollback)? {
         Verdict::Crashed(kind) => return Ok(crashed(&kind)),
         Verdict::TimedOut(deadline) => {
             return Ok(crashed(&format!(
@@ -35,7 +35,8 @@ pub(crate) fn supervise(path: &Path, rollback: usize) -> Result<u8> {
             )));
         }
         // What the preflight refuses or finds damaged, the check itself
-        // reports, as it always did.
+        // reports, as it always did. It screened the root the check reads
+        // (`rollback`), not the newest.
         Verdict::Passed | Verdict::Damaged(_) | Verdict::Refused(_) => {}
     }
     let mut cmd = preflight::own_command()?;

@@ -159,6 +159,24 @@ fn rollback_checks_older_roots() {
     assert_eq!(o.status.code(), Some(2), "{}", both(&o));
 }
 
+/// The preflight screens the root the command will open: `--rollback N`
+/// reaches the child, which opens root N (a root that doesn't exist is an
+/// ordinary refusal, exit 11, not a pass of the newest root), and `check
+/// --rollback` reports that the way it did before the preflight existed.
+#[test]
+fn the_preflight_screens_the_root_that_rollback_asks_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    created(&img);
+    let o = chonkfs(&["__preflight", "--rollback", "1"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let o = chonkfs(&["__preflight", "--rollback", "8"], &img);
+    assert_eq!(o.status.code(), Some(11), "{}", both(&o));
+    assert!(!stdout(&o).is_empty(), "the refusal says why: {}", both(&o));
+    let o = chonkfs(&["__preflight", "--rehearse", "--rollback", "1"], &img);
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+}
+
 #[test]
 fn create_formats_an_empty_file_system_owned_by_the_caller() {
     use std::sync::Arc;

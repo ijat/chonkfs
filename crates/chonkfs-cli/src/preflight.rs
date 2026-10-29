@@ -48,22 +48,23 @@ pub(crate) fn probe(path: &Path) -> Result<FeatureSet> {
 /// Like [`probe`], but hands over the volume, for refusals that depend on
 /// its contents. It holds the shared lock until dropped.
 pub(crate) fn open_read_only(path: &Path) -> Result<(Volume, FeatureSet)> {
-    let store = open_store_read_only(path)?;
+    let store = open_store_read_only(path, 0)?;
     let features = store.features()?;
     let meta = Meta::open(Arc::new(store))?;
     Ok((Volume::open(meta, VolumeOptions::default())?, features))
 }
 
-/// The read-only store of `path`, with the shared lock; its errors read as
-/// every command's "can't open".
-fn open_store_read_only(path: &Path) -> Result<Store> {
+/// The read-only store of `path` at the root `rollback` commits back (0 = the
+/// newest), with the shared lock; its errors read as every command's "can't
+/// open".
+fn open_store_read_only(path: &Path, rollback: usize) -> Result<Store> {
     let backing =
         FileBacking::open(path, false).with_context(|| format!("can't open {}", path.display()))?;
     let (store, _) = Store::open(
         backing,
         OpenOptions {
             writable: false,
-            rollback: 0,
+            rollback,
         },
     )
     .with_context(|| format!("can't open {}", path.display()))?;
@@ -161,17 +162,27 @@ pub(crate) enum Verdict {
 
 pub(crate) use supervise::{Ended, describe, run as run_supervised, supervise};
 
-/// Runs the preflight child on `image` (with `rehearse`: also the writable
-/// rehearsal) under the deadline of [`timeout`].
+/// Runs the preflight child on the newest root of `image` (with `rehearse`:
+/// also the writable rehearsal) under the deadline of [`timeout`].
 pub(crate) fn preflight(image: &Path, rehearse: bool) -> Result<Verdict> {
+    let flag = rehearse.then(|| "--rehearse".to_owned());
+    run_child(image, flag)
+}
+
+/// Runs the preflight child on the root of `image` that is `rollback` commits
+/// back, read-only, so `check --rollback` screens the root it will read. It
+/// never rehearses writes: nothing opens an older root for writing.
+pub(crate) fn preflight_root(image: &Path, rollback: usize) -> Result<Verdict> {
+    run_child(image, Some(format!("--rollback={rollback}")))
+}
+
+fn run_child(image: &Path, flag: Option<String>) -> Result<Verdict> {
     let deadline = timeout()?;
     let mut cmd = own_command()?;
     // Errors only: the child must not draw progress or log at the parent's
     // verbosity (its stderr is kept for the debug log alone).
     cmd.arg("-q").arg(child::SUBCOMMAND);
-    if rehearse {
-        cmd.arg("--rehearse");
-    }
+    cmd.args(flag);
     cmd.arg("--").arg(image);
     supervise(cmd, deadline, true)
 }
@@ -189,15 +200,18 @@ pub(crate) fn own_command() -> Result<Command> {
 /// Call it before this process opens the image.
 ///
 /// A failed integrity check refuses a command that writes; a read-only mount
-/// goes ahead with a warning, so data can still be copied out of a damaged
-/// image (plan R1-D4).
-pub(crate) fn screen(image: &Path, rehearse: bool) -> Result<()> {
+/// goes ahead (plan R1-D4), so data can still be copied out of a damaged
+/// image. That is the `Ok(Some(warning))` case: the warning is logged here,
+/// and the caller must also get it to the user, which the log alone doesn't
+/// do for a background mount.
+pub(crate) fn screen(image: &Path, rehearse: bool) -> Result<Option<String>> {
     match preflight(image, rehearse)? {
-        Verdict::Passed => Ok(()),
+        Verdict::Passed => Ok(None),
         Verdict::Damaged(line) if rehearse => Err(anyhow!(line)),
         Verdict::Damaged(line) => {
-            tracing::warn!(image = %image.display(), "{line}; mounting read-only anyway");
-            Ok(())
+            let warning = format!("{line}; mounting read-only anyway");
+            tracing::warn!(image = %image.display(), "{warning}");
+            Ok(Some(warning))
         }
         Verdict::Refused(line) => Err(anyhow!(line)),
         Verdict::Crashed(kind) => {

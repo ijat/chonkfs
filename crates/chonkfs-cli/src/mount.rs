@@ -4,8 +4,11 @@
 //! process re-executes itself as `chonkfs mount --foreground --detached-child`
 //! with stdout piped and stderr going to a log file. The child detaches with
 //! `setsid`, opens and mounts the image, and reports exactly one line on
-//! stdout: `READY` once the mount is live and registered, or `ERROR: <why>`.
-//! The parent turns that into `mounted …` (exit 0) or the error (exit 2).
+//! stdout: `READY` once the mount is live and registered, or `ERROR: <why>`,
+//! and before either any number of `WARN: <what>` lines (a read-only mount of
+//! an image that failed the preflight's integrity check). The parent turns
+//! that into `mounted …` (exit 0) or the error (exit 2), and prints each
+//! warning, since the child's own stderr goes to the log file.
 //!
 //! The serving process exits only after the kernel unmounted the volume
 //! (I-EXIT): the backend handles SIGINT/SIGTERM/SIGHUP by unmounting, so this
@@ -47,6 +50,9 @@ const POLL: Duration = Duration::from_millis(20);
 const READY: &str = "READY";
 /// Prefix of the child's failure line.
 const ERROR_PREFIX: &str = "ERROR: ";
+/// Prefix of a child's warning line: the mount goes ahead, but the user
+/// should hear about it. A parent that doesn't know it ignores the line.
+const WARN_PREFIX: &str = "WARN: ";
 
 /// Parsed `chonkfs mount` arguments.
 #[derive(Debug, Clone)]
@@ -142,6 +148,19 @@ fn mount_options(target: &Target, args: &Args) -> MountOptions {
 /// Set once the serving process has written its one status line (`READY`,
 /// `ERROR: …` or `mounted …`); nothing is written to stdout after that.
 static REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Tells the parent of a background mount about `warning`, on its own stdout
+/// line.
+fn report_child_warning(warning: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{}", warn_line(warning));
+    let _ = out.flush();
+}
+
+/// The protocol line for `warning` (one line, whatever the warning holds).
+fn warn_line(warning: &str) -> String {
+    format!("{WARN_PREFIX}{}", warning.replace('\n', " "))
+}
 
 /// The child's `ERROR:` line, unless it already reported (an error after
 /// `READY` goes only to the log).
@@ -294,6 +313,10 @@ fn background(args: &Args) -> Result<u8> {
                     reap(&mut child);
                     bail!("{msg}");
                 }
+                if let Some(msg) = line.strip_prefix(WARN_PREFIX) {
+                    crate::ui::ui().warning(format_args!("{msg}"));
+                    continue;
+                }
                 // Anything else (e.g. from the system's mount helper, which
                 // inherits stdout) isn't part of the protocol.
             }
@@ -373,6 +396,11 @@ fn serve(backend: &'static dyn ServingBackend, args: &Args, detached: bool) -> R
 
     let parent_dev = check_mountpoint(&target.mountpoint)?;
     let inherited = inherited_xattrs(&target.image)?;
+    if let Some(warning) = preflight::screen(&target.image, !args.read_only)?
+        && detached
+    {
+        report_child_warning(&warning);
+    }
     let (volume, uuid) = open_volume(&target.image, args)?;
     let volume = Arc::new(volume);
     let entry = Entry::new(
@@ -540,10 +568,10 @@ fn quarantine_of(image: &Path) -> Result<Option<Vec<u8>>> {
 /// Opens image → store → metadata → volume, before anything is mounted.
 /// Returns the volume and the image uuid (hex).
 ///
-/// First the preflight child screens the image ([`preflight::screen`],
-/// rehearsing the writes of a writable mount), so metadata that would crash
-/// redb is refused before this process, which is about to serve it, opens
-/// it.
+/// The caller has already had the preflight child screen the image
+/// ([`preflight::screen`], rehearsing the writes of a writable mount), so
+/// metadata that would crash redb is refused before this process, which is
+/// about to serve it, opens it.
 ///
 /// A writable store marks the image open as soon as it opens, so a writable
 /// mount then reads the image through [`preflight::probe`]: an image that
@@ -552,7 +580,6 @@ fn quarantine_of(image: &Path) -> Result<Option<Vec<u8>>> {
 /// refusal doesn't leave the image looking crashed.
 fn open_volume(image: &Path, args: &Args) -> Result<(Volume, String)> {
     let writable = !args.read_only;
-    preflight::screen(image, writable)?;
     if writable {
         preflight::probe(image)?;
     }
@@ -773,4 +800,20 @@ fn unmount_self(backend: &dyn ServingBackend) {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_warning_is_one_prefixed_line_the_parent_can_read_back() {
+        let line = warn_line("metadata damaged;\nmounting read-only anyway");
+        assert!(!line.contains('\n'), "{line:?}");
+        assert_eq!(
+            line.strip_prefix(WARN_PREFIX),
+            Some("metadata damaged; mounting read-only anyway")
+        );
+        assert!(!line.starts_with(ERROR_PREFIX) && line != READY);
+    }
 }

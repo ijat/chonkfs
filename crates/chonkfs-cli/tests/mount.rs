@@ -267,6 +267,34 @@ fn a_crafted_image_is_refused_before_any_mount_session() {
     }
 }
 
+/// M1 preflight (plan R1-D4): an image whose integrity check fails still
+/// mounts read-only, and a background mount tells its user so on its own
+/// stderr (the serving process's stderr is the log file), before `mounted …`.
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn a_read_only_mount_of_a_damaged_image_warns_the_user_of_a_background_mount() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let (img, bytes) = env.parked_image("bitmap-182-39");
+    let mp = env.mountpoint();
+    let o = env.mount_bg(&img, &mp, &["--readonly"]);
+    let err = text(&o.stderr);
+    assert!(
+        err.contains("warning: ") && err.contains("integrity check failed"),
+        "{o:?}"
+    );
+    assert!(
+        env.log(&common::stem(&img))
+            .contains("integrity check failed"),
+        "the log keeps it too"
+    );
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(fs::read(&img).unwrap() == bytes, "image changed");
+}
+
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn eject_with_an_open_file_is_busy_until_it_is_closed() {
