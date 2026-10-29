@@ -1,0 +1,78 @@
+# The libFuzzer driver for `chonkfs-fuzz`. Its own cargo workspace (and
+# lockfile), so `libfuzzer-sys` never enters the product build or the root
+# `Cargo.lock`; built only by `fuzz/run.sh build`, which sets the coverage
+# flags and the `--target` they need.
+[workspace]
+
+[package]
+name = "chonkfs-fuzz-driver"
+description = "libFuzzer binaries for the chonkfs-fuzz targets"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+chonkfs-fuzz = { path = "../crates/chonkfs-fuzz" }
+# Pinned exactly: the bundled libFuzzer is what `run.sh canary` checked.
+libfuzzer-sys = "=0.4.13"
+
+# Optimised so a campaign runs fast, with the checks a release build drops:
+# an arithmetic overflow or a debug assertion in chonkfs code is a finding
+# (triage re-runs it with both off to state the release behaviour).
+[profile.release]
+opt-level = 3
+debug = 1
+debug-assertions = true
+overflow-checks = true
+
+[[bin]]
+name = "header"
+path = "fuzz_targets/header.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "records"
+path = "fuzz_targets/records.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rows"
+path = "fuzz_targets/rows.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "pack"
+path = "fuzz_targets/pack.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "meta_block"
+path = "fuzz_targets/meta_block.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "volume"
+path = "fuzz_targets/volume.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "image"
+path = "fuzz_targets/image.rs"
+test = false
+doc = false
+
+# Checks the harness itself: `run.sh canary` feeds it inputs that panic,
+# hang and exhaust memory, and fails unless libFuzzer reports each.
+[[bin]]
+name = "canary"
+path = "fuzz_targets/canary.rs"
+test = false
+doc = false

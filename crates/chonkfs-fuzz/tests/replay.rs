@@ -87,12 +87,7 @@ fn every_seed_and_regression_runs_on_every_target() {
 #[test]
 fn every_target_has_a_driver_binary() {
     let manifest = crate_dir().join("../../fuzz/Cargo.toml");
-    let Ok(text) = std::fs::read_to_string(&manifest) else {
-        // The driver comes with step 6 of the plan; until then there is
-        // nothing to compare against.
-        eprintln!("skipped: {} does not exist yet", manifest.display());
-        return;
-    };
+    let text = std::fs::read_to_string(&manifest).unwrap();
     for (name, _) in TARGETS {
         assert!(
             text.contains(&format!("name = \"{name}\"")),
