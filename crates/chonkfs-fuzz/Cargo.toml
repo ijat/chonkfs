@@ -11,7 +11,6 @@ publish = false
 # Left out of the root `default-members`: the `testing` features enabled below
 # would otherwise be unified into `cargo build --release`.
 [dependencies]
-blake3.workspace = true
 chonkfs-core = { workspace = true, features = ["testing"] }
 chonkfs-format.workspace = true
 chonkfs-meta = { workspace = true, features = ["testing"] }
