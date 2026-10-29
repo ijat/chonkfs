@@ -54,9 +54,9 @@ use chonkfs_format::{
 };
 use chonkfs_store::{Store, StoreError};
 use chonkfs_vfs::{Attr, Fh, Ino, VfsError};
-use redb::{ReadOnlyTable, ReadTransaction};
+use redb::{ReadOnlyTable, ReadTransaction, Table};
 
-use crate::checked::{Checked, KeyOrder};
+use crate::checked::{Checked, KeyOrder, drain};
 use crate::error::{CoreError, Result, vfs};
 use crate::inode::{Working, attr_of};
 use crate::pipeline;
@@ -143,6 +143,59 @@ pub(crate) fn mappings_in<T: Rows>(t: &T, ino: u64, from: u64, to: u64) -> Resul
         }
         out.push(row);
     }
+    Ok(out)
+}
+
+/// Removes the mappings of `ino` that start at or after `from` from a file of
+/// `size` bytes, and returns them in offset order for the caller to release.
+///
+/// The rows starting in `[from, size)` obey the same spacing as in
+/// [`mappings_in`], so there are at most `⌈(size − from) / spacing⌉` of each
+/// kind; a row at or past `size` (no file data starts there) or one too many
+/// is corruption, refused before the drain removes anything further. The
+/// caller's transaction must then abort, which restores what was removed.
+pub(crate) fn drain_mappings(
+    extmap: &mut Table<'_, &'static [u8], &'static [u8]>,
+    ino: u64,
+    from: u64,
+    size: u64,
+) -> Result<Vec<Mapping>> {
+    let span = size.saturating_sub(from);
+    let most = span.div_ceil(MIN_MAPPING_SPACING);
+    let most_chunks = span.div_ceil(MIN_CHUNK_MAPPING_SPACING);
+    let lo = extmap_key(ino, from);
+    let range = inode_range(ino);
+    let hi = range
+        .end
+        .as_ref()
+        .map_or(Bound::Unbounded, |e| Bound::Excluded(e.as_slice()));
+    let mut out = Vec::new();
+    let mut chunks = 0u64;
+    drain(
+        extmap,
+        format!("inode {ino}: extent map drain from {from} of a {size}-byte file"),
+        (Bound::Included(lo.as_slice()), hi),
+        Some(most),
+        |k, v| {
+            let (offset, m) = decode_row(ino, k, v)?;
+            if offset >= size {
+                return Err(CoreError::Corrupt(format!(
+                    "inode {ino}: mapping at {offset} starts past its size {size}"
+                )));
+            }
+            if matches!(m, Mapping::Chunk(_)) {
+                chunks += 1;
+                if chunks > most_chunks {
+                    return Err(CoreError::Corrupt(format!(
+                        "inode {ino}: more than {most_chunks} kind-2 mappings start in \
+                         [{from}, {size}), closer than {MIN_CHUNK_MAPPING_SPACING} bytes apart"
+                    )));
+                }
+            }
+            out.push(m);
+            Ok(())
+        },
+    )?;
     Ok(out)
 }
 
@@ -723,19 +776,10 @@ pub(crate) fn truncate_rows(
         return Ok(false);
     }
     if new_size < old_size {
-        let from = extmap_key(ino, new_size);
-        let upper = inode_range(ino).end;
-        let to = upper
-            .as_ref()
-            .map_or(Bound::Unbounded, |e| Bound::Excluded(e.as_slice()));
-        let mut dropped = Vec::new();
-        t.extmap
-            .retain_in::<&[u8], _>((Bound::Included(from.as_slice()), to), |_, v| {
-                dropped.push(Mapping::decode(v).map_err(CoreError::from));
-                false
-            })?;
-        for m in dropped {
-            release(t, &m?, freed)?;
+        // Nothing is released until the drain has finished: a refused row
+        // fails the transaction with only its removals to undo.
+        for m in drain_mappings(&mut t.extmap, ino, new_size, old_size)? {
+            release(t, &m, freed)?;
         }
         if let Some(before) = new_size.checked_sub(1)
             && let Some((start, m)) = mapping_at_or_before(&t.extmap, ino, before)?

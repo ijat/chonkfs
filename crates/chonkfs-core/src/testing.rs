@@ -522,12 +522,7 @@ pub fn pack_file_as(vol: &Volume, ino: u64, codec: Option<CodecId>) {
     let mut freed = Vec::new();
     {
         let mut t = Tables::open(&txn, true).expect("tables");
-        let mut dropped = Vec::new();
-        t.extmap
-            .retain_in::<&[u8], _>(bounds(&inode_range(ino)), |_, v| {
-                dropped.push(Mapping::decode(v).expect("mapping"));
-                false
-            })
+        let dropped = crate::data::drain_mappings(&mut t.extmap, ino, 0, size)
             .expect("drop the old mappings");
         for m in &dropped {
             release(&mut t, m, &mut freed).expect("release an old mapping");

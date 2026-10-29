@@ -13,7 +13,7 @@
 
 use std::ops::Bound;
 
-use redb::AccessGuard;
+use redb::{AccessGuard, Table};
 
 use crate::error::{CoreError, Result};
 
@@ -133,6 +133,45 @@ impl<I> Checked<I> {
             done: false,
         }
     }
+
+    /// The wrapped iterator, to finish it (redb's `ExtractIf::close`).
+    pub(crate) fn into_inner(self) -> I {
+        self.inner
+    }
+}
+
+/// Removes the rows of `table` in `range` one by one, in key order, handing
+/// each to `each` once [`KeyOrder`] admitted it (`cap`: most rows, where the
+/// format fixes one).
+///
+/// One cursor walk (redb's `extract_from_if`, which removes exactly the rows
+/// it yields), so the scan stops at the first refused row or error from
+/// `each` instead of walking on. The rows removed before that stay removed
+/// only inside the write transaction: the caller must let an error abort it
+/// (as `run_txn` and a dropped transaction do), which puts them back.
+pub(crate) fn drain(
+    table: &mut Table<'_, &'static [u8], &'static [u8]>,
+    scan: impl Into<String>,
+    range: (Bound<&[u8]>, Bound<&[u8]>),
+    cap: Option<u64>,
+    mut each: impl FnMut(&[u8], &[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut order = KeyOrder::new(scan, range);
+    if let Some(cap) = cap {
+        order = order.capped(cap);
+    }
+    // `|_, _| true`: a predicate that keeps a row makes redb walk on past it,
+    // unchecked; every row is yielded and judged here instead.
+    let mut rows = Checked::new(
+        table.extract_from_if::<&[u8], _>(range, |_, _| true)?,
+        order,
+    );
+    for row in rows.by_ref() {
+        let (k, v) = row?;
+        each(k.value(), v.value())?;
+    }
+    rows.into_inner().close()?;
+    Ok(())
 }
 
 impl<I, K, V, E> Iterator for Checked<I>
