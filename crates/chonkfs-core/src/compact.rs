@@ -19,6 +19,7 @@
 //! pass until nothing moves and the end stops falling, then closes the image
 //! with a ring of one root and the file cut to its live data.
 
+use std::ops::Bound;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, TryLockError};
 
@@ -30,6 +31,7 @@ use chonkfs_store::Store;
 use chonkfs_vfs::VfsError;
 use redb::ReadableTable;
 
+use crate::checked::{Checked, KeyOrder};
 use crate::commit::{Committer, not_in_epoch};
 use crate::data::Fresh;
 use crate::error::{CoreError, Result, vfs};
@@ -258,8 +260,12 @@ impl Shared {
     fn relocation_items(&self, line: u64) -> Result<Vec<Item>> {
         let high = |e: &ExtentRef| e.offset + u64::from(e.len) > line;
         let txn = self.read_txn()?;
+        let whole = |scan| KeyOrder::new(scan, (Bound::Unbounded, Bound::Unbounded));
         let mut items = Vec::new();
-        for row in txn.open_table(EXTMAP)?.iter()? {
+        for row in Checked::new(
+            txn.open_table(EXTMAP)?.iter()?,
+            whole("fs.extmap relocation scan"),
+        ) {
             let (k, v) = row?;
             let (ino, at) = decode_extmap_key(k.value())?;
             if let Mapping::Direct(row) = Mapping::decode(v.value())?
@@ -269,7 +275,7 @@ impl Shared {
             }
         }
         if let Some(packs) = open_optional(&txn, PACK)? {
-            for row in packs.iter()? {
+            for row in Checked::new(packs.iter()?, whole("fs.pack relocation scan")) {
                 let (k, v) = row?;
                 let rec = chonkfs_format::PackRecord::decode(v.value())?;
                 if high(&rec.extent) {

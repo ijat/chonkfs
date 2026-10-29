@@ -10,11 +10,13 @@
 use std::ops::Bound;
 
 use chonkfs_format::{
-    FileKind, InodeRecord, Mapping, Timestamp, decode_inode_key, inode_key, inode_range,
+    FileKind, InodeRecord, MIN_CHUNK_MAPPING_SPACING, MIN_MAPPING_SPACING, Mapping, Timestamp,
+    decode_inode_key, inode_key, inode_range,
 };
 
+use crate::checked::{Checked, KeyOrder};
 use crate::data::Mapped;
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::schema::{EXTMAP, INODE, Rows, bounds};
 use crate::volume::Shared;
 
@@ -68,8 +70,12 @@ fn batch(shared: &Shared, from: u64, cutoff: Timestamp) -> Result<(Vec<File>, Op
     let inodes = txn.open_table(INODE)?;
     let extmap = txn.open_table(EXTMAP)?;
     let start = inode_key(from);
+    let range = (Bound::Included(start.as_slice()), Bound::Unbounded);
+    let order = KeyOrder::new(format!("fs.inode scan from inode {from}"), range);
     let mut files = Vec::new();
-    for item in inodes.range::<&[u8]>((Bound::Included(start.as_slice()), Bound::Unbounded))? {
+    // Keys are checked to start at `from` and ascend, so the key a batch
+    // resumes at is above `from` and every call advances.
+    for item in Checked::new(inodes.range::<&[u8]>(range)?, order) {
         let (k, v) = item?;
         let ino = decode_inode_key(k.value())?;
         if files.len() >= BATCH {
@@ -90,14 +96,42 @@ fn batch(shared: &Shared, from: u64, cutoff: Timestamp) -> Result<(Vec<File>, Op
 
 /// The unit starts of file `ino` (of `size` bytes) that hold a kind-1 row, or
 /// `None` if some row crosses a unit boundary. One pass over the file's rows.
+///
+/// The rows start inside `[0, size)` and obey the spacing of
+/// [`crate::data::mappings_in`]: at most `⌈size / spacing⌉` of them, and of
+/// kind 2 at most `⌈size / MIN_CHUNK_MAPPING_SPACING⌉`. A row past `size` or
+/// one too many is corruption, refused before the scan reads further.
 fn units<T: Rows>(extmap: &T, ino: u64, size: u64) -> Result<Option<Vec<u64>>> {
+    let most = size.div_ceil(MIN_MAPPING_SPACING);
+    let most_chunks = size.div_ceil(MIN_CHUNK_MAPPING_SPACING);
+    let range = inode_range(ino);
+    let order = KeyOrder::new(
+        format!("inode {ino}: extent map scan of a {size}-byte file"),
+        bounds(&range),
+    )
+    .capped(most);
+    let mut chunks = 0u64;
     let mut starts: Vec<u64> = Vec::new();
-    for item in extmap.range::<&[u8]>(bounds(&inode_range(ino)))? {
+    for item in Checked::new(extmap.range::<&[u8]>(bounds(&range))?, order) {
         let (k, v) = item?;
         let (start, m): Mapped = (
             chonkfs_format::decode_extmap_key(k.value())?.1,
             Mapping::decode(v.value())?,
         );
+        if start >= size {
+            return Err(CoreError::Corrupt(format!(
+                "inode {ino}: mapping at {start} starts past its size {size}"
+            )));
+        }
+        if matches!(m, Mapping::Chunk(_)) {
+            chunks += 1;
+            if chunks > most_chunks {
+                return Err(CoreError::Corrupt(format!(
+                    "inode {ino}: more than {most_chunks} kind-2 mappings in {size} bytes, \
+                     closer than {MIN_CHUNK_MAPPING_SPACING} bytes apart"
+                )));
+            }
+        }
         let end = start.saturating_add(u64::from(m.logical_len()));
         let unit = if size <= SMALL_MAX {
             0
@@ -122,7 +156,9 @@ pub(super) fn raw_bytes(shared: &Shared) -> Result<u64> {
     let txn = shared.read_txn()?;
     let extmap = txn.open_table(EXTMAP)?;
     let mut total = 0u64;
-    for item in extmap.range::<&[u8]>((Bound::<&[u8]>::Unbounded, Bound::Unbounded))? {
+    let all = (Bound::<&[u8]>::Unbounded, Bound::Unbounded);
+    let order = KeyOrder::new("fs.extmap scan", all);
+    for item in Checked::new(extmap.range::<&[u8]>(all)?, order) {
         let (_, v) = item?;
         if let Mapping::Direct(m) = Mapping::decode(v.value())? {
             total = total.saturating_add(u64::from(m.logical_len));

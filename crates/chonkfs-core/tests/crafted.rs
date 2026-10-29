@@ -1087,3 +1087,24 @@ fn a_valid_orphan_with_mappings_and_xattrs_is_purged_clean() {
     let report = verify_image(disk.image());
     assert!(report.is_ok(), "{:?}", report.problems);
 }
+
+// ---- Whole-table and background scans (M1 step 3) ----
+
+/// A kind-1 mapping starting past its file's size is corruption the squeeze
+/// scan refuses; the pass fails and writes nothing.
+#[test]
+fn squeeze_refuses_a_mapping_past_the_size_and_changes_nothing() {
+    let f = fixture(true);
+    let ino = written_file(&f.vol, b"f", 4096);
+    let planted = fresh_mapping(&f.vol, 4096);
+    put_mapping_row(&f.vol, ino, 8192, &planted);
+    force_commit(&f.vol);
+    let before = f.disk.image();
+
+    let r = f.vol.squeeze(&chonkfs_core::SqueezeOptions::default());
+    assert!(
+        matches!(r, Err(chonkfs_core::CoreError::Corrupt(_))),
+        "{r:?}"
+    );
+    assert_eq!(f.disk.image(), before);
+}
