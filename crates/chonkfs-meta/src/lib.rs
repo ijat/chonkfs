@@ -24,6 +24,8 @@ pub use crate::backend::BLOCK_SIZE;
 use crate::backend::{Backend, Pages};
 use crate::error::db_err;
 pub use crate::error::{MetaError, Result};
+#[cfg(feature = "testing")]
+pub use crate::testing::{coded_blocks, decode_coded_block, logical_bytes, seal_logical};
 pub use crate::verify::VerifyReport;
 
 /// Version of the table layout inside redb. Bumped (with a feature bit and a
@@ -429,7 +431,15 @@ mod testing {
     use std::fmt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use std::sync::Arc;
+
+    use chonkfs_format::MirrorRef;
+    use chonkfs_store::Store;
+
     use super::Meta;
+    use crate::backend::Pages;
+    use crate::coding;
+    use crate::error::Result;
 
     /// A test's callback at a named point in `Meta`'s commit protocol.
     pub type RaceHook = Box<dyn Fn(&'static str) + Send + Sync>;
@@ -502,5 +512,31 @@ mod testing {
         pub fn boundaries(&self) -> u64 {
             self.hooks.boundaries.load(Ordering::Relaxed)
         }
+    }
+
+    /// Seals `logical` as redb's whole file into fresh pages of `store` and
+    /// commits their page table as the image's metadata root; returns it.
+    /// Lets a fuzzer build an image around arbitrary redb bytes.
+    pub fn seal_logical(store: Arc<Store>, logical: &[u8]) -> Result<MirrorRef> {
+        Pages::seal(store, logical)
+    }
+
+    /// Redb's whole logical file as `meta` reads it, for seeding a fuzzer
+    /// from a real image.
+    pub fn logical_bytes(meta: &Meta) -> Result<Vec<u8>> {
+        meta.backend.pages()?.logical_bytes()
+    }
+
+    /// Decodes one metadata block from its codec id, transform id and stored
+    /// bytes, with the page-table limits check first and the read-time decode
+    /// after, exactly as a load and a page read do.
+    pub fn decode_coded_block(codec: u16, transform: u16, stored: &[u8]) -> Result<Vec<u8>> {
+        coding::decode_block(codec, transform, stored)
+    }
+
+    /// Every committed metadata block of `meta` as (codec id, transform id,
+    /// stored bytes), for seeding a fuzzer from a real image.
+    pub fn coded_blocks(meta: &Meta) -> Result<Vec<(u16, u16, Vec<u8>)>> {
+        meta.backend.pages()?.coded_blocks()
     }
 }

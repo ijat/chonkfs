@@ -108,10 +108,18 @@ impl Pipeline {
     pub(crate) fn decode_pack(&self, store: &Store, pack: &PackRecord) -> Result<Vec<u8>> {
         // Before any I/O: an unknown id says nothing about the extent.
         self.check_pack_ids(pack)?;
+        let stored = store.read_extent(&pack.extent)?;
+        self.decode_stored(pack, &stored)
+    }
+
+    /// The half of [`decode_pack`](Self::decode_pack) after the read: the
+    /// transform undone on the extent's `stored` bytes, then the codec
+    /// decoded to `raw_len` bytes. Split out so tests can feed it bytes
+    /// without an extent.
+    pub(crate) fn decode_stored(&self, pack: &PackRecord, stored: &[u8]) -> Result<Vec<u8>> {
         let transform = self.transforms.get(pack.transform)?;
         let codec = self.codecs.get(pack.codec)?;
-        let stored = store.read_extent(&pack.extent)?;
-        let compressed = transform.undo(&stored, MAX_PACK_STORED_LEN as usize)?;
+        let compressed = transform.undo(stored, MAX_PACK_STORED_LEN as usize)?;
         Ok(codec.decompress(&compressed, pack.raw_len as usize)?)
     }
 }

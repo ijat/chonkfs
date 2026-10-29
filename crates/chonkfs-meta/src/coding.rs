@@ -169,6 +169,35 @@ impl Coding {
     }
 }
 
+/// Decodes one block as a loader would: the page-table limits check
+/// (`Pages::load`'s), then the read-time decode, for a block whose two copies
+/// are `stored.len()` bytes of `stored` (feature `testing`, for fuzzing).
+#[cfg(feature = "testing")]
+pub(crate) fn decode_block(codec: u16, transform: u16, stored: &[u8]) -> Result<Vec<u8>> {
+    use chonkfs_format::{Checksum, ExtentRef, MirrorRef};
+
+    let len = u32::try_from(stored.len())
+        .map_err(|_| MetaError::PageTable(format!("{} stored bytes", stored.len())))?;
+    let copy = ExtentRef {
+        slice_id: 0,
+        len,
+        offset: 0,
+        checksum: Checksum([0; 32]),
+    };
+    let block = MetaBlock {
+        codec: CodecId(codec),
+        transform: TransformId(transform),
+        mirror: MirrorRef {
+            copies: [copy, copy],
+        },
+    };
+    let coding = Coding::builtin();
+    coding
+        .check(&block)
+        .map_err(|e| MetaError::PageTable(format!("block 0: {e}")))?;
+    coding.decode(0, &block, stored)
+}
+
 fn bad(index: u64, detail: String) -> MetaError {
     MetaError::BadBlock { index, detail }
 }
