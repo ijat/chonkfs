@@ -205,7 +205,8 @@ mod tests {
         assert_eq!(v.shared.purge_orphans().unwrap(), 1);
     }
 
-    /// Writes a data extent and maps it into `ino`, the way the data path will.
+    /// Writes a data extent and maps it into `ino` as its 5000 bytes of data,
+    /// bypassing the data path.
     fn attach_extent(vol: &crate::Volume, ino: Ino) -> chonkfs_format::ExtentRef {
         let extent = vol.shared.meta.store().write_extent(&[9u8; 5000]).unwrap();
         let txn = vol.shared.meta.begin_write().unwrap();
@@ -221,6 +222,8 @@ mod tests {
                 .unwrap();
         }
         txn.commit().unwrap();
+        // A mapping lies inside its file's size (a purge refuses one past it).
+        crate::testing::edit_inode(vol, ino.0, |r| r.size = 5000);
         extent
     }
 
