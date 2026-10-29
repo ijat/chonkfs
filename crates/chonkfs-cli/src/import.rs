@@ -853,6 +853,9 @@ mod tests {
         assert_eq!((r.files, r.skipped), (0, 1));
     }
 
+    // macOS only: Linux caps every xattr value at 64 KiB (`XATTR_SIZE_MAX`),
+    // so the oversized source value can't be created there.
+    #[cfg(target_os = "macos")]
     #[test]
     fn values_larger_than_the_volume_stores_are_skipped() {
         let dir = tempfile::tempdir().unwrap();
