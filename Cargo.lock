@@ -195,6 +195,7 @@ dependencies = [
  "anyhow",
  "chonkfs-core",
  "chonkfs-format",
+ "chonkfs-fuzz",
  "chonkfs-meta",
  "chonkfs-mount-fuse",
  "chonkfs-store",

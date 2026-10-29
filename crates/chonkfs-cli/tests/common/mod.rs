@@ -180,6 +180,12 @@ pub fn try_header_sequence(image: &Path) -> Option<u64> {
         .max()
 }
 
+/// The parked `volume` repros: one file per redb finding, never replayed
+/// in-process (a repro may hang or abort the process that opens it).
+pub fn parked_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../chonkfs-fuzz/parked/volume")
+}
+
 /// One test's world: its own `HOME`, images and mount points. Dropping it
 /// ejects everything it mounted.
 pub struct Env {
@@ -251,6 +257,22 @@ impl Env {
         let o = self.chonkfs(&args);
         assert!(o.status.success(), "create: {o:?}");
         path
+    }
+
+    /// The parked redb repro `volume/<name>` (see `chonkfs-fuzz/parked/`)
+    /// sealed into an image in the temp dir; its bytes are returned too.
+    /// The repro is never opened in this process.
+    pub fn parked_image(&self, name: &str) -> (PathBuf, Vec<u8>) {
+        let repro = parked_dir().join(name);
+        let data = fs::read(&repro).unwrap_or_else(|e| panic!("{}: {e}", repro.display()));
+        let [flags, features, logical @ ..] = data.as_slice() else {
+            panic!("{name}: shorter than its two header bytes");
+        };
+        let bytes = chonkfs_fuzz::targets::seal_volume_image(*flags, *features, logical)
+            .unwrap_or_else(|| panic!("{name}: could not be sealed into an image"));
+        let img = self.dir.path().join(format!("{name}.chonk"));
+        fs::write(&img, &bytes).unwrap();
+        (img, bytes)
     }
 
     /// The env's scratch directory (images, clones, helper output).

@@ -4,9 +4,12 @@ Repros of findings inside redb itself (a panic, hang or unbounded allocation
 in a dependency chonkfs pins), kept for the upstream report. One directory
 per target, one file per finding, raw bytes as the target takes them.
 
-**No test reads this directory.** A repro here may hang or exhaust memory, and
-a gate that replayed it would too. To look at one, run it by hand, bounded in
-time and memory.
+**No test opens these in-process.** A repro here may hang, abort or exhaust
+memory, and a gate that replayed it would too. `chonkfs-cli`'s
+`tests/preflight.rs` replays the `volume` repros only through the real
+`chonkfs` binary (each sealed into a scratch image), where the preflight
+child takes the crash and its deadline bounds a hang. To look at one by hand,
+run it the same way, or bounded in time and memory.
 
 ## volume (M1 campaign, 2026-10-29, redb 4.3.0)
 
