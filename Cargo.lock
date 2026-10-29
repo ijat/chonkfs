@@ -253,6 +253,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "chonkfs-fuzz"
+version = "0.3.0"
+dependencies = [
+ "blake3",
+ "chonkfs-core",
+ "chonkfs-format",
+ "chonkfs-meta",
+ "chonkfs-store",
+ "chonkfs-vfs",
+ "redb",
+]
+
+[[package]]
 name = "chonkfs-meta"
 version = "0.3.0"
 dependencies = [
