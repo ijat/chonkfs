@@ -16,6 +16,7 @@ STATE.md       resume point for the next agent
 crates/        product code (Cargo workspace; layout below)
 tests/fixtures/images/<version>/   golden images, read by crates/chonkfs-meta/tests/golden.rs and crates/chonkfs-core/tests/golden.rs
 bench/         benchmark vs APFS (bench.sh, results/, README.md)
+fuzz/          libFuzzer driver for crates/chonkfs-fuzz (own cargo workspace, run.sh, README.md); never part of the product build
 spikes/        throwaway experiments, not product code (see spikes/CLAUDE.md)
 ```
 
@@ -36,7 +37,7 @@ spikes/        throwaway experiments, not product code (see spikes/CLAUDE.md)
 ## Engineering standards
 The user expects idiomatic best practice, clean code, a sound project structure and extension points that make future add-ons (NFS, encryption, new codecs, Linux/Windows, snapshots) cheap. Concretely:
 
-**Target workspace layout** (create crates as milestones need them, keep the boundaries; built so far: format, store, meta, codec, vfs, core, mount-fuse, cli):
+**Target workspace layout** (create crates as milestones need them, keep the boundaries; built so far: format, store, meta, codec, vfs, core, mount-fuse, cli, fuzz):
 ```
 crates/
   chonkfs-format/      on-disk types + (de)serialization, versioning, feature flags; no I/O
@@ -48,6 +49,7 @@ crates/
   chonkfs-mount-fuse/  libfuse adapter (C shim + safe Rust wrapper); all FUSE unsafe lives here
   chonkfs-mount-nfs/   future add-on, behind a cargo feature
   chonkfs-cli/         `chonkfs` binary (clap)
+  chonkfs-fuzz/        fuzz targets + golden-derived seeds, replayed by cargo test (outside default-members; driver in fuzz/)
 apps/macos/          chonkfs.app (Swift), later
 ```
 - **Dependencies point inward only:** adapters/cli → core → (store, meta, codec) → format. Nothing depends on an adapter. Mount adapters only see `chonkfs-vfs`.

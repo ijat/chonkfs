@@ -1,0 +1,23 @@
+[package]
+name = "chonkfs-fuzz"
+description = "chonkfs fuzz targets for every parser of untrusted input, with seeds from the golden images"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# Left out of the root `default-members`: the `testing` features enabled below
+# would otherwise be unified into `cargo build --release`.
+[dependencies]
+chonkfs-core = { workspace = true, features = ["testing"] }
+chonkfs-format.workspace = true
+chonkfs-meta = { workspace = true, features = ["testing"] }
+chonkfs-store = { workspace = true, features = ["testing"] }
+chonkfs-vfs.workspace = true
+# Seeds read table rows out of the golden images.
+redb.workspace = true
+
+[lints]
+workspace = true

@@ -202,6 +202,8 @@ All mapping kinds: consecutive starts at least 4096 apart. Kind 2 additionally: 
 
 The reference reader, `chonkfs check` and the decoders agree on these limits; nothing the reader refuses is accepted by `check`.
 
+**Scans of stored rows (reader behaviour, no format change).** The reference reader treats the rows a table scan returns as untrusted. It refuses (as damaged, `EIO`) a scan whose keys leave the range asked for or do not strictly increase, a directory that yields more entries than its `size`, and a mapping that starts at or past its file's `size`, or more mappings than spacing allows in `[0, size)` (these also cannot be rows of a valid image: `size` is a directory's entry count, and mappings lie inside `[0, size)`). It also refuses extent-map rows of an inode that is missing or not a regular file, and xattr rows of a missing inode. It refuses at the first such row, before using it. `chonkfs check` reports the same conditions as problems, so the reader and `check` agree here too. Writers never produce them, and every image the 0.1.0, 0.2.0 and 0.3.0 writers made (the golden images) is read unchanged.
+
 ### Consistency rules
 In addition to those above, an image with `packed` satisfies (`chonkfs check` verifies them):
 - **Feature bit.** `fs.chunk`, `fs.pack`, `next_pack` and kind-2 mappings exist only when bit 0 is set.

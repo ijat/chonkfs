@@ -19,6 +19,7 @@
 //! the chunk's id before they move (a damaged or crafted chunk is left
 //! where it is). Snapshots last for one pack.
 
+use std::ops::Bound;
 use std::sync::Arc;
 
 use chonkfs_codec::{Class, detect};
@@ -28,6 +29,7 @@ use chonkfs_format::{
 };
 use redb::ReadableTable;
 
+use crate::checked::{Checked, KeyOrder};
 use crate::data::{Fresh, PackedView};
 use crate::error::{CoreError, Result};
 use crate::release::drop_live_bytes;
@@ -65,6 +67,11 @@ struct Builder {
 /// A chunk of a pack: its id and row.
 pub(super) type PackChunk = (ChunkId, ChunkRecord);
 
+/// A check for a scan of a whole table.
+fn whole_table(scan: &str) -> KeyOrder {
+    KeyOrder::new(scan, (Bound::Unbounded, Bound::Unbounded))
+}
+
 /// Packs worth repacking: those older than the pass (`id < before`) that
 /// are at most half live, in id order, with their chunks in pack order.
 /// One snapshot, closed before anything is applied.
@@ -75,7 +82,7 @@ pub(super) fn candidates(shared: &Shared, before: u64) -> Result<Vec<(u64, Vec<P
         return Ok(Vec::new());
     };
     let mut sparse = std::collections::BTreeMap::new();
-    for row in packs.iter()? {
+    for row in Checked::new(packs.iter()?, whole_table("fs.pack scan")) {
         let (k, v) = row?;
         let id = decode_pack_key(k.value())?;
         let rec = PackRecord::decode(v.value())?;
@@ -86,7 +93,7 @@ pub(super) fn candidates(shared: &Shared, before: u64) -> Result<Vec<(u64, Vec<P
     if sparse.is_empty() {
         return Ok(Vec::new());
     }
-    for row in chunks.iter()? {
+    for row in Checked::new(chunks.iter()?, whole_table("fs.chunk scan")) {
         let (k, v) = row?;
         let rec = ChunkRecord::decode(v.value())?;
         if let Some(list) = sparse.get_mut(&rec.pack) {

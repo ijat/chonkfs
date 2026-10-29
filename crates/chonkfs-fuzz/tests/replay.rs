@@ -1,0 +1,216 @@
+//! Replays every seed and every checked-in regression through every target,
+//! and checks that the seeds really reach the code they are meant to (a
+//! seed extractor that quietly yields nothing would leave the campaign
+//! fuzzing from nothing).
+
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chonkfs_core::testing::START;
+use chonkfs_core::{ManualClock, Volume, VolumeOptions};
+use chonkfs_format::{AllocState, HEADER_SIZE, Header, MetaPageTable, PackRecord};
+use chonkfs_fuzz::TARGETS;
+use chonkfs_fuzz::seeds::{golden_images, seeds};
+use chonkfs_fuzz::targets::{reseal_image_headers, rows_op, seal_volume_image};
+use chonkfs_meta::{Meta, decode_coded_block};
+use chonkfs_store::testing::SimDisk;
+use chonkfs_store::{OpenOptions, Store};
+
+fn crate_dir() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// The files of `regressions/<target>/`, in name order; the only
+/// directories a test reads (`parked/` holds findings that hang or exhaust
+/// memory inside redb, and is never replayed).
+fn regressions(target: &str) -> Vec<(PathBuf, Vec<u8>)> {
+    let dir = crate_dir().join("regressions").join(target);
+    let Ok(read) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<_> = read.map(|e| e.unwrap().path()).collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .filter(|p| p.is_file())
+        .map(|p| {
+            let bytes = std::fs::read(&p).unwrap();
+            (p, bytes)
+        })
+        .collect()
+}
+
+fn open_ro(image: Vec<u8>) -> Option<Meta> {
+    let (store, _) = Store::open(
+        SimDisk::from_image(image),
+        OpenOptions {
+            writable: false,
+            rollback: 0,
+        },
+    )
+    .ok()?;
+    Meta::open(Arc::new(store)).ok()
+}
+
+#[test]
+fn the_golden_images_are_found() {
+    let names: Vec<_> = golden_images().iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "0.1.0/basic.chonk",
+            "0.1.0/fs-basic.chonk",
+            "0.2.0/fs-packed.chonk",
+            "0.3.0/fs-meta.chonk"
+        ]
+    );
+}
+
+#[test]
+fn every_seed_and_regression_runs_on_every_target() {
+    for (name, target) in TARGETS {
+        let seeds = seeds(name);
+        assert!(!seeds.is_empty(), "no seeds for {name}");
+        for (i, seed) in seeds.iter().enumerate() {
+            eprintln!("{name}: seed {i} ({} bytes)", seed.len());
+            target(seed);
+        }
+        for (path, bytes) in regressions(name) {
+            eprintln!("{name}: {}", path.display());
+            target(&bytes);
+        }
+    }
+}
+
+#[test]
+fn every_target_has_a_driver_binary() {
+    let manifest = crate_dir().join("../../fuzz/Cargo.toml");
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    for (name, _) in TARGETS {
+        assert!(
+            text.contains(&format!("name = \"{name}\"")),
+            "fuzz/Cargo.toml has no [[bin]] named {name}"
+        );
+    }
+}
+
+#[test]
+fn resealing_headers_changes_no_golden() {
+    for (name, image) in golden_images() {
+        let mut copy = image.clone();
+        reseal_image_headers(&mut copy);
+        assert!(copy == *image, "{name} changed");
+    }
+}
+
+#[test]
+fn header_seeds_decode() {
+    let seeds = seeds("header");
+    assert!(seeds.len() >= golden_images().len());
+    for s in &seeds {
+        assert_eq!(s.len(), HEADER_SIZE);
+        Header::decode(s).unwrap();
+    }
+}
+
+#[test]
+fn record_seeds_decode() {
+    let seeds = seeds("records");
+    let (mut allocs, mut tables) = (0, 0);
+    for s in &seeds {
+        match s[0] {
+            0 => {
+                AllocState::decode(&s[1..]).unwrap();
+                allocs += 1;
+            }
+            _ => {
+                MetaPageTable::decode(&s[1..]).unwrap();
+                tables += 1;
+            }
+        }
+    }
+    assert!(allocs > 0 && tables > 0);
+}
+
+#[test]
+fn every_row_decoder_is_reached_by_a_seed() {
+    let seeds = seeds("rows");
+    // One selector per operation, 0..=14 (see `targets::rows`).
+    for sel in 0..=14u8 {
+        assert!(
+            seeds.iter().any(|s| s[0] == sel && rows_op(s[0], &s[1..])),
+            "no seed decodes under selector {sel}"
+        );
+    }
+}
+
+#[test]
+fn pack_seeds_decode_to_their_raw_bytes() {
+    let seeds = seeds("pack");
+    assert!(!seeds.is_empty());
+    for s in &seeds {
+        let (head, stored) = s.split_at(PackRecord::ENCODED_LEN);
+        let rec = PackRecord::decode(head).unwrap();
+        let raw = chonkfs_core::testing::decode_pack_stored(&rec, stored).unwrap();
+        assert_eq!(raw.len(), rec.raw_len as usize);
+    }
+}
+
+#[test]
+fn meta_block_seeds_decode_to_pages() {
+    let seeds = seeds("meta_block");
+    assert!(!seeds.is_empty());
+    let mut compressed = 0;
+    for s in &seeds {
+        let codec = u16::from_le_bytes([s[0], s[1]]);
+        let transform = u16::from_le_bytes([s[2], s[3]]);
+        decode_coded_block(codec, transform, &s[4..]).unwrap();
+        compressed += usize::from(codec != 0);
+    }
+    assert!(compressed > 0, "no compressed block among the seeds");
+}
+
+#[test]
+fn each_golden_sealed_into_a_fresh_image_opens_read_only() {
+    let seeds = seeds("volume");
+    assert_eq!(seeds.len(), 2 * golden_images().len());
+    let mut opened = 0;
+    for s in &seeds {
+        let image = seal_volume_image(s[0], s[1], &s[2..]).unwrap();
+        let meta = open_ro(image).unwrap();
+        let opts = VolumeOptions {
+            clock: Arc::new(ManualClock::new(START)),
+            ..VolumeOptions::default()
+        };
+        // The 0.1.0 `basic` image has a metadata store but no file system.
+        opened += usize::from(Volume::open(meta, opts).is_ok());
+    }
+    assert_eq!(
+        opened,
+        seeds.len() - 2,
+        "every golden but `basic` holds a file system"
+    );
+}
+
+#[test]
+fn image_seeds_open_after_the_reseal() {
+    for s in &seeds("image") {
+        assert_eq!(s[0], 0);
+        let mut image = s[1..].to_vec();
+        reseal_image_headers(&mut image);
+        assert!(open_ro(image).is_some());
+    }
+}
+
+#[test]
+fn empty_and_tiny_inputs_are_harmless() {
+    for (_, target) in TARGETS {
+        target(&[]);
+        for len in 1..=70 {
+            target(&vec![0; len]);
+            target(&vec![0xff; len]);
+        }
+    }
+}

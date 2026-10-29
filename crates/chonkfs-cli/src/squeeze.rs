@@ -13,6 +13,7 @@ use chonkfs_format::ROOT_RING_LEN;
 use crate::{preflight, ui};
 
 pub(crate) fn run(path: &Path, threads: Option<usize>, compact: bool) -> Result<u8> {
+    preflight::screen(path, true)?;
     // Refuse before any writable open: a writable store marks the image open,
     // and closing it again marks it clean, so even a refusal would rewrite the
     // header of an image it then leaves changed.

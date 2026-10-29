@@ -1,6 +1,12 @@
 //! `chonkfs check`: read-only verification of the container, the metadata and
 //! the file system on top. Exit status 0 = clean,
 //! 1 = problems found, 2 = couldn't check at all.
+//!
+//! redb can panic or abort on crafted metadata, in its integrity check and in
+//! the table scans alike, so the check never runs in the process the user
+//! started: that process runs the preflight child, then the check itself in a
+//! second child (plan R1-D5), and turns a crash of either into a problem
+//! line, never a panic or a signal of its own.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -11,6 +17,60 @@ use chonkfs_format::{Level, VolumeState};
 use chonkfs_meta::{Meta, MetaError};
 use chonkfs_store::{FileBacking, OpenOptions, Store};
 
+use crate::preflight::{self, Ended, Verdict};
+use crate::ui::Verbosity;
+
+/// `chonkfs check` as the user runs it: screens `path` in the preflight
+/// child, then checks it in a second child whose output goes straight to
+/// this process's stdout and stderr. Returns the exit status. The second
+/// child has no deadline (it reads every extent, so its time grows with the
+/// image); Ctrl-C reaches it, as it shares this process group.
+pub(crate) fn supervise(path: &Path, rollback: usize) -> Result<u8> {
+    match preflight::preflight_root(path, rollback)? {
+        Verdict::Crashed(kind) => return Ok(crashed(&kind)),
+        Verdict::TimedOut(deadline) => {
+            return Ok(crashed(&format!(
+                "the preflight check took longer than {} s",
+                deadline.as_secs()
+            )));
+        }
+        // What the preflight refuses or finds damaged, the check itself
+        // reports, as it always did. It screened the root the check reads
+        // (`rollback`), not the newest.
+        Verdict::Passed | Verdict::Damaged(_) | Verdict::Refused(_) => {}
+    }
+    let mut cmd = preflight::own_command()?;
+    match crate::ui::ui().verbosity() {
+        Verbosity::Quiet => {
+            cmd.arg("-q");
+        }
+        Verbosity::Normal => {}
+        Verbosity::Verbose(n) => {
+            cmd.arg(format!("-{}", "v".repeat(usize::from(n))));
+        }
+    }
+    cmd.args(["check", "--supervised-child"])
+        .arg(format!("--rollback={rollback}"))
+        .arg("--")
+        .arg(path);
+    Ok(match preflight::run_supervised(cmd, None, false)? {
+        Ended::Exited { status, .. } => match status.code().map(u8::try_from) {
+            Some(Ok(code @ 0..=2)) => code,
+            _ => crashed(&preflight::describe(status)),
+        },
+        // Unreachable without a deadline; a crash all the same.
+        Ended::TimedOut => crashed("timed out"),
+    })
+}
+
+/// Prints the problem line for a child that crashed (or timed out) and
+/// returns the exit status for "problems found".
+fn crashed(kind: &str) -> u8 {
+    println!("PROBLEM   the metadata crashed redb ({kind}): image damaged or crafted");
+    1
+}
+
+/// The check itself, in the child [`supervise`] starts; `Ok(true)` if clean.
 pub(crate) fn run(path: &Path, rollback: usize) -> Result<bool> {
     let backing =
         FileBacking::open(path, false).with_context(|| format!("can't open {}", path.display()))?;

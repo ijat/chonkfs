@@ -43,6 +43,17 @@ fn verify_is_clean_across_commits_and_frees() {
     }
 }
 
+/// `check_integrity` is redb's verdict alone: true on a healthy database,
+/// with no extent reads beyond the metadata's own.
+#[test]
+fn check_integrity_passes_on_a_healthy_database() {
+    let (_disk, mut meta) = new_meta();
+    for n in 0..4 {
+        churn(&meta, n);
+    }
+    assert!(meta.check_integrity().unwrap());
+}
+
 /// With `compressed-meta`, blocks are stored compressed, every one decodes,
 /// and the stored size counts their real copy lengths.
 #[test]

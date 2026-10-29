@@ -369,6 +369,48 @@ impl Pages {
     }
 }
 
+/// Hooks for fuzzing and tests of the metadata loader (feature `testing`).
+#[cfg(feature = "testing")]
+impl Pages {
+    /// Writes `logical` as redb's whole file into fresh pages of `store`,
+    /// flushes them and commits the page table as the image's metadata root.
+    pub(crate) fn seal(store: Arc<Store>, logical: &[u8]) -> Result<MirrorRef> {
+        let mut pages = Self::empty(store.clone());
+        pages.set_len(logical.len() as u64)?;
+        pages.write(0, logical)?;
+        let root = pages.flush()?;
+        store.commit(Some(root))?;
+        Ok(root)
+    }
+
+    /// Redb's whole file, read through the page reader (dirty blocks and
+    /// holes included).
+    pub(crate) fn logical_bytes(&self) -> Result<Vec<u8>> {
+        let len = usize::try_from(self.len)
+            .map_err(|_| MetaError::PageTable(format!("logical length {}", self.len)))?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)
+            .map_err(|_| MetaError::PageTable(format!("cannot hold {len} logical bytes")))?;
+        out.resize(len, 0);
+        self.read(0, &mut out)?;
+        Ok(out)
+    }
+
+    /// Every committed block as (codec id, transform id, stored bytes), holes
+    /// skipped, read with the limits checked first as a page read does.
+    pub(crate) fn coded_blocks(&self) -> Result<Vec<(u16, u16, Vec<u8>)>> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, b)| Some((idx as u64, b.as_ref()?)))
+            .map(|(idx, b)| {
+                let stored = self.coding.read_stored(&self.store, idx, b)?;
+                Ok((b.codec.0, b.transform.0, stored))
+            })
+            .collect()
+    }
+}
+
 /// The [`redb::StorageBackend`] handed to redb; shares [`Pages`] with
 /// [`crate::Meta`], which flushes them.
 #[derive(Debug, Clone)]

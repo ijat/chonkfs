@@ -4,6 +4,7 @@ use chonkfs_format::{XattrValue, xattr_key};
 use chonkfs_vfs::{Ctx, Ino, VfsError, XattrMode};
 use redb::ReadableTable;
 
+use crate::checked::{Checked, KeyOrder};
 use crate::error::{CoreError, Result, vfs};
 use crate::inode::Working;
 use crate::schema::{View, bounds, get_inode};
@@ -75,7 +76,8 @@ impl Shared {
         get_inode(&v.inode, ino.0)?;
         let range = chonkfs_format::inode_range(ino.0);
         let mut names = Vec::new();
-        for item in v.xattr.range::<&[u8]>(bounds(&range))? {
+        let order = KeyOrder::new(format!("inode {}: xattr scan", ino.0), bounds(&range));
+        for item in Checked::new(v.xattr.range::<&[u8]>(bounds(&range))?, order) {
             let (k, _) = item?;
             let (owner, name) = chonkfs_format::decode_xattr_key(k.value())?;
             if owner != ino.0 {

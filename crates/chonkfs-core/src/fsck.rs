@@ -18,6 +18,7 @@
 //! problem here (FORMAT.md → Limits that bound a read).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::sync::Arc;
 
 use chonkfs_format::{
@@ -33,7 +34,8 @@ use redb::{
     ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, TableError,
 };
 
-use crate::error::Result;
+use crate::checked::{Checked, KeyOrder};
+use crate::error::{CoreError, Result};
 use crate::pipeline::{Pipeline, check_ids};
 use crate::progress::{Progress, Unit};
 use crate::schema::{
@@ -969,16 +971,21 @@ impl Scan {
         }
     }
 
-    /// Calls `f` for every row of `table`; a read error ends the scan with a
-    /// problem. `f` gets the scan back so it can record problems and state.
+    /// Calls `f` for every row of `table`; a read error, or a row the scan
+    /// must not trust (outside the table, repeated or out of order, see
+    /// [`Checked`]), ends the scan with a problem. `f` gets the scan back so
+    /// it can record problems and state.
     fn each_row(&mut self, table: &Rows, name: &str, mut f: impl FnMut(&mut Self, &[u8], &[u8])) {
         let rows = match table.iter() {
             Ok(rows) => rows,
             Err(e) => return self.problems.add(format!("{name}: {e}")),
         };
-        for row in rows {
+        let order = KeyOrder::new(name, (Bound::Unbounded, Bound::Unbounded));
+        for row in Checked::new(rows, order) {
             match row {
                 Ok((k, v)) => f(self, k.value(), v.value()),
+                // A refusal already names the table.
+                Err(CoreError::Corrupt(message)) => return self.problems.add(message),
                 Err(e) => return self.problems.add(format!("{name}: {e}")),
             }
         }

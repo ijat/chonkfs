@@ -159,6 +159,24 @@ fn rollback_checks_older_roots() {
     assert_eq!(o.status.code(), Some(2), "{}", both(&o));
 }
 
+/// The preflight screens the root the command will open: `--rollback N`
+/// reaches the child, which opens root N (a root that doesn't exist is an
+/// ordinary refusal, exit 11, not a pass of the newest root), and `check
+/// --rollback` reports that the way it did before the preflight existed.
+#[test]
+fn the_preflight_screens_the_root_that_rollback_asks_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    created(&img);
+    let o = chonkfs(&["__preflight", "--rollback", "1"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let o = chonkfs(&["__preflight", "--rollback", "8"], &img);
+    assert_eq!(o.status.code(), Some(11), "{}", both(&o));
+    assert!(!stdout(&o).is_empty(), "the refusal says why: {}", both(&o));
+    let o = chonkfs(&["__preflight", "--rehearse", "--rollback", "1"], &img);
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+}
+
 #[test]
 fn create_formats_an_empty_file_system_owned_by_the_caller() {
     use std::sync::Arc;
@@ -945,4 +963,99 @@ fn import_copies_a_folder_and_refuses_a_taken_name_without_writing() {
     let o = chonkfs(&["check"], &img);
     assert!(o.status.success(), "{}", both(&o));
     assert!(stdout(&o).contains("OK"), "{}", both(&o));
+}
+
+/// The golden images that hold a file system, under `tests/fixtures/images`.
+const FS_GOLDENS: [&str; 3] = [
+    "0.1.0/fs-basic.chonk",
+    "0.2.0/fs-packed.chonk",
+    "0.3.0/fs-meta.chonk",
+];
+
+/// A copy of golden image `rel` in `dir`.
+fn golden_copy(dir: &Path, rel: &str) -> std::path::PathBuf {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/images")
+        .join(rel);
+    let img = dir.join(rel.replace('/', "-"));
+    std::fs::copy(&src, &img).unwrap_or_else(|e| panic!("{}: {e}", src.display()));
+    img
+}
+
+/// The preflight child passes every golden, with and without the writable
+/// rehearsal, and leaves its bytes alone; `check` (now preflight plus a
+/// supervised child) prints exactly what the check itself prints, and
+/// `squeeze` goes on as before.
+#[test]
+fn the_preflight_passes_every_golden_without_changing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    for rel in FS_GOLDENS {
+        let img = golden_copy(dir.path(), rel);
+        let before = std::fs::read(&img).unwrap();
+        for args in [&["__preflight"][..], &["__preflight", "--rehearse"]] {
+            let o = chonkfs(args, &img);
+            assert_eq!(o.status.code(), Some(0), "{rel} {args:?}: {}", both(&o));
+            assert!(o.stdout.is_empty(), "{rel} {args:?}: {}", both(&o));
+            assert!(
+                std::fs::read(&img).unwrap() == before,
+                "{rel} {args:?} changed the image"
+            );
+        }
+
+        let checked = chonkfs(&["check"], &img);
+        assert_eq!(checked.status.code(), Some(0), "{rel}: {}", both(&checked));
+        let direct = chonkfs(&["check", "--supervised-child"], &img);
+        assert_eq!(stdout(&checked), stdout(&direct), "{rel}");
+        assert!(
+            stdout(&checked).ends_with("OK\n"),
+            "{rel}: {}",
+            both(&checked)
+        );
+        assert!(std::fs::read(&img).unwrap() == before, "{rel}: check wrote");
+
+        let o = chonkfs(&["squeeze"], &img);
+        if rel.starts_with("0.1.0/") {
+            assert_eq!(o.status.code(), Some(2), "{rel}: {}", both(&o));
+            assert!(
+                stderr(&o).contains("chonkfs upgrade"),
+                "{rel}: {}",
+                both(&o)
+            );
+            assert!(
+                std::fs::read(&img).unwrap() == before,
+                "{rel}: refusal wrote"
+            );
+        } else {
+            assert_eq!(o.status.code(), Some(0), "{rel}: {}", both(&o));
+            let o = chonkfs(&["check"], &img);
+            assert_eq!(o.status.code(), Some(0), "{rel} squeezed: {}", both(&o));
+        }
+    }
+}
+
+/// `CHONKFS_PREFLIGHT_TIMEOUT` outside 1–3600 s is an error, not a default.
+#[test]
+fn a_bad_preflight_timeout_is_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    created(&img);
+    for cmd in ["check", "squeeze"] {
+        for value in ["0", "abc", "4000"] {
+            let o = run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
+                .env("CHONKFS_PREFLIGHT_TIMEOUT", value)
+                .arg(cmd)
+                .arg(&img));
+            assert_eq!(o.status.code(), Some(2), "{cmd} {value}: {}", both(&o));
+            assert!(
+                stderr(&o).contains("CHONKFS_PREFLIGHT_TIMEOUT"),
+                "{cmd} {value}: {}",
+                both(&o)
+            );
+        }
+    }
+    let o = run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
+        .env("CHONKFS_PREFLIGHT_TIMEOUT", "5")
+        .arg("check")
+        .arg(&img));
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
 }

@@ -129,6 +129,15 @@ impl Ui {
         self.write_err(&format!("• {line}\n"));
     }
 
+    /// Prints a warning line to stderr unless `-q`: something the user should
+    /// know that doesn't stop the command.
+    pub fn warning(&self, line: std::fmt::Arguments<'_>) {
+        if self.verbosity == Verbosity::Quiet {
+            return;
+        }
+        self.write_err(&format!("warning: {line}\n"));
+    }
+
     fn write_err(&self, text: &str) {
         self.bars.suspend(|| {
             let _ = io::stderr().lock().write_all(text.as_bytes());
@@ -151,9 +160,10 @@ impl Ui {
                     self.draw_plain(what, progress, &done, start);
                 }
             });
-            let res = op();
-            done.store(true, Ordering::Release);
-            res
+            // Set on unwind too: if `op` panics, the scope still waits for
+            // the drawer, which would otherwise redraw forever.
+            let _stop = StopOnDrop(&done);
+            op()
         });
         self.step(format_args!(
             "{what} took {}",
@@ -206,6 +216,16 @@ impl Ui {
             }
             std::thread::sleep(REDRAW);
         }
+    }
+}
+
+/// Sets the flag when dropped, so a panic in the tracked operation also
+/// ends the drawer thread the scope is waiting for.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 

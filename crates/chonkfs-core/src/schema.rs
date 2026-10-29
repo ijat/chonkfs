@@ -18,6 +18,7 @@ use redb::{
     WriteTransaction,
 };
 
+use crate::checked::{Checked, KeyOrder};
 use crate::error::{CoreError, Result, vfs};
 
 pub(crate) const SUPER: TableDefinition<&str, u64> = TableDefinition::new(SUPER_TABLE);
@@ -180,17 +181,21 @@ pub(crate) fn bounds(range: &InodeRange) -> (Bound<&[u8]>, Bound<&[u8]>) {
 /// Whether `ino` has at least one directory entry.
 pub(crate) fn has_children<T: Rows>(t: &T, ino: u64) -> Result<bool> {
     let range = inode_range(ino);
-    Ok(t.range::<&[u8]>(bounds(&range))?
+    let order = KeyOrder::new(format!("directory {ino}: entry probe"), bounds(&range));
+    Ok(Checked::new(t.range::<&[u8]>(bounds(&range))?, order)
         .next()
         .transpose()?
         .is_some())
 }
 
-/// The entries of directory `ino` in name-key order.
-pub(crate) fn list_dir<T: Rows>(t: &T, ino: u64) -> Result<Vec<DirentRecord>> {
+/// The entries of directory `ino` in name-key order. `entries` is the
+/// directory's `size`, the number of entries it holds: more rows than that is
+/// corruption, reported before the extra row is decoded or kept.
+pub(crate) fn list_dir<T: Rows>(t: &T, ino: u64, entries: u64) -> Result<Vec<DirentRecord>> {
     let range = inode_range(ino);
+    let order = KeyOrder::new(format!("directory {ino}: listing"), bounds(&range)).capped(entries);
     let mut out = Vec::new();
-    for item in t.range::<&[u8]>(bounds(&range))? {
+    for item in Checked::new(t.range::<&[u8]>(bounds(&range))?, order) {
         let (_, v) = item?;
         out.push(DirentRecord::decode(v.value())?);
     }
@@ -199,8 +204,9 @@ pub(crate) fn list_dir<T: Rows>(t: &T, ino: u64) -> Result<Vec<DirentRecord>> {
 
 /// Every inode in `fs.orphan`, ascending.
 pub(crate) fn list_orphans<T: Rows>(t: &T) -> Result<Vec<u64>> {
+    let order = KeyOrder::new("fs.orphan scan", (Bound::Unbounded, Bound::Unbounded));
     let mut out = Vec::new();
-    for item in t.iter()? {
+    for item in Checked::new(t.iter()?, order) {
         let (k, _) = item?;
         out.push(decode_inode_key(k.value())?);
     }

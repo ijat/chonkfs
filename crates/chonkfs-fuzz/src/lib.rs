@@ -1,0 +1,30 @@
+//! Fuzz targets for every parser of untrusted input in chonkfs.
+//!
+//! Each target is a plain `fn(&[u8])` that must neither panic nor hang nor
+//! allocate without bound on any input, and does no host I/O: volumes live on
+//! a [`SimDisk`](chonkfs_store::testing::SimDisk). The libFuzzer driver in
+//! `fuzz/` (its own cargo workspace, so libFuzzer stays out of the product
+//! build) calls them through [`TARGETS`]; `cargo test` replays [`seeds`]
+//! derived from the golden images and the `regressions/` of fixed findings
+//! over the same functions.
+//!
+//! A deliberate `abort` is a finding too: `rows` aborts when a decoded record
+//! doesn't survive encode and decode again.
+
+pub mod seeds;
+pub mod targets;
+
+/// A fuzz target: takes the fuzzer's bytes, returns normally on every input.
+pub type Target = fn(&[u8]);
+
+/// Every target by name; the names are the driver's binary names, the
+/// `regressions/` directory names and the keys of [`seeds::seeds`].
+pub const TARGETS: &[(&str, Target)] = &[
+    ("header", targets::header),
+    ("records", targets::records),
+    ("rows", targets::rows),
+    ("pack", targets::pack),
+    ("meta_block", targets::meta_block),
+    ("volume", targets::volume),
+    ("image", targets::image),
+];

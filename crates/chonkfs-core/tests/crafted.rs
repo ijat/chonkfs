@@ -28,7 +28,7 @@ use chonkfs_format::{
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{OpenOptions, Store};
-use chonkfs_vfs::{Ctx, Filesystem, Ino, OpenFlags, VfsError};
+use chonkfs_vfs::{Ctx, Filesystem, Ino, OpenFlags, VfsError, XattrMode};
 use redb::{ReadableTable, TableDefinition};
 
 /// Runs `f` and returns its result with the bytes it asked `disk` for.
@@ -358,6 +358,56 @@ fn an_entry_naming_an_inode_above_the_maximum_is_an_io_error() {
         assert!(is_io(&r), "readdir with {big:#x}");
         assert!(!listed.contains(&big), "{listed:x?}");
     }
+}
+
+/// Adds a second entry "g" to the root of the base image and sets the root's
+/// `size` (its entry count) to `size`.
+fn root_with_two_rows(b: &Base, size: u64) -> Vec<u8> {
+    edit(&b.image, |t| {
+        let mut d = t.open_table(DIRENT).unwrap();
+        let rec = DirentRecord {
+            ino: b.ino,
+            kind: FileKind::File,
+            name: "g".into(),
+        };
+        d.insert(
+            dirent_key(ROOT_INO, &name_key("g", true)).as_slice(),
+            rec.encode().as_slice(),
+        )
+        .unwrap();
+        drop(d);
+        set_inode(t, ROOT_INO, |r| r.size = size);
+    })
+}
+
+fn list_root(vol: &Volume) -> Result<Vec<Vec<u8>>, VfsError> {
+    let fh = vol.opendir(&CTX, Ino::ROOT)?;
+    let mut names = Vec::new();
+    vol.readdir(Ino::ROOT, Some(fh), 0, &mut |e| {
+        names.push(e.name.clone());
+        true
+    })?;
+    Ok(names)
+}
+
+/// A directory holds `size` entries; a listing never collects more rows than
+/// that, whatever the tree claims.
+#[test]
+fn a_directory_with_more_rows_than_its_size_fails_to_list() {
+    let b = base();
+    let (_disk, vol) = open(root_with_two_rows(&b, 1));
+    assert!(is_io(&list_root(&vol)));
+}
+
+#[test]
+fn a_directory_whose_size_matches_its_rows_lists_them() {
+    let b = base();
+    let (_disk, vol) = open(root_with_two_rows(&b, 2));
+    let names = list_root(&vol).unwrap();
+    assert_eq!(
+        names,
+        [b".".to_vec(), b"..".to_vec(), b"f".to_vec(), b"g".to_vec()]
+    );
 }
 
 /// The security reviewer's case C, and a directory whose parent is out of
@@ -866,4 +916,195 @@ fn a_write_into_dense_kind_2_data_decodes_within_the_bound() {
         let report = verify_image(f.disk.image());
         assert!(report.is_ok(), "{offset}+{len}: {:#?}", report.problems);
     }
+}
+
+// ---- Write-side drains: truncate and the orphan purge (M1 step 2) ----
+
+fn rw() -> OpenFlags {
+    OpenFlags {
+        read: true,
+        write: true,
+        ..OpenFlags::default()
+    }
+}
+
+/// A file named `name` holding `len` bytes written through the VFS; every
+/// handle closed, one lookup reference left.
+fn written_file(vol: &Volume, name: &[u8], len: usize) -> u64 {
+    let (e, fh) = vol
+        .create(&CTX, Ino::ROOT, name, 0o644, rw(), false)
+        .unwrap();
+    vol.write(e.attr.ino, Some(fh), 0, &vec![0x5a; len])
+        .unwrap();
+    vol.release(e.attr.ino, fh);
+    e.attr.ino.0
+}
+
+/// A kind-1 mapping of `len` fresh bytes.
+fn fresh_mapping(vol: &Volume, len: u32) -> Mapping {
+    Mapping::Direct(ExtentMapping {
+        codec: CodecId::RAW,
+        transform: TransformId::NONE,
+        logical_len: len,
+        extent: write_extent(vol, &vec![0x77; len as usize]),
+    })
+}
+
+fn truncate(vol: &Volume, ino: u64, size: u64) -> Result<chonkfs_vfs::Attr, VfsError> {
+    let set = chonkfs_vfs::SetAttr {
+        size: Some(size),
+        ..chonkfs_vfs::SetAttr::default()
+    };
+    vol.setattr(&CTX, Ino(ino), None, &set)
+}
+
+/// Opens `image` as a volume, writable or not, returning the open's error.
+fn try_open(image: Vec<u8>, writable: bool) -> chonkfs_core::Result<Volume> {
+    let disk = SimDisk::from_image(image);
+    let (store, _) = Store::open(
+        disk,
+        OpenOptions {
+            writable,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let meta = Meta::open(Arc::new(store)).unwrap();
+    let opts = chonkfs_core::VolumeOptions {
+        clock: Arc::new(ManualClock::new(START)),
+        ..chonkfs_core::VolumeOptions::default()
+    };
+    Volume::open(meta, opts)
+}
+
+/// (a) A mapping past the file's size fails the truncate as corrupt; the
+/// transaction aborts, so the rows the drain had already removed come back
+/// and the image is as it was.
+#[test]
+fn truncate_refuses_a_mapping_past_the_size_and_changes_nothing() {
+    let f = fixture(true);
+    let ino = written_file(&f.vol, b"f", 8192);
+    let planted = fresh_mapping(&f.vol, 4096);
+    put_mapping_row(&f.vol, ino, 16384, &planted);
+    force_commit(&f.vol);
+    let before = verify_image(f.disk.image()).problems;
+    assert!(!before.is_empty(), "the planted row is a problem fsck sees");
+
+    let r = truncate(&f.vol, ino, 0);
+    assert!(is_io(&r), "{r:?}");
+    assert!(chonkfs_core::testing::extmap_row(&f.vol, ino, 0).is_some());
+    assert!(chonkfs_core::testing::extmap_row(&f.vol, ino, 16384).is_some());
+    force_commit(&f.vol);
+    assert_eq!(verify_image(f.disk.image()).problems, before);
+}
+
+/// (b) Kind-2 mappings closer than their spacing: within the kind-1 cap, past
+/// the kind-2 one.
+#[test]
+fn truncate_refuses_kind_2_mappings_closer_than_their_spacing() {
+    let f = uncached();
+    let ino = empty_file(&f.vol, b"close");
+    let raw = noise(5, 8192);
+    let chunk = plant_raw_pack(&f.vol, 1, &raw, 2);
+    for at in [0, 4096] {
+        put_mapping_row(&f.vol, ino, at, &chunk_mapping(chunk, 0, 4096));
+    }
+    set_next_pack(&f.vol, Some(2));
+    edit_inode(&f.vol, ino, |r| r.size = 8192);
+    force_commit(&f.vol);
+
+    let r = truncate(&f.vol, ino, 0);
+    assert!(is_io(&r), "{r:?}");
+    assert_eq!(chonkfs_core::testing::mappings(&f.vol, ino).len(), 2);
+}
+
+/// Unlinks `name` (which keeps the lookup reference `written_file` left, so
+/// the inode stays an orphan) and returns the committed image.
+fn orphaned_image(f: &Fixture, name: &[u8]) -> Vec<u8> {
+    f.vol.unlink(&CTX, Ino::ROOT, name).unwrap();
+    f.vol.commit_now().unwrap();
+    f.disk.image()
+}
+
+/// (c) An orphan with a mapping past its size: the purge at a writable open
+/// fails as corrupt (D3), a read-only open still works.
+#[test]
+fn an_orphan_with_a_mapping_past_its_size_fails_a_writable_open() {
+    let f = fixture(true);
+    let ino = written_file(&f.vol, b"f", 4096);
+    let planted = fresh_mapping(&f.vol, 4096);
+    put_mapping_row(&f.vol, ino, 8192, &planted);
+    let image = orphaned_image(&f, b"f");
+
+    let r = try_open(image.clone(), true);
+    assert!(
+        matches!(r, Err(chonkfs_core::CoreError::Corrupt(_))),
+        "{r:?}"
+    );
+    let ro = try_open(image, false).unwrap();
+    assert!(chonkfs_core::testing::orphans(&ro).contains(&ino));
+}
+
+/// (d) An orphan whose inode row is gone but which still has an extended
+/// attribute: corrupt, so a writable open fails.
+#[test]
+fn an_xattr_of_a_missing_orphan_fails_a_writable_open() {
+    let f = fixture(true);
+    let ino = written_file(&f.vol, b"f", 0);
+    f.vol
+        .setxattr(&CTX, Ino(ino), b"user.a", b"1", XattrMode::Upsert)
+        .unwrap();
+    let image = edit(&orphaned_image(&f, b"f"), |t| {
+        let mut inodes = t.open_table(INODE).unwrap();
+        inodes.remove(inode_key(ino).as_slice()).unwrap();
+    });
+
+    let r = try_open(image.clone(), true);
+    assert!(
+        matches!(r, Err(chonkfs_core::CoreError::Corrupt(_))),
+        "{r:?}"
+    );
+    try_open(image, false).unwrap();
+}
+
+/// (e) A valid orphan with several mappings and attributes is purged whole.
+#[test]
+fn a_valid_orphan_with_mappings_and_xattrs_is_purged_clean() {
+    let f = fixture(true);
+    let ino = written_file(&f.vol, b"f", 3 * 65536);
+    assert_eq!(chonkfs_core::testing::mappings(&f.vol, ino).len(), 3);
+    for name in [&b"user.a"[..], b"user.b"] {
+        f.vol
+            .setxattr(&CTX, Ino(ino), name, b"v", XattrMode::Upsert)
+            .unwrap();
+    }
+    let image = orphaned_image(&f, b"f");
+
+    let (disk, vol) = open(image);
+    assert!(chonkfs_core::testing::orphans(&vol).is_empty());
+    assert!(chonkfs_core::testing::mappings(&vol, ino).is_empty());
+    vol.close().unwrap();
+    let report = verify_image(disk.image());
+    assert!(report.is_ok(), "{:?}", report.problems);
+}
+
+// ---- Whole-table and background scans (M1 step 3) ----
+
+/// A kind-1 mapping starting past its file's size is corruption the squeeze
+/// scan refuses; the pass fails and writes nothing.
+#[test]
+fn squeeze_refuses_a_mapping_past_the_size_and_changes_nothing() {
+    let f = fixture(true);
+    let ino = written_file(&f.vol, b"f", 4096);
+    let planted = fresh_mapping(&f.vol, 4096);
+    put_mapping_row(&f.vol, ino, 8192, &planted);
+    force_commit(&f.vol);
+    let before = f.disk.image();
+
+    let r = f.vol.squeeze(&chonkfs_core::SqueezeOptions::default());
+    assert!(
+        matches!(r, Err(chonkfs_core::CoreError::Corrupt(_))),
+        "{r:?}"
+    );
+    assert_eq!(f.disk.image(), before);
 }

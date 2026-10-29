@@ -7,11 +7,13 @@
 //! and only then frees the space (I-DEFER): freed before the transaction
 //! commits, a crash could leave a committed inode pointing at reusable space.
 
-use chonkfs_format::{ExtentRef, Mapping, inode_key, inode_range};
+use chonkfs_format::{ExtentRef, FileKind, inode_key, inode_range};
 
+use crate::checked::drain;
+use crate::data::drain_mappings;
 use crate::error::{CoreError, Result};
 use crate::release::release;
-use crate::schema::{Tables, bounds, list_orphans};
+use crate::schema::{Tables, bounds, find_inode, list_orphans};
 use crate::volume::Shared;
 
 impl Shared {
@@ -56,22 +58,50 @@ impl Shared {
 
 /// Removes every row of `ino` and releases its mappings; the space that frees
 /// is appended to `extents`.
+///
+/// The rows come from the image, so they are drained through checked scans
+/// (see `checked.rs`): a regular file's mappings must start inside its size
+/// and be spaced as the format requires (`drain_mappings`); an inode that is
+/// missing or not a regular file has no mappings at all, and a missing one no
+/// extended attributes. Anything else is corruption, which fails the purge
+/// transaction and with it a writable open (D3: skipping such rows would free
+/// or keep the wrong space); a read-only open never purges.
 fn purge_one(t: &mut Tables<'_>, ino: u64, extents: &mut Vec<ExtentRef>) -> Result<()> {
     let key = inode_key(ino);
+    // Read before the row goes: it bounds what the drains below may meet.
+    let rec = find_inode(&t.inode, ino)?;
     t.inode.remove(key.as_slice())?;
     t.symlink.remove(key.as_slice())?;
     t.orphan.remove(key.as_slice())?;
     let range = inode_range(ino);
-    let mut mappings: Vec<Result<Mapping>> = Vec::new();
-    t.extmap.retain_in::<&[u8], _>(bounds(&range), |_, v| {
-        mappings.push(Mapping::decode(v).map_err(CoreError::from));
-        false
-    })?;
-    for m in mappings {
-        release(t, &m?, extents)?;
+    let mappings = match &rec {
+        Some(r) if r.kind == FileKind::File => drain_mappings(&mut t.extmap, ino, 0, r.size)?,
+        _ => {
+            let what = if rec.is_some() {
+                "not a regular file"
+            } else {
+                "missing"
+            };
+            drain(
+                &mut t.extmap,
+                format!("orphan {ino} ({what}): extent map rows"),
+                bounds(&range),
+                Some(0),
+                |_, _| Ok(()),
+            )?;
+            Vec::new()
+        }
+    };
+    drain(
+        &mut t.xattr,
+        format!("orphan {ino}: extended attribute rows"),
+        bounds(&range),
+        rec.is_none().then_some(0),
+        |_, _| Ok(()),
+    )?;
+    for m in &mappings {
+        release(t, m, extents)?;
     }
-    t.xattr
-        .retain_in::<&[u8], _>(bounds(&range), |_, _| false)?;
     Ok(())
 }
 
@@ -205,7 +235,8 @@ mod tests {
         assert_eq!(v.shared.purge_orphans().unwrap(), 1);
     }
 
-    /// Writes a data extent and maps it into `ino`, the way the data path will.
+    /// Writes a data extent and maps it into `ino` as its 5000 bytes of data,
+    /// bypassing the data path.
     fn attach_extent(vol: &crate::Volume, ino: Ino) -> chonkfs_format::ExtentRef {
         let extent = vol.shared.meta.store().write_extent(&[9u8; 5000]).unwrap();
         let txn = vol.shared.meta.begin_write().unwrap();
@@ -221,6 +252,8 @@ mod tests {
                 .unwrap();
         }
         txn.commit().unwrap();
+        // A mapping lies inside its file's size (a purge refuses one past it).
+        crate::testing::edit_inode(vol, ino.0, |r| r.size = 5000);
         extent
     }
 

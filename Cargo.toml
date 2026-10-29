@@ -1,8 +1,22 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# Spikes are standalone experiments with their own lockfiles.
-exclude = ["spikes"]
+# The default build leaves out `chonkfs-fuzz`: its normal dependencies turn
+# the crates' `testing` features on, and feature unification would compile
+# those hooks into `cargo build --release`. `--workspace` still builds it.
+default-members = [
+    "crates/chonkfs-cli",
+    "crates/chonkfs-codec",
+    "crates/chonkfs-core",
+    "crates/chonkfs-format",
+    "crates/chonkfs-meta",
+    "crates/chonkfs-mount-fuse",
+    "crates/chonkfs-store",
+    "crates/chonkfs-vfs",
+]
+# Spikes are standalone experiments with their own lockfiles; `fuzz` is the
+# libFuzzer driver, built only by `fuzz/run.sh`.
+exclude = ["spikes", "fuzz"]
 
 [workspace.package]
 version = "0.3.0"

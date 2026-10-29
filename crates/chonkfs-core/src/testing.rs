@@ -18,7 +18,9 @@ use redb::{ReadableDatabase, ReadableTable};
 pub use crate::cache::PackCacheStats;
 use crate::clock::ManualClock;
 use crate::data::MAX_IO;
+use crate::error::Result as CoreResult;
 use crate::fsck::{FsckReport, fsck};
+use crate::pipeline::Pipeline;
 use crate::release::release;
 use crate::schema::{
     CHUNK, DIRENT, EXTMAP, INODE, ORPHAN, PACK, PackedTables, SUPER, SYMLINK, Tables, XATTR,
@@ -522,12 +524,7 @@ pub fn pack_file_as(vol: &Volume, ino: u64, codec: Option<CodecId>) {
     let mut freed = Vec::new();
     {
         let mut t = Tables::open(&txn, true).expect("tables");
-        let mut dropped = Vec::new();
-        t.extmap
-            .retain_in::<&[u8], _>(bounds(&inode_range(ino)), |_, v| {
-                dropped.push(Mapping::decode(v).expect("mapping"));
-                false
-            })
+        let dropped = crate::data::drain_mappings(&mut t.extmap, ino, 0, size)
             .expect("drop the old mappings");
         for m in &dropped {
             release(&mut t, m, &mut freed).expect("release an old mapping");
@@ -899,4 +896,18 @@ pub fn image_space(image: Vec<u8>) -> ImageSpace {
         metadata,
         roots: header.roots.len(),
     }
+}
+
+/// What a pack record's stored extent bytes decode to: the id checks and the
+/// transform/codec half of the load path, with the extent read left out, so a
+/// fuzzer can feed arbitrary `stored` bytes to exactly the code that reads
+/// untrusted packs.
+///
+/// # Errors
+///
+/// What the load path reports for the same record and bytes.
+pub fn decode_pack_stored(rec: &PackRecord, stored: &[u8]) -> CoreResult<Vec<u8>> {
+    let pipeline = Pipeline::builtin();
+    pipeline.check_pack_ids(rec)?;
+    pipeline.decode_stored(rec, stored)
 }

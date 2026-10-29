@@ -4,8 +4,11 @@
 //! process re-executes itself as `chonkfs mount --foreground --detached-child`
 //! with stdout piped and stderr going to a log file. The child detaches with
 //! `setsid`, opens and mounts the image, and reports exactly one line on
-//! stdout: `READY` once the mount is live and registered, or `ERROR: <why>`.
-//! The parent turns that into `mounted …` (exit 0) or the error (exit 2).
+//! stdout: `READY` once the mount is live and registered, or `ERROR: <why>`,
+//! and before either any number of `WARN: <what>` lines (a read-only mount of
+//! an image that failed the preflight's integrity check). The parent turns
+//! that into `mounted …` (exit 0) or the error (exit 2), and prints each
+//! warning, since the child's own stderr goes to the log file.
 //!
 //! The serving process exits only after the kernel unmounted the volume
 //! (I-EXIT): the backend handles SIGINT/SIGTERM/SIGHUP by unmounting, so this
@@ -36,7 +39,8 @@ use crate::profile::Profile;
 use crate::registry::{self, Entry, Liveness, Registration};
 use crate::status::StatusWriter;
 
-/// How long a background parent waits for its child's `READY`.
+/// How long a background parent waits for its child's `READY`, on top of
+/// the longest its preflight may take.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a parent waits for a child to exit after an error or SIGTERM.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -46,6 +50,9 @@ const POLL: Duration = Duration::from_millis(20);
 const READY: &str = "READY";
 /// Prefix of the child's failure line.
 const ERROR_PREFIX: &str = "ERROR: ";
+/// Prefix of a child's warning line: the mount goes ahead, but the user
+/// should hear about it. A parent that doesn't know it ignores the line.
+const WARN_PREFIX: &str = "WARN: ";
 
 /// Parsed `chonkfs mount` arguments.
 #[derive(Debug, Clone)]
@@ -142,6 +149,19 @@ fn mount_options(target: &Target, args: &Args) -> MountOptions {
 /// `ERROR: …` or `mounted …`); nothing is written to stdout after that.
 static REPORTED: AtomicBool = AtomicBool::new(false);
 
+/// Tells the parent of a background mount about `warning`, on its own stdout
+/// line.
+fn report_child_warning(warning: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{}", warn_line(warning));
+    let _ = out.flush();
+}
+
+/// The protocol line for `warning` (one line, whatever the warning holds).
+fn warn_line(warning: &str) -> String {
+    format!("{WARN_PREFIX}{}", warning.replace('\n', " "))
+}
+
 /// The child's `ERROR:` line, unless it already reported (an error after
 /// `READY` goes only to the log).
 fn report_child_error(e: anyhow::Error) -> anyhow::Error {
@@ -183,6 +203,10 @@ fn resolve(args: &Args) -> Result<Target> {
 /// Starts the serving child and waits for its verdict.
 fn background(args: &Args) -> Result<u8> {
     let target = resolve(args)?;
+    // The child screens the image before it mounts (`open_volume`): its
+    // preflight must be able to time out and report that before this wait
+    // gives up on the child, or the refusal would be lost.
+    let ready_within = READY_TIMEOUT + preflight::longest_wait(preflight::timeout()?);
     let log = match &args.log_file {
         Some(path) => std::path::absolute(path)?,
         None => registry::logs_dir()?.join(format!("{}.log", target.stem)),
@@ -267,7 +291,7 @@ fn background(args: &Args) -> Result<u8> {
         }
     });
 
-    let deadline = Instant::now() + READY_TIMEOUT;
+    let deadline = Instant::now() + ready_within;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
@@ -289,6 +313,10 @@ fn background(args: &Args) -> Result<u8> {
                     reap(&mut child);
                     bail!("{msg}");
                 }
+                if let Some(msg) = line.strip_prefix(WARN_PREFIX) {
+                    crate::ui::ui().warning(format_args!("{msg}"));
+                    continue;
+                }
                 // Anything else (e.g. from the system's mount helper, which
                 // inherits stdout) isn't part of the protocol.
             }
@@ -300,7 +328,7 @@ fn background(args: &Args) -> Result<u8> {
                 let note = terminate(&mut child);
                 bail!(
                     "the volume wasn't ready within {} s{note}; see {}",
-                    READY_TIMEOUT.as_secs(),
+                    ready_within.as_secs(),
                     log.display()
                 );
             }
@@ -368,6 +396,11 @@ fn serve(backend: &'static dyn ServingBackend, args: &Args, detached: bool) -> R
 
     let parent_dev = check_mountpoint(&target.mountpoint)?;
     let inherited = inherited_xattrs(&target.image)?;
+    if let Some(warning) = preflight::screen(&target.image, !args.read_only)?
+        && detached
+    {
+        report_child_warning(&warning);
+    }
     let (volume, uuid) = open_volume(&target.image, args)?;
     let volume = Arc::new(volume);
     let entry = Entry::new(
@@ -535,8 +568,13 @@ fn quarantine_of(image: &Path) -> Result<Option<Vec<u8>>> {
 /// Opens image → store → metadata → volume, before anything is mounted.
 /// Returns the volume and the image uuid (hex).
 ///
+/// The caller has already had the preflight child screen the image
+/// ([`preflight::screen`], rehearsing the writes of a writable mount), so
+/// metadata that would crash redb is refused before this process, which is
+/// about to serve it, opens it.
+///
 /// A writable store marks the image open as soon as it opens, so a writable
-/// mount first reads the image through [`preflight::probe`]: an image that
+/// mount then reads the image through [`preflight::probe`]: an image that
 /// can't be mounted is refused without a byte written. A failure after the
 /// writable open (what only writing can hit) closes the store again, so the
 /// refusal doesn't leave the image looking crashed.
@@ -762,4 +800,20 @@ fn unmount_self(backend: &dyn ServingBackend) {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_warning_is_one_prefixed_line_the_parent_can_read_back() {
+        let line = warn_line("metadata damaged;\nmounting read-only anyway");
+        assert!(!line.contains('\n'), "{line:?}");
+        assert_eq!(
+            line.strip_prefix(WARN_PREFIX),
+            Some("metadata damaged; mounting read-only anyway")
+        );
+        assert!(!line.starts_with(ERROR_PREFIX) && line != READY);
+    }
 }

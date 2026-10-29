@@ -15,3 +15,9 @@ spikes/r2-bakeoff/bench-apfs/
 spikes/r2-bakeoff/last-step.err
 spikes/r2-bakeoff/mount-table.txt
 spikes/r1-fskit/test/
+
+# libFuzzer driver: corpora, findings, logs and its build output
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/logs/
+fuzz/target/

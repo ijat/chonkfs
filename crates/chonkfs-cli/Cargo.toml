@@ -28,6 +28,8 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 chonkfs-core = { workspace = true, features = ["testing"] }
+# Seals the parked redb repros into images for `tests/preflight.rs`.
+chonkfs-fuzz = { path = "../chonkfs-fuzz" }
 redb.workspace = true
 tempfile.workspace = true
 
