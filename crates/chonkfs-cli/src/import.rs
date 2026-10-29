@@ -56,6 +56,7 @@ pub(crate) fn run(image: &Path, source: &Path, dest: &str) -> Result<u8> {
         bail!("{} is the image itself", source.display());
     }
 
+    preflight::screen(image, true)?;
     // Refuse before any writable open (see `preflight`), including a name
     // that is taken.
     let (probe, _) = preflight::open_read_only(image)?;

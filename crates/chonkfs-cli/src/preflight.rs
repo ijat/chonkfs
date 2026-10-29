@@ -1,16 +1,34 @@
-//! Checks an image can be opened for writing, without writing to it.
+//! Checks an image before a command opens it: first in a short-lived child
+//! process (the crash screen), then, for commands that write, without
+//! writing to it.
 //!
-//! A writable `Store::open` commits (it marks the image open), and closing it
-//! again marks it clean: an image a command then refuses would come out
-//! changed, and a crashed one would lose its "not closed cleanly" marker. So
-//! commands that write first read the image through a read-only open, and the
-//! refusals that depend on its contents (no file system, unknown schema,
-//! missing features) happen here, before any writable open.
+//! **Crash screen.** redb can panic or abort on crafted or damaged metadata
+//! (the M1 fuzz campaign found both; an abort kills a serving mount). So
+//! `mount`, `squeeze`, `import` and `check` first run `chonkfs __preflight`
+//! ([`child`]) under [`supervise`]: it opens the image, runs redb's integrity
+//! check and a bounded walk, and (for commands that write) rehearses a
+//! writable open, one write and a commit in memory. A crash or timeout there
+//! refuses the image before this process has touched it. The child is
+//! spawned before this process opens the image, so it never finds the image
+//! locked by its own parent.
+//!
+//! **Read-only probe.** A writable `Store::open` commits (it marks the image
+//! open), and closing it again marks it clean: an image a command then
+//! refuses would come out changed, and a crashed one would lose its "not
+//! closed cleanly" marker. So commands that write first read the image
+//! through a read-only open, and the refusals that depend on its contents (no
+//! file system, unknown schema, missing features) happen here, before any
+//! writable open.
+
+pub(crate) mod child;
+mod supervise;
 
 use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use chonkfs_core::{Volume, VolumeOptions};
 use chonkfs_format::FeatureSet;
 use chonkfs_meta::Meta;
@@ -30,6 +48,15 @@ pub(crate) fn probe(path: &Path) -> Result<FeatureSet> {
 /// Like [`probe`], but hands over the volume, for refusals that depend on
 /// its contents. It holds the shared lock until dropped.
 pub(crate) fn open_read_only(path: &Path) -> Result<(Volume, FeatureSet)> {
+    let store = open_store_read_only(path)?;
+    let features = store.features()?;
+    let meta = Meta::open(Arc::new(store))?;
+    Ok((Volume::open(meta, VolumeOptions::default())?, features))
+}
+
+/// The read-only store of `path`, with the shared lock; its errors read as
+/// every command's "can't open".
+fn open_store_read_only(path: &Path) -> Result<Store> {
     let backing =
         FileBacking::open(path, false).with_context(|| format!("can't open {}", path.display()))?;
     let (store, _) = Store::open(
@@ -40,9 +67,7 @@ pub(crate) fn open_read_only(path: &Path) -> Result<(Volume, FeatureSet)> {
         },
     )
     .with_context(|| format!("can't open {}", path.display()))?;
-    let features = store.features()?;
-    let meta = Meta::open(Arc::new(store))?;
-    Ok((Volume::open(meta, VolumeOptions::default())?, features))
+    Ok(store)
 }
 
 /// Opens `path` for writing through store, metadata and volume, for a
@@ -72,4 +97,144 @@ pub(crate) fn open_writable(path: &Path, opts: VolumeOptions) -> Result<Volume> 
         }
     }
     opened
+}
+
+/// Environment variable overriding the preflight deadline, in seconds.
+pub(crate) const TIMEOUT_VAR: &str = "CHONKFS_PREFLIGHT_TIMEOUT";
+
+/// Preflight deadline without [`TIMEOUT_VAR`]. A preflight normally takes
+/// well under a second; the margin is for big images on slow disks.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Largest deadline [`TIMEOUT_VAR`] may ask for, in seconds.
+const MAX_TIMEOUT_SECS: u64 = 3600;
+
+/// How long the parent may wait for its preflight child at most: the
+/// deadline, plus what [`supervise`] spends ending a child that overran it
+/// and collecting both pipes.
+pub(crate) fn longest_wait(deadline: Duration) -> Duration {
+    deadline + supervise::TERM_GRACE + supervise::KILL_GRACE + 2 * supervise::PIPE_GRACE
+}
+
+/// The preflight deadline: [`TIMEOUT_VAR`] if set, else 60 s. A value that
+/// isn't a whole number of seconds from 1 to 3600 is an error, not a
+/// fallback to the default, so a typo can't silently change the limit.
+pub(crate) fn timeout() -> Result<Duration> {
+    match std::env::var_os(TIMEOUT_VAR) {
+        None => Ok(DEFAULT_TIMEOUT),
+        Some(v) => parse_timeout(v.to_str()),
+    }
+}
+
+/// [`timeout`]'s parser; `None` is a value that isn't UTF-8.
+fn parse_timeout(value: Option<&str>) -> Result<Duration> {
+    value
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|s| (1..=MAX_TIMEOUT_SECS).contains(s))
+        .map(Duration::from_secs)
+        .ok_or_else(|| {
+            anyhow!(
+                "{TIMEOUT_VAR} must be a whole number of seconds from 1 to {MAX_TIMEOUT_SECS}, \
+                 not {:?}",
+                value.unwrap_or("(not UTF-8)")
+            )
+        })
+}
+
+/// What the preflight child found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Exit 0: opened, checked and walked (and rehearsed, if asked) cleanly.
+    Passed,
+    /// Exit 10: redb's integrity check failed; the child's line.
+    Damaged(String),
+    /// Exit 11: the image can't be opened for an ordinary reason (in use,
+    /// unknown features, no file system); the child's line, which is the
+    /// error the command itself would give.
+    Refused(String),
+    /// Any other exit code (101 is a Rust panic) or a signal (an abort);
+    /// what it was.
+    Crashed(String),
+    /// Still running at the deadline, which is given.
+    TimedOut(Duration),
+}
+
+pub(crate) use supervise::{Ended, describe, run as run_supervised, supervise};
+
+/// Runs the preflight child on `image` (with `rehearse`: also the writable
+/// rehearsal) under the deadline of [`timeout`].
+pub(crate) fn preflight(image: &Path, rehearse: bool) -> Result<Verdict> {
+    let deadline = timeout()?;
+    let mut cmd = own_command()?;
+    // Errors only: the child must not draw progress or log at the parent's
+    // verbosity (its stderr is kept for the debug log alone).
+    cmd.arg("-q").arg(child::SUBCOMMAND);
+    if rehearse {
+        cmd.arg("--rehearse");
+    }
+    cmd.arg("--").arg(image);
+    supervise(cmd, deadline, true)
+}
+
+/// A command running this executable, as the background mount's child does.
+pub(crate) fn own_command() -> Result<Command> {
+    Ok(Command::new(
+        std::env::current_exe().context("can't find own executable")?,
+    ))
+}
+
+/// Runs the preflight child on `image` and turns what it found into a
+/// refusal, or `Ok` if the command may go on. `rehearse` is for commands
+/// that will open the image writable (writable mount, `squeeze`, `import`).
+/// Call it before this process opens the image.
+///
+/// A failed integrity check refuses a command that writes; a read-only mount
+/// goes ahead with a warning, so data can still be copied out of a damaged
+/// image (plan R1-D4).
+pub(crate) fn screen(image: &Path, rehearse: bool) -> Result<()> {
+    match preflight(image, rehearse)? {
+        Verdict::Passed => Ok(()),
+        Verdict::Damaged(line) if rehearse => Err(anyhow!(line)),
+        Verdict::Damaged(line) => {
+            tracing::warn!(image = %image.display(), "{line}; mounting read-only anyway");
+            Ok(())
+        }
+        Verdict::Refused(line) => Err(anyhow!(line)),
+        Verdict::Crashed(kind) => {
+            bail!("image damaged or crafted: its metadata crashed redb ({kind}); not opened")
+        }
+        Verdict::TimedOut(deadline) => bail!(
+            "image damaged or crafted: the preflight check took longer than {} s \
+             (set {TIMEOUT_VAR} to allow more); not opened",
+            deadline.as_secs()
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use super::*;
+
+    #[test]
+    fn the_timeout_variable_takes_whole_seconds_from_1_to_3600() {
+        assert_eq!(parse_timeout(Some("5")).unwrap(), Duration::from_secs(5));
+        assert_eq!(parse_timeout(Some("1")).unwrap(), Duration::from_secs(1));
+        assert_eq!(
+            parse_timeout(Some("3600")).unwrap(),
+            Duration::from_secs(3600)
+        );
+        for bad in [
+            Some("0"),
+            Some("abc"),
+            Some("4000"),
+            Some(""),
+            Some("-1"),
+            None,
+        ] {
+            let e = parse_timeout(bad).unwrap_err().to_string();
+            assert!(e.contains(TIMEOUT_VAR), "{bad:?}: {e}");
+        }
+    }
 }

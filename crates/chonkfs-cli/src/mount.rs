@@ -36,7 +36,8 @@ use crate::profile::Profile;
 use crate::registry::{self, Entry, Liveness, Registration};
 use crate::status::StatusWriter;
 
-/// How long a background parent waits for its child's `READY`.
+/// How long a background parent waits for its child's `READY`, on top of
+/// the longest its preflight may take.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a parent waits for a child to exit after an error or SIGTERM.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -183,6 +184,10 @@ fn resolve(args: &Args) -> Result<Target> {
 /// Starts the serving child and waits for its verdict.
 fn background(args: &Args) -> Result<u8> {
     let target = resolve(args)?;
+    // The child screens the image before it mounts (`open_volume`): its
+    // preflight must be able to time out and report that before this wait
+    // gives up on the child, or the refusal would be lost.
+    let ready_within = READY_TIMEOUT + preflight::longest_wait(preflight::timeout()?);
     let log = match &args.log_file {
         Some(path) => std::path::absolute(path)?,
         None => registry::logs_dir()?.join(format!("{}.log", target.stem)),
@@ -267,7 +272,7 @@ fn background(args: &Args) -> Result<u8> {
         }
     });
 
-    let deadline = Instant::now() + READY_TIMEOUT;
+    let deadline = Instant::now() + ready_within;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
@@ -300,7 +305,7 @@ fn background(args: &Args) -> Result<u8> {
                 let note = terminate(&mut child);
                 bail!(
                     "the volume wasn't ready within {} s{note}; see {}",
-                    READY_TIMEOUT.as_secs(),
+                    ready_within.as_secs(),
                     log.display()
                 );
             }
@@ -535,13 +540,19 @@ fn quarantine_of(image: &Path) -> Result<Option<Vec<u8>>> {
 /// Opens image → store → metadata → volume, before anything is mounted.
 /// Returns the volume and the image uuid (hex).
 ///
+/// First the preflight child screens the image ([`preflight::screen`],
+/// rehearsing the writes of a writable mount), so metadata that would crash
+/// redb is refused before this process, which is about to serve it, opens
+/// it.
+///
 /// A writable store marks the image open as soon as it opens, so a writable
-/// mount first reads the image through [`preflight::probe`]: an image that
+/// mount then reads the image through [`preflight::probe`]: an image that
 /// can't be mounted is refused without a byte written. A failure after the
 /// writable open (what only writing can hit) closes the store again, so the
 /// refusal doesn't leave the image looking crashed.
 fn open_volume(image: &Path, args: &Args) -> Result<(Volume, String)> {
     let writable = !args.read_only;
+    preflight::screen(image, writable)?;
     if writable {
         preflight::probe(image)?;
     }

@@ -65,6 +65,9 @@ enum Command {
         /// Check the root this many commits back instead of the latest.
         #[arg(long, default_value_t = 0)]
         rollback: usize,
+        /// Internal: the check itself, in the child `check` supervises.
+        #[arg(long, hide = true)]
+        supervised_child: bool,
     },
     /// Enable the features of this chonkfs version on an existing image (only
     /// `create` and this command ever set feature bits; mounting never does).
@@ -193,6 +196,16 @@ enum Command {
         #[arg(long, default_value_t = 60)]
         timeout: u64,
     },
+    /// Internal: the preflight child (see `preflight`). Exit status 0
+    /// passed, 10 damaged, 11 refused; anything else is a crash.
+    #[command(name = preflight::child::SUBCOMMAND, hide = true)]
+    Preflight {
+        /// Image to screen (opened read-only; never modified).
+        image: PathBuf,
+        /// Also rehearse a writable open, one write and a commit in memory.
+        #[arg(long)]
+        rehearse: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -272,7 +285,16 @@ fn main() -> ExitCode {
             },
         )
         .map(|()| 0),
-        Command::Check { path, rollback } => check::run(&path, rollback).map(|ok| u8::from(!ok)),
+        Command::Check {
+            path,
+            rollback,
+            supervised_child: true,
+        } => check::run(&path, rollback).map(|ok| u8::from(!ok)),
+        Command::Check {
+            path,
+            rollback,
+            supervised_child: false,
+        } => check::supervise(&path, rollback),
         Command::Upgrade { path, dry_run } => upgrade::run(&path, dry_run),
         Command::Import {
             image,
@@ -325,6 +347,7 @@ fn main() -> ExitCode {
             force,
             timeout,
         } => eject::run(&target, force, Duration::from_secs(timeout)),
+        Command::Preflight { image, rehearse } => Ok(preflight::child::run(&image, rehearse)),
     };
     match res {
         Ok(code) => ExitCode::from(code),
