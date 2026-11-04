@@ -50,7 +50,15 @@ pub(super) struct Candidate {
 ///
 /// Both tables are in pack id order, so they are walked side by side: only
 /// candidates are kept, however many rows the image has.
+///
+/// Honest packs never overlap, so the stored bytes of all candidates together
+/// fit in the image. A scan that finds more has seen rows sharing extents (a
+/// crafted image): each would be read and given its own parity, so the pass
+/// would write without a limit the image justifies. It ends with `Corrupt`
+/// before anything is written (D9).
 pub(super) fn candidates(shared: &Shared) -> Result<Vec<Candidate>> {
+    let image = shared.meta.store().data_end().map_err(CoreError::from)?;
+    let mut stored = 0u64;
     let txn = shared.read_txn()?;
     let Some(packs) = open_optional(&txn, PACK)? else {
         return Ok(Vec::new());
@@ -88,6 +96,12 @@ pub(super) fn candidates(shared: &Shared) -> Result<Vec<Candidate>> {
             }
             None => None,
         };
+        stored = stored.saturating_add(u64::from(extent.len));
+        if stored > image {
+            return Err(CoreError::Corrupt(format!(
+                "the packs to protect hold more stored bytes than the image's {image}: pack rows share extents"
+            )));
+        }
         out.push(Candidate {
             pack,
             extent,

@@ -576,7 +576,12 @@ fn without_the_bit_the_percentage_changes_nothing_but_its_own_byte() {
 /// A committed image of `build`'s packs without the bit, then upgraded the
 /// real way (`enable_features`), at the default percentage: packs and no rows.
 fn upgraded(build: impl FnOnce(&Volume)) -> Fixture {
-    let f = fixture_configured(Settings::default(), without_bit());
+    upgraded_at(Settings::default(), build)
+}
+
+/// [`upgraded`] with other settings.
+fn upgraded_at(settings: Settings, build: impl FnOnce(&Volume)) -> Fixture {
+    let f = fixture_configured(settings, without_bit());
     build(&f.vol);
     f.vol.commit_now().unwrap();
     let image = f.disk.image();
@@ -805,6 +810,43 @@ fn a_row_that_does_not_decode_ends_the_pass() {
         assert_eq!(committed_sequence(v), seq);
         assert!(!is_bg_dirty(v));
     }
+}
+
+/// A crafted image: many pack rows naming the one extent a real pack has, at
+/// 100 %, so that each row would be read and given as much parity as the pack.
+/// Honest packs never overlap, so the pass ends with `Corrupt` before it
+/// writes anything.
+#[test]
+fn pack_rows_sharing_an_extent_end_the_pass_before_any_parity_is_written() {
+    let f = upgraded_at(
+        Settings {
+            recovery_percent: 100,
+            ..Settings::default()
+        },
+        |v| noise_packs(v, 1),
+    );
+    let v = &f.vol;
+    let (id, pack) = pack_rows(v)[0];
+    // Together the aliases hold far more stored bytes than the image does.
+    for alias in 1..=400 {
+        put_pack_row(v, id + alias, &pack);
+    }
+    force_commit(v);
+    let (seq, size) = (committed_sequence(v), f.disk.image().len());
+    for _ in 0..2 {
+        let r = v.squeeze(&opts(Level::None));
+        assert!(matches!(r, Err(CoreError::Corrupt(_))), "{r:?}");
+        assert_eq!(committed_sequence(v), seq);
+        assert_eq!(f.disk.image().len(), size, "the image grew");
+        assert!(recovery_rows(v).is_empty());
+        assert!(!is_bg_dirty(v));
+    }
+    // `chonkfs squeeze` takes the same path and reaches the same refusal.
+    let r = v.squeeze(&SqueezeOptions {
+        input_budget: Some(1),
+        ..opts(Level::None)
+    });
+    assert!(matches!(r, Err(CoreError::Corrupt(_))), "{r:?}");
 }
 
 #[test]
