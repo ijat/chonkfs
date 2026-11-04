@@ -148,7 +148,7 @@ mod tests {
         let txn = f.vol.shared.meta.begin_write().unwrap();
         let mut freed = Vec::new();
         let r = {
-            let mut t = Tables::open(&txn, f.vol.shared.packed).unwrap();
+            let mut t = Tables::open(&txn, f.vol.shared.packed, f.vol.shared.recovery).unwrap();
             ms.iter().try_for_each(|m| release(&mut t, m, &mut freed))
         };
         match r {

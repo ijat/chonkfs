@@ -176,6 +176,9 @@ pub(crate) fn run(path: &Path, rollback: usize) -> Result<bool> {
                 if header.features.is_packed() {
                     print_packed(&fs.stats);
                 }
+                if header.features.has_recovery() {
+                    crate::out!("{}", recovery_line(&fs.stats));
+                }
                 let image = store.data_end()?;
                 crate::out!(
                     "size      {} of files in a {} image ({} smaller)",
@@ -245,6 +248,55 @@ fn print_packed(s: &FsStats) {
     );
 }
 
+/// The `recovery` line: how many packs are protected, and what that costs.
+/// The byte counts are exact; the percentage is parity against the packs'
+/// stored bytes.
+fn recovery_line(s: &FsStats) -> String {
+    let protected = s.packs.saturating_sub(s.packs_unprotected);
+    let share = if s.pack_stored_bytes == 0 {
+        String::new()
+    } else {
+        // Display only: the precision of f64 is plenty for a percentage.
+        let pct = s.recovery_parity_bytes as f64 * 100.0 / s.pack_stored_bytes as f64;
+        format!(" ({pct:.1}% of stored pack bytes)")
+    };
+    format!(
+        "recovery  {protected} of {} packs protected, {} bytes parity{share}, {} bytes of rows (both copies)",
+        s.packs, s.recovery_parity_bytes, s.recovery_row_bytes
+    )
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_recovery_line_counts_protected_packs_and_shows_the_parity_share() {
+        let s = FsStats {
+            packs: 4,
+            packs_unprotected: 1,
+            pack_stored_bytes: 40_960,
+            recovery_rows: 3,
+            recovery_parity_bytes: 4096,
+            recovery_row_bytes: 700,
+            ..FsStats::default()
+        };
+        assert_eq!(
+            recovery_line(&s),
+            "recovery  3 of 4 packs protected, 4096 bytes parity (10.0% of stored pack bytes), \
+             700 bytes of rows (both copies)"
+        );
+    }
+
+    #[test]
+    fn the_recovery_line_without_packs_has_no_percentage() {
+        assert_eq!(
+            recovery_line(&FsStats::default()),
+            "recovery  0 of 0 packs protected, 0 bytes parity, 0 bytes of rows (both copies)"
+        );
+    }
 }

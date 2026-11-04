@@ -16,6 +16,12 @@
 //! spacing rules, that every pack decodes to exactly its `raw_len`, and that
 //! every chunk's bytes hash to its key. Anything the reader refuses is a
 //! problem here (FORMAT.md → Limits that bound a read).
+//!
+//! With the `recovery` feature it checks `fs.recovery` too: each row names an
+//! existing pack and still binds to it, its parity extent is part of the space
+//! accounting, and parity and block hashes equal what Reed-Solomon makes of the
+//! pack today. A pack with no row is not a problem; it is counted as
+//! unprotected.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
@@ -24,9 +30,9 @@ use std::sync::Arc;
 use chonkfs_format::{
     BLOCK_SIZE, ChunkId, ChunkMapping, ChunkRecord, DATA_START, DirentRecord, ExtentMapping,
     ExtentRef, FIRST_PACK_ID, FileKind, InodeRecord, MAX_NAME_LEN, MIN_CHUNK_MAPPING_SPACING,
-    MIN_MAPPING_SPACING, Mapping, NEXT_INO_KEY, NEXT_PACK_KEY, PackRecord, ROOT_INO, XattrValue,
-    decode_chunk_key, decode_dirent_key, decode_extmap_key, decode_inode_key, decode_pack_key,
-    decode_xattr_key, dirent_key, name_key,
+    MIN_MAPPING_SPACING, Mapping, NEXT_INO_KEY, NEXT_PACK_KEY, PackRecord, ROOT_INO,
+    RecoveryRecord, XattrValue, decode_chunk_key, decode_dirent_key, decode_extmap_key,
+    decode_inode_key, decode_pack_key, decode_xattr_key, dirent_key, name_key,
 };
 use chonkfs_meta::{Meta, VerifyReport};
 use chonkfs_store::Store;
@@ -39,7 +45,7 @@ use crate::error::{CoreError, Result};
 use crate::pipeline::{Pipeline, check_ids};
 use crate::progress::{Progress, Unit};
 use crate::schema::{
-    CHUNK, DIRENT, EXTMAP, INODE, ORPHAN, PACK, SUPER, SYMLINK, XATTR, open_optional,
+    CHUNK, DIRENT, EXTMAP, INODE, ORPHAN, PACK, RECOVERY, SUPER, SYMLINK, XATTR, open_optional,
 };
 
 /// The only extent slice a single-file image has (the store's `SLICE_ID`).
@@ -92,6 +98,17 @@ pub struct FsStats {
     /// Bytes chunks shared by several mappings save: the sum over chunks of
     /// `(mappings naming it - 1) × len`.
     pub dedup_saved_bytes: u64,
+    /// Rows of `fs.recovery` that decoded. The four recovery counts are
+    /// meaningful only on an image with the `recovery` feature (0 otherwise).
+    pub recovery_rows: u64,
+    /// Packs without a recovery row that binds to them: stale rows protect
+    /// nothing.
+    pub packs_unprotected: u64,
+    /// Sum over rows of the parity extents' lengths, `m × 4096`.
+    pub recovery_parity_bytes: u64,
+    /// What the rows themselves take up in `fs.recovery`, both copies of the
+    /// metadata counted: the sum over rows of `2 × encoded_len`.
+    pub recovery_row_bytes: u64,
 }
 
 /// What [`fsck`] found. Problems are listed, not returned as errors, so one
@@ -135,7 +152,14 @@ pub fn fsck_with(meta: &mut Meta, progress: Option<&Progress>) -> Result<FsckRep
     let case_sensitive = meta.store().header()?.settings.case_sensitive;
     let data_end = meta.store().data_end()?;
     let packed = meta.store().features()?.is_packed();
-    let mut scan = Scan::new(case_sensitive, data_end, packed, meta.store().clone());
+    let recovery = meta.store().features()?.has_recovery();
+    let mut scan = Scan::new(
+        case_sensitive,
+        data_end,
+        packed,
+        recovery,
+        meta.store().clone(),
+    );
     {
         let txn = meta.db()?.begin_read()?;
         scan.run(&txn);
@@ -210,6 +234,15 @@ struct PackInfo {
     readable: bool,
 }
 
+/// A recovery row that decoded.
+struct RecoveryInfo {
+    rec: RecoveryRecord,
+    /// It binds to the pack it names (which exists).
+    bound: bool,
+    /// Its parity extent passed the bounds checks, so it may be read.
+    parity_readable: bool,
+}
+
 /// A chunk row that decoded, and how many kind-2 mappings name it.
 struct ChunkInfo {
     rec: ChunkRecord,
@@ -220,6 +253,8 @@ struct Scan {
     case_sensitive: bool,
     data_end: u64,
     packed: bool,
+    /// The image has the `recovery` bit (whether or not it has `packed`).
+    recovery: bool,
     store: Arc<Store>,
     pipeline: Pipeline,
     problems: Problems,
@@ -245,14 +280,23 @@ struct Scan {
     /// Chunk rows that exist but don't decode (reported once).
     broken_chunks: BTreeSet<ChunkId>,
     chunks_by_pack: BTreeMap<u64, Vec<ChunkId>>,
+    /// Recovery rows that decoded, by pack id.
+    recovery_rows: BTreeMap<u64, RecoveryInfo>,
 }
 
 impl Scan {
-    fn new(case_sensitive: bool, data_end: u64, packed: bool, store: Arc<Store>) -> Self {
+    fn new(
+        case_sensitive: bool,
+        data_end: u64,
+        packed: bool,
+        recovery: bool,
+        store: Arc<Store>,
+    ) -> Self {
         Self {
             case_sensitive,
             data_end,
             packed,
+            recovery,
             store,
             pipeline: Pipeline::builtin(),
             problems: Problems::default(),
@@ -272,6 +316,7 @@ impl Scan {
             chunks: BTreeMap::new(),
             broken_chunks: BTreeSet::new(),
             chunks_by_pack: BTreeMap::new(),
+            recovery_rows: BTreeMap::new(),
         }
     }
 
@@ -292,6 +337,7 @@ impl Scan {
         };
         self.read_super(txn);
         self.scan_packed_tables(txn);
+        self.scan_recovery(txn);
         self.scan_inodes(&tables.inode);
         self.scan_orphans(&tables.orphan);
         self.scan_dirents(&tables.dirent);
@@ -301,6 +347,7 @@ impl Scan {
         self.check_inodes();
         self.check_reachable();
         self.check_packed();
+        self.check_recovery();
     }
 
     fn read_super(&mut self, txn: &ReadTransaction) {
@@ -358,6 +405,126 @@ impl Scan {
         if let Some(table) = chunk {
             self.scan_chunks(&table);
         }
+    }
+
+    /// `fs.recovery`: on an image without the bit its existence is a problem
+    /// and it isn't scanned; with the bit, every row must decode, name a pack
+    /// that exists and still bind to it, and its parity extent joins the
+    /// space accounting whether or not the row is good, so a bad row doesn't
+    /// also report its parity as leaked.
+    fn scan_recovery(&mut self, txn: &ReadTransaction) {
+        let table = match open_optional(txn, RECOVERY) {
+            Ok(table) => table,
+            Err(e) => return self.problems.add(format!("fs.recovery: {e}")),
+        };
+        if !self.recovery {
+            if table.is_some() {
+                self.problems
+                    .add("fs.recovery exists but the image lacks the recovery feature");
+            }
+            return;
+        }
+        if let Some(table) = table {
+            if self.packed {
+                self.read_recovery_rows(&table);
+            } else {
+                let mut rows = 0u64;
+                self.each_row(&table, "fs.recovery", |_, _, _| rows += 1);
+                if rows > 0 {
+                    self.problems.add(format!(
+                        "fs.recovery has {rows} rows but the image lacks the packed feature"
+                    ));
+                }
+            }
+        }
+        let bound = self.recovery_rows.values().filter(|r| r.bound).count() as u64;
+        self.stats.packs_unprotected = self.stats.packs.saturating_sub(bound);
+    }
+
+    fn read_recovery_rows(&mut self, table: &Rows) {
+        let mut rows: Vec<(u64, std::result::Result<RecoveryRecord, String>)> = Vec::new();
+        self.each_row(table, "fs.recovery", |s, k, v| match decode_pack_key(k) {
+            Ok(id) => rows.push((id, RecoveryRecord::decode(v).map_err(|e| e.to_string()))),
+            Err(e) => s.problems.add(format!("fs.recovery: bad key: {e}")),
+        });
+        for (id, rec) in rows {
+            let rec = match rec {
+                Ok(rec) => rec,
+                Err(e) => {
+                    self.problems.add(format!("recovery row of pack {id}: {e}"));
+                    continue;
+                }
+            };
+            let s = &mut self.stats;
+            s.recovery_rows += 1;
+            s.recovery_parity_bytes = s
+                .recovery_parity_bytes
+                .saturating_add(u64::from(rec.parity.len));
+            s.recovery_row_bytes = s
+                .recovery_row_bytes
+                .saturating_add(2 * rec.encoded_len() as u64);
+            let bound = match self.packs.get(&id) {
+                Some(p) if rec.binds(&p.rec.extent) => true,
+                Some(p) => {
+                    self.problems.add(format!(
+                        "recovery row of pack {id} is stale: it was made for another version of \
+                         the pack ({} data blocks; the pack is {} bytes)",
+                        rec.data, p.rec.extent.len
+                    ));
+                    false
+                }
+                None if self.broken_packs.contains(&id) => false,
+                None => {
+                    self.problems
+                        .add(format!("recovery row of pack {id}: the pack doesn't exist"));
+                    false
+                }
+            };
+            let parity_readable =
+                self.extent_in_bounds(&format!("recovery row of pack {id}: parity"), &rec.parity);
+            if parity_readable {
+                self.extents.push(("parity", rec.parity));
+            }
+            self.recovery_rows.insert(
+                id,
+                RecoveryInfo {
+                    rec,
+                    bound,
+                    parity_readable,
+                },
+            );
+        }
+    }
+
+    /// Recomputes the parity and block hashes of every bound row whose pack
+    /// and parity both read, and compares. A read that fails is skipped: the
+    /// space accounting reports that extent.
+    fn check_recovery(&mut self) {
+        let rows = std::mem::take(&mut self.recovery_rows);
+        for (id, info) in &rows {
+            if !info.bound || !info.parity_readable {
+                continue;
+            }
+            let Some(pack) = self.packs.get(id).filter(|p| p.readable) else {
+                continue;
+            };
+            let (Ok(stored), Ok(parity)) = (
+                self.store.read_extent(&pack.rec.extent),
+                self.store.read_extent(&info.rec.parity),
+            ) else {
+                continue;
+            };
+            match chonkfs_codec::recovery::encode(&stored, info.rec.parity_shards) {
+                Ok(p) if p.hashes == info.rec.hashes && p.parity == parity => {}
+                Ok(_) => self.problems.add(format!(
+                    "recovery row of pack {id}: its parity or block hashes differ from what the pack makes"
+                )),
+                Err(e) => self.problems.add(format!(
+                    "recovery row of pack {id}: parity can't be recomputed: {e}"
+                )),
+            }
+        }
+        self.recovery_rows = rows;
     }
 
     fn scan_packs(&mut self, table: &Rows) {

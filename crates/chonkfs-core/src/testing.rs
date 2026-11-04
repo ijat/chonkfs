@@ -5,9 +5,9 @@ use std::sync::Arc;
 use chonkfs_codec::{CodecRegistry, detect};
 use chonkfs_format::{
     CREATE_FEATURES, ChunkId, ChunkMapping, ChunkRecord, CodecId, ExtentRef, FIRST_PACK_ID,
-    FeatureSet, InodeRecord, Level, MAX_PACK_RAW_LEN, Mapping, NEXT_PACK_KEY, PackRecord, Settings,
-    TransformId, decode_chunk_key, decode_extmap_key, decode_pack_key, extmap_key, inode_key,
-    inode_range, pack_key,
+    FeatureSet, InodeRecord, Level, MAX_PACK_RAW_LEN, Mapping, NEXT_PACK_KEY, PackRecord,
+    RecoveryRecord, Settings, TransformId, decode_chunk_key, decode_extmap_key, decode_pack_key,
+    extmap_key, inode_key, inode_range, pack_key,
 };
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
@@ -23,8 +23,8 @@ use crate::fsck::{FsckReport, fsck};
 use crate::pipeline::Pipeline;
 use crate::release::release;
 use crate::schema::{
-    CHUNK, DIRENT, EXTMAP, INODE, ORPHAN, PACK, PackedTables, SUPER, SYMLINK, Tables, XATTR,
-    bounds, list_orphans,
+    CHUNK, DIRENT, EXTMAP, INODE, ORPHAN, PACK, PackedTables, RECOVERY, SUPER, SYMLINK, Tables,
+    XATTR, bounds, list_orphans, open_optional,
 };
 use crate::squeeze::{SqueezeOptions, SqueezeReport};
 use crate::volume::{Owner, Volume, VolumeOptions};
@@ -80,6 +80,16 @@ pub fn fixture_featured(case_sensitive: bool, features: FeatureSet) -> Fixture {
     build(case_sensitive, features, |_| {})
 }
 
+/// Like [`fixture`], with explicit `settings` and `features`: a volume with
+/// the recovery bit and a chosen parity percentage, say.
+///
+/// # Panics
+///
+/// On any setup failure; this is test scaffolding.
+pub fn fixture_configured(settings: Settings, features: FeatureSet) -> Fixture {
+    build_with(settings, features, |_| {})
+}
+
 /// Like [`fixture`], with `tune` applied to the volume options (commit
 /// timing, `sync`); the clock stays the fixture's.
 ///
@@ -90,9 +100,21 @@ pub fn fixture_with(case_sensitive: bool, tune: impl FnOnce(&mut VolumeOptions))
     build(case_sensitive, CREATE_FEATURES, tune)
 }
 
-#[allow(clippy::expect_used)]
 fn build(
     case_sensitive: bool,
+    features: FeatureSet,
+    tune: impl FnOnce(&mut VolumeOptions),
+) -> Fixture {
+    let settings = Settings {
+        case_sensitive,
+        ..Settings::default()
+    };
+    build_with(settings, features, tune)
+}
+
+#[allow(clippy::expect_used)]
+fn build_with(
+    settings: Settings,
     features: FeatureSet,
     tune: impl FnOnce(&mut VolumeOptions),
 ) -> Fixture {
@@ -101,10 +123,7 @@ fn build(
     let store = Store::create(
         disk.clone(),
         CreateOptions {
-            settings: Settings {
-                case_sensitive,
-                ..Settings::default()
-            },
+            settings,
             features,
             image_uuid: Some([7; 16]),
         },
@@ -523,13 +542,13 @@ pub fn pack_file_as(vol: &Volume, ino: u64, codec: Option<CodecId>) {
     let txn = vol.shared.meta.begin_write().expect("write txn");
     let mut freed = Vec::new();
     {
-        let mut t = Tables::open(&txn, true).expect("tables");
+        let mut t = Tables::open(&txn, true, vol.shared.recovery).expect("tables");
         let dropped = crate::data::drain_mappings(&mut t.extmap, ino, 0, size)
             .expect("drop the old mappings");
         for m in &dropped {
             release(&mut t, m, &mut freed).expect("release an old mapping");
         }
-        let PackedTables { chunk, pack } = t.packed.as_mut().expect("packed tables");
+        let PackedTables { chunk, pack, .. } = t.packed.as_mut().expect("packed tables");
         let (extmap, sup) = (&mut t.extmap, &mut t.sup);
         let mut next = sup
             .get(NEXT_PACK_KEY)
@@ -735,6 +754,99 @@ pub fn put_pack_row(vol: &Volume, id: u64, rec: &PackRecord) {
         let mut t = txn.open_table(PACK).expect("pack table");
         t.insert(pack_key(id).as_slice(), rec.encode().as_slice())
             .expect("insert");
+    }
+    txn.commit().expect("commit");
+}
+
+/// Every `fs.recovery` row as `(pack id, record)`, in id order; none if the
+/// table doesn't exist.
+///
+/// # Panics
+///
+/// If the database can't be read or a row doesn't decode.
+#[allow(clippy::expect_used)]
+pub fn recovery_rows(vol: &Volume) -> Vec<(u64, RecoveryRecord)> {
+    let txn = vol.shared.read_txn().expect("read txn");
+    let Some(t) = open_optional(&txn, RECOVERY).expect("recovery table") else {
+        return Vec::new();
+    };
+    t.iter()
+        .expect("iter")
+        .map(|row| {
+            let (k, v) = row.expect("row");
+            (
+                decode_pack_key(k.value()).expect("key"),
+                RecoveryRecord::decode(v.value()).expect("recovery record"),
+            )
+        })
+        .collect()
+}
+
+/// Builds the recovery row a squeezed pack would have: reads pack `id`'s
+/// stored bytes, makes `m` parity shards, writes them as an extent and returns
+/// the row. Writes no row; pair it with [`put_recovery_row`].
+///
+/// # Panics
+///
+/// If the pack doesn't exist or can't be read, or `m` is out of range.
+#[allow(clippy::expect_used)]
+pub fn recovery_row_for(vol: &Volume, id: u64, m: u16) -> RecoveryRecord {
+    let pack = pack_rows(vol)
+        .into_iter()
+        .find(|(k, _)| *k == id)
+        .expect("the pack exists")
+        .1;
+    let store = vol.shared.meta.store();
+    let stored = store.read_extent(&pack.extent).expect("read the pack");
+    let protection = chonkfs_codec::recovery::encode(&stored, m).expect("encode");
+    RecoveryRecord {
+        data: chonkfs_format::data_shards(pack.extent.len),
+        parity_shards: m,
+        pack_checksum: pack.extent.checksum,
+        parity: store
+            .write_extent(&protection.parity)
+            .expect("write the parity"),
+        hashes: protection.hashes,
+    }
+}
+
+/// Writes the raw `fs.recovery` row `id` → `rec`, bypassing every check
+/// (creating the table if the image has none yet).
+///
+/// # Panics
+///
+/// If the database can't be written.
+pub fn put_recovery_row(vol: &Volume, id: u64, rec: &RecoveryRecord) {
+    put_recovery_bytes(vol, pack_key(id).as_slice(), &rec.encode());
+}
+
+/// Writes the raw `fs.recovery` row `key` → `value`, which need not be a
+/// valid key or row.
+///
+/// # Panics
+///
+/// If the database can't be written.
+#[allow(clippy::expect_used)]
+pub fn put_recovery_bytes(vol: &Volume, key: &[u8], value: &[u8]) {
+    let txn = vol.shared.meta.begin_write().expect("write txn");
+    {
+        let mut t = txn.open_table(RECOVERY).expect("recovery table");
+        t.insert(key, value).expect("insert");
+    }
+    txn.commit().expect("commit");
+}
+
+/// Deletes the `fs.recovery` row of pack `id`.
+///
+/// # Panics
+///
+/// If the database can't be written.
+#[allow(clippy::expect_used)]
+pub fn remove_recovery_row(vol: &Volume, id: u64) {
+    let txn = vol.shared.meta.begin_write().expect("write txn");
+    {
+        let mut t = txn.open_table(RECOVERY).expect("recovery table");
+        t.remove(pack_key(id).as_slice()).expect("remove");
     }
     txn.commit().expect("commit");
 }

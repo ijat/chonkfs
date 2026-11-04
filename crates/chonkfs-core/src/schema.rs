@@ -9,8 +9,8 @@ use std::ops::Bound;
 
 use chonkfs_format::{
     CHUNK_TABLE, ChunkId, ChunkRecord, DIRENT_TABLE, DirentRecord, EXTMAP_TABLE, INODE_TABLE,
-    InodeRange, InodeRecord, ORPHAN_TABLE, PACK_TABLE, PackRecord, SUPER_TABLE, SYMLINK_TABLE,
-    XATTR_TABLE, decode_inode_key, inode_key, inode_range, pack_key,
+    InodeRange, InodeRecord, ORPHAN_TABLE, PACK_TABLE, PackRecord, RECOVERY_TABLE, RecoveryRecord,
+    SUPER_TABLE, SYMLINK_TABLE, XATTR_TABLE, decode_inode_key, inode_key, inode_range, pack_key,
 };
 use chonkfs_vfs::VfsError;
 use redb::{
@@ -32,6 +32,8 @@ pub(crate) const ORPHAN: TableDefinition<&[u8], &[u8]> = TableDefinition::new(OR
 pub(crate) const CHUNK: TableDefinition<&[u8], &[u8]> = TableDefinition::new(CHUNK_TABLE);
 /// Exists only on images with the `packed` feature.
 pub(crate) const PACK: TableDefinition<&[u8], &[u8]> = TableDefinition::new(PACK_TABLE);
+/// Exists only on images with the `packed` and `recovery` features.
+pub(crate) const RECOVERY: TableDefinition<&[u8], &[u8]> = TableDefinition::new(RECOVERY_TABLE);
 
 /// A table with byte keys and byte values (all but `fs.super`).
 pub(crate) trait Rows: ReadableTable<&'static [u8], &'static [u8]> {}
@@ -57,18 +59,27 @@ pub(crate) struct Tables<'t> {
 pub(crate) struct PackedTables<'t> {
     pub chunk: Table<'t, Bytes, Bytes>,
     pub pack: Table<'t, Bytes, Bytes>,
+    /// `fs.recovery`; `None` on an image without the `recovery` feature.
+    #[allow(dead_code, reason = "the writers of the next step use it")]
+    pub recovery: Option<Table<'t, Bytes, Bytes>>,
 }
 
 impl<'t> Tables<'t> {
     /// Opens (creating on first use) all tables. On a `packed` image that
-    /// includes `fs.chunk` and `fs.pack` (an upgraded image gets them with its
-    /// first write); an image without the feature never gets them
-    /// (I-NOUPGRADE).
-    pub fn open(txn: &'t WriteTransaction, packed: bool) -> Result<Self> {
+    /// includes `fs.chunk` and `fs.pack`, and with `recovery` as well
+    /// `fs.recovery` (an upgraded image gets them with its first write); an
+    /// image without the feature never gets them (I-NOUPGRADE). `recovery`
+    /// without `packed` opens nothing: the rows describe packs.
+    pub fn open(txn: &'t WriteTransaction, packed: bool, recovery: bool) -> Result<Self> {
         let packed = if packed {
             Some(PackedTables {
                 chunk: txn.open_table(CHUNK)?,
                 pack: txn.open_table(PACK)?,
+                recovery: if recovery {
+                    Some(txn.open_table(RECOVERY)?)
+                } else {
+                    None
+                },
             })
         } else {
             None
@@ -137,6 +148,19 @@ pub(crate) fn find_pack<T: Rows>(t: Option<&T>, id: u64) -> Result<Option<PackRe
         .map(|v| PackRecord::decode(v.value()))
         .transpose()
         .map_err(CoreError::from)
+}
+
+/// The recovery row of pack `id`; a missing table is an empty one. A row that
+/// doesn't decode is corruption (`Corrupt`): a writer that carried on would
+/// free or move a parity extent it can't name.
+#[allow(dead_code, reason = "the writers of the next step use it")]
+pub(crate) fn find_recovery<T: Rows>(t: Option<&T>, id: u64) -> Result<Option<RecoveryRecord>> {
+    t.map(|t| t.get(pack_key(id).as_slice()))
+        .transpose()?
+        .flatten()
+        .map(|v| RecoveryRecord::decode(v.value()))
+        .transpose()
+        .map_err(|e| CoreError::Corrupt(format!("fs.recovery row of pack {id}: {e}")))
 }
 
 /// The inode, or `None` if there is no such row.
@@ -216,4 +240,87 @@ pub(crate) fn list_orphans<T: Rows>(t: &T) -> Result<Vec<u64>> {
 /// Whether `ino` is listed in `fs.orphan`.
 pub(crate) fn is_orphan<T: Rows>(t: &T, ino: u64) -> Result<bool> {
     Ok(t.get(inode_key(ino).as_slice())?.is_some())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use chonkfs_format::{
+        CREATE_FEATURES, Checksum, ExtentRef, FeatureSet, INCOMPAT_PACKED, RO_COMPAT_RECOVERY,
+        Settings,
+    };
+
+    use super::*;
+    use crate::testing::{
+        Fixture, fixture_configured, fixture_featured, put_recovery_bytes, put_recovery_row,
+    };
+
+    fn row() -> RecoveryRecord {
+        RecoveryRecord {
+            data: 1,
+            parity_shards: 1,
+            pack_checksum: Checksum([3; 32]),
+            parity: ExtentRef {
+                slice_id: 0,
+                len: 4096,
+                offset: 8192,
+                checksum: Checksum([4; 32]),
+            },
+            hashes: vec![[1; 8], [2; 8]],
+        }
+    }
+
+    fn with_bit() -> Fixture {
+        fixture_configured(
+            Settings::default(),
+            FeatureSet {
+                ro_compat: RO_COMPAT_RECOVERY,
+                ..CREATE_FEATURES
+            },
+        )
+    }
+
+    /// `find_recovery` on the committed table, `None` if there is no table.
+    fn find(f: &Fixture, id: u64) -> Result<Option<RecoveryRecord>> {
+        let txn = f.vol.shared.read_txn().unwrap();
+        let table = open_optional(&txn, RECOVERY).unwrap();
+        find_recovery(table.as_ref(), id)
+    }
+
+    #[test]
+    fn a_recovery_row_is_found_and_a_missing_one_is_none() {
+        let f = with_bit();
+        assert_eq!(find(&f, 1).unwrap(), None, "the table starts empty");
+        put_recovery_row(&f.vol, 1, &row());
+        assert_eq!(find(&f, 1).unwrap(), Some(row()));
+        assert_eq!(find(&f, 2).unwrap(), None);
+    }
+
+    #[test]
+    fn a_recovery_row_that_does_not_decode_is_corrupt() {
+        let f = with_bit();
+        put_recovery_bytes(&f.vol, &pack_key(1), &[0; 9]);
+        assert!(matches!(find(&f, 1), Err(CoreError::Corrupt(_))));
+    }
+
+    #[test]
+    fn the_table_exists_only_on_images_with_the_bit() {
+        assert!(find(&with_bit(), 1).is_ok());
+        let txn = with_bit().vol.shared.read_txn().unwrap();
+        assert!(
+            open_optional(&txn, RECOVERY).unwrap().is_some(),
+            "format creates it on an image with the bit"
+        );
+        for features in [
+            FeatureSet::default(),
+            FeatureSet {
+                incompat: INCOMPAT_PACKED,
+                ..FeatureSet::default()
+            },
+        ] {
+            let f = fixture_featured(false, features);
+            let txn = f.vol.shared.read_txn().unwrap();
+            assert!(open_optional(&txn, RECOVERY).unwrap().is_none());
+        }
+    }
 }

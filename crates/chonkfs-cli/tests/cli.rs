@@ -431,6 +431,77 @@ fn make_v1_image(img: &Path) {
     Arc::into_inner(store).unwrap().close().unwrap();
 }
 
+/// An image with the `recovery` bit whose one pack has a recovery row made by
+/// the real encoder (squeeze doesn't write rows yet).
+fn make_recovery_image(img: &Path) {
+    use std::sync::Arc;
+
+    use chonkfs_core::testing::{force_commit, put_recovery_row, recovery_row_for};
+    use chonkfs_core::{Owner, SystemClock, Volume};
+    use chonkfs_format::{CREATE_FEATURES, FeatureSet, RO_COMPAT_RECOVERY};
+    use chonkfs_meta::Meta;
+    use chonkfs_store::CreateOptions;
+
+    let store = Store::create(
+        create_backing(img),
+        CreateOptions {
+            features: FeatureSet {
+                ro_compat: RO_COMPAT_RECOVERY,
+                ..CREATE_FEATURES
+            },
+            ..CreateOptions::default()
+        },
+    )
+    .unwrap();
+    let meta = Meta::create(Arc::new(store)).unwrap();
+    Volume::format(&meta, Owner { uid: 501, gid: 20 }, &SystemClock).unwrap();
+    let store = meta.close().unwrap();
+    Arc::into_inner(store).unwrap().close().unwrap();
+    write_a_file(img);
+    pack_the_file(img, true);
+    let (store, _) = Store::open(
+        open_backing(img, true),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let volume = Volume::open(Meta::open(Arc::new(store)).unwrap(), Default::default()).unwrap();
+    put_recovery_row(&volume, 1, &recovery_row_for(&volume, 1, 1));
+    force_commit(&volume);
+    volume.close().unwrap();
+}
+
+#[test]
+fn check_prints_the_recovery_line_only_with_the_bit() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain.chonk");
+    created(&plain);
+    write_a_file(&plain);
+    pack_the_file(&plain, false);
+    let o = chonkfs(&["check"], &plain);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(!stdout(&o).contains("\nrecovery  "), "{}", both(&o));
+
+    let img = dir.path().join("rec.chonk");
+    make_recovery_image(&img);
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let out = stdout(&o);
+    // The packed file is 20000 raw bytes (5 blocks), one parity block, and the
+    // row holds 5 + 1 hashes: 88 + 48 = 136 bytes, twice.
+    assert!(
+        out.contains(
+            "\nrecovery  1 of 1 packs protected, 4096 bytes parity (20.5% of stored pack bytes), \
+             272 bytes of rows (both copies)\n"
+        ),
+        "{}",
+        both(&o)
+    );
+    assert!(out.ends_with("OK\n"), "{}", both(&o));
+}
+
 fn features_of(img: &Path) -> chonkfs_format::FeatureSet {
     let (store, _) = Store::open(open_backing(img, false), OpenOptions::default()).unwrap();
     store.features().unwrap()

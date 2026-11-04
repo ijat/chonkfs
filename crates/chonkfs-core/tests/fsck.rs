@@ -9,17 +9,19 @@ mod common;
 use std::sync::Arc;
 
 use chonkfs_core::testing::{
-    START, chunk_rows, fixture, fixture_v1, force_commit, mappings, next_pack, pack_file,
-    pack_rows, put_chunk_row, put_mapping_row, put_pack_row, remove_chunk_row, remove_pack_row,
-    reopen, set_next_pack, verify_image, write_extent,
+    START, chunk_rows, fixture, fixture_configured, fixture_featured, fixture_v1, force_commit,
+    mappings, next_pack, pack_file, pack_file_as, pack_rows, put_chunk_row, put_mapping_row,
+    put_pack_row, put_recovery_bytes, put_recovery_row, recovery_row_for, recovery_rows,
+    remove_chunk_row, remove_pack_row, remove_recovery_row, reopen, set_next_pack, verify_image,
+    write_extent,
 };
 use chonkfs_core::{FsckReport, ManualClock, Volume, fsck};
 use chonkfs_format::{
-    Checksum, ChunkId, ChunkMapping, ChunkRecord, CodecId, DIRENT_TABLE, DirentRecord,
-    EXTMAP_TABLE, ExtentMapping, FileKind, INODE_TABLE, InodeRecord, MAX_PACK_RAW_LEN,
-    MAX_PACK_STORED_LEN, Mapping, NEXT_INO_KEY, ORPHAN_TABLE, PackRecord, SUPER_TABLE,
-    SYMLINK_TABLE, TransformId, XATTR_TABLE, dirent_key, extmap_key, inode_key, name_key,
-    xattr_key,
+    CREATE_FEATURES, Checksum, ChunkId, ChunkMapping, ChunkRecord, CodecId, DIRENT_TABLE,
+    DirentRecord, EXTMAP_TABLE, ExtentMapping, FileKind, INODE_TABLE, InodeRecord,
+    MAX_PACK_RAW_LEN, MAX_PACK_STORED_LEN, Mapping, NEXT_INO_KEY, ORPHAN_TABLE, PackRecord,
+    RO_COMPAT_RECOVERY, RecoveryRecord, SUPER_TABLE, SYMLINK_TABLE, Settings, TransformId,
+    XATTR_TABLE, dirent_key, extmap_key, inode_key, name_key, xattr_key,
 };
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
@@ -1274,4 +1276,282 @@ fn a_chunk_mapping_larger_than_the_pack_cap_never_reaches_a_decoder() {
             },
         );
     });
+}
+
+// ---- recovery rows: fs.recovery against fs.pack and the parity extents ----
+
+/// An image with the `recovery` bit and two packs: pack 1 (3000 bytes of
+/// pattern, one block, k = 1) and pack 2 (10000 raw bytes, k = 3), each given
+/// one parity shard by the real encoder.
+struct RecBase {
+    image: Vec<u8>,
+}
+
+fn recovery_features() -> chonkfs_format::FeatureSet {
+    chonkfs_format::FeatureSet {
+        ro_compat: RO_COMPAT_RECOVERY,
+        ..CREATE_FEATURES
+    }
+}
+
+/// The base image; `protect` lists the packs that get a row.
+fn recovery_base(protect: &[u64]) -> RecBase {
+    let f = fixture_configured(Settings::default(), recovery_features());
+    let v = &f.vol;
+    let small = file_with(v, ROOT, "small", &pattern(2, 3000));
+    let raw = file_with(v, ROOT, "raw", &noise(1, 10_000));
+    pack_file(v, small.0);
+    pack_file_as(v, raw.0, Some(CodecId::RAW));
+    let ids: Vec<u64> = pack_rows(v).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, [1, 2]);
+    for &id in protect {
+        let row = recovery_row_for(v, id, 1);
+        put_recovery_row(v, id, &row);
+    }
+    force_commit(v);
+    let chonkfs_core::testing::Fixture { disk, vol, .. } = f;
+    vol.close().unwrap();
+    RecBase {
+        image: disk.image(),
+    }
+}
+
+/// The control image: both packs protected, and clean.
+fn protected_base() -> RecBase {
+    let b = recovery_base(&[1, 2]);
+    let r = report(&b.image);
+    assert!(
+        r.is_ok(),
+        "the control image must be clean: {:#?}",
+        r.problems
+    );
+    b
+}
+
+fn recovery_mutate(b: &RecBase, f: impl FnOnce(&Volume)) -> Vec<u8> {
+    let clock = Arc::new(ManualClock::new(START));
+    let (disk, vol) = reopen(b.image.clone(), &clock);
+    f(&vol);
+    force_commit(&vol);
+    disk.image()
+}
+
+#[track_caller]
+fn recovery_problem(b: &RecBase, needle: &str, f: impl FnOnce(&Volume)) -> FsckReport {
+    let r = report(&recovery_mutate(b, f));
+    assert!(
+        r.problems.iter().any(|p| p.contains(needle)),
+        "no problem mentioning {needle:?}; got {:#?}",
+        r.problems
+    );
+    r
+}
+
+fn row_of(vol: &Volume, id: u64) -> RecoveryRecord {
+    recovery_rows(vol)
+        .into_iter()
+        .find(|(k, _)| *k == id)
+        .unwrap()
+        .1
+}
+
+#[test]
+fn good_recovery_rows_pass_and_are_counted() {
+    let r = report(&protected_base().image);
+    assert!(r.is_ok(), "{:#?}", r.problems);
+    let s = &r.stats;
+    assert_eq!((s.packs, s.recovery_rows, s.packs_unprotected), (2, 2, 0));
+    assert_eq!(s.recovery_parity_bytes, 2 * 4096);
+    // 88 + 8 (k + m) per row, twice: (88 + 16) + (88 + 32) = 224.
+    assert_eq!(s.recovery_row_bytes, 2 * 224);
+}
+
+#[test]
+fn a_pack_without_a_row_is_unprotected_not_a_problem() {
+    let r = report(&recovery_base(&[1]).image);
+    assert!(r.is_ok(), "{:#?}", r.problems);
+    assert_eq!(r.stats.recovery_rows, 1);
+    assert_eq!(r.stats.packs_unprotected, 1);
+}
+
+#[test]
+fn an_image_with_the_bit_and_no_rows_counts_every_pack_unprotected() {
+    let r = report(&recovery_base(&[]).image);
+    assert!(r.is_ok(), "{:#?}", r.problems);
+    assert_eq!((r.stats.recovery_rows, r.stats.packs_unprotected), (0, 2));
+}
+
+#[test]
+fn a_recovery_key_of_the_wrong_shape_is_found() {
+    let b = protected_base();
+    recovery_problem(&b, "fs.recovery: bad key", |v| {
+        put_recovery_bytes(v, &[1, 2, 3], &row_of(v, 1).encode());
+    });
+}
+
+#[test]
+fn a_recovery_row_that_does_not_decode_is_found() {
+    let b = protected_base();
+    let r = recovery_problem(&b, "recovery row of pack 1:", |v| {
+        put_recovery_bytes(v, &chonkfs_format::pack_key(1), &[0; 10]);
+    });
+    // Its parity extent is now named by no row, which is also true.
+    assert!(
+        r.problems.iter().any(|p| p.contains("leak")),
+        "{:#?}",
+        r.problems
+    );
+}
+
+#[test]
+fn a_recovery_row_of_a_missing_pack_is_found_and_its_parity_is_not_a_leak() {
+    let b = protected_base();
+    let r = recovery_problem(&b, "recovery row of pack 99: the pack doesn't exist", |v| {
+        let row = recovery_row_for(v, 1, 1);
+        put_recovery_row(v, 99, &row);
+    });
+    assert_eq!(r.problems.len(), 1, "{:#?}", r.problems);
+}
+
+#[test]
+fn a_stale_recovery_row_is_found_and_its_parity_is_not_a_leak() {
+    let b = protected_base();
+    let r = recovery_problem(&b, "recovery row of pack 1 is stale", |v| {
+        let mut row = row_of(v, 1);
+        row.pack_checksum = Checksum([9; 32]);
+        put_recovery_row(v, 1, &row);
+    });
+    assert_eq!(r.problems.len(), 1, "{:#?}", r.problems);
+    assert_eq!(r.stats.packs_unprotected, 1, "a stale row protects nothing");
+}
+
+#[test]
+fn a_row_for_a_pack_of_another_length_is_stale() {
+    let b = protected_base();
+    // Pack 2 is 10000 bytes (k = 3); a row made for one of 4 blocks no longer
+    // binds, whatever its checksum says.
+    recovery_problem(&b, "recovery row of pack 2 is stale", |v| {
+        let mut row = row_of(v, 2);
+        row.data = 4;
+        row.hashes.push([0; 8]);
+        put_recovery_row(v, 2, &row);
+    });
+}
+
+#[test]
+fn a_parity_extent_outside_the_extent_area_is_found() {
+    let b = protected_base();
+    recovery_problem(&b, "pack 1: parity: extent", |v| {
+        let mut row = row_of(v, 1);
+        row.parity.offset += 1 << 40;
+        put_recovery_row(v, 1, &row);
+    });
+}
+
+#[test]
+fn a_parity_extent_over_a_pack_is_an_overlap() {
+    let b = protected_base();
+    recovery_problem(&b, "overlaps", |v| {
+        let pack = pack_rows(v)[1].1.extent;
+        let mut row = row_of(v, 1);
+        row.parity.offset = pack.offset + 4096;
+        put_recovery_row(v, 1, &row);
+    });
+}
+
+#[test]
+fn a_parity_extent_no_row_names_is_a_leak() {
+    let b = protected_base();
+    recovery_problem(&b, "referenced by nothing (leak)", |v| {
+        remove_recovery_row(v, 2);
+    });
+}
+
+#[test]
+fn hashes_or_parity_that_differ_from_the_pack_are_found() {
+    let b = protected_base();
+    recovery_problem(&b, "differ from what the pack makes", |v| {
+        let mut row = row_of(v, 2);
+        row.hashes[0][0] ^= 1;
+        put_recovery_row(v, 2, &row);
+    });
+    // Parity that is a valid extent but the wrong bytes: the checksum agrees
+    // with the row, so only the recomputation can tell.
+    recovery_problem(&b, "differ from what the pack makes", |v| {
+        let mut row = row_of(v, 2);
+        row.parity = write_extent(v, &[0x5a; 4096]);
+        put_recovery_row(v, 2, &row);
+        // The old parity extent is now a leak; that is not what is tested.
+    });
+}
+
+#[test]
+fn damaged_parity_or_pack_blocks_are_checksum_problems_and_nothing_else() {
+    let b = protected_base();
+    let clock = Arc::new(ManualClock::new(START));
+    let (_disk, vol) = reopen(b.image.clone(), &clock);
+    let parity = row_of(&vol, 2).parity.offset as usize;
+    let pack = pack_rows(&vol)[1].1.extent.offset as usize;
+    vol.close().unwrap();
+    for (what, at) in [("parity", parity + 5), ("pack", pack + 5)] {
+        let mut img = b.image.clone();
+        img[at] ^= 0x10;
+        let r = report(&img);
+        assert!(
+            r.problems.iter().any(|p| p.contains("checksum mismatch")),
+            "{what}: {:#?}",
+            r.problems
+        );
+        assert!(
+            !r.problems.iter().any(|p| p.contains("differ from")),
+            "{what}: a failed read skips the comparison: {:#?}",
+            r.problems
+        );
+    }
+}
+
+#[test]
+fn recovery_rows_on_an_image_without_the_bit_are_found() {
+    let f = fixture_featured(
+        false,
+        chonkfs_format::FeatureSet {
+            incompat: chonkfs_format::INCOMPAT_PACKED,
+            ..Default::default()
+        },
+    );
+    let ino = file_with(&f.vol, ROOT, "f", &pattern(1, 3000));
+    pack_file(&f.vol, ino.0);
+    let row = recovery_row_for(&f.vol, 1, 1);
+    put_recovery_row(&f.vol, 1, &row);
+    force_commit(&f.vol);
+    let r = verify_image(f.disk.image());
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("fs.recovery exists but the image lacks the recovery feature")),
+        "{:#?}",
+        r.problems
+    );
+    assert_eq!(r.stats.recovery_rows, 0, "an unwanted table isn't scanned");
+}
+
+#[test]
+fn recovery_rows_on_an_image_without_packs_are_found() {
+    let f = fixture_featured(
+        false,
+        chonkfs_format::FeatureSet {
+            ro_compat: RO_COMPAT_RECOVERY,
+            ..Default::default()
+        },
+    );
+    put_recovery_bytes(&f.vol, &chonkfs_format::pack_key(1), &[0; 4]);
+    force_commit(&f.vol);
+    let r = verify_image(f.disk.image());
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("fs.recovery has 1 rows but the image lacks the packed feature")),
+        "{:#?}",
+        r.problems
+    );
 }
