@@ -74,9 +74,42 @@ pub(super) fn whole_table(scan: &str) -> KeyOrder {
     KeyOrder::new(scan, (Bound::Unbounded, Bound::Unbounded))
 }
 
+/// The stored bytes of the packs a scan means to read and write again, held
+/// to what the image can honestly justify. Honest packs never overlap, so
+/// those of one scan together fit below the end of the extent area; more
+/// means pack rows sharing extents (a crafted image), where each row would be
+/// read, moved and given parity again: `Corrupt` (D9), before anything is
+/// written. O(1) memory.
+pub(super) struct StoredBound {
+    image: u64,
+    stored: u64,
+}
+
+impl StoredBound {
+    pub fn new(shared: &Shared) -> Result<Self> {
+        Ok(Self {
+            image: shared.meta.store().data_end().map_err(CoreError::from)?,
+            stored: 0,
+        })
+    }
+
+    /// Counts a pack of `len` stored bytes.
+    pub fn add(&mut self, len: u32) -> Result<()> {
+        self.stored = self.stored.saturating_add(u64::from(len));
+        if self.stored > self.image {
+            return Err(CoreError::Corrupt(format!(
+                "the packs this scan lists hold more stored bytes than the image's {}: pack rows share extents",
+                self.image
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Packs worth repacking: those older than the pass (`id < before`) that
 /// are at most half live, in id order, with their chunks in pack order.
-/// One snapshot, closed before anything is applied.
+/// One snapshot, closed before anything is applied. Fails with `Corrupt` if
+/// they hold more stored bytes than the image does ([`StoredBound`]).
 pub(super) fn candidates(shared: &Shared, before: u64) -> Result<Vec<(u64, Vec<PackChunk>)>> {
     let txn = shared.read_txn()?;
     let view = PackedView::open(&txn)?;
@@ -84,11 +117,13 @@ pub(super) fn candidates(shared: &Shared, before: u64) -> Result<Vec<(u64, Vec<P
         return Ok(Vec::new());
     };
     let mut sparse = std::collections::BTreeMap::new();
+    let mut bound = StoredBound::new(shared)?;
     for row in Checked::new(packs.iter()?, whole_table("fs.pack scan")) {
         let (k, v) = row?;
         let id = decode_pack_key(k.value())?;
         let rec = PackRecord::decode(v.value())?;
         if id < before && u64::from(rec.live_bytes) * 2 <= u64::from(rec.raw_len) {
+            bound.add(rec.extent.len)?;
             sparse.insert(id, Vec::new());
         }
     }

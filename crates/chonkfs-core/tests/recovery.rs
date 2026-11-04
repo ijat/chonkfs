@@ -17,16 +17,16 @@ use std::sync::{Arc, Mutex};
 use chonkfs_codec::{CodecError, recovery};
 use chonkfs_core::testing::{
     Fixture, chunk_rows, committed_sequence, decode_pack_stored, fixture_configured, force_commit,
-    has_recovery_table, image_space, is_bg_dirty, mappings, pack_rows, put_pack_row,
+    has_recovery_table, image_space, is_bg_dirty, mappings, pack_rows, put_chunk_row, put_pack_row,
     put_recovery_bytes, put_recovery_row, recovery_row_for, recovery_rows, ref_problems, reopen,
-    set_race_hook, verify_image,
+    set_next_pack, set_race_hook, verify_image,
 };
 use chonkfs_core::{
     CoreError, ManualClock, Progress, SqueezeOptions, SqueezeReport, Volume, VolumeOptions,
 };
 use chonkfs_format::{
-    CREATE_FEATURES, Checksum, ChunkId, DATA_START, FeatureSet, HEADER_SIZE, Header, Level,
-    Mapping, PackRecord, RECOVERY_SHARD_LEN, RO_COMPAT_RECOVERY, RecoveryRecord, Settings,
+    CREATE_FEATURES, Checksum, ChunkId, ChunkRecord, DATA_START, FeatureSet, HEADER_SIZE, Header,
+    Level, Mapping, PackRecord, RECOVERY_SHARD_LEN, RO_COMPAT_RECOVERY, RecoveryRecord, Settings,
     data_shards, pack_key, parity_shards,
 };
 use chonkfs_store::testing::SimDisk;
@@ -847,6 +847,53 @@ fn pack_rows_sharing_an_extent_end_the_pass_before_any_parity_is_written() {
         ..opts(Level::None)
     });
     assert!(matches!(r, Err(CoreError::Corrupt(_))), "{r:?}");
+}
+
+/// The same crafted image through repack: sparse pack rows sharing one extent,
+/// each with a chunk row whose id matches the bytes it names, so each would
+/// be read, moved and given parity.
+#[test]
+fn sparse_pack_rows_sharing_an_extent_end_the_pass_before_repack_writes_anything() {
+    let f = protected(100);
+    let v = &f.vol;
+    let raw = noise(0, 100_000);
+    file(v, ROOT, "n0", &raw);
+    v.commit_now().unwrap();
+    assert_eq!(v.squeeze(&opts(Level::None)).unwrap().packs, 1);
+    let (id, pack) = pack_rows(v)[0];
+    assert_eq!(pack.raw_len as usize, raw.len());
+    let len = 40_000usize;
+    for alias in 1..=100u64 {
+        let skip = alias as usize;
+        put_pack_row(
+            v,
+            id + alias,
+            &PackRecord {
+                live_bytes: len as u32,
+                ..pack
+            },
+        );
+        put_chunk_row(
+            v,
+            &ChunkId::of(&raw[skip..skip + len]),
+            &ChunkRecord {
+                pack: id + alias,
+                skip: skip as u32,
+                len: len as u32,
+                refcount: 1,
+            },
+        );
+    }
+    set_next_pack(v, Some(id + 101));
+    force_commit(v);
+    let (seq, size) = (committed_sequence(v), f.disk.image().len());
+    let (chunks, packs) = (chunk_rows(v), pack_rows(v));
+    let r = v.squeeze(&opts(Level::None));
+    assert!(matches!(r, Err(CoreError::Corrupt(_))), "{r:?}");
+    assert_eq!(committed_sequence(v), seq);
+    assert_eq!(f.disk.image().len(), size, "the image grew");
+    assert_eq!((chunk_rows(v), pack_rows(v)), (chunks, packs));
+    assert!(!is_bg_dirty(v));
 }
 
 #[test]
