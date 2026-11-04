@@ -4,6 +4,13 @@ _Last updated: 2026-11-04. **M5 M2 (recovery data, format 0.4.0) built on branch
 
 **Start a session from `~/Projects/chonkfs`** so CLAUDE.md and the project memory load. Nothing is mounted; wedge-2 leftovers stay until the next reboot (see "Shelved: Finder visibility").
 
+## Paused 2026-11-04: resume here
+M2 is built at dd508ce, reviewed, not fixed. Paused by the user. Nothing is mounted, no test is running.
+- **Before any mount test:** a macOS update disabled the macFUSE extension during the mount rounds. Re-enable it (General → Login Items & Extensions → By Category → File System Extensions) and re-check the environment facts in CLAUDE.md.
+- **Gates at dd508ce:** workspace 825 / 0 / 47. Gated rounds: 1 of 5 clean (e2e 2, mount 17, posix 21, smoke 4). Round 2 passed e2e and mount, then 6 posix tests failed with `mount(8) returned 69`, at the time of the update (cause per the user, not re-tested). Run all 5 rounds again after the fixes. The earlier one-off failure of `an_untouched_mount_goes_idle_enough_for_background_squeeze` is unexplained; it passed in round 1 and 2.
+- **Fix round 1 (nothing started):** S1 (crafted aliased pack rows make backfill write parity without limit; fix in `candidates`), F2 (background backfill has no test; probe saved in the task's `m02-recovery-format/artifacts/`). F1 is the user's call (Q3: narrow the roadmap's byte-for-byte line, or gate `close_compacted` on the bit). Nits F3-F6 go to the digest.
+- **After M3 merges:** a new orchestration program, App then Split images (user decision).
+
 ## Status
 - **Design: done.** `DESIGN.md`, `DECISIONS.md`, `FORMAT.md` are current as of M4.
 - **Mount layer:** macFUSE FSKit backend through libfuse3's **low-level** API (C shim in `chonkfs-mount-fuse`). NFS stays a later add-on (don't start it).
