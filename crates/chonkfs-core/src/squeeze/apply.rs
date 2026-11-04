@@ -1,8 +1,9 @@
 //! Applying a planned unit: one short epoch section, one transaction.
 //!
-//! Order inside the section: write the pack extent (if any), take the stripe
-//! locks of every file in the unit (ascending, `InodeLocks::lock_many`), then
-//! one transaction:
+//! Order inside the section: write the pack extent (if any) and right after
+//! it the parity extent (if the pack has parity), take the stripe locks of
+//! every file in the unit (ascending, `InodeLocks::lock_many`), then one
+//! transaction:
 //! 1. C-CAS: per swap, the inode is still a linked regular file at least as
 //!    long as the unit, no row reaches into the unit from before it, the rows
 //!    in the unit are exactly the planned ones, and an existing or this-pass
@@ -14,16 +15,20 @@
 //!    existing and this-pass chunks.
 //! 4. Swap the rows, then release every replaced row (C-RELEASE). Adding
 //!    before releasing keeps a chunk alive that a swap both drops and names.
-//! 5. The pack row, with the live bytes of the chunks inserted.
+//! 5. The pack row, with the live bytes of the chunks inserted, and its
+//!    `fs.recovery` row if the pack has parity.
 //!
-//! After the commit: the pack extent is kept if the pack row went in, else
-//! returned (C-LEAK); released space is freed inside the same epoch section
-//! (I-DEFER). The transaction sets `bg_dirty`, never arms the committer.
+//! After the commit: the pack and parity extents are kept if the pack row
+//! went in, else both are returned (C-LEAK); released space is freed inside
+//! the same epoch section (I-DEFER). The transaction sets `bg_dirty`, never
+//! arms the committer.
 
+use chonkfs_codec::recovery::Protection;
 use chonkfs_format::{
     ChunkId, ChunkMapping, ChunkRecord, ExtentRef, FIRST_PACK_ID, FileKind, Mapping, NEXT_PACK_KEY,
-    PackRecord, extmap_key, pack_key,
+    PackRecord, RECOVERY_SHARD_LEN, RecoveryRecord, data_shards, extmap_key, pack_key,
 };
+use chonkfs_store::Store;
 
 use redb::ReadableTable;
 
@@ -48,13 +53,91 @@ pub(super) struct Applied {
     pub dedup_bytes: u64,
     /// Swaps dropped because their file changed.
     pub skipped: u64,
-    /// Whether the pack was stored (its row inserted), and its stored size.
+    /// Whether the pack was stored (its row inserted), its stored size and
+    /// its parity bytes.
     pub pack_used: bool,
     pub stored_bytes: u64,
+    pub parity_bytes: u64,
     /// Files with a swap applied.
     pub inos: Vec<u64>,
     /// This unit's chunks that weren't stored.
     pub unused: Vec<ChunkId>,
+}
+
+/// Where a pack just went: its extent and, if it has parity, the parity's.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WrittenPack {
+    pub extent: ExtentRef,
+    pub parity: Option<ExtentRef>,
+}
+
+/// Writes `bytes`: the pack, then its parity, both held by `fresh` until a
+/// transaction names them. A failed parity write leaves the pack's extent in
+/// `fresh`, to be returned.
+pub(super) fn write_pack<'s>(
+    store: &'s Store,
+    bytes: &PackBytes,
+    fresh: &mut Fresh<'s>,
+) -> Result<WrittenPack> {
+    let extent = store.write_extent(&bytes.stored)?;
+    fresh.push(extent);
+    let parity = match &bytes.recovery {
+        Some(p) => {
+            let parity = store.write_extent(&p.parity)?;
+            fresh.push(parity);
+            Some(parity)
+        }
+        None => None,
+    };
+    Ok(WrittenPack { extent, parity })
+}
+
+/// The recovery row binding `pack` to `protection`, stored in `parity`.
+pub(super) fn recovery_row(
+    pack: &ExtentRef,
+    parity: ExtentRef,
+    protection: &Protection,
+) -> Result<RecoveryRecord> {
+    let m = u16::try_from(parity.len / RECOVERY_SHARD_LEN)
+        .map_err(|_| CoreError::Corrupt("parity extent too long".into()))?;
+    Ok(RecoveryRecord {
+        data: data_shards(pack.len),
+        parity_shards: m,
+        pack_checksum: pack.checksum,
+        parity,
+        hashes: protection.hashes.clone(),
+    })
+}
+
+/// `fs.recovery` of a transaction on an image with the bit.
+pub(super) fn recovery_table<'a, 't>(
+    p: &'a mut PackedTables<'t>,
+) -> Result<&'a mut redb::Table<'t, &'static [u8], &'static [u8]>> {
+    p.recovery
+        .as_mut()
+        .ok_or_else(|| CoreError::Corrupt("parity on an image without fs.recovery".into()))
+}
+
+/// Inserts the recovery row of pack `id`, just inserted, if it has parity;
+/// returns the parity bytes. Fails closed (I-ID) if `id` already has a row: a
+/// new pack's id names nothing yet, and overwriting would leak that parity.
+pub(super) fn insert_recovery(
+    p: &mut PackedTables<'_>,
+    id: u64,
+    written: WrittenPack,
+    bytes: &PackBytes,
+) -> Result<u64> {
+    let (Some(parity), Some(protection)) = (written.parity, &bytes.recovery) else {
+        return Ok(0);
+    };
+    let row = recovery_row(&written.extent, parity, protection)?;
+    let old = recovery_table(p)?.insert(pack_key(id).as_slice(), row.encode().as_slice())?;
+    if old.is_some() {
+        return Err(CoreError::Corrupt(format!(
+            "new pack {id} already has a recovery row"
+        )));
+    }
+    Ok(u64::from(parity.len))
 }
 
 /// Applies `unit`, whose pack (if it has one) is `built`.
@@ -71,11 +154,7 @@ pub(super) fn apply(shared: &Shared, unit: &Unit, built: Option<PackBytes>) -> R
         let store = shared.meta.store();
         let mut fresh = Fresh::new(store);
         let pack = match &built {
-            Some(p) => {
-                let extent = store.write_extent(&p.stored)?;
-                fresh.push(extent);
-                Some((extent, p))
-            }
+            Some(p) => Some((write_pack(store, p, &mut fresh)?, p)),
             None => None,
         };
         let _stripes = shared.locks.lock_many(unit.swaps.iter().map(|s| s.ino));
@@ -98,7 +177,7 @@ fn swap_rows(
     t: &mut Tables<'_>,
     swaps: &[Swap],
     entries: &[Entry],
-    pack: Option<(ExtentRef, &PackBytes)>,
+    pack: Option<(WrittenPack, &PackBytes)>,
     freed: &mut Vec<ExtentRef>,
 ) -> Result<Outcome<Applied>> {
     let mut applied = Applied::default();
@@ -216,11 +295,11 @@ fn swap_rows(
         }
     }
 
-    // 5. The pack row.
-    if let (Some(id), Some((extent, bytes))) = (pack_id, pack) {
+    // 5. The pack row and its recovery row.
+    if let (Some(id), Some((written, bytes))) = (pack_id, pack) {
         let packed = packed_tables(t)?;
         let rec = PackRecord {
-            extent,
+            extent: written.extent,
             codec: bytes.codec,
             transform: bytes.transform,
             raw_len: bytes.raw_len,
@@ -229,8 +308,9 @@ fn swap_rows(
         packed
             .pack
             .insert(pack_key(id).as_slice(), rec.encode().as_slice())?;
+        applied.parity_bytes = insert_recovery(packed, id, written, bytes)?;
         applied.pack_used = true;
-        applied.stored_bytes = u64::from(extent.len);
+        applied.stored_bytes = u64::from(written.extent.len);
     }
     Ok(Outcome::Changed(applied))
 }
@@ -291,4 +371,74 @@ fn still_planned(t: &Tables<'_>, s: &Swap) -> Result<bool> {
         }),
         Target::ThisPass(id) => find_chunk(chunks, &id)?.is_some(),
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use chonkfs_codec::recovery::encode;
+    use chonkfs_format::{
+        CREATE_FEATURES, CodecId, FeatureSet, RO_COMPAT_RECOVERY, Settings, TransformId,
+    };
+
+    use super::*;
+    use crate::testing::{Fixture, fixture_configured, write_extent};
+
+    fn fixture(ro_compat: u64) -> Fixture {
+        fixture_configured(
+            Settings::default(),
+            FeatureSet {
+                ro_compat,
+                ..CREATE_FEATURES
+            },
+        )
+    }
+
+    fn insert(f: &Fixture, id: u64) -> Result<u64> {
+        let s = &f.vol.shared;
+        let stored = vec![9u8; 5000];
+        let bytes = PackBytes {
+            codec: CodecId::RAW,
+            transform: TransformId::NONE,
+            raw_len: 5000,
+            recovery: Some(encode(&stored, 1).unwrap()),
+            stored,
+        };
+        let written = WrittenPack {
+            extent: write_extent(&f.vol, &bytes.stored),
+            parity: Some(write_extent(
+                &f.vol,
+                &bytes.recovery.as_ref().unwrap().parity,
+            )),
+        };
+        let txn = s.meta.begin_write().unwrap();
+        let r = {
+            let mut t = Tables::open(&txn, s.packed, s.recovery).unwrap();
+            insert_recovery(t.packed.as_mut().unwrap(), id, written, &bytes)
+        };
+        match r {
+            Ok(n) => {
+                txn.commit().unwrap();
+                Ok(n)
+            }
+            Err(e) => {
+                txn.abort().unwrap();
+                Err(e)
+            }
+        }
+    }
+
+    #[test]
+    fn parity_without_an_open_table_is_corrupt() {
+        let r = insert(&fixture(0), 1);
+        assert!(matches!(r, Err(CoreError::Corrupt(_))), "{r:?}");
+    }
+
+    #[test]
+    fn a_new_pack_id_that_already_has_a_row_is_corrupt() {
+        let f = fixture(RO_COMPAT_RECOVERY);
+        assert_eq!(insert(&f, 1).unwrap(), 4096);
+        let r = insert(&f, 1);
+        assert!(matches!(r, Err(CoreError::Corrupt(_))), "{r:?}");
+    }
 }

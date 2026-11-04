@@ -10,9 +10,9 @@
 //! - kind 2 holds one reference to a chunk. The chunk's refcount drops by one
 //!   (I-REF: it counts the kind-2 rows naming it); at zero the chunk row goes
 //!   and its bytes stop being live in its pack; a pack with no live bytes left
-//!   goes too, and its extent is queued in `freed` (repack, which moves live
-//!   chunks out of a pack, empties packs through the same
-//!   [`drop_live_bytes`]).
+//!   goes too, and its extent is queued in `freed`, followed by its recovery
+//!   row's parity extent if it has one (repack, which moves live chunks out of
+//!   a pack, empties packs through the same [`drop_live_bytes`]).
 //!
 //! `freed` is acted on only after the transaction commits, inside the same
 //! epoch section (I-DEFER): if the transaction aborts, the rows it would have
@@ -23,7 +23,7 @@
 use chonkfs_format::{ChunkId, ExtentRef, Mapping, pack_key};
 
 use crate::error::{CoreError, Result};
-use crate::schema::{PackedTables, Tables, find_chunk, find_pack};
+use crate::schema::{PackedTables, Tables, find_chunk, find_pack, find_recovery};
 
 /// Releases the references of `m`, a mapping row this transaction removes or
 /// overwrites; space that becomes unreferenced is appended to `freed`.
@@ -61,19 +61,25 @@ fn release_chunk(p: &mut PackedTables<'_>, id: &ChunkId, freed: &mut Vec<ExtentR
         return Ok(());
     }
     p.chunk.remove(id.0.as_slice())?;
-    drop_live_bytes(p, chunk.pack, id, chunk.len, freed)
+    drop_live_bytes(p, chunk.pack, id, chunk.len, freed)?;
+    Ok(())
 }
 
 /// Chunk `id` (`len` bytes) no longer lives in pack `pack`: because its last
 /// reference went (above), or because repack moved it to another pack. A
-/// pack with no live bytes left goes, and its extent is appended to `freed`.
+/// pack with no live bytes left goes: its extent is appended to `freed`, then
+/// the parity extent of its recovery row, which goes with it. Returns whether
+/// the pack went; `freed` can't say, it grows by one or two.
+///
+/// Fails (the transaction must abort) on a recovery row that doesn't decode:
+/// its parity extent could be neither freed nor kept named.
 pub(crate) fn drop_live_bytes(
     p: &mut PackedTables<'_>,
     pack_id: u64,
     id: &ChunkId,
     len: u32,
     freed: &mut Vec<ExtentRef>,
-) -> Result<()> {
+) -> Result<bool> {
     let mut pack = find_pack(Some(&p.pack), pack_id)?
         .ok_or_else(|| CoreError::Corrupt(format!("chunk {id:?} names missing pack {pack_id}")))?;
     pack.live_bytes = pack.live_bytes.checked_sub(len).ok_or_else(|| {
@@ -85,11 +91,17 @@ pub(crate) fn drop_live_bytes(
     let key = pack_key(pack_id);
     if pack.live_bytes > 0 {
         p.pack.insert(key.as_slice(), pack.encode().as_slice())?;
-    } else {
-        p.pack.remove(key.as_slice())?;
-        freed.push(pack.extent);
+        return Ok(false);
     }
-    Ok(())
+    p.pack.remove(key.as_slice())?;
+    freed.push(pack.extent);
+    if let Some(table) = p.recovery.as_mut()
+        && let Some(row) = find_recovery(Some(&*table), pack_id)?
+    {
+        table.remove(key.as_slice())?;
+        freed.push(row.parity);
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

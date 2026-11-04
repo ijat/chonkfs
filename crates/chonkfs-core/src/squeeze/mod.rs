@@ -5,8 +5,8 @@
 //! cold ones into chunks of solid, compressed packs (kind-2 mappings), shares
 //! identical chunks, and turns all-zero ranges into holes. It changes no
 //! inode, directory entry, extended attribute or symlink row and no file's
-//! content (I-COHERENT); only `fs.extmap`, `fs.chunk`, `fs.pack` and
-//! `next_pack` change.
+//! content (I-COHERENT); only `fs.extmap`, `fs.chunk`, `fs.pack`,
+//! `fs.recovery` and `next_pack` change.
 //!
 //! One coordinator (the caller's thread) does everything but compression:
 //! - `scan`: regular, linked, cold files in inode order, and their *units*: the
@@ -15,14 +15,15 @@
 //! - `plan`: per unit, its bytes and rows from one snapshot, then a hole, a
 //!   reference to an existing (verified) chunk, to a chunk of this pass, or new
 //!   bytes for a pack (small files share a solid pack per detected class);
-//! - `worker`: N threads compress each pack and prove it decodes back;
+//! - `worker`: N threads compress each pack, prove it decodes back, and
+//!   compute its parity;
 //! - `apply`: results apply strictly in submission order (so the image doesn't
 //!   depend on the thread count, I-DETERMINISTIC), each in one short epoch
 //!   section that re-checks every row it replaces (C-CAS).
 //!
 //! Concurrency with live operations (lock order in `locks.rs`): nothing is
 //! held while reading, hashing or compressing. An apply takes the epoch read
-//! lock, writes its pack, takes the stripe locks of its files in ascending
+//! lock, writes its pack and parity, takes the stripe locks of its files in ascending
 //! order (the stripes writers and truncates hold from planning to commit, so
 //! no writer sees its rows change under it), then runs one transaction that
 //! compares every row and the file's inode with the plan and skips any file
@@ -124,6 +125,9 @@ pub struct SqueezeReport {
     pub bytes_in: u64,
     /// Stored bytes of the packs written.
     pub bytes_stored: u64,
+    /// Parity bytes this pass wrote and kept (the images with the `recovery`
+    /// feature).
+    pub parity_bytes: u64,
     /// Packs written.
     pub packs: u64,
     /// Units that reference a chunk stored once already.
@@ -222,6 +226,7 @@ impl Shared {
         };
         let threads = opts.threads.max(1);
         let transforms = self.pipeline.transforms();
+        let percent = self.recovery_percent;
         let (job_tx, job_rx) = std::sync::mpsc::channel::<Job>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<(u64, Built)>();
         let job_rx = Mutex::new(job_rx);
@@ -231,7 +236,7 @@ impl Shared {
                 std::thread::Builder::new()
                     .name(format!("chonkfs-squeeze-{i}"))
                     .spawn_scoped(scope, move || {
-                        worker::run(jobs, &done, codecs, transforms, level, stop);
+                        worker::run(jobs, &done, codecs, transforms, level, percent, stop);
                     })
                     .map_err(CoreError::Thread)?;
             }
@@ -515,6 +520,7 @@ impl<'a> Engine<'a> {
                     if done.pack_used {
                         self.report.repack_packs += 1;
                         self.report.repack_stored_bytes += done.stored_bytes;
+                        self.report.parity_bytes += done.parity_bytes;
                     }
                     self.after_apply(done.bytes)?;
                     continue;
@@ -531,6 +537,7 @@ impl<'a> Engine<'a> {
             if applied.pack_used {
                 self.report.packs += 1;
                 self.report.bytes_stored += applied.stored_bytes;
+                self.report.parity_bytes += applied.parity_bytes;
             }
             self.squeezed.extend(applied.inos.iter().copied());
             self.after_apply(applied.bytes_in)?;

@@ -7,8 +7,10 @@
 //! to new solid packs (one open pack per detected class, as squeeze's small
 //! files); the old pack goes once its last live chunk has moved.
 //!
-//! Only `fs.chunk` and `fs.pack` rows change: the kind-2 mappings name chunks
-//! by id, so no file row and no stripe lock is involved (I-COHERENT). The
+//! Only `fs.chunk`, `fs.pack` and `fs.recovery` rows change: the kind-2
+//! mappings name chunks by id, so no file row and no stripe lock is involved
+//! (I-COHERENT). A new pack gets its parity like a squeezed one, and an old
+//! pack's parity goes with it (`drop_live_bytes`). The
 //! foreground changes those rows only inside transactions (a release lowers
 //! a refcount, deletes a chunk, lowers a pack's live bytes), so the apply
 //! compares each chunk's place (pack, skip, len) inside its own transaction
@@ -37,7 +39,7 @@ use crate::schema::{SUPER, Tables, find_chunk};
 use crate::volume::{Outcome, Shared};
 
 use super::SqueezeReport;
-use super::apply::{packed_tables, take_pack_id};
+use super::apply::{WrittenPack, insert_recovery, packed_tables, take_pack_id, write_pack};
 use super::plan::{Entry, PackPlan, SMALL_MAX, SOLID_MAX_SWAPS, SOLID_MIN};
 use super::worker::PackBytes;
 
@@ -277,24 +279,24 @@ pub(super) struct Repacked {
     pub skipped: u64,
     /// Old packs that emptied and went.
     pub packs_freed: u64,
-    /// Whether the new pack was stored, and its stored size.
+    /// Whether the new pack was stored, its stored size and its parity bytes.
     pub pack_used: bool,
     pub stored_bytes: u64,
+    pub parity_bytes: u64,
 }
 
 /// Applies `unit`, whose new pack is `built`: one epoch section (no stripe
-/// locks: no mapping changes), the pack write, one transaction.
+/// locks: no mapping changes), the pack and parity writes, one transaction.
 pub(super) fn apply(shared: &Shared, unit: &RepackUnit, built: &PackBytes) -> Result<Repacked> {
     // Nothing is held here, so a test can change the chunks first.
     shared.race_point("repack:before-apply");
     shared.epoch_section(|| {
         let store = shared.meta.store();
         let mut fresh = Fresh::new(store);
-        let extent = store.write_extent(&built.stored)?;
-        fresh.push(extent);
+        let written = write_pack(store, built, &mut fresh)?;
         let mut freed = Vec::new();
         let done =
-            shared.run_background_txn(|t| move_chunks(t, unit, extent, built, &mut freed))?;
+            shared.run_background_txn(|t| move_chunks(t, unit, written, built, &mut freed))?;
         if done.pack_used {
             fresh.keep();
         } else {
@@ -310,7 +312,7 @@ pub(super) fn apply(shared: &Shared, unit: &RepackUnit, built: &PackBytes) -> Re
 fn move_chunks(
     t: &mut Tables<'_>,
     unit: &RepackUnit,
-    extent: ExtentRef,
+    written: WrittenPack,
     built: &PackBytes,
     freed: &mut Vec<ExtentRef>,
 ) -> Result<Outcome<Repacked>> {
@@ -339,9 +341,9 @@ fn move_chunks(
     let packed = packed_tables(t)?;
     let mut live_bytes = 0u32;
     for (m, e, mut rec) in live {
-        let before = freed.len();
-        drop_live_bytes(packed, m.from_pack, &e.id, e.len, freed)?;
-        done.packs_freed += (freed.len() - before) as u64;
+        if drop_live_bytes(packed, m.from_pack, &e.id, e.len, freed)? {
+            done.packs_freed += 1;
+        }
         rec.pack = id;
         rec.skip = e.skip;
         packed
@@ -354,7 +356,7 @@ fn move_chunks(
         done.bytes += u64::from(e.len);
     }
     let rec = PackRecord {
-        extent,
+        extent: written.extent,
         codec: built.codec,
         transform: built.transform,
         raw_len: built.raw_len,
@@ -363,8 +365,9 @@ fn move_chunks(
     packed
         .pack
         .insert(pack_key(id).as_slice(), rec.encode().as_slice())?;
+    done.parity_bytes = insert_recovery(packed, id, written, built)?;
     done.pack_used = true;
-    done.stored_bytes = u64::from(extent.len);
+    done.stored_bytes = u64::from(written.extent.len);
     Ok(Outcome::Changed(done))
 }
 

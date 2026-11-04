@@ -782,6 +782,19 @@ pub fn recovery_rows(vol: &Volume) -> Vec<(u64, RecoveryRecord)> {
         .collect()
 }
 
+/// Whether the image has an `fs.recovery` table at all.
+///
+/// # Panics
+///
+/// If the database can't be read.
+#[allow(clippy::expect_used)]
+pub fn has_recovery_table(vol: &Volume) -> bool {
+    let txn = vol.shared.read_txn().expect("read txn");
+    open_optional(&txn, RECOVERY)
+        .expect("recovery table")
+        .is_some()
+}
+
 /// Builds the recovery row a squeezed pack would have: reads pack `id`'s
 /// stored bytes, makes `m` parity shards, writes them as an extent and returns
 /// the row. Writes no row; pair it with [`put_recovery_row`].

@@ -96,7 +96,6 @@ pub(crate) struct Shared {
     /// How much parity each pack gets, as a percentage of its blocks: the
     /// header's value when `recovery`, else 0. Settings never change after
     /// `create`.
-    #[allow(dead_code, reason = "the writers of the next step use it")]
     pub recovery_percent: u8,
     /// Codecs and transforms for decoding packs.
     pub pipeline: Pipeline,

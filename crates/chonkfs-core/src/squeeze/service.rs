@@ -161,6 +161,7 @@ fn add_report(t: &mut SqueezeReport, r: &SqueezeReport) {
     t.units += r.units;
     t.bytes_in += r.bytes_in;
     t.bytes_stored += r.bytes_stored;
+    t.parity_bytes += r.parity_bytes;
     t.packs += r.packs;
     t.dedup_hits += r.dedup_hits;
     t.dedup_bytes += r.dedup_bytes;

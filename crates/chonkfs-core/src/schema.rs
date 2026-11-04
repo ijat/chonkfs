@@ -60,7 +60,6 @@ pub(crate) struct PackedTables<'t> {
     pub chunk: Table<'t, Bytes, Bytes>,
     pub pack: Table<'t, Bytes, Bytes>,
     /// `fs.recovery`; `None` on an image without the `recovery` feature.
-    #[allow(dead_code, reason = "the writers of the next step use it")]
     pub recovery: Option<Table<'t, Bytes, Bytes>>,
 }
 
@@ -153,13 +152,18 @@ pub(crate) fn find_pack<T: Rows>(t: Option<&T>, id: u64) -> Result<Option<PackRe
 /// The recovery row of pack `id`; a missing table is an empty one. A row that
 /// doesn't decode is corruption (`Corrupt`): a writer that carried on would
 /// free or move a parity extent it can't name.
-#[allow(dead_code, reason = "the writers of the next step use it")]
 pub(crate) fn find_recovery<T: Rows>(t: Option<&T>, id: u64) -> Result<Option<RecoveryRecord>> {
     t.map(|t| t.get(pack_key(id).as_slice()))
         .transpose()?
         .flatten()
-        .map(|v| RecoveryRecord::decode(v.value()))
+        .map(|v| decode_recovery(id, v.value()))
         .transpose()
+}
+
+/// The `fs.recovery` row of pack `id` from its stored bytes; see
+/// [`find_recovery`].
+pub(crate) fn decode_recovery(id: u64, row: &[u8]) -> Result<RecoveryRecord> {
+    RecoveryRecord::decode(row)
         .map_err(|e| CoreError::Corrupt(format!("fs.recovery row of pack {id}: {e}")))
 }
 
