@@ -323,9 +323,8 @@ impl Meta {
         if !self.store.is_writable() {
             return Err(MetaError::Store(chonkfs_store::StoreError::ReadOnly));
         }
-        // The reopen below reads every page (in redb's debug build); after
-        // a failed flush some read as zeros, and nothing can be flushed
-        // anyway.
+        // The reopen below would read the table a failed flush left half
+        // rewritten, and nothing can be flushed anyway.
         if self.backend.pages()?.is_poisoned() {
             return Err(MetaError::Poisoned);
         }

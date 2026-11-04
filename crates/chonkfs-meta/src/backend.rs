@@ -132,8 +132,8 @@ impl Pages {
         &self.blocks
     }
 
-    /// Whether a flush failed: blocks it had taken may now read as zeros,
-    /// so redb must not be reopened on them.
+    /// Whether a flush failed: the page table is half rewritten, so redb must
+    /// not be reopened on it (only `dirty` still holds what redb wrote).
     pub(crate) fn is_poisoned(&self) -> bool {
         self.poisoned
     }
@@ -303,14 +303,17 @@ impl Pages {
         }
         self.blocks.resize(self.len.div_ceil(BLOCK) as usize, None);
         self.relocate()?;
-        for (idx, data) in std::mem::take(&mut self.dirty) {
+        // `dirty` is emptied only once the table is written: after a failed
+        // flush redb still reads these pages (a read-only volume keeps
+        // serving, and redb's close commits), and their slots are gone or old.
+        for (&idx, data) in &self.dirty {
             let slot = &mut self.blocks[idx as usize];
             if let Some(old) = slot.take() {
                 self.store.free_mirrored(&old.mirror)?;
             }
             // All-zero blocks are stored as holes.
             if data.iter().any(|&b| b != 0) {
-                let (codec, transform, stored) = self.coding.encode(&data, compress)?;
+                let (codec, transform, stored) = self.coding.encode(data, compress)?;
                 *slot = Some(MetaBlock {
                     codec,
                     transform,
@@ -330,6 +333,7 @@ impl Pages {
         }
         let root = self.store.write_mirrored(&encoded)?;
         self.root = Some(root);
+        self.dirty.clear();
         Ok(root)
     }
 }

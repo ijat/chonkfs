@@ -170,3 +170,20 @@ fn a_failed_mirrored_write_leaves_no_leak() {
     let report = meta.verify().unwrap();
     assert!(report.is_ok(), "{:?}", report.problems);
 }
+
+/// A failed flush used to lose its dirty pages, which then read as zeros.
+/// redb's close commits and reads them: `unreachable!` on a page that is
+/// neither leaf nor branch. Only in release: redb's debug build reads every
+/// page at the reopen, so its cache already holds them.
+#[test]
+fn closing_after_a_failed_flush_reads_redbs_own_pages() {
+    let (disk, mut meta) = new_meta();
+    for n in 0..4 {
+        churn(&meta, n);
+    }
+    // The reopen leaves redb's read cache cold, and the pages dirty here.
+    meta.compact().unwrap();
+    disk.fail_write(0, ErrorKind::StorageFull);
+    meta.commit().unwrap_err();
+    drop(meta);
+}
