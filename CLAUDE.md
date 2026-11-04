@@ -5,13 +5,15 @@ A single-file, mountable, heavily compressed volume, like a VeraCrypt container 
 ## Read first, every session
 1. **`STATE.md`:** where work stopped and what to do next. Update it whenever you stop.
 2. **`DECISIONS.md`:** settled decisions and findings. Don't re-open them unless the user asks.
-3. **`DESIGN.md`:** the full design (format, compression, safety, UX, risks, milestones). Claims tagged UNVERIFIED haven't been checked; verify before relying on them.
+3. **`ROADMAP.md`:** what's left, in order, and how the old milestone numbers map to stage names.
+4. **`DESIGN.md`:** the full design (format, compression, safety, UX, risks, milestones). Claims tagged UNVERIFIED haven't been checked; verify before relying on them.
 
 ## Layout
 ```
 DECISIONS.md   decisions log + spike findings (append, don't rewrite history)
 DESIGN.md      design doc
 FORMAT.md      on-disk format spec (keep in sync with crates/chonkfs-format)
+ROADMAP.md     what's left, in order; update it when a stage starts or ends
 STATE.md       resume point for the next agent
 crates/        product code (Cargo workspace; layout below)
 tests/fixtures/images/<version>/   golden images, read by crates/chonkfs-meta/tests/golden.rs and crates/chonkfs-core/tests/golden.rs
