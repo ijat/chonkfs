@@ -203,7 +203,7 @@ fn resolve(args: &Args) -> Result<Target> {
 /// Starts the serving child and waits for its verdict.
 fn background(args: &Args) -> Result<u8> {
     let target = resolve(args)?;
-    // The child screens the image before it mounts (`open_volume`): its
+    // The child screens the image before it mounts (`serve`): its
     // preflight must be able to time out and report that before this wait
     // gives up on the child, or the refusal would be lost.
     let ready_within = READY_TIMEOUT + preflight::longest_wait(preflight::timeout()?);

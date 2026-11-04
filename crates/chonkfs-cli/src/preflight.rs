@@ -205,14 +205,21 @@ pub(crate) fn own_command() -> Result<Command> {
 /// and the caller must also get it to the user, which the log alone doesn't
 /// do for a background mount.
 pub(crate) fn screen(image: &Path, rehearse: bool) -> Result<Option<String>> {
-    match preflight(image, rehearse)? {
+    let outcome = judge(preflight(image, rehearse)?, rehearse)?;
+    if let Some(warning) = &outcome {
+        tracing::warn!(image = %image.display(), "{warning}");
+    }
+    Ok(outcome)
+}
+
+/// What a command that `rehearse`s (or not) does with `verdict`: `Err` is the
+/// refusal, `Ok(Some(warning))` goes ahead with a warning, `Ok(None)` goes
+/// ahead. Pure, so every arm is unit-tested; [`screen`] adds the logging.
+fn judge(verdict: Verdict, rehearse: bool) -> Result<Option<String>> {
+    match verdict {
         Verdict::Passed => Ok(None),
         Verdict::Damaged(line) if rehearse => Err(anyhow!(line)),
-        Verdict::Damaged(line) => {
-            let warning = format!("{line}; mounting read-only anyway");
-            tracing::warn!(image = %image.display(), "{warning}");
-            Ok(Some(warning))
-        }
+        Verdict::Damaged(line) => Ok(Some(format!("{line}; mounting read-only anyway"))),
         Verdict::Refused(line) => Err(anyhow!(line)),
         Verdict::Crashed(kind) => {
             bail!("image damaged or crafted: its metadata crashed redb ({kind}); not opened")
@@ -249,6 +256,64 @@ mod tests {
         ] {
             let e = parse_timeout(bad).unwrap_err().to_string();
             assert!(e.contains(TIMEOUT_VAR), "{bad:?}: {e}");
+        }
+    }
+
+    fn refusal(verdict: Verdict, rehearse: bool) -> String {
+        judge(verdict, rehearse).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_passed_check_goes_ahead_without_a_warning() {
+        for rehearse in [true, false] {
+            assert_eq!(judge(Verdict::Passed, rehearse).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn a_damaged_image_refuses_a_command_that_writes() {
+        assert_eq!(
+            refusal(Verdict::Damaged("integrity check failed".into()), true),
+            "integrity check failed"
+        );
+    }
+
+    #[test]
+    fn a_damaged_image_mounts_read_only_with_a_warning() {
+        assert_eq!(
+            judge(Verdict::Damaged("integrity check failed".into()), false).unwrap(),
+            Some("integrity check failed; mounting read-only anyway".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_ordinary_refusal_is_the_childs_line_whatever_rehearse_says() {
+        for rehearse in [true, false] {
+            assert_eq!(
+                refusal(Verdict::Refused("image is in use".into()), rehearse),
+                "image is in use"
+            );
+        }
+    }
+
+    #[test]
+    fn a_crash_refuses_and_names_how_it_ended() {
+        for rehearse in [true, false] {
+            assert_eq!(
+                refusal(Verdict::Crashed("exit code 101".into()), rehearse),
+                "image damaged or crafted: its metadata crashed redb (exit code 101); not opened"
+            );
+        }
+    }
+
+    #[test]
+    fn a_timeout_refuses_and_names_the_seconds_and_the_variable() {
+        for rehearse in [true, false] {
+            assert_eq!(
+                refusal(Verdict::TimedOut(Duration::from_secs(30)), rehearse),
+                "image damaged or crafted: the preflight check took longer than 30 s \
+                 (set CHONKFS_PREFLIGHT_TIMEOUT to allow more); not opened"
+            );
         }
     }
 }
