@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use chonkfs_core::{Volume, VolumeOptions, bounded_walk};
+use chonkfs_core::{Volume, VolumeOptions, bounded_walk, scan_recovery_rows};
 use chonkfs_meta::Meta;
 use chonkfs_store::{FileBacking, OpenOptions, OverlayBacking, Store};
 use chonkfs_vfs::{Ctx, Filesystem, Ino, OpenFlags};
@@ -72,6 +72,11 @@ fn stages(image: &Path, rehearse: bool, rollback: usize) -> Result<bool> {
     let volume = Volume::open(meta, VolumeOptions::default())?;
     let walked = bounded_walk(&volume);
     eprintln!("preflight: walked {walked:?}");
+    // The walk never enters `fs.recovery`, which the delete path reads inside
+    // write transactions: scan a bounded part of it. Nothing is refused for
+    // what it counts; a panic is what this stage is for.
+    let scanned = scan_recovery_rows(&volume);
+    eprintln!("preflight: scanned {scanned:?}");
     if let Err(e) = volume.close() {
         eprintln!("preflight: closing the read-only volume: {e}");
     }

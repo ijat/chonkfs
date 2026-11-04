@@ -48,4 +48,4 @@ pub use squeeze::{
     BackgroundSqueeze, BackgroundState, BackgroundStatus, SqueezeOptions, SqueezeReport,
 };
 pub use volume::{Owner, Volume, VolumeOptions};
-pub use walk::{WalkReport, bounded_walk};
+pub use walk::{MAX_RECOVERY_ROWS, RecoveryScan, WalkReport, bounded_walk, scan_recovery_rows};

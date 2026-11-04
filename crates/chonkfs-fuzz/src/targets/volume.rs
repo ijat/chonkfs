@@ -3,8 +3,10 @@
 use std::sync::Arc;
 
 use chonkfs_core::testing::START;
-use chonkfs_core::{ManualClock, SqueezeOptions, Volume, VolumeOptions, bounded_walk, fsck};
-use chonkfs_format::{FeatureSet, KNOWN_FEATURES, Settings};
+use chonkfs_core::{
+    ManualClock, SqueezeOptions, Volume, VolumeOptions, bounded_walk, fsck, scan_recovery_rows,
+};
+use chonkfs_format::{FeatureSet, KNOWN_FEATURES, RO_COMPAT_RECOVERY, Settings};
 use chonkfs_meta::seal_logical;
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{CreateOptions, Store};
@@ -19,16 +21,21 @@ pub(crate) const SQUEEZE: u8 = 1 << 1;
 /// Flag bit: compact the writable volume instead of just closing it.
 pub(crate) const COMPACT: u8 = 1 << 2;
 
+/// Feature bit: the `recovery` feature (read-only compatible, not one of the
+/// incompatible bits the other two are).
+pub(crate) const RECOVERY: u8 = 1 << 2;
+
 /// Bytes of decoded packs a volume under test may cache.
 const PACK_CACHE_BYTES: u64 = 4 << 20;
 
 /// `[flags][features][redb file bytes]`: the bytes become redb's whole logical
 /// file in a fresh, valid image (so header, allocator and page table are
 /// good and the bytes alone are under test), created with `features` (bit 0
-/// `packed`, bit 1 `compressed-meta`, others dropped) and the case
+/// `packed`, bit 1 `compressed-meta`, bit 2 `recovery`, others dropped) and the case
 /// sensitivity of `flags`. Then, each stage only if the image opens:
 ///
-/// 1. read-only: `fsck`, then open the volume and walk it;
+/// 1. read-only: `fsck`, then open the volume, walk it and scan its
+///    `fs.recovery` rows (the preflight's stage 2);
 /// 2. writable (the orphan purge runs): walk, truncate the first regular file
 ///    to half its size, walk again, then a squeeze pass and compaction as
 ///    `flags` ask, and close;
@@ -49,6 +56,7 @@ pub fn volume(data: &[u8]) {
         let _ = fsck(&mut meta);
         if let Ok(vol) = Volume::open(meta, options()) {
             bounded_walk(&vol);
+            scan_recovery_rows(&vol);
             let _ = vol.close();
         }
     }
@@ -84,6 +92,11 @@ pub fn seal(flags: u8, features: u8, logical: &[u8]) -> Option<Vec<u8>> {
             },
             features: FeatureSet {
                 incompat: u64::from(features) & KNOWN_FEATURES.incompat,
+                ro_compat: if features & RECOVERY != 0 {
+                    RO_COMPAT_RECOVERY
+                } else {
+                    0
+                },
                 ..FeatureSet::default()
             },
             image_uuid: Some([7; 16]),

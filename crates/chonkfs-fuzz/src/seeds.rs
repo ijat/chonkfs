@@ -6,19 +6,20 @@
 //! from valid structures mutates its way to the interesting invalid ones far
 //! faster than from nothing.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use chonkfs_format::{
-    CHUNK_TABLE, DIRENT_TABLE, DirentRecord, EXTMAP_TABLE, HEADER_SIZE, INODE_TABLE,
-    KNOWN_FEATURES, Mapping, ORPHAN_TABLE, PACK_TABLE, PackRecord, SYMLINK_TABLE, XATTR_TABLE,
+    CHUNK_TABLE, DIRENT_TABLE, DirentRecord, EXTMAP_TABLE, ExtentRef, HEADER_SIZE, INODE_TABLE,
+    KNOWN_FEATURES, Mapping, ORPHAN_TABLE, PACK_TABLE, PackRecord, RECOVERY_SHARD_LEN,
+    RECOVERY_TABLE, RO_COMPAT_RECOVERY, RecoveryRecord, SYMLINK_TABLE, XATTR_TABLE,
 };
 use chonkfs_meta::{coded_blocks, logical_bytes};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
 use crate::targets::sim::{open_meta, open_store};
-use crate::targets::{sel, volume};
+use crate::targets::{CHECKSUM_OF_BLOCKS, HASHES_OF_BLOCKS, sel, volume};
 
 /// Most rows taken from any one table of an image.
 const ROWS_PER_TABLE: usize = 64;
@@ -73,6 +74,7 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
         "records" => records(),
         "rows" => rows(),
         "pack" => pack(),
+        "recovery" => recovery(),
         "meta_block" => meta_block(),
         "volume" => volume_seeds(),
         "image" => image(),
@@ -162,6 +164,7 @@ fn rows() -> Vec<Vec<u8>> {
             (ORPHAN_TABLE, sel::INODE_KEY, None),
             (CHUNK_TABLE, sel::CHUNK_KEY, Some(sel::CHUNK_RECORD)),
             (PACK_TABLE, sel::PACK_KEY, Some(sel::PACK_RECORD)),
+            (RECOVERY_TABLE, sel::PACK_KEY, Some(sel::RECOVERY_RECORD)),
         ];
         for (table, key_sel, value_sel) in tables {
             for (key, value) in table_rows(db, table) {
@@ -208,6 +211,92 @@ fn pack() -> Vec<Vec<u8>> {
     out
 }
 
+/// For every pack with a recovery row that binds to it, the real writer's
+/// stored bytes and parity in the layouts of both modes of the target: round
+/// trips with no damage, one lost block and one flipped parity block, and
+/// crafted inputs with the row's own hashes and checksum, and with both taken
+/// from the blocks as given.
+fn recovery() -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for (_, image) in golden_images() {
+        let Some((_, meta)) = open_meta(image.clone(), false) else {
+            continue;
+        };
+        let Ok(db) = meta.db() else {
+            continue;
+        };
+        let packs: HashMap<_, _> = table_rows(db, PACK_TABLE)
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, PackRecord::decode(&v).ok()?)))
+            .collect();
+        for (key, value) in table_rows(db, RECOVERY_TABLE) {
+            let (Ok(row), Some(pack)) = (RecoveryRecord::decode(&value), packs.get(&key)) else {
+                continue;
+            };
+            let store = meta.store();
+            if let (true, Ok(stored), Ok(parity)) = (
+                row.binds(&pack.extent),
+                store.read_extent(&pack.extent),
+                store.read_extent(&row.parity),
+            ) {
+                out.extend(recovery_seeds(&row, &pack.extent, &stored, &parity));
+            }
+        }
+    }
+    out
+}
+
+fn recovery_seeds(
+    row: &RecoveryRecord,
+    pack: &ExtentRef,
+    stored: &[u8],
+    parity: &[u8],
+) -> Vec<Vec<u8>> {
+    // `m` is `1 + field % k`, so the field is `m - 1`.
+    let field = (row.parity_shards - 1).to_le_bytes();
+    let round_trip = |damage: &[(u16, u8)]| {
+        let mut seed = vec![
+            0,
+            field[0],
+            field[1],
+            u8::try_from(damage.len()).unwrap_or_default(),
+        ];
+        for (block, kind) in damage {
+            seed.extend_from_slice(&block.to_le_bytes());
+            seed.push(*kind);
+        }
+        seed.extend_from_slice(stored);
+        seed
+    };
+    let mut padded = stored.to_vec();
+    padded.resize(usize::from(row.data) * RECOVERY_SHARD_LEN as usize, 0);
+    let header = |flags: u8| {
+        let mut seed = vec![1, flags];
+        seed.extend_from_slice(&pack.len.to_le_bytes());
+        seed.extend_from_slice(&row.data.to_le_bytes());
+        seed.extend_from_slice(&row.parity_shards.to_le_bytes());
+        seed.extend_from_slice(&pack.checksum.0);
+        seed
+    };
+    let mut explicit = header(0);
+    for hash in &row.hashes {
+        explicit.extend_from_slice(hash);
+    }
+    let mut of_blocks = header(HASHES_OF_BLOCKS | CHECKSUM_OF_BLOCKS);
+    for seed in [&mut explicit, &mut of_blocks] {
+        seed.extend_from_slice(&padded);
+        seed.extend_from_slice(parity);
+    }
+    vec![
+        round_trip(&[]),
+        round_trip(&[(0, 1)]),
+        // The first parity block, flipped.
+        round_trip(&[(row.data, 0)]),
+        explicit,
+        of_blocks,
+    ]
+}
+
 /// An even spread of up to [`BLOCKS_PER_IMAGE`] committed metadata blocks of
 /// each image.
 fn meta_block() -> Vec<Vec<u8>> {
@@ -239,8 +328,11 @@ fn volume_seeds() -> Vec<Vec<u8>> {
         let (Ok(header), Ok(logical)) = (meta.store().header(), logical_bytes(&meta)) else {
             continue;
         };
-        let features =
+        let mut features =
             u8::try_from(header.features.incompat & KNOWN_FEATURES.incompat).unwrap_or_default();
+        if header.features.ro_compat & RO_COMPAT_RECOVERY != 0 {
+            features |= volume::RECOVERY;
+        }
         let case = if header.settings.case_sensitive {
             volume::CASE_SENSITIVE
         } else {

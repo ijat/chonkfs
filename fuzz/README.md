@@ -43,11 +43,15 @@ input, put it in a directory and run the driver binary on the directory.
 ## Targets
 
 `header` (the A/B headers), `records` (allocator state and metadata page
-table), `rows` (every row decoder of the file system tables), `pack` (the
-decoded bytes of a pack), `meta_block` (a coded metadata block), `volume`
-(redb bytes sealed into a valid image on a `SimDisk`, then `Meta`/`Volume`
-open read-only and writable, a bounded walk, truncate, squeeze and fsck) and
-`image` (a whole image through `Store::open` with resealed headers, rollback
+table), `rows` (every row decoder of the file system tables, the recovery
+row included), `pack` (the decoded bytes of a pack), `recovery` (Reed-Solomon
+reconstruction: a round trip with seeded damage, and crafted blocks, parity
+and hashes; it aborts if `reconstruct` returns bytes that aren't the pack or
+loses a pack with at most m damaged blocks), `meta_block` (a coded metadata
+block), `volume` (redb bytes sealed into a valid image on a `SimDisk`, with
+the `recovery` bit when the features byte has bit 2, then `Meta`/`Volume`
+open read-only and writable, a bounded walk, a bounded scan of `fs.recovery`,
+truncate, squeeze, compaction and fsck) and `image` (a whole image through `Store::open` with resealed headers, rollback
 0-8). Volumes and stores live in memory; no target does host I/O.
 
 ## Adding a target

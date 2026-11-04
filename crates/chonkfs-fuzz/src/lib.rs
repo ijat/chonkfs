@@ -9,7 +9,8 @@
 //! over the same functions.
 //!
 //! A deliberate `abort` is a finding too: `rows` aborts when a decoded record
-//! doesn't survive encode and decode again.
+//! doesn't survive encode and decode again, and `recovery` when the erasure
+//! code returns bytes that aren't the pack or loses a pack it should rebuild.
 
 pub mod seeds;
 pub mod targets;
@@ -24,6 +25,7 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("records", targets::records),
     ("rows", targets::rows),
     ("pack", targets::pack),
+    ("recovery", targets::recovery),
     ("meta_block", targets::meta_block),
     ("volume", targets::volume),
     ("image", targets::image),

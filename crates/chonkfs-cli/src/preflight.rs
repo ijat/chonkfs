@@ -6,11 +6,11 @@
 //! (the M1 fuzz campaign found both; an abort kills a serving mount). So
 //! `mount`, `squeeze`, `import` and `check` first run `chonkfs __preflight`
 //! ([`child`]) under [`supervise`]: it opens the image, runs redb's integrity
-//! check and a bounded walk, and (for commands that write) rehearses a
-//! writable open, one write and a commit in memory. A crash or timeout there
-//! refuses the image before this process has touched it. The child is
-//! spawned before this process opens the image, so it never finds the image
-//! locked by its own parent.
+//! check, a bounded walk and a bounded scan of `fs.recovery`, and (for
+//! commands that write) rehearses a writable open, one write and a commit in
+//! memory. A crash or timeout there refuses the image before this process has
+//! touched it. The child is spawned before this process opens the image, so
+//! it never finds the image locked by its own parent.
 //!
 //! **Read-only probe.** A writable `Store::open` commits (it marks the image
 //! open), and closing it again marks it clean: an image a command then

@@ -16,7 +16,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 1
 
-TARGETS="header records rows pack meta_block volume image"
+TARGETS="header records rows pack recovery meta_block volume image"
 HOST=$(rustc -vV | sed -n 's/^host: //p')
 BIN_DIR="fuzz/target/$HOST/release"
 
@@ -87,6 +87,11 @@ max_len() {
         header | records | rows) echo 4096 ;;
         meta_block) echo 20488 ;;
         pack) echo 1052740 ;;
+        # 32 blocks and the headers. A pack's 257 shards cost ~20 ms an
+        # execution with the coverage instrumentation, and the checks that
+        # bound reconstruct do not depend on k; every k is reached by the
+        # unit tests and the seeds.
+        recovery) echo 135168 ;;
         volume | image) echo $(($(largest_file "fuzz/corpus/$1") + 65536)) ;;
         *) die "unknown target $1" ;;
     esac
