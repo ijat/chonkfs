@@ -32,7 +32,7 @@ use crate::schema::{
 use crate::volume::{Outcome, Shared};
 
 use super::apply::{packed_tables, recovery_row, recovery_table};
-use super::repack::{StoredBound, whole_table};
+use super::repack::{ClaimedBlocks, whole_table};
 use super::worker::protect;
 
 /// A pack to protect, as the scan saw it.
@@ -51,11 +51,12 @@ pub(super) struct Candidate {
 /// Both tables are in pack id order, so they are walked side by side: only
 /// candidates are kept, however many rows the image has.
 ///
-/// The stored bytes of all candidates together must fit in the image
-/// ([`StoredBound`]): rows sharing extents would each be read and given their
-/// own parity, a write without a limit the image justifies.
+/// No two rows may share a block ([`ClaimedBlocks`]), checked over every pack
+/// and every parity extent, not only the candidates: pack rows sharing one
+/// would each be read and given their own parity, a write without a limit the
+/// image justifies, and rows sharing a parity extent would each free it.
 pub(super) fn candidates(shared: &Shared) -> Result<Vec<Candidate>> {
-    let mut bound = StoredBound::new(shared)?;
+    let mut claimed = ClaimedBlocks::default();
     let txn = shared.read_txn()?;
     let Some(packs) = open_optional(&txn, PACK)? else {
         return Ok(Vec::new());
@@ -65,27 +66,30 @@ pub(super) fn candidates(shared: &Shared) -> Result<Vec<Candidate>> {
         Some(t) => Some(Checked::new(t.iter()?, whole_table("fs.recovery scan"))),
         None => None,
     };
-    let mut next_row = || -> Result<Option<(u64, RecoveryRecord)>> {
+    let mut next_row = |claimed: &mut ClaimedBlocks| -> Result<Option<(u64, RecoveryRecord)>> {
         let Some((k, v)) = rows.as_mut().and_then(Iterator::next).transpose()? else {
             return Ok(None);
         };
         let id = decode_pack_key(k.value())
             .map_err(|e| CoreError::Corrupt(format!("fs.recovery key: {e}")))?;
-        Ok(Some((id, decode_recovery(id, v.value())?)))
+        let found = decode_recovery(id, v.value())?;
+        claimed.claim(&found.parity)?;
+        Ok(Some((id, found)))
     };
     let mut out = Vec::new();
-    let mut row = next_row()?;
+    let mut row = next_row(&mut claimed)?;
     for item in Checked::new(packs.iter()?, whole_table("fs.pack scan")) {
         let (k, v) = item?;
         let pack = decode_pack_key(k.value())?;
         let extent = PackRecord::decode(v.value())?.extent;
+        claimed.claim(&extent)?;
         // A row before this pack names no pack: `check`'s to report.
         while row.as_ref().is_some_and(|(id, _)| *id < pack) {
-            row = next_row()?;
+            row = next_row(&mut claimed)?;
         }
         let stale = match row.take_if(|(id, _)| *id == pack) {
             Some((_, found)) => {
-                row = next_row()?;
+                row = next_row(&mut claimed)?;
                 if found.binds(&extent) {
                     continue;
                 }
@@ -93,7 +97,6 @@ pub(super) fn candidates(shared: &Shared) -> Result<Vec<Candidate>> {
             }
             None => None,
         };
-        bound.add(extent.len)?;
         out.push(Candidate {
             pack,
             extent,
@@ -101,7 +104,7 @@ pub(super) fn candidates(shared: &Shared) -> Result<Vec<Candidate>> {
         });
     }
     while row.is_some() {
-        row = next_row()?;
+        row = next_row(&mut claimed)?;
     }
     Ok(out)
 }

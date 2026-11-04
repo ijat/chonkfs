@@ -19,15 +19,15 @@ use chonkfs_core::testing::{
     Fixture, chunk_rows, committed_sequence, decode_pack_stored, fixture_configured, force_commit,
     has_recovery_table, image_space, is_bg_dirty, mappings, pack_rows, put_chunk_row, put_pack_row,
     put_recovery_bytes, put_recovery_row, recovery_row_for, recovery_rows, ref_problems, reopen,
-    set_next_pack, set_race_hook, verify_image,
+    set_next_pack, set_race_hook, try_force_commit, verify_image,
 };
 use chonkfs_core::{
     CoreError, ManualClock, Progress, SqueezeOptions, SqueezeReport, Volume, VolumeOptions,
 };
 use chonkfs_format::{
-    CREATE_FEATURES, Checksum, ChunkId, ChunkRecord, DATA_START, FeatureSet, HEADER_SIZE, Header,
-    Level, Mapping, PackRecord, RECOVERY_SHARD_LEN, RO_COMPAT_RECOVERY, RecoveryRecord, Settings,
-    data_shards, pack_key, parity_shards,
+    CREATE_FEATURES, Checksum, ChunkId, ChunkRecord, DATA_START, ExtentRef, FeatureSet,
+    HEADER_SIZE, Header, Level, Mapping, PackRecord, RECOVERY_SHARD_LEN, RO_COMPAT_RECOVERY,
+    RecoveryRecord, Settings, data_shards, pack_key, parity_shards,
 };
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{OpenOptions, Store};
@@ -894,6 +894,432 @@ fn sparse_pack_rows_sharing_an_extent_end_the_pass_before_repack_writes_anything
     assert_eq!(f.disk.image().len(), size, "the image grew");
     assert_eq!((chunk_rows(v), pack_rows(v)), (chunks, packs));
     assert!(!is_bg_dirty(v));
+}
+
+/// A pass over a crafted image must end with `Corrupt` and leave it as it was.
+fn assert_refused(f: &Fixture, o: &SqueezeOptions) {
+    let v = &f.vol;
+    force_commit(v);
+    let (seq, size) = (committed_sequence(v), f.disk.image().len());
+    let (chunks, packs, rows) = (chunk_rows(v), pack_rows(v), recovery_rows(v));
+    let r = v.squeeze(o);
+    assert!(matches!(r, Err(CoreError::Corrupt(_))), "{r:?}");
+    assert_eq!(committed_sequence(v), seq);
+    assert_eq!(f.disk.image().len(), size, "the image grew");
+    assert_eq!(
+        (chunk_rows(v), pack_rows(v), recovery_rows(v)),
+        (chunks, packs, rows)
+    );
+    assert!(!is_bg_dirty(v));
+}
+
+/// As the background service runs a pass: the image's own level, the budget.
+fn service_like() -> SqueezeOptions {
+    SqueezeOptions {
+        threads: 2,
+        level: None,
+        input_budget: Some(64 << 20),
+        ..SqueezeOptions::default()
+    }
+}
+
+/// F7/S2: rows of one byte cost one byte of any sum of stored lengths, and
+/// each would still get a whole block of parity, at any percentage.
+#[test]
+fn one_byte_pack_rows_sharing_a_block_are_refused_at_any_percentage() {
+    for percent in [5, 255] {
+        let f = upgraded_at(
+            Settings {
+                recovery_percent: percent,
+                ..Settings::default()
+            },
+            |v| noise_packs(v, 1),
+        );
+        let v = &f.vol;
+        let (id, pack) = pack_rows(v)[0];
+        let first = f.disk.image()[pack.extent.offset as usize];
+        let tiny = PackRecord {
+            extent: ExtentRef {
+                len: 1,
+                checksum: Checksum::of(&[first]),
+                ..pack.extent
+            },
+            ..pack
+        };
+        for alias in 1..=4000 {
+            put_pack_row(v, id + alias, &tiny);
+        }
+        assert_refused(&f, &service_like());
+    }
+}
+
+/// Granularity: rows disjoint in bytes that share a block. Nothing in the
+/// decoder keeps offsets on the block grid.
+#[test]
+fn rows_disjoint_in_bytes_inside_one_block_are_refused() {
+    let f = upgraded(|v| noise_packs(v, 1));
+    let v = &f.vol;
+    let (id, pack) = pack_rows(v)[0];
+    let end = pack.extent.offset + u64::from(pack.extent.len).next_multiple_of(4096);
+    for at in 1..=2 {
+        let extent = ExtentRef {
+            len: 1,
+            offset: end + at,
+            ..pack.extent
+        };
+        put_pack_row(v, id + at, &PackRecord { extent, ..pack });
+    }
+    assert_refused(&f, &service_like());
+}
+
+/// Coverage: a pack that is no candidate counts. The protected pack isn't a
+/// candidate for backfill, the alias is.
+#[test]
+fn a_candidate_for_backfill_sharing_a_block_with_a_protected_pack_is_refused() {
+    let f = protected(5);
+    let v = &f.vol;
+    noise_packs(v, 1);
+    let (id, pack) = pack_rows(v)[0];
+    assert_eq!(recovery_rows(v).len(), 1);
+    put_pack_row(v, id + 1, &pack);
+    set_next_pack(v, Some(id + 2));
+    assert_refused(&f, &service_like());
+}
+
+/// Coverage: a pack row over a parity extent, and rows sharing a parity
+/// extent, which backfill would free once each.
+#[test]
+fn rows_sharing_a_parity_extent_are_refused() {
+    let f = protected(5);
+    let v = &f.vol;
+    noise_packs(v, 2);
+    let (rows, packs) = (recovery_rows(v), pack_rows(v));
+    let (id, pack) = packs[1];
+    let stale = PackRecord {
+        extent: rows[0].1.parity,
+        ..pack
+    };
+    put_pack_row(v, id + 1, &stale);
+    set_next_pack(v, Some(id + 2));
+    assert_refused(&f, &service_like());
+
+    let f = protected(5);
+    let v = &f.vol;
+    noise_packs(v, 2);
+    let rows = recovery_rows(v);
+    let (other, row) = rows[1].clone();
+    let shared = RecoveryRecord {
+        parity: rows[0].1.parity,
+        ..row
+    };
+    put_recovery_row(v, other, &shared);
+    assert_refused(&f, &service_like());
+}
+
+/// Coverage for repack: the sparse alias of a full pack, the only candidate.
+#[test]
+fn a_sparse_pack_sharing_a_block_with_a_full_pack_is_refused() {
+    let f = protected(5);
+    let v = &f.vol;
+    let raw = noise(0, 100_000);
+    file(v, ROOT, "n0", &raw);
+    v.commit_now().unwrap();
+    assert_eq!(v.squeeze(&opts(Level::None)).unwrap().packs, 1);
+    let (id, pack) = pack_rows(v)[0];
+    let len = 40_000usize;
+    let alias = PackRecord {
+        live_bytes: len as u32,
+        ..pack
+    };
+    put_pack_row(v, id + 1, &alias);
+    put_chunk_row(
+        v,
+        &ChunkId::of(&raw[..len]),
+        &ChunkRecord {
+            pack: id + 1,
+            skip: 0,
+            len: len as u32,
+            refcount: 1,
+        },
+    );
+    set_next_pack(v, Some(id + 2));
+    assert_refused(
+        &f,
+        &SqueezeOptions {
+            backfill: false,
+            ..service_like()
+        },
+    );
+}
+
+/// S3: what repack writes follows raw bytes. Aliases of a pack stored in a few
+/// bytes, each kept from emptying by one live byte too many, at level None.
+#[test]
+fn aliases_of_a_small_compressed_pack_are_refused_by_repack() {
+    let f = fixture_configured(
+        Settings {
+            level: Level::None,
+            ..Settings::default()
+        },
+        with_bit(),
+    );
+    let v = &f.vol;
+    let raw = vec![0x41u8; MIB];
+    file(v, ROOT, "a", &raw);
+    v.commit_now().unwrap();
+    assert_eq!(v.squeeze(&opts(Level::Balanced)).unwrap().packs, 1);
+    let (id, pack) = pack_rows(v)[0];
+    assert!(pack.extent.len < 4096, "{pack:?}");
+    for i in 1..=50u32 {
+        let len = 300_000 + i;
+        put_pack_row(
+            v,
+            id + u64::from(i),
+            &PackRecord {
+                live_bytes: len + 1,
+                ..pack
+            },
+        );
+        put_chunk_row(
+            v,
+            &ChunkId::of(&raw[..len as usize]),
+            &ChunkRecord {
+                pack: id + u64::from(i),
+                skip: 0,
+                len,
+                refcount: 1,
+            },
+        );
+    }
+    set_next_pack(v, Some(id + 51));
+    assert_refused(&f, &service_like());
+}
+
+/// F8: a double free the scans can't see, through unlink. Once the ring has
+/// turned every root holds it: no writable open, but every root opens
+/// read-only, `check` lists it, and what the image stores can still be read.
+#[test]
+fn a_double_free_keeps_every_root_readable_and_check_lists_it() {
+    let f = protected(5);
+    let v = &f.vol;
+    let keep = noise(9, 50_000);
+    let ino = file(v, ROOT, "keep", &keep);
+    file(v, ROOT, "a", &noise(0, 100_000));
+    file(v, ROOT, "b", &noise(1, 100_000));
+    v.commit_now().unwrap();
+    v.squeeze(&opts(Level::None)).unwrap();
+    let rows = recovery_rows(v);
+    assert_eq!(rows.len(), 3);
+    let packs = pack_rows(v);
+    let raw_len = |id| packs.iter().find(|(p, _)| *p == id).unwrap().1.raw_len;
+    let dead: Vec<_> = rows
+        .iter()
+        .filter(|(id, _)| raw_len(*id) == 100_000)
+        .cloned()
+        .collect();
+    assert_eq!(dead.len(), 2);
+    let shared = RecoveryRecord {
+        parity: dead[0].1.parity,
+        ..dead[1].1.clone()
+    };
+    put_recovery_row(v, dead[1].0, &shared);
+    force_commit(v);
+    v.unlink(&CTX, ROOT, b"a").unwrap();
+    v.unlink(&CTX, ROOT, b"b").unwrap();
+    let mut commits = 0;
+    while v.commit_now().is_ok() && try_force_commit(v).is_ok() {
+        commits += 1;
+        assert!(commits < 16, "the ring turned and nothing failed");
+    }
+    let image = f.disk.image();
+    let open = |writable, rollback| {
+        Store::open(
+            SimDisk::from_image(image.clone()),
+            OpenOptions { writable, rollback },
+        )
+    };
+    assert!(open(true, 0).is_err(), "a writer must stay refused");
+    let roots = open(false, 0).unwrap().0.header().unwrap().roots.len();
+    assert!(roots > 1);
+    for rollback in 0..roots {
+        assert!(open(false, rollback).is_ok(), "root {rollback}");
+    }
+    let report = verify_image(image.clone());
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|p| p.contains("pending free") && p.matches("pending free").count() == 2),
+        "{:?}",
+        report.problems
+    );
+    let ro = open_read_only(image);
+    assert_eq!(read_all(&ro, ino, keep.len() as u64), keep);
+}
+
+/// A disjoint image that `check` calls clean, whose pack holds far more raw
+/// bytes than it stores: text squeezed at `Balanced`, most of it deleted, on
+/// an image whose own level is `None`. Moving what's left would undo the
+/// compression. `settings` gets the level; `level` is the pack's.
+fn sparse_compressed_pack(f: &Fixture) {
+    let v = &f.vol;
+    for i in 0..6 {
+        file(v, ROOT, &format!("t{i}"), &text(i, 40_000));
+    }
+    v.commit_now().unwrap();
+    let r = v.squeeze(&opts(Level::Balanced)).unwrap();
+    assert_eq!(r.packs, 1, "{r:?}");
+    for i in 0..4 {
+        v.unlink(&CTX, ROOT, format!("t{i}").as_bytes()).unwrap();
+    }
+    v.commit_now().unwrap();
+    let (_, p) = pack_rows(v)[0];
+    assert_eq!((p.live_bytes, p.raw_len), (80_000, 240_000));
+    assert!(p.extent.len < 4096, "{p:?}");
+}
+
+fn level_none(percent: u8) -> Settings {
+    Settings {
+        level: Level::None,
+        recovery_percent: percent,
+        ..Settings::default()
+    }
+}
+
+#[test]
+fn repack_leaves_a_pack_alone_when_moving_it_would_make_it_bigger() {
+    let f = fixture_configured(level_none(5), with_bit());
+    let v = &f.vol;
+    sparse_compressed_pack(&f);
+    assert_consistent(&f, "the crafted image is clean");
+    let (seq, size, packs) = (committed_sequence(v), f.disk.image().len(), pack_rows(v));
+
+    let r = v.squeeze(&service_like()).unwrap();
+    assert_eq!(r.repack_left_alone, 1, "{r:?}");
+    assert_eq!((r.repacked_chunks, r.repack_packs), (0, 0), "{r:?}");
+    assert_eq!((r.commits, r.parity_bytes), (0, 0), "{r:?}");
+    assert_eq!(committed_sequence(v), seq);
+    assert_eq!(f.disk.image().len(), size, "the image grew");
+    assert_eq!(pack_rows(v), packs);
+    assert!(!is_bg_dirty(v));
+
+    // Not tried again: no read, nothing to report.
+    let again = v.squeeze(&service_like()).unwrap();
+    assert_eq!(
+        again,
+        SqueezeReport {
+            files_seen: again.files_seen,
+            ..SqueezeReport::default()
+        }
+    );
+
+    // Until its live bytes change.
+    v.unlink(&CTX, ROOT, b"t4").unwrap();
+    v.commit_now().unwrap();
+    let r = v.squeeze(&service_like()).unwrap();
+    assert_eq!(r.repack_left_alone, 1, "{r:?}");
+    assert_consistent(&f, "after the passes");
+}
+
+/// The control: the same pack at the level it was stored with shrinks.
+#[test]
+fn repack_still_moves_a_pack_that_gets_smaller() {
+    let f = fixture_configured(level_none(5), with_bit());
+    sparse_compressed_pack(&f);
+    let r = f.vol.squeeze(&opts(Level::Balanced)).unwrap();
+    assert_eq!((r.repacked_chunks, r.repack_left_alone), (2, 0), "{r:?}");
+    assert_eq!(r.repack_packs_freed, 1, "{r:?}");
+    assert_consistent(&f, "after the repack");
+}
+
+/// Parity counts on both sides. A pack with no row gives back one block, and
+/// its replacement takes one and, at 5 %, one of parity; at 0 % it fits.
+#[test]
+fn the_parity_a_move_would_write_counts_as_bigger() {
+    let build = |v: &Volume| {
+        for i in 0..4 {
+            file(v, ROOT, &format!("s{i}"), &noise(i, 500));
+        }
+        v.commit_now().unwrap();
+        assert_eq!(v.squeeze(&opts(Level::None)).unwrap().packs, 1);
+        for i in 0..3 {
+            v.unlink(&CTX, ROOT, format!("s{i}").as_bytes()).unwrap();
+        }
+        v.commit_now().unwrap();
+    };
+    let quiet = SqueezeOptions {
+        backfill: false,
+        ..opts(Level::None)
+    };
+    let at = |percent| {
+        upgraded_at(
+            Settings {
+                recovery_percent: percent,
+                ..Settings::default()
+            },
+            build,
+        )
+    };
+    let (f, r) = {
+        let f = at(5);
+        let r = f.vol.squeeze(&quiet).unwrap();
+        (f, r)
+    };
+    assert_eq!((r.repack_left_alone, r.repacked_chunks), (1, 0), "{r:?}");
+    assert_consistent(&f, "left alone");
+    let f = at(0);
+    let r = f.vol.squeeze(&quiet).unwrap();
+    assert_eq!((r.repack_left_alone, r.repacked_chunks), (0, 1), "{r:?}");
+    assert_eq!(r.repack_packs_freed, 1, "{r:?}");
+    assert_consistent(&f, "moved");
+}
+
+/// A pack whose chunks don't add up to its live bytes never empties, so a move
+/// out of it gives nothing back (`check` lists the mismatch).
+#[test]
+fn a_pack_that_would_not_empty_gives_nothing_back() {
+    let f = protected(5);
+    let v = &f.vol;
+    for i in 0..4 {
+        file(v, ROOT, &format!("n{i}"), &noise(i, 40_000));
+    }
+    v.commit_now().unwrap();
+    assert_eq!(v.squeeze(&opts(Level::None)).unwrap().packs, 1);
+    for i in 0..3 {
+        v.unlink(&CTX, ROOT, format!("n{i}").as_bytes()).unwrap();
+    }
+    v.commit_now().unwrap();
+    let (id, p) = pack_rows(v)[0];
+    put_pack_row(
+        v,
+        id,
+        &PackRecord {
+            live_bytes: p.live_bytes + 1,
+            ..p
+        },
+    );
+    force_commit(v);
+    let r = v.squeeze(&opts(Level::None)).unwrap();
+    assert_eq!((r.repack_left_alone, r.repacked_chunks), (1, 0), "{r:?}");
+}
+
+#[test]
+fn leaving_a_pack_alone_does_not_depend_on_the_thread_count() {
+    let run = |threads| {
+        let f = fixture_configured(level_none(5), with_bit());
+        sparse_compressed_pack(&f);
+        let r = f
+            .vol
+            .squeeze(&SqueezeOptions {
+                threads,
+                ..service_like()
+            })
+            .unwrap();
+        assert_eq!(r.repack_left_alone, 1, "{r:?}");
+        force_commit(&f.vol);
+        f.disk.image()
+    };
+    assert!(run(1) == run(4), "the images differ");
 }
 
 #[test]

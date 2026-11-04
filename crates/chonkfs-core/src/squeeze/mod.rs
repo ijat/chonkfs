@@ -164,6 +164,10 @@ pub struct SqueezeReport {
     pub repack_stored_bytes: u64,
     /// Old packs that repack emptied (their space is given back).
     pub repack_packs_freed: u64,
+    /// New packs repack didn't write, because they and their parity would
+    /// have taken more of the image than the move gives back. The old packs
+    /// stay, and aren't tried again until their live bytes change.
+    pub repack_left_alone: u64,
     /// Older packs given parity, or a new row in place of a stale one.
     pub backfilled_packs: u64,
     /// Packs left without parity because they couldn't be read.
@@ -569,6 +573,7 @@ impl<'a> Engine<'a> {
                     self.report.repacked_bytes += done.bytes;
                     self.report.skipped_changed += done.skipped;
                     self.report.repack_packs_freed += done.packs_freed;
+                    self.report.repack_left_alone += u64::from(done.left_alone);
                     if done.pack_used {
                         self.report.repack_packs += 1;
                         self.report.repack_stored_bytes += done.stored_bytes;

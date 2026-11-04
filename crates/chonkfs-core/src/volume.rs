@@ -1,6 +1,7 @@
 //! The volume: ownership of the metadata store, the epoch lock every mutation
 //! runs under, and format/open/init/destroy/close. Commits are in `commit.rs`.
 
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -97,6 +98,10 @@ pub(crate) struct Shared {
     /// header's value when `recovery`, else 0. Settings never change after
     /// `create`.
     pub recovery_percent: u8,
+    /// Packs repack left alone because moving them would make them bigger,
+    /// and their live bytes then: the next passes skip them until those
+    /// change. For this open only; the format doesn't record it.
+    pub repack_left_alone: Mutex<HashMap<u64, u32>>,
     /// Codecs and transforms for decoding packs.
     pub pipeline: Pipeline,
     /// Decoded packs, so small reads inside one pack decode it once.
@@ -357,6 +362,7 @@ impl Volume {
             packed,
             recovery,
             recovery_percent,
+            repack_left_alone: Mutex::default(),
             pipeline: Pipeline::builtin(),
             cache: PackCache::new(opts.pack_cache_bytes),
             epoch: RwLock::new(()),

@@ -20,22 +20,34 @@
 //! Each chunk's bytes are read through the reader's checks and must hash to
 //! the chunk's id before they move (a damaged or crafted chunk is left
 //! where it is). Snapshots last for one pack.
+//!
+//! A move must not make the image bigger: a new pack and its parity, as the
+//! worker built them, are written only if they take no more blocks than their
+//! share of the old packs gives back. A crafted image can hold a pack whose few
+//! stored blocks decode to 128 times as much that compresses to nothing at the
+//! image's level; left to run, that undoes its whole compression ratio. Packs
+//! left alone aren't looked at again until their live bytes change, for as
+//! long as the volume stays open.
+//!
+//! The scan ends the pass with `Corrupt` if two pack rows share a block
+//! ([`ClaimedBlocks`]).
 
+use std::collections::BTreeMap;
 use std::ops::Bound;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use chonkfs_codec::{Class, detect};
 use chonkfs_format::{
-    ChunkId, ChunkMapping, ChunkRecord, ExtentRef, FIRST_PACK_ID, NEXT_PACK_KEY, PackRecord,
-    decode_chunk_key, decode_pack_key, pack_key,
+    BLOCK_SIZE, ChunkId, ChunkMapping, ChunkRecord, ExtentRef, FIRST_PACK_ID, NEXT_PACK_KEY,
+    PackRecord, decode_chunk_key, decode_pack_key, pack_key,
 };
-use redb::ReadableTable;
+use redb::{ReadTransaction, ReadableTable};
 
 use crate::checked::{Checked, KeyOrder};
 use crate::data::{Fresh, PackedView};
 use crate::error::{CoreError, Result};
 use crate::release::drop_live_bytes;
-use crate::schema::{SUPER, Tables, find_chunk};
+use crate::schema::{RECOVERY, SUPER, Tables, find_chunk, find_pack, find_recovery, open_optional};
 use crate::volume::{Outcome, Shared};
 
 use super::SqueezeReport;
@@ -50,12 +62,17 @@ pub(super) struct Move {
     pub entry: usize,
     pub from_pack: u64,
     pub from_skip: u32,
+    /// The live bytes of `from_pack` when the chunk was read.
+    pub from_live: u32,
 }
 
 /// One new pack and the chunks it takes over.
 pub(super) struct RepackUnit {
     pub pack: PackPlan,
     pub moves: Vec<Move>,
+    /// Bytes of the image the moves give back, in whole blocks of the old
+    /// packs and their parity (see [`Repacker::add_pack`]).
+    pub gives_back: u64,
 }
 
 /// An open solid pack of moved chunks of one class.
@@ -64,6 +81,7 @@ struct Builder {
     raw: Vec<u8>,
     entries: Vec<Entry>,
     moves: Vec<Move>,
+    gives_back: u64,
 }
 
 /// A chunk of a pack: its id and row.
@@ -74,34 +92,61 @@ pub(super) fn whole_table(scan: &str) -> KeyOrder {
     KeyOrder::new(scan, (Bound::Unbounded, Bound::Unbounded))
 }
 
-/// The stored bytes of the packs a scan means to read and write again, held
-/// to what the image can honestly justify. Honest packs never overlap, so
-/// those of one scan together fit below the end of the extent area; more
-/// means pack rows sharing extents (a crafted image), where each row would be
-/// read, moved and given parity again: `Corrupt` (D9), before anything is
-/// written. O(1) memory.
-pub(super) struct StoredBound {
-    image: u64,
-    stored: u64,
+/// Bytes `len` takes in the image: whole blocks.
+fn in_blocks(len: u64) -> u64 {
+    len.div_ceil(BLOCK_SIZE).saturating_mul(BLOCK_SIZE)
 }
 
-impl StoredBound {
-    pub fn new(shared: &Shared) -> Result<Self> {
-        Ok(Self {
-            image: shared.meta.store().data_end().map_err(CoreError::from)?,
-            stored: 0,
-        })
-    }
+/// The blocks that the extent rows of a scan name, as disjoint runs of block
+/// numbers (start to end). Honest rows never share a block, whatever the
+/// sizes: extents are allocated in whole blocks. Rows that do (a crafted
+/// image) would each be read, moved and given parity again, for as long as
+/// there are rows, so the pass ends with `Corrupt` (D9) at the first one.
+///
+/// It compares blocks, not bytes or sums of bytes: a row costs its reader a
+/// whole block of parity however short its extent is, and what repack writes
+/// follows the raw bytes behind the extent, which no sum of stored lengths sees.
+///
+/// A scan claims every row of the table, not only the packs it lists: what
+/// is a candidate changes from pass to pass (`live_bytes`, `next_pack`, a row
+/// that binds), and the rule that needs no argument about those is that no
+/// two rows share a block.
+///
+/// Memory is one entry per run, so at most one per row: nothing in the format
+/// caps the rows of `fs.pack`, and the preflight reads 512 at most. Rows that
+/// alias cost nothing, as the first ends the scan. Disjoint rows cost about what
+/// the candidate lists beside this already do.
+#[derive(Debug, Default)]
+pub(super) struct ClaimedBlocks {
+    runs: BTreeMap<u64, u64>,
+}
 
-    /// Counts a pack of `len` stored bytes.
-    pub fn add(&mut self, len: u32) -> Result<()> {
-        self.stored = self.stored.saturating_add(u64::from(len));
-        if self.stored > self.image {
-            return Err(CoreError::Corrupt(format!(
-                "the packs this scan lists hold more stored bytes than the image's {}: pack rows share extents",
-                self.image
-            )));
+impl ClaimedBlocks {
+    /// Records the blocks of `extent`; `Corrupt` if a row before it named one
+    /// of them. An offset off the block grid can't be read, and still claims
+    /// the blocks it touches.
+    pub fn claim(&mut self, extent: &ExtentRef) -> Result<()> {
+        let mut start = extent.offset / BLOCK_SIZE;
+        let mut end = extent
+            .offset
+            .saturating_add(u64::from(extent.len))
+            .div_ceil(BLOCK_SIZE);
+        if let Some((&from, &to)) = self.runs.range(..end).next_back() {
+            if to > start {
+                return Err(CoreError::Corrupt(format!(
+                    "two rows share blocks at offset {}: extents overlap",
+                    start.max(from).saturating_mul(BLOCK_SIZE)
+                )));
+            }
+            if to == start {
+                self.runs.remove(&from);
+                start = from;
+            }
         }
+        if let Some(to) = self.runs.remove(&end) {
+            end = to;
+        }
+        self.runs.insert(start, end);
         Ok(())
     }
 }
@@ -109,21 +154,29 @@ impl StoredBound {
 /// Packs worth repacking: those older than the pass (`id < before`) that
 /// are at most half live, in id order, with their chunks in pack order.
 /// One snapshot, closed before anything is applied. Fails with `Corrupt` if
-/// they hold more stored bytes than the image does ([`StoredBound`]).
+/// two pack rows share a block ([`ClaimedBlocks`]). A pack left alone because
+/// moving it would make it bigger isn't listed until its live bytes change.
 pub(super) fn candidates(shared: &Shared, before: u64) -> Result<Vec<(u64, Vec<PackChunk>)>> {
     let txn = shared.read_txn()?;
     let view = PackedView::open(&txn)?;
     let (Some(packs), Some(chunks)) = (view.pack.as_ref(), view.chunk.as_ref()) else {
         return Ok(Vec::new());
     };
-    let mut sparse = std::collections::BTreeMap::new();
-    let mut bound = StoredBound::new(shared)?;
+    let left_alone = shared
+        .repack_left_alone
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut sparse = BTreeMap::new();
+    let mut claimed = ClaimedBlocks::default();
     for row in Checked::new(packs.iter()?, whole_table("fs.pack scan")) {
         let (k, v) = row?;
         let id = decode_pack_key(k.value())?;
         let rec = PackRecord::decode(v.value())?;
-        if id < before && u64::from(rec.live_bytes) * 2 <= u64::from(rec.raw_len) {
-            bound.add(rec.extent.len)?;
+        claimed.claim(&rec.extent)?;
+        if id < before
+            && u64::from(rec.live_bytes) * 2 <= u64::from(rec.raw_len)
+            && left_alone.get(&id) != Some(&rec.live_bytes)
+        {
             sparse.insert(id, Vec::new());
         }
     }
@@ -171,15 +224,18 @@ impl<'a> Repacker<'a> {
         let mut read = 0u64;
         let txn = self.shared.read_txn()?;
         let view = PackedView::open(&txn)?;
-        let mut pack = None;
+        let mut here = Vec::new();
         for (id, _) in chunks {
             // The row now, not the scan's: it may have moved or gone.
-            let Some(rec) = find_chunk(view.chunk.as_ref(), id)? else {
-                continue;
-            };
-            if rec.pack != pack_id {
-                continue;
+            if let Some(rec) = find_chunk(view.chunk.as_ref(), id)?
+                && rec.pack == pack_id
+            {
+                here.push((id, rec));
             }
+        }
+        let source = Source::read(&txn, &view, pack_id, &here)?;
+        let mut pack = None;
+        for (id, rec) in here {
             let Some(bytes) = self.chunk_bytes(&view, id, &rec, &mut pack, report) else {
                 continue;
             };
@@ -188,6 +244,7 @@ impl<'a> Repacker<'a> {
                 entry,
                 from_pack: pack_id,
                 from_skip: rec.skip,
+                from_live: source.live_bytes,
             };
             let entry = |skip| Entry {
                 id: *id,
@@ -203,6 +260,7 @@ impl<'a> Repacker<'a> {
                         entries: vec![entry(0)],
                     },
                     moves: vec![mv(0)],
+                    gives_back: source.share(rec.len),
                 });
                 continue;
             }
@@ -212,6 +270,7 @@ impl<'a> Repacker<'a> {
                 .map_err(|_| CoreError::Corrupt("repack pack too large".into()))?;
             bld.moves.push(mv(bld.entries.len()));
             bld.entries.push(entry(skip));
+            bld.gives_back = bld.gives_back.saturating_add(source.share(rec.len));
             bld.raw.extend_from_slice(&bytes);
             if bld.raw.len() >= SOLID_MIN || bld.entries.len() >= SOLID_MAX_SWAPS {
                 out.extend(self.take(slot));
@@ -282,6 +341,7 @@ impl<'a> Repacker<'a> {
                     raw: Vec::new(),
                     entries: Vec::new(),
                     moves: Vec::new(),
+                    gives_back: 0,
                 });
                 self.builders.len() - 1
             }
@@ -300,7 +360,59 @@ impl<'a> Repacker<'a> {
                 entries: std::mem::take(&mut bld.entries),
             },
             moves: std::mem::take(&mut bld.moves),
+            gives_back: std::mem::take(&mut bld.gives_back),
         })
+    }
+}
+
+/// What moving the chunks out of one old pack gives back.
+struct Source {
+    live_bytes: u32,
+    /// Blocks the pack and its parity free when it goes; 0 if it won't go.
+    frees: u64,
+}
+
+impl Source {
+    /// The pack `id` as `txn` has it, with `here`, its chunks. A pack whose
+    /// chunks don't add up to its live bytes never empties, so moving them
+    /// frees nothing (`check` reports it; only a crafted image has one). Parity
+    /// counts only behind a row that binds: another row says nothing about
+    /// this pack, and could name any extent.
+    fn read(
+        txn: &ReadTransaction,
+        view: &PackedView,
+        id: u64,
+        here: &[(&ChunkId, ChunkRecord)],
+    ) -> Result<Self> {
+        let Some(pack) = find_pack(view.pack.as_ref(), id)? else {
+            return Ok(Self {
+                live_bytes: 0,
+                frees: 0,
+            });
+        };
+        let held: u64 = here.iter().map(|(_, rec)| u64::from(rec.len)).sum();
+        let frees = if held == u64::from(pack.live_bytes) {
+            let table = open_optional(txn, RECOVERY)?;
+            let parity = find_recovery(table.as_ref(), id)?
+                .filter(|row| row.binds(&pack.extent))
+                .map_or(0, |row| u64::from(row.parity.len));
+            in_blocks(u64::from(pack.extent.len)) + in_blocks(parity)
+        } else {
+            0
+        };
+        Ok(Self {
+            live_bytes: pack.live_bytes,
+            frees,
+        })
+    }
+
+    /// The share of what the pack frees that belongs to a chunk of `len`
+    /// bytes. A pack's chunks can go to different new packs. Rounded up, so
+    /// the shares add up to at least the whole.
+    fn share(&self, len: u32) -> u64 {
+        self.frees
+            .saturating_mul(u64::from(len))
+            .div_ceil(u64::from(self.live_bytes).max(1))
     }
 }
 
@@ -318,11 +430,34 @@ pub(super) struct Repacked {
     pub pack_used: bool,
     pub stored_bytes: u64,
     pub parity_bytes: u64,
+    /// The new pack would have been bigger than what it gives back: nothing
+    /// was written, and the old packs stay.
+    pub left_alone: bool,
+}
+
+/// Bytes `built` would take in the image, parity included.
+fn written_by(built: &PackBytes) -> u64 {
+    let parity = built.recovery.as_ref().map_or(0, |p| p.parity.len());
+    in_blocks(built.stored.len() as u64) + in_blocks(parity as u64)
 }
 
 /// Applies `unit`, whose new pack is `built`: one epoch section (no stripe
 /// locks: no mapping changes), the pack and parity writes, one transaction.
+/// A pack that would take more of the image than the move gives back is
+/// dropped first, with nothing written or committed. `built` depends only on
+/// the unit, so this decides the same for any thread count (D12).
 pub(super) fn apply(shared: &Shared, unit: &RepackUnit, built: &PackBytes) -> Result<Repacked> {
+    if written_by(built) > unit.gives_back {
+        let mut left_alone = shared
+            .repack_left_alone
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        left_alone.extend(unit.moves.iter().map(|m| (m.from_pack, m.from_live)));
+        return Ok(Repacked {
+            left_alone: true,
+            ..Repacked::default()
+        });
+    }
     // Nothing is held here, so a test can change the chunks first.
     shared.race_point("repack:before-apply");
     shared.epoch_section(|| {
@@ -412,4 +547,63 @@ pub(super) fn first_new_pack(shared: &Shared) -> Result<u64> {
     let txn = shared.read_txn()?;
     let sup = txn.open_table(SUPER)?;
     Ok(sup.get(NEXT_PACK_KEY)?.map_or(FIRST_PACK_ID, |v| v.value()))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use chonkfs_format::Checksum;
+
+    use super::*;
+
+    fn extent(offset: u64, len: u32) -> ExtentRef {
+        ExtentRef {
+            slice_id: 0,
+            len,
+            offset,
+            checksum: Checksum::of(&[]),
+        }
+    }
+
+    const B: u64 = BLOCK_SIZE;
+
+    #[test]
+    fn neighbouring_extents_are_disjoint_in_any_order() {
+        let mut c = ClaimedBlocks::default();
+        for (block, len) in [(5, 4096), (3, 1), (4, 1), (7, 8192), (6, 4096), (20, 4097)] {
+            c.claim(&extent(block * B, len)).unwrap();
+        }
+        // 3-8 merged, 20-21 apart.
+        assert_eq!(c.runs.len(), 2);
+    }
+
+    #[test]
+    fn one_shared_block_is_an_overlap_whatever_the_lengths() {
+        for (a, b) in [
+            ((10 * B, 1), (10 * B, 1)),
+            ((10 * B, 4097), (11 * B, 1)),
+            ((11 * B, 1), (10 * B, 4097)),
+            ((10 * B, 3 * 4096), (11 * B, 1)),
+            ((11 * B, 1), (10 * B, 3 * 4096)),
+            // Off the grid, inside one block: disjoint in bytes.
+            ((10 * B, 1), (10 * B + 1, 1)),
+            ((10 * B + 100, 1), (10 * B + 200, 1)),
+        ] {
+            let mut c = ClaimedBlocks::default();
+            c.claim(&extent(a.0, a.1)).unwrap();
+            let e = c.claim(&extent(b.0, b.1));
+            assert!(
+                matches!(e, Err(CoreError::Corrupt(_))),
+                "{a:?} {b:?}: {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn extents_at_the_end_of_the_offset_range_do_not_overflow() {
+        let mut c = ClaimedBlocks::default();
+        c.claim(&extent(u64::MAX - 1, u32::MAX)).unwrap();
+        let e = c.claim(&extent(u64::MAX, 1));
+        assert!(matches!(e, Err(CoreError::Corrupt(_))), "{e:?}");
+    }
 }

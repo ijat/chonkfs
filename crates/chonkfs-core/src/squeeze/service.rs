@@ -176,6 +176,7 @@ fn add_report(t: &mut SqueezeReport, r: &SqueezeReport) {
     t.repack_packs += r.repack_packs;
     t.repack_stored_bytes += r.repack_stored_bytes;
     t.repack_packs_freed += r.repack_packs_freed;
+    t.repack_left_alone += r.repack_left_alone;
     t.backfilled_packs += r.backfilled_packs;
     t.backfill_skipped += r.backfill_skipped;
     t.commits += r.commits;

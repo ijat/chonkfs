@@ -18,16 +18,16 @@ use std::time::{Duration, Instant};
 
 use chonkfs_codec::{Class, Codec, CodecError, CodecRegistry};
 use chonkfs_core::testing::{
-    background_stats, chunk_rows, committed_sequence, extmap_row, fixture_featured, fixture_v1,
-    fixture_with, force_commit, has_failed, is_bg_dirty, is_dirty, mappings, namespace_rows,
-    next_pack, pack_file_as, pack_rows, put_chunk_row, put_mapping_row, put_pack_row,
-    recovery_rows, ref_problems, reopen, reopen_with, set_background_codecs, set_next_pack,
-    set_race_hook, squeeze_with_codecs, verify_image, while_squeezing, write_extent,
+    background_stats, chunk_rows, committed_sequence, extmap_row, fixture_configured,
+    fixture_featured, fixture_v1, fixture_with, force_commit, has_failed, is_bg_dirty, is_dirty,
+    mappings, namespace_rows, next_pack, pack_file_as, pack_rows, put_chunk_row, put_mapping_row,
+    put_pack_row, recovery_rows, ref_problems, reopen, reopen_with, set_background_codecs,
+    set_next_pack, set_race_hook, squeeze_with_codecs, verify_image, while_squeezing, write_extent,
 };
 use chonkfs_core::{BackgroundSqueeze, CoreError, SqueezeOptions, SqueezeReport, Volume};
 use chonkfs_format::{
     CREATE_FEATURES, ChunkId, ChunkMapping, ChunkRecord, CodecId, Level, Mapping, PackRecord,
-    TransformId, create_features,
+    Settings, TransformId, create_features,
 };
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{OpenOptions, Store};
@@ -1341,6 +1341,45 @@ fn a_mounted_upgraded_image_is_protected_in_one_commit_and_then_left_alone() {
     vol.close().unwrap();
     let r = verify_image(disk.image());
     assert!(r.is_ok(), "{:?}", r.problems);
+}
+
+/// Q4: a pack repack leaves alone keeps nobody busy. Text stored at `Balanced`
+/// on an image at level None, most of it deleted: the first pass decides, no
+/// pass commits, and the service reports it has caught up.
+#[test]
+fn a_pack_left_alone_costs_the_service_no_commit_and_no_repeated_work() {
+    let f = fixture_configured(
+        Settings {
+            level: Level::None,
+            ..Settings::default()
+        },
+        create_features(5),
+    );
+    let v = &f.vol;
+    for i in 0..6 {
+        file(v, ROOT, &format!("t{i}"), &text(i, 40_000));
+    }
+    v.commit_now().unwrap();
+    assert_eq!(v.squeeze(&opts(Level::Balanced)).unwrap().packs, 1);
+    for i in 0..4 {
+        v.unlink(&CTX, ROOT, format!("t{i}").as_bytes()).unwrap();
+    }
+    v.commit_now().unwrap();
+    force_commit(v);
+    let (_, vol) = reopen_with(f.disk.image(), &f.clock, |o| {
+        o.background_squeeze = Some(background(30))
+    });
+    let seq = committed_sequence(&vol);
+    vol.init().unwrap();
+    wait_until("three passes", || background_stats(&vol).completed >= 3);
+    let s = background_stats(&vol);
+    assert_eq!((s.commits, s.interrupted, s.failed), (0, 0, false), "{s:?}");
+    assert_eq!(committed_sequence(&vol), seq);
+    let status = vol.background_squeeze();
+    assert!(status.caught_up, "{status:?}");
+    assert_eq!(status.totals.repack_left_alone, 1, "{status:?}");
+    assert_eq!(status.totals.repacked_chunks, 0, "{status:?}");
+    vol.destroy();
 }
 
 /// A pack that fails its read every time costs no commit of its own (I-RING):
