@@ -1285,3 +1285,90 @@ fn a_failing_pass_stops_the_service_once_and_nothing_else_notices() {
     set_next_pack(v, Some(2));
     assert_consistent(&f, "after the failed pass");
 }
+
+// ---- backfill under the service ----
+
+/// An image from before the recovery bit: three packs and no rows, upgraded
+/// the real way (`enable_features`).
+fn upgraded_image_with_three_packs(f: &Fixture) -> Vec<u8> {
+    let v = &f.vol;
+    for i in 0..3u64 {
+        let ino = file(v, ROOT, &format!("n{i}"), &noise(i, 100_000));
+        pack_file_as(v, ino.0, Some(CodecId::RAW));
+    }
+    force_commit(v);
+    v.commit_now().unwrap();
+    let disk = SimDisk::from_image(f.disk.image());
+    let (store, _) = Store::open(
+        disk.clone(),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    store
+        .enable_features(CREATE_FEATURES.difference(&store.features().unwrap()))
+        .unwrap();
+    store.close().unwrap();
+    disk.image()
+}
+
+/// The background service backfills what an upgrade left unprotected in one
+/// commit, then goes idle (I-IDLE).
+#[test]
+fn a_mounted_upgraded_image_is_protected_in_one_commit_and_then_left_alone() {
+    let f = fixture_featured(false, create_features(0));
+    let image = upgraded_image_with_three_packs(&f);
+    let (disk, vol) = reopen_with(image, &f.clock, |o| {
+        o.background_squeeze = Some(background(30))
+    });
+    assert!(recovery_rows(&vol).is_empty());
+    vol.init().unwrap();
+    wait_until("a pass that commits", || {
+        background_stats(&vol).commits == 1
+    });
+    assert_eq!(recovery_rows(&vol).len(), 3);
+    let seq = committed_sequence(&vol);
+    let done = background_stats(&vol).completed;
+    wait_until("three more passes", || {
+        background_stats(&vol).completed >= done + 3
+    });
+    let s = background_stats(&vol);
+    assert_eq!((s.commits, s.interrupted, s.failed), (1, 0, false), "{s:?}");
+    assert_eq!(committed_sequence(&vol), seq);
+    vol.destroy();
+    vol.close().unwrap();
+    let r = verify_image(disk.image());
+    assert!(r.is_ok(), "{:?}", r.problems);
+}
+
+/// A pack that fails its read every time costs no commit of its own (I-RING):
+/// the others get their rows in one, and later passes stay quiet.
+#[test]
+fn a_pack_that_does_not_read_is_skipped_by_the_service_without_a_second_commit() {
+    let f = fixture_featured(false, create_features(0));
+    let image = upgraded_image_with_three_packs(&f);
+    let (disk, vol) = reopen_with(image, &f.clock, |o| {
+        o.background_squeeze = Some(background(30))
+    });
+    let e = pack_rows(&vol)[0].1.extent;
+    disk.fail_reads(
+        e.offset..e.offset + u64::from(e.len),
+        std::io::ErrorKind::Other,
+    );
+    vol.init().unwrap();
+    wait_until("a pass that commits", || {
+        background_stats(&vol).commits == 1
+    });
+    assert_eq!(recovery_rows(&vol).len(), 2);
+    let seq = committed_sequence(&vol);
+    let done = background_stats(&vol).completed;
+    wait_until("three more passes", || {
+        background_stats(&vol).completed >= done + 3
+    });
+    let s = background_stats(&vol);
+    assert_eq!((s.commits, s.interrupted, s.failed), (1, 0, false), "{s:?}");
+    assert_eq!(committed_sequence(&vol), seq);
+    vol.destroy();
+}
