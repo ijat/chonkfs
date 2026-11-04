@@ -176,6 +176,8 @@ fn add_report(t: &mut SqueezeReport, r: &SqueezeReport) {
     t.repack_packs += r.repack_packs;
     t.repack_stored_bytes += r.repack_stored_bytes;
     t.repack_packs_freed += r.repack_packs_freed;
+    t.backfilled_packs += r.backfilled_packs;
+    t.backfill_skipped += r.backfill_skipped;
     t.commits += r.commits;
 }
 
@@ -501,6 +503,7 @@ impl Service<'_> {
             // One commit per pass, at its end (I-RING).
             commit_every: u64::MAX,
             progress: Some(self.progress.clone()),
+            backfill: true,
         };
         self.progress.reset();
         let squeezed = shared.squeeze_pass(&opts, self.codecs, stop);
@@ -527,7 +530,11 @@ impl Service<'_> {
             shared.commit_now()?;
             self.stats.commits.fetch_add(1, Ordering::AcqRel);
         }
-        let did = squeezed.units + squeezed.zero_units + squeezed.repacked_chunks + moved;
+        let did = squeezed.units
+            + squeezed.zero_units
+            + squeezed.repacked_chunks
+            + squeezed.backfilled_packs
+            + moved;
         if did == 0 && !changed {
             tracing::debug!(
                 files = squeezed.files_seen,

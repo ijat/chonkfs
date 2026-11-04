@@ -70,7 +70,7 @@ struct Builder {
 pub(super) type PackChunk = (ChunkId, ChunkRecord);
 
 /// A check for a scan of a whole table.
-fn whole_table(scan: &str) -> KeyOrder {
+pub(super) fn whole_table(scan: &str) -> KeyOrder {
     KeyOrder::new(scan, (Bound::Unbounded, Bound::Unbounded))
 }
 

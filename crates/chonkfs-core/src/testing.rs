@@ -949,7 +949,7 @@ pub fn pack_cache_stats(vol: &Volume) -> PackCacheStats {
 pub struct ImageSpace {
     /// End of the extent area (the file is this plus the tail header).
     pub data_end: u64,
-    /// Blocks of live file data: kind-1 extents and pack extents.
+    /// Blocks of live file data: kind-1 extents, pack extents and parity.
     pub data: u64,
     /// Blocks of live metadata: both copies of every metadata block, of the
     /// page table and of the allocator state.
@@ -1013,6 +1013,12 @@ pub fn image_space(image: Vec<u8>) -> ImageSpace {
         for row in t.iter().expect("iter") {
             let (_, v) = row.expect("row");
             data += blocks(PackRecord::decode(v.value()).expect("pack").extent.len);
+        }
+    }
+    if let Ok(t) = txn.open_table(RECOVERY) {
+        for row in t.iter().expect("iter") {
+            let (_, v) = row.expect("row");
+            data += blocks(RecoveryRecord::decode(v.value()).expect("row").parity.len);
         }
     }
     ImageSpace {

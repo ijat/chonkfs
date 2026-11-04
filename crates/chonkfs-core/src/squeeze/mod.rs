@@ -34,11 +34,14 @@
 //!
 //! After the files, `repack` moves the live chunks of packs that are at most
 //! half live into new packs, through the same workers and in-order applies.
+//! Then `backfill` gives parity to the packs that have none or whose row no
+//! longer binds; a pass with nothing to backfill changes nothing.
 //!
 //! `service` runs passes in the background of a mounted volume when it is
 //! idle (`BackgroundSqueeze`).
 
 mod apply;
+mod backfill;
 mod plan;
 mod repack;
 mod scan;
@@ -93,9 +96,13 @@ pub struct SqueezeOptions {
     /// slot of the rollback ring.
     pub commit_every: u64,
     /// Where to publish live progress (phases `"squeezing"`, counting input
-    /// bytes read against an estimate of the raw bytes, and `"repacking"`),
-    /// with the running report.
+    /// bytes read against an estimate of the raw bytes, `"repacking"`, and
+    /// `"protecting"` if there are packs to backfill), with the running
+    /// report.
     pub progress: Option<Arc<Progress>>,
+    /// Give parity to packs without a usable recovery row, at the end of the
+    /// pass (images with the `recovery` feature at a nonzero percentage).
+    pub backfill: bool,
 }
 
 impl Default for SqueezeOptions {
@@ -108,6 +115,7 @@ impl Default for SqueezeOptions {
             input_budget: None,
             commit_every: u64::MAX,
             progress: None,
+            backfill: true,
         }
     }
 }
@@ -126,7 +134,7 @@ pub struct SqueezeReport {
     /// Stored bytes of the packs written.
     pub bytes_stored: u64,
     /// Parity bytes this pass wrote and kept (the images with the `recovery`
-    /// feature).
+    /// feature), backfill included.
     pub parity_bytes: u64,
     /// Packs written.
     pub packs: u64,
@@ -156,6 +164,10 @@ pub struct SqueezeReport {
     pub repack_stored_bytes: u64,
     /// Old packs that repack emptied (their space is given back).
     pub repack_packs_freed: u64,
+    /// Older packs given parity, or a new row in place of a stale one.
+    pub backfilled_packs: u64,
+    /// Packs left without parity because they couldn't be read.
+    pub backfill_skipped: u64,
     /// Commits the pass made.
     pub commits: u64,
 }
@@ -249,10 +261,12 @@ impl Shared {
     }
 }
 
-/// What one apply does: swap file rows (squeeze) or move chunks (repack).
+/// What one apply does: swap file rows (squeeze), move chunks (repack), or
+/// add a recovery row (backfill).
 enum Work {
     Squeeze(plan::Unit),
     Repack(repack::RepackUnit),
+    Backfill(backfill::BackfillUnit),
 }
 
 impl Work {
@@ -262,6 +276,7 @@ impl Work {
         match self {
             Self::Squeeze(u) => u.pack.as_mut(),
             Self::Repack(u) => Some(&mut u.pack),
+            Self::Backfill(_) => None,
         }
     }
 }
@@ -369,6 +384,7 @@ impl<'a> Engine<'a> {
         }
         self.drain()?;
         self.repack(&mut planned)?;
+        self.backfill(&mut planned)?;
         self.report.files_squeezed = self.squeezed.len() as u64;
         Ok(self.report)
     }
@@ -398,6 +414,42 @@ impl<'a> Engine<'a> {
         }
         for unit in repacker.finish() {
             self.submit(Work::Repack(unit))?;
+        }
+        self.drain()
+    }
+
+    /// Gives parity to the packs the scan finds, one unit each, after
+    /// everything else of the pass has applied (so this pass's packs are
+    /// already protected). Counts toward the input budget; a pack that can't
+    /// be read is counted and causes no commit.
+    fn backfill(&mut self, planned: &mut u64) -> Result<()> {
+        let percent = self.shared.recovery_percent;
+        if !self.opts.backfill || percent == 0 {
+            return Ok(());
+        }
+        let candidates = backfill::candidates(self.shared)?;
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        if let Some(p) = &self.opts.progress {
+            let total = candidates.iter().map(backfill::Candidate::stored_len).sum();
+            p.phase("protecting", Some(total), Unit::Bytes);
+        }
+        for candidate in candidates {
+            if self.opts.input_budget.is_some_and(|b| *planned >= b) {
+                break;
+            }
+            self.check_stop()?;
+            let read = candidate.stored_len();
+            let unit = candidate.prepare(self.shared, percent);
+            *planned += read;
+            if let Some(p) = &self.opts.progress {
+                p.add_done(read);
+            }
+            match unit {
+                Some(unit) => self.submit(Work::Backfill(unit))?,
+                None => self.report.backfill_skipped += 1,
+            }
         }
         self.drain()
     }
@@ -523,6 +575,14 @@ impl<'a> Engine<'a> {
                         self.report.parity_bytes += done.parity_bytes;
                     }
                     self.after_apply(done.bytes)?;
+                    continue;
+                }
+                Work::Backfill(unit) => {
+                    if backfill::apply(self.shared, &unit)? {
+                        self.report.backfilled_packs += 1;
+                        self.report.parity_bytes += unit.parity_bytes();
+                        self.after_apply(unit.stored_len())?;
+                    }
                     continue;
                 }
             };
