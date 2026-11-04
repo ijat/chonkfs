@@ -610,18 +610,37 @@ fn renamex_excl_and_swap_follow_decision_d19() {
             .collect()
     };
     let eexist = Errno::EXIST.raw_os_error().to_string();
-    // RENAME_EXCL onto an existing name fails, leaves both; onto a missing
-    // one succeeds.
+    let enotsup = Errno::NOTSUP.raw_os_error().to_string();
+    // RENAME_EXCL onto an existing name fails, leaves both.
     assert_eq!(line("excl_existing"), [eexist.as_str(), "X", "Y"]);
-    assert_eq!(line("excl_missing"), ["0", "ERR2", "X"]);
-    // RENAME_SWAP: swapped (fixed upstream) or replaced (D19, macFUSE 5.4).
+    // Onto a missing name: succeeds (macOS 27.0), or macOS 27.2 refuses it
+    // with ENOTSUP before chonkfs sees it (the volume doesn't advertise
+    // VOL_CAP_INT_RENAME_EXCL) and leaves both names as they were.
+    let excl = line("excl_missing");
+    let excl_done = excl == ["0", "ERR2", "X"];
+    let excl_refused = excl == [enotsup.as_str(), "X", "ERR2"];
+    assert!(excl_done || excl_refused, "excl_missing result {excl:?}");
+    // RENAME_SWAP: swapped (fixed upstream), replaced (D19, macFUSE 5.4 on
+    // macOS 27.0), or refused with ENOTSUP and nothing changed (macOS 27.2).
     let swap = line("swap");
     let swapped = swap == ["0", "B", "A"];
     let replaced = swap == ["0", "ERR2", "A"];
-    assert!(swapped || replaced, "swap result {swap:?}");
+    let refused = swap == [enotsup.as_str(), "A", "B"];
+    assert!(swapped || replaced || refused, "swap result {swap:?}");
     eprintln!(
-        "RENAME_SWAP on this backend: {}",
-        if swapped { "swapped" } else { "replaced (D19)" }
+        "on this backend: RENAME_EXCL onto a missing name {}, RENAME_SWAP {}",
+        if excl_done {
+            "renames"
+        } else {
+            "is refused (ENOTSUP)"
+        },
+        if swapped {
+            "swaps"
+        } else if replaced {
+            "replaces (D19)"
+        } else {
+            "is refused (ENOTSUP)"
+        }
     );
     v.finish();
 }
