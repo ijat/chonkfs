@@ -18,16 +18,19 @@ use std::time::{Duration, Instant};
 
 use chonkfs_codec::{Class, Codec, CodecError, CodecRegistry};
 use chonkfs_core::testing::{
-    background_stats, chunk_rows, committed_sequence, extmap_row, fixture_v1, fixture_with,
-    force_commit, has_failed, is_bg_dirty, is_dirty, mappings, namespace_rows, next_pack,
-    pack_file_as, pack_rows, put_chunk_row, put_mapping_row, put_pack_row, ref_problems, reopen,
-    reopen_with, set_background_codecs, set_next_pack, set_race_hook, squeeze_with_codecs,
-    verify_image, while_squeezing, write_extent,
+    background_stats, chunk_rows, committed_sequence, extmap_row, fixture_featured, fixture_v1,
+    fixture_with, force_commit, has_failed, is_bg_dirty, is_dirty, mappings, namespace_rows,
+    next_pack, pack_file_as, pack_rows, put_chunk_row, put_mapping_row, put_pack_row,
+    recovery_rows, ref_problems, reopen, reopen_with, set_background_codecs, set_next_pack,
+    set_race_hook, squeeze_with_codecs, verify_image, while_squeezing, write_extent,
 };
 use chonkfs_core::{BackgroundSqueeze, CoreError, SqueezeOptions, SqueezeReport, Volume};
 use chonkfs_format::{
-    ChunkId, ChunkMapping, ChunkRecord, CodecId, Level, Mapping, PackRecord, TransformId,
+    CREATE_FEATURES, ChunkId, ChunkMapping, ChunkRecord, CodecId, Level, Mapping, PackRecord,
+    TransformId, create_features,
 };
+use chonkfs_store::testing::SimDisk;
+use chonkfs_store::{OpenOptions, Store};
 use chonkfs_vfs::{Filesystem, Ino, OpenFlags, SetAttr, VfsError};
 use common::*;
 
@@ -494,7 +497,9 @@ fn squeeze_commits_only_at_its_boundaries_and_never_arms_the_committer() {
 
 #[test]
 fn the_image_does_not_depend_on_the_thread_count() {
-    let f = fixture(false);
+    // Built without the bit, which is added below as `chonkfs upgrade` does:
+    // packs then exist that have no row, so the run backfills as well.
+    let f = fixture_featured(false, create_features(0));
     let v = &f.vol;
     golden_tree(v);
     for i in 0..20 {
@@ -530,8 +535,23 @@ fn the_image_does_not_depend_on_the_thread_count() {
     .unwrap();
     put(v, x, 600_000, b"tail");
     file(v, ROOT, "y", &cell);
+    // Stays fully live, so the pack is still there, row-less, to backfill.
+    let kept = file(v, ROOT, "kept", &noise(4, 100_000));
+    pack_file_as(v, kept.0, Some(CodecId::RAW));
+    force_commit(v);
     v.commit_now().unwrap();
-    let image = f.disk.image();
+    let disk = SimDisk::from_image(f.disk.image());
+    let (store, _) = Store::open(
+        disk.clone(),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    store.enable_features(CREATE_FEATURES).unwrap();
+    store.close().unwrap();
+    let image = disk.image();
     let run = |threads| {
         let (disk, vol) = reopen(image.clone(), &f.clock);
         let report = vol
@@ -541,6 +561,9 @@ fn the_image_does_not_depend_on_the_thread_count() {
             })
             .unwrap();
         assert_eq!(report.skipped_changed, 0, "{report:?}");
+        assert_eq!(report.backfilled_packs, 1, "{report:?}");
+        assert!(report.packs > 0, "{report:?}");
+        assert_eq!(recovery_rows(&vol).len(), pack_rows(&vol).len());
         vol.close().unwrap();
         disk.image()
     };

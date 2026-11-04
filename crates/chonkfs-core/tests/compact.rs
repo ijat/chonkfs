@@ -118,7 +118,8 @@ fn relocation_moves_tail_extents_down_and_changes_nothing_visible() {
 
     let seq = committed_sequence(v);
     let r = v.relocate().unwrap();
-    assert_eq!(r.extents_moved, 7, "{r:?}");
+    // Five blocks of `high`, two packs and their two parity extents.
+    assert_eq!(r.extents_moved, 9, "{r:?}");
     assert_eq!(committed_sequence(v), seq + 1, "one commit for the pass");
     assert!(!is_dirty(v) && !is_bg_dirty(v));
     assert_eq!((r.skipped, r.no_room), (0, 0), "{r:?}");
@@ -263,8 +264,10 @@ fn a_row_the_user_changes_before_the_move_wins() {
             v.commit_now().unwrap();
         },
     );
-    assert_eq!(r.skipped, 2, "{r:?}");
-    assert_eq!(r.extents_moved, 5, "{r:?}");
+    // The rewritten block, `small-1`'s pack and its parity went from under the
+    // pass; four blocks, `small-0`'s pack and its parity moved.
+    assert_eq!(r.skipped, 3, "{r:?}");
+    assert_eq!(r.extents_moved, 6, "{r:?}");
     assert_eq!(read_all(v, l.high, 300_000), model);
     assert_eq!(read_all(v, l.small[0], 20_000), text(3, 20_000));
     assert!(find(v, ROOT, "small-1").is_err());
@@ -703,10 +706,9 @@ fn a_second_compact_finds_nothing_to_gain() {
     assert!(first.meta_len_after <= first.meta_len_before, "{first:?}");
     assert_meta_trimmed(&first, disk.image(), "populated");
     let (second, image) = compact_image(disk.image());
-    // Margin: since the close compacts redb a second time (review fix round 1), the second
-    // compact moves the file 49,152 B on this tree (1,269,760 -> 1,220,608; 24,576 B before),
-    // against the FIXED_POINT bound of 64 KiB. The cause: the close's last flush places the
-    // rewritten blocks' new copies first-fit while the old ones are still pinned.
+    // Margin: the second compact moves the file 24,576 B on this tree (1,372,160 -> 1,347,584,
+    // recovery on) against the FIXED_POINT bound of 64 KiB. What is left of it: the closing
+    // flush places the blocks it rewrites first-fit while their old copies are still pinned.
     assert_fixed_point(&first, &second, "populated");
     metadata_blocks(image.clone());
     let (_, v) = reopen(image, &f.clock);

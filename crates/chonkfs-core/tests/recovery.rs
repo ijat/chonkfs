@@ -14,13 +14,14 @@ use std::sync::{Arc, Mutex};
 
 use chonkfs_core::testing::{
     Fixture, chunk_rows, committed_sequence, fixture_configured, force_commit, has_recovery_table,
-    is_bg_dirty, mappings, pack_rows, put_pack_row, put_recovery_bytes, put_recovery_row,
-    recovery_row_for, recovery_rows, ref_problems, reopen, set_race_hook, verify_image,
+    image_space, is_bg_dirty, mappings, pack_rows, put_pack_row, put_recovery_bytes,
+    put_recovery_row, recovery_row_for, recovery_rows, ref_problems, reopen, set_race_hook,
+    verify_image,
 };
 use chonkfs_core::{CoreError, ManualClock, Progress, SqueezeOptions, SqueezeReport, Volume};
 use chonkfs_format::{
-    CREATE_FEATURES, Checksum, FeatureSet, Level, Mapping, RO_COMPAT_RECOVERY, Settings,
-    data_shards, pack_key, parity_shards,
+    CREATE_FEATURES, Checksum, DATA_START, FeatureSet, HEADER_SIZE, Header, Level, Mapping,
+    RO_COMPAT_RECOVERY, Settings, data_shards, pack_key, parity_shards,
 };
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{OpenOptions, Store};
@@ -462,6 +463,109 @@ fn the_image_with_parity_passes_a_full_check_after_a_reopen() {
 }
 
 // ---- backfill ----
+
+// ---- I-NOUPGRADE ----
+
+/// A tree, a squeeze, edits, a repack and a compact, on an image without the
+/// bit at `percent`.
+fn image_without_the_bit(percent: u8) -> Vec<u8> {
+    let f = fixture_configured(
+        Settings {
+            recovery_percent: percent,
+            ..Settings::default()
+        },
+        without_bit(),
+    );
+    let v = &f.vol;
+    golden_tree(v);
+    let mut parity = 0;
+    for (round, seed) in [(0, 0), (1, 100)] {
+        for i in 0..6 {
+            let name = format!("r{round}-{i}");
+            file(v, ROOT, &name, &text(seed + i as u64, 40_000));
+        }
+        v.commit_now().unwrap();
+        parity += v.squeeze(&opts(Level::None)).unwrap().parity_bytes;
+    }
+    let edited = find(v, ROOT, "r0-5").unwrap().ino;
+    put(v, edited, 1000, b"an edit of squeezed data");
+    for round in 0..2 {
+        for i in 0..4 {
+            v.unlink(&CTX, ROOT, format!("r{round}-{i}").as_bytes())
+                .unwrap();
+        }
+    }
+    v.commit_now().unwrap();
+    let r = v.squeeze(&opts(Level::None)).unwrap();
+    assert!(r.repack_packs > 0, "{r:?}");
+    assert_eq!(parity + r.parity_bytes, 0, "{r:?}");
+    assert!(!has_recovery_table(v));
+    let Fixture { disk, vol, .. } = f;
+    vol.compact().unwrap();
+    disk.image()
+}
+
+fn header_of(image: Vec<u8>) -> Header {
+    let (store, _) = Store::open(
+        SimDisk::from_image(image),
+        OpenOptions {
+            writable: false,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    store.header().unwrap()
+}
+
+/// A writer that ignores the bit (or follows the percentage alone) leaves
+/// parity, a row or a table in one of the images, and they differ.
+#[test]
+fn without_the_bit_the_percentage_changes_nothing_but_its_own_byte() {
+    let (five, zero) = (image_without_the_bit(5), image_without_the_bit(0));
+    assert_eq!(five.len(), zero.len());
+    let end = image_space(five.clone()).data_end as usize;
+    assert_eq!(end, image_space(zero.clone()).data_end as usize);
+    assert!(five[DATA_START as usize..end] == zero[DATA_START as usize..end]);
+
+    for image in [&five, &zero] {
+        let v = open_read_only(image.clone());
+        assert!(!has_recovery_table(&v));
+        assert!(!pack_rows(&v).is_empty());
+        assert_eq!(header_of(image.clone()).features.ro_compat, 0);
+        assert!(verify_image(image.clone()).is_ok());
+    }
+
+    // Every header copy (A, B and the tail) decodes to the same fields but the
+    // percentage; the checksum, which covers it, is all else that differs.
+    let (h5, h0) = (header_of(five.clone()), header_of(zero.clone()));
+    assert_eq!(
+        (h5.settings.recovery_percent, h0.settings.recovery_percent),
+        (5, 0)
+    );
+    assert_eq!(
+        Header {
+            settings: h5.settings,
+            ..h0
+        },
+        h5
+    );
+    for at in [0, HEADER_SIZE, end] {
+        let copy = |image: &[u8]| Header::decode(&image[at..at + HEADER_SIZE]);
+        match (copy(&five), copy(&zero)) {
+            (Ok(a), Ok(b)) => {
+                assert_eq!(
+                    Header {
+                        settings: a.settings,
+                        ..b
+                    },
+                    a,
+                    "header at {at}"
+                );
+            }
+            (a, b) => assert!(a.is_err() && b.is_err(), "header at {at}"),
+        }
+    }
+}
 
 /// A committed image of `build`'s packs without the bit, then upgraded the
 /// real way (`enable_features`), at the default percentage: packs and no rows.

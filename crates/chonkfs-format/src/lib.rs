@@ -20,7 +20,7 @@ pub use error::{FormatError, Result};
 pub use extent::{Checksum, ExtentRef, MirrorRef};
 pub use features::{
     Access, CREATE_FEATURES, FeatureSet, INCOMPAT_COMPRESSED_META, INCOMPAT_PACKED,
-    KNOWN as KNOWN_FEATURES, RO_COMPAT_RECOVERY,
+    KNOWN as KNOWN_FEATURES, RO_COMPAT_RECOVERY, create_features,
 };
 pub use fs::{
     ChunkMapping, CodecId, DIRENT_TABLE, DirentRecord, EXTMAP_TABLE, ExtentMapping, FIRST_INO,

@@ -1294,9 +1294,14 @@ fn recovery_features() -> chonkfs_format::FeatureSet {
     }
 }
 
-/// The base image; `protect` lists the packs that get a row.
+/// The base image; `protect` lists the packs that get a row. At 0 % packing
+/// makes no rows of its own, so these are all there are.
 fn recovery_base(protect: &[u64]) -> RecBase {
-    let f = fixture_configured(Settings::default(), recovery_features());
+    let settings = Settings {
+        recovery_percent: 0,
+        ..Settings::default()
+    };
+    let f = fixture_configured(settings, recovery_features());
     let v = &f.vol;
     let small = file_with(v, ROOT, "small", &pattern(2, 3000));
     let raw = file_with(v, ROOT, "raw", &noise(1, 10_000));

@@ -431,53 +431,12 @@ fn make_v1_image(img: &Path) {
     Arc::into_inner(store).unwrap().close().unwrap();
 }
 
-/// An image with the `recovery` bit whose one pack has a recovery row made by
-/// the real encoder (squeeze doesn't write rows yet).
-fn make_recovery_image(img: &Path) {
-    use std::sync::Arc;
-
-    use chonkfs_core::testing::{force_commit, put_recovery_row, recovery_row_for};
-    use chonkfs_core::{Owner, SystemClock, Volume};
-    use chonkfs_format::{CREATE_FEATURES, FeatureSet, RO_COMPAT_RECOVERY};
-    use chonkfs_meta::Meta;
-    use chonkfs_store::CreateOptions;
-
-    let store = Store::create(
-        create_backing(img),
-        CreateOptions {
-            features: FeatureSet {
-                ro_compat: RO_COMPAT_RECOVERY,
-                ..CREATE_FEATURES
-            },
-            ..CreateOptions::default()
-        },
-    )
-    .unwrap();
-    let meta = Meta::create(Arc::new(store)).unwrap();
-    Volume::format(&meta, Owner { uid: 501, gid: 20 }, &SystemClock).unwrap();
-    let store = meta.close().unwrap();
-    Arc::into_inner(store).unwrap().close().unwrap();
-    write_a_file(img);
-    pack_the_file(img, true);
-    let (store, _) = Store::open(
-        open_backing(img, true),
-        OpenOptions {
-            writable: true,
-            rollback: 0,
-        },
-    )
-    .unwrap();
-    let volume = Volume::open(Meta::open(Arc::new(store)).unwrap(), Default::default()).unwrap();
-    put_recovery_row(&volume, 1, &recovery_row_for(&volume, 1, 1));
-    force_commit(&volume);
-    volume.close().unwrap();
-}
-
 #[test]
 fn check_prints_the_recovery_line_only_with_the_bit() {
     let dir = tempfile::tempdir().unwrap();
     let plain = dir.path().join("plain.chonk");
-    created(&plain);
+    let o = chonkfs(&["create", "--recovery", "0"], &plain);
+    assert!(o.status.success(), "{}", both(&o));
     write_a_file(&plain);
     pack_the_file(&plain, false);
     let o = chonkfs(&["check"], &plain);
@@ -485,7 +444,9 @@ fn check_prints_the_recovery_line_only_with_the_bit() {
     assert!(!stdout(&o).contains("\nrecovery  "), "{}", both(&o));
 
     let img = dir.path().join("rec.chonk");
-    make_recovery_image(&img);
+    created(&img);
+    write_a_file(&img);
+    pack_the_file(&img, true);
     let o = chonkfs(&["check"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
     let out = stdout(&o);
@@ -508,7 +469,7 @@ fn features_of(img: &Path) -> chonkfs_format::FeatureSet {
 }
 
 #[test]
-fn create_sets_the_packed_and_compressed_meta_features_and_check_says_so() {
+fn create_sets_every_feature_and_check_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let img = dir.path().join("a.chonk");
     created(&img);
@@ -516,7 +477,12 @@ fn create_sets_the_packed_and_compressed_meta_features_and_check_says_so() {
     let o = chonkfs(&["check"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
     assert!(
-        stdout(&o).contains("\nfeatures  packed, compressed-meta\n"),
+        stdout(&o).contains("\nfeatures  packed, compressed-meta, recovery\n"),
+        "{}",
+        both(&o)
+    );
+    assert!(
+        stdout(&o).contains("\nrecovery  0 of 0 packs protected, "),
         "{}",
         both(&o)
     );
@@ -543,13 +509,14 @@ fn upgrade_dry_run_writes_nothing() {
     let o = chonkfs(&["upgrade", "--dry-run"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
     assert!(
-        stdout(&o).contains("would enable packed, compressed-meta"),
+        stdout(&o).contains("would enable packed, compressed-meta, recovery"),
         "{}",
         both(&o)
     );
     for line in [
         "packed: chonkfs older than 0.2.0 will no longer open this image",
         "compressed-meta: chonkfs older than 0.3.0 will no longer open this image",
+        "recovery: chonkfs older than 0.4.0 can then open this image read-only only",
     ] {
         assert!(stdout(&o).contains(line), "{}", both(&o));
     }
@@ -565,13 +532,15 @@ fn upgrade_sets_the_bit_once() {
     let o = chonkfs(&["upgrade"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
     assert!(
-        stdout(&o).contains("enabled packed, compressed-meta"),
+        stdout(&o).contains("enabled packed, compressed-meta, recovery"),
         "{}",
         both(&o)
     );
     assert!(
         stdout(&o).contains("older than 0.2.0 will no longer open")
-            && stdout(&o).contains("older than 0.3.0 will no longer open"),
+            && stdout(&o).contains("older than 0.3.0 will no longer open")
+            && stdout(&o).contains("older than 0.4.0 can then open this image read-only only")
+            && stdout(&o).contains("the next `chonkfs squeeze` adds the recovery data"),
         "{}",
         both(&o)
     );
@@ -579,7 +548,7 @@ fn upgrade_sets_the_bit_once() {
     let o = chonkfs(&["check"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
     assert!(
-        stdout(&o).contains("\nfeatures  packed, compressed-meta\n"),
+        stdout(&o).contains("\nfeatures  packed, compressed-meta, recovery\n"),
         "{}",
         both(&o)
     );
@@ -592,6 +561,155 @@ fn upgrade_sets_the_bit_once() {
         assert!(stdout(&o).contains("nothing to do"), "{}", both(&o));
     }
     assert!(std::fs::read(&img).unwrap() == before, "the file changed");
+}
+
+const RECOVERY_STAYS_OFF: &str = "recovery stays off: this image was created with \
+                                  `--recovery 0`, so it has nothing to protect, and it stays \
+                                  writable by older chonkfs";
+
+/// An image as chonkfs 0.1.0 made it with `--recovery 0`.
+fn make_v1_image_without_recovery(img: &Path) {
+    use std::sync::Arc;
+
+    use chonkfs_core::{Owner, SystemClock, Volume};
+    use chonkfs_format::Settings;
+    use chonkfs_meta::Meta;
+    use chonkfs_store::CreateOptions;
+
+    let options = CreateOptions {
+        settings: Settings {
+            recovery_percent: 0,
+            ..Settings::default()
+        },
+        ..CreateOptions::default()
+    };
+    let store = Store::create(create_backing(img), options).unwrap();
+    let meta = Meta::create(Arc::new(store)).unwrap();
+    Volume::format(&meta, Owner { uid: 501, gid: 20 }, &SystemClock).unwrap();
+    let store = meta.close().unwrap();
+    Arc::into_inner(store).unwrap().close().unwrap();
+}
+
+#[test]
+fn upgrade_leaves_recovery_off_at_zero_percent_and_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("v1.chonk");
+    make_v1_image_without_recovery(&img);
+
+    let before = std::fs::read(&img).unwrap();
+    let o = chonkfs(&["upgrade", "--dry-run"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains(&format!("{RECOVERY_STAYS_OFF}\n")),
+        "{}",
+        both(&o)
+    );
+    assert!(
+        out.contains("would enable packed, compressed-meta on"),
+        "{}",
+        both(&o)
+    );
+    assert!(!out.contains("recovery:"), "{}", both(&o));
+    assert!(std::fs::read(&img).unwrap() == before, "the file changed");
+
+    let o = chonkfs(&["upgrade"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains("enabled packed, compressed-meta on"),
+        "{}",
+        both(&o)
+    );
+    assert!(
+        out.contains(&format!("{RECOVERY_STAYS_OFF}\n")),
+        "{}",
+        both(&o)
+    );
+    assert_eq!(features_of(&img), chonkfs_format::create_features(0));
+
+    // Nothing else left to do: it still says so, and writes nothing.
+    let before = std::fs::read(&img).unwrap();
+    for args in [&["upgrade"][..], &["upgrade", "--dry-run"]] {
+        let o = chonkfs(args, &img);
+        assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+        assert!(stdout(&o).contains("nothing to do"), "{}", both(&o));
+        assert!(stdout(&o).contains(RECOVERY_STAYS_OFF), "{}", both(&o));
+    }
+    assert!(std::fs::read(&img).unwrap() == before, "the file changed");
+}
+
+#[test]
+fn create_with_no_recovery_has_no_bit_and_squeeze_writes_no_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    let o = chonkfs(&["create", "--recovery", "0"], &img);
+    assert!(o.status.success(), "{}", both(&o));
+    assert!(
+        stdout(&o).contains("features packed, compressed-meta\n"),
+        "{}",
+        both(&o)
+    );
+    assert_eq!(features_of(&img), chonkfs_format::create_features(0));
+    write_a_file(&img);
+    let o = chonkfs(&["squeeze"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(stdout(&o).contains("commits   1"), "{}", both(&o));
+    assert!(!stdout(&o).contains("\nrecovery  "), "{}", both(&o));
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(stdout(&o).contains("\npacked    1 packs ("), "{}", both(&o));
+    assert!(!stdout(&o).contains("\nrecovery  "), "{}", both(&o));
+}
+
+/// `(protected, packs)` from `check`'s recovery line.
+fn protection_of(check: &str) -> (u64, u64) {
+    let line = check
+        .lines()
+        .find_map(|l| l.strip_prefix("recovery  "))
+        .unwrap_or_else(|| panic!("no recovery line:\n{check}"));
+    let words: Vec<&str> = line.split(' ').collect();
+    assert_eq!(words[1], "of", "{line}");
+    (words[0].parse().unwrap(), words[2].parse().unwrap())
+}
+
+/// Older goldens: `upgrade`, then `squeeze`, and every pack has its parity.
+#[test]
+fn an_upgraded_older_golden_is_fully_protected_after_one_squeeze() {
+    let dir = tempfile::tempdir().unwrap();
+    for rel in OLDER_GOLDENS {
+        let img = golden_copy(dir.path(), rel);
+        let before = std::fs::read(&img).unwrap();
+        let o = chonkfs(&["upgrade", "--dry-run"], &img);
+        assert_eq!(o.status.code(), Some(0), "{rel}: {}", both(&o));
+        assert!(
+            std::fs::read(&img).unwrap() == before,
+            "{rel}: dry run wrote"
+        );
+
+        let o = chonkfs(&["upgrade"], &img);
+        assert_eq!(o.status.code(), Some(0), "{rel}: {}", both(&o));
+        for line in [
+            "recovery: chonkfs older than 0.4.0 can then open this image read-only only",
+            "the next `chonkfs squeeze` adds the recovery data",
+        ] {
+            assert!(stdout(&o).contains(line), "{rel}: {}", both(&o));
+        }
+        assert_eq!(features_of(&img), chonkfs_format::CREATE_FEATURES, "{rel}");
+
+        let o = chonkfs(&["squeeze"], &img);
+        assert_eq!(o.status.code(), Some(0), "{rel}: {}", both(&o));
+        assert!(stdout(&o).contains("\nrecovery  "), "{rel}: {}", both(&o));
+        let o = chonkfs(&["check"], &img);
+        assert_eq!(o.status.code(), Some(0), "{rel}: {}", both(&o));
+        let (protected, packs) = protection_of(&stdout(&o));
+        assert!(packs > 0 && protected == packs, "{rel}: {}", both(&o));
+
+        let o = chonkfs(&["upgrade"], &img);
+        assert_eq!(o.status.code(), Some(0), "{rel}: {}", both(&o));
+        assert!(stdout(&o).contains("nothing to do"), "{rel}: {}", both(&o));
+        assert!(!stdout(&o).contains("recovery"), "{rel}: {}", both(&o));
+    }
 }
 
 #[test]
@@ -654,14 +772,25 @@ fn squeeze_packs_the_data_and_the_image_stays_clean() {
         both(&o)
     );
     assert!(out.contains("commits   1"), "{}", both(&o));
+    // One pack of a few blocks: one parity block, written with the pack.
+    assert!(
+        out.contains(
+            "\nrecovery  4.00 KiB of parity written; 0 older packs protected, \
+             0 unreadable packs skipped\n"
+        ),
+        "{}",
+        both(&o)
+    );
     let o = chonkfs(&["check"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
     assert!(stdout(&o).contains("\npacked    1 packs ("), "{}", both(&o));
+    assert_eq!(protection_of(&stdout(&o)), (1, 1), "{}", both(&o));
 
     // Nothing left to squeeze: no commit.
     let o = chonkfs(&["squeeze"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
     assert!(stdout(&o).contains("commits   0"), "{}", both(&o));
+    assert!(!stdout(&o).contains("\nrecovery  "), "{}", both(&o));
     assert_eq!(read_the_file(&img), bytes);
 }
 
@@ -1036,12 +1165,16 @@ fn import_copies_a_folder_and_refuses_a_taken_name_without_writing() {
     assert!(stdout(&o).contains("OK"), "{}", both(&o));
 }
 
-/// The golden images that hold a file system, under `tests/fixtures/images`.
-const FS_GOLDENS: [&str; 3] = [
+/// The golden images older than `recovery` that hold a file system, under
+/// `tests/fixtures/images`.
+const OLDER_GOLDENS: [&str; 3] = [
     "0.1.0/fs-basic.chonk",
     "0.2.0/fs-packed.chonk",
     "0.3.0/fs-meta.chonk",
 ];
+
+/// Every golden image that holds a file system.
+const FS_GOLDENS: [&str; 3] = OLDER_GOLDENS;
 
 /// A copy of golden image `rel` in `dir`.
 fn golden_copy(dir: &Path, rel: &str) -> std::path::PathBuf {

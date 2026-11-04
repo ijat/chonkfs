@@ -40,14 +40,28 @@ pub const KNOWN: FeatureSet = FeatureSet {
     incompat: INCOMPAT_PACKED | INCOMPAT_COMPRESSED_META,
 };
 
-/// The bits `chonkfs create` sets on a new image: `packed | compressed-meta`.
-/// Existing images only gain them through an explicit upgrade, never by being
-/// opened.
+/// The bits a new image gets at any nonzero recovery percentage: `packed |
+/// compressed-meta | recovery`. Existing images only gain them through an
+/// explicit upgrade, never by being opened.
 pub const CREATE_FEATURES: FeatureSet = FeatureSet {
     compat: 0,
-    ro_compat: 0,
+    ro_compat: RO_COMPAT_RECOVERY,
     incompat: INCOMPAT_PACKED | INCOMPAT_COMPRESSED_META,
 };
+
+/// The bits an image at `recovery_percent` should have: [`CREATE_FEATURES`],
+/// less `recovery` at 0 %. Such an image has nothing to protect, so the bit
+/// would only cost it being writable by older builds.
+pub fn create_features(recovery_percent: u8) -> FeatureSet {
+    if recovery_percent == 0 {
+        FeatureSet {
+            ro_compat: CREATE_FEATURES.ro_compat & !RO_COMPAT_RECOVERY,
+            ..CREATE_FEATURES
+        }
+    } else {
+        CREATE_FEATURES
+    }
+}
 
 /// How a reader may use an image, given its feature bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,7 +187,27 @@ mod tests {
         assert_eq!(KNOWN.incompat, 3);
         assert_eq!((KNOWN.compat, KNOWN.ro_compat), (0, 1));
         assert_eq!(CREATE_FEATURES.incompat, KNOWN.incompat);
-        assert_eq!((CREATE_FEATURES.compat, CREATE_FEATURES.ro_compat), (0, 0));
+        assert_eq!(
+            (CREATE_FEATURES.compat, CREATE_FEATURES.ro_compat),
+            (0, RO_COMPAT_RECOVERY)
+        );
+    }
+
+    #[test]
+    fn only_zero_percent_leaves_recovery_out() {
+        let off = create_features(0);
+        assert!(!off.has_recovery());
+        assert_eq!(off.difference(&CREATE_FEATURES), FeatureSet::default());
+        assert_eq!(
+            CREATE_FEATURES.difference(&off),
+            FeatureSet {
+                ro_compat: RO_COMPAT_RECOVERY,
+                ..FeatureSet::default()
+            }
+        );
+        for percent in [1, 5, 50, u8::MAX] {
+            assert_eq!(create_features(percent), CREATE_FEATURES);
+        }
     }
 
     #[test]
@@ -230,7 +264,11 @@ mod tests {
     #[test]
     fn describe_names_known_bits_and_shows_unknown_ones() {
         assert_eq!(FeatureSet::default().describe(), "none");
-        assert_eq!(CREATE_FEATURES.describe(), "packed, compressed-meta");
+        assert_eq!(
+            CREATE_FEATURES.describe(),
+            "packed, compressed-meta, recovery"
+        );
+        assert_eq!(create_features(0).describe(), "packed, compressed-meta");
         let odd = FeatureSet {
             compat: 1,
             ro_compat: 2,

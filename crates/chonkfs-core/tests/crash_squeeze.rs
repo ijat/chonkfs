@@ -433,6 +433,8 @@ fn squeeze_op(threads: usize, commit_every: u64) -> impl Fn(Volume, &mut Ctx<'_>
             let r = r.unwrap();
             assert!(r.units >= 4 && r.packs >= 2 && r.dedup_hits >= 2, "{r:?}");
             assert!(commit_every == u64::MAX || r.commits > 1, "{r:?}");
+            assert_eq!(recovery_rows(&vol).len(), pack_rows(&vol).len(), "{r:?}");
+            assert!(r.parity_bytes > 0, "{r:?}");
         }
         0
     }

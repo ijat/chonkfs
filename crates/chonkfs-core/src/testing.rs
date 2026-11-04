@@ -509,7 +509,9 @@ pub fn tickets_taken(vol: &Volume) -> u64 {
 /// whatever its age or current form (already packed data is packed again,
 /// and a small file gets a pack of its own), so tests can build exact
 /// layouts; it bypasses the epoch lock, so call it on an idle volume, and
-/// commit afterwards (`force_commit`).
+/// commit afterwards (`force_commit`). On an image with recovery at a nonzero
+/// percentage each new pack gets its row and parity, as a squeezed one does,
+/// so a later squeeze has nothing to backfill.
 ///
 /// # Panics
 ///
@@ -548,7 +550,12 @@ pub fn pack_file_as(vol: &Volume, ino: u64, codec: Option<CodecId>) {
         for m in &dropped {
             release(&mut t, m, &mut freed).expect("release an old mapping");
         }
-        let PackedTables { chunk, pack, .. } = t.packed.as_mut().expect("packed tables");
+        let PackedTables {
+            chunk,
+            pack,
+            recovery,
+        } = t.packed.as_mut().expect("packed tables");
+        let percent = vol.shared.recovery_percent;
         let (extmap, sup) = (&mut t.extmap, &mut t.sup);
         let mut next = sup
             .get(NEXT_PACK_KEY)
@@ -590,6 +597,14 @@ pub fn pack_file_as(vol: &Volume, ino: u64, codec: Option<CodecId>) {
                     };
                     pack.insert(pack_key(next).as_slice(), rec.encode().as_slice())
                         .expect("insert pack");
+                    if percent > 0 {
+                        let row = recovery_row_of(store, &rec.extent, &stored, percent);
+                        recovery
+                            .as_mut()
+                            .expect("recovery table")
+                            .insert(pack_key(next).as_slice(), row.encode().as_slice())
+                            .expect("insert recovery row");
+                    }
                     next += 1;
                     ChunkRecord {
                         pack: next - 1,
@@ -811,11 +826,24 @@ pub fn recovery_row_for(vol: &Volume, id: u64, m: u16) -> RecoveryRecord {
         .1;
     let store = vol.shared.meta.store();
     let stored = store.read_extent(&pack.extent).expect("read the pack");
-    let protection = chonkfs_codec::recovery::encode(&stored, m).expect("encode");
+    recovery_row_with(store, &pack.extent, &stored, m)
+}
+
+/// The row of a pack with `stored` bytes at `percent`, its parity written.
+fn recovery_row_of(store: &Store, pack: &ExtentRef, stored: &[u8], percent: u8) -> RecoveryRecord {
+    let m = chonkfs_format::parity_shards(chonkfs_format::data_shards(pack.len), percent);
+    recovery_row_with(store, pack, stored, m)
+}
+
+/// The row of a pack with `stored` bytes and `m` parity shards, its parity
+/// written.
+#[allow(clippy::expect_used)]
+fn recovery_row_with(store: &Store, pack: &ExtentRef, stored: &[u8], m: u16) -> RecoveryRecord {
+    let protection = chonkfs_codec::recovery::encode(stored, m).expect("encode");
     RecoveryRecord {
-        data: chonkfs_format::data_shards(pack.extent.len),
+        data: chonkfs_format::data_shards(pack.len),
         parity_shards: m,
-        pack_checksum: pack.extent.checksum,
+        pack_checksum: pack.checksum,
         parity: store
             .write_extent(&protection.parity)
             .expect("write the parity"),

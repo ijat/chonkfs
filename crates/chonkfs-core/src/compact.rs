@@ -451,6 +451,16 @@ impl Shared {
         // commit trims it off the end...
         self.meta.store().drop_history()?;
         let trimmed = tracing::debug_span!("redb.compact").in_scope(|| self.meta.compact());
+        if trimmed.is_ok() {
+            // That compaction rewrote blocks. Move them down now: placed by
+            // the closing flush alone, their new copies would land above the
+            // old ones, and a second compact would still have 82 KB to gain
+            // on a tree of 3,000 files with parity (25 KB this way).
+            self.commit_compacting(None)?;
+            self.meta.store().drop_history()?;
+            self.commit_compacting(metadata_threshold(&self.meta)?)?;
+            self.meta.store().drop_history()?;
+        }
         let (store, meta_len) = self.meta.close_with_len()?;
         // ...and the closing commit's own predecessor goes too.
         store.drop_history()?;
