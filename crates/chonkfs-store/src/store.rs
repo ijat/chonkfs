@@ -77,6 +77,15 @@ struct Inner {
     degraded_reads: u64,
 }
 
+fn corrupt_extent(r: &ExtentRef, problem: &'static str) -> StoreError {
+    StoreError::CorruptExtent {
+        slice_id: r.slice_id,
+        offset: r.offset,
+        len: r.len,
+        problem,
+    }
+}
+
 fn slot_offset(slot: HeaderSlot) -> u64 {
     match slot {
         HeaderSlot::A => 0,
@@ -334,42 +343,68 @@ impl Store {
             .collect())
     }
 
-    /// Reads and verifies one extent.
-    pub fn read_extent(&self, r: &ExtentRef) -> Result<Vec<u8>> {
-        let _span = tracing::trace_span!("store.read_extent").entered();
-        let corrupt = |problem| StoreError::CorruptExtent {
-            slice_id: r.slice_id,
-            offset: r.offset,
-            len: r.len,
-            problem,
-        };
+    /// Checks that `r` names a block-aligned range inside this image's data
+    /// area. An extent pointer is untrusted, so every reader runs this before
+    /// it allocates or reads.
+    fn check_extent(&self, r: &ExtentRef) -> Result<()> {
         if r.slice_id != SLICE_ID {
-            return Err(corrupt("unknown slice"));
+            return Err(corrupt_extent(r, "unknown slice"));
         }
         if r.offset < DATA_START || !r.offset.is_multiple_of(BLOCK_SIZE) {
-            return Err(corrupt("misaligned or inside the header area"));
+            return Err(corrupt_extent(r, "misaligned or inside the header area"));
         }
-        // Before allocating: an extent pointer is untrusted, and one claiming
-        // up to 4 GiB must not cost more than the image actually holds.
+        // Before allocating: one claiming up to 4 GiB must not cost more than
+        // the image actually holds.
         let image_end = self.backing.len()?;
         if r.offset
             .checked_add(u64::from(r.len))
             .is_none_or(|end| end > image_end)
         {
-            return Err(corrupt("beyond the end of the image"));
+            return Err(corrupt_extent(r, "beyond the end of the image"));
         }
+        Ok(())
+    }
+
+    /// Reads and verifies one extent.
+    pub fn read_extent(&self, r: &ExtentRef) -> Result<Vec<u8>> {
+        let _span = tracing::trace_span!("store.read_extent").entered();
+        self.check_extent(r)?;
         let mut buf = vec![0; r.len as usize];
         self.backing.read_at(r.offset, &mut buf).map_err(|e| {
             if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                corrupt("beyond the end of the image")
+                corrupt_extent(r, "beyond the end of the image")
             } else {
                 e.into()
             }
         })?;
         if Checksum::of(&buf) != r.checksum {
-            return Err(corrupt("checksum mismatch"));
+            return Err(corrupt_extent(r, "checksum mismatch"));
         }
         Ok(buf)
+    }
+
+    /// Reads an extent block by block without verifying its checksum, for
+    /// recovery: a block that can't be read is `None` and the rest still come
+    /// back, so a caller can rebuild around the hole. `⌈len/4096⌉` entries; the
+    /// last is zero-padded in memory (only the bytes up to `len` are read, so
+    /// rot in the on-disk padding can't reach the caller). Corrupt blocks are
+    /// returned as they are. The bounds checks are `read_extent`'s.
+    pub fn read_extent_blocks(&self, r: &ExtentRef) -> Result<Vec<Option<Vec<u8>>>> {
+        let _span = tracing::trace_span!("store.read_extent_blocks").entered();
+        self.check_extent(r)?;
+        let block = BLOCK_SIZE as usize;
+        let len = r.len as usize;
+        Ok((0..len.div_ceil(block))
+            .map(|i| {
+                let start = i * block;
+                let take = (len - start).min(block);
+                let mut buf = vec![0; block];
+                self.backing
+                    .read_at(r.offset + start as u64, &mut buf[..take])
+                    .ok()
+                    .map(|()| buf)
+            })
+            .collect())
     }
 
     /// Reads a mirrored structure, falling back to the second copy.
@@ -1364,5 +1399,121 @@ mod tests {
         // root now ends past the file.
         let err = Store::open(SimDisk::from_image(image), OpenOptions::default()).unwrap_err();
         assert!(matches!(err, StoreError::Truncated { .. }), "{err}");
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8 + 1).collect()
+    }
+
+    #[test]
+    fn blocks_cover_the_extent_and_pad_the_last() {
+        let (_, store) = new_store();
+        for len in [1usize, 4095, 4096, 4097, 8192, 10_000] {
+            let data = pattern(len);
+            let r = store.write_extent(&data).unwrap();
+            let blocks = store.read_extent_blocks(&r).unwrap();
+            assert_eq!(blocks.len(), len.div_ceil(4096), "len {len}");
+            let joined: Vec<u8> = blocks
+                .iter()
+                .flat_map(|b| {
+                    let b = b.as_ref().unwrap();
+                    assert_eq!(b.len(), 4096);
+                    b.iter().copied()
+                })
+                .collect();
+            assert_eq!(&joined[..len], &data[..], "len {len}");
+            assert!(joined[len..].iter().all(|&b| b == 0), "len {len}");
+        }
+    }
+
+    #[test]
+    fn the_last_block_is_zero_padded_over_nonzero_disk_bytes() {
+        let (disk, store) = new_store();
+        let r = store.write_extent(&pattern(4097)).unwrap();
+        disk.write_at(r.offset + 4097, &[0xEE; 100]).unwrap();
+        let blocks = store.read_extent_blocks(&r).unwrap();
+        let last = blocks[1].as_ref().unwrap();
+        assert_eq!(last[0], pattern(4097)[4096]);
+        assert!(last[1..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn an_io_error_blanks_only_its_block() {
+        let (disk, store) = new_store();
+        let r = store.write_extent(&pattern(3 * 4096 + 7)).unwrap();
+        let second = r.offset + 4096;
+        disk.fail_reads(second + 10..second + 11, ErrorKind::Other);
+        let blocks = store.read_extent_blocks(&r).unwrap();
+        let present: Vec<bool> = blocks.iter().map(Option::is_some).collect();
+        assert_eq!(present, [true, false, true, true]);
+        disk.clear_read_faults();
+        assert!(
+            store
+                .read_extent_blocks(&r)
+                .unwrap()
+                .iter()
+                .all(Option::is_some)
+        );
+    }
+
+    #[test]
+    fn a_short_read_blanks_its_block() {
+        let (disk, store) = new_store();
+        let r = store.write_extent(&pattern(2 * 4096)).unwrap();
+        disk.fail_reads(r.offset + 4096..u64::MAX, ErrorKind::UnexpectedEof);
+        let blocks = store.read_extent_blocks(&r).unwrap();
+        assert!(blocks[0].is_some() && blocks[1].is_none());
+    }
+
+    #[test]
+    fn a_corrupt_block_is_returned_as_it_is() {
+        let (disk, store) = new_store();
+        let data = pattern(2 * 4096);
+        let r = store.write_extent(&data).unwrap();
+        disk.write_at(r.offset + 5, &[0]).unwrap();
+        let blocks = store.read_extent_blocks(&r).unwrap();
+        assert_eq!(blocks[0].as_ref().unwrap()[5], 0);
+        assert_eq!(blocks[1].as_deref(), Some(&data[4096..]));
+        assert!(store.read_extent(&r).is_err());
+    }
+
+    #[test]
+    fn blocks_refuse_what_read_extent_refuses_with_the_same_message() {
+        let (_, store) = new_store();
+        let good = store.write_extent(&pattern(5000)).unwrap();
+        let image_end = store.backing.len().unwrap();
+        let bad = [
+            ExtentRef {
+                slice_id: 1,
+                ..good
+            },
+            ExtentRef { offset: 0, ..good },
+            ExtentRef {
+                offset: DATA_START - BLOCK_SIZE,
+                ..good
+            },
+            ExtentRef {
+                offset: good.offset + 1,
+                ..good
+            },
+            ExtentRef {
+                offset: image_end,
+                ..good
+            },
+            ExtentRef {
+                len: u32::MAX,
+                ..good
+            },
+            ExtentRef {
+                offset: u64::MAX - 4095,
+                ..good
+            },
+        ];
+        for r in bad {
+            let a = store.read_extent(&r).unwrap_err().to_string();
+            let b = store.read_extent_blocks(&r).unwrap_err().to_string();
+            assert_eq!(a, b, "{r:?}");
+            assert!(a.contains("extent"), "{a}");
+        }
     }
 }

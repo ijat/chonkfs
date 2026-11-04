@@ -7,6 +7,7 @@
 //! representative set of those outcomes.
 
 use std::io;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::backing::Backing;
@@ -30,6 +31,8 @@ struct SimState {
     crashed: bool,
     /// `(writes to let through first, error kind)`; see `fail_write`.
     fail_write: Option<(u64, io::ErrorKind)>,
+    /// Reads overlapping this byte range fail with this kind; see `fail_reads`.
+    fail_reads: Option<(Range<u64>, io::ErrorKind)>,
     /// Bytes requested by `read_at` so far, including failed reads.
     read_bytes: u64,
 }
@@ -93,6 +96,18 @@ impl SimDisk {
     /// writes succeed again.
     pub fn fail_write(&self, skip: u64, kind: io::ErrorKind) {
         self.state().fail_write = Some((skip, kind));
+    }
+
+    /// Makes every read that overlaps `range` fail with `kind` until
+    /// [`clear_read_faults`](Self::clear_read_faults), like a bad sector. The
+    /// failed read still counts in [`read_bytes`](Self::read_bytes).
+    pub fn fail_reads(&self, range: Range<u64>, kind: io::ErrorKind) {
+        self.state().fail_reads = Some((range, kind));
+    }
+
+    /// Lifts the fault set by [`fail_reads`](Self::fail_reads).
+    pub fn clear_read_faults(&self) {
+        self.state().fail_reads = None;
     }
 
     /// Mutating calls so far.
@@ -181,6 +196,12 @@ impl Backing for SimDisk {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let mut s = self.state();
         s.read_bytes = s.read_bytes.saturating_add(buf.len() as u64);
+        if let Some((range, kind)) = &s.fail_reads {
+            let end = offset.saturating_add(buf.len() as u64);
+            if offset < range.end && range.start < end {
+                return Err(io::Error::from(*kind));
+            }
+        }
         let start = offset as usize;
         let end = start + buf.len();
         let src = s
