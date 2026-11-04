@@ -287,6 +287,15 @@ Reference image: `tests/fixtures/images/0.3.0/fs-meta.chonk` (the 0.2.0 recipe o
 ### Scheme 1
 Reed-Solomon over GF(2^16) (the Leopard construction), exactly as the `reed-solomon-simd` crate 3.1.0 computes it, with `original_count` = k, `recovery_count` = m and 4096-byte shards. The k data shards are the pack's stored bytes zero-padded to whole blocks; shard `i` of the parity is bytes `[i·4096, (i+1)·4096)` of the parity extent. Parity is a pure function of k, m and the stored bytes. The crate is pinned exactly: a build whose parity differs is a different scheme.
 
+**Golden vectors.** The input is `(k − 1) × 4096 + 1000` bytes from a 64-bit linear congruential generator: `s₀ = 1`, `sᵢ₊₁ = sᵢ × 6364136223846793005 + 1442695040888963407 mod 2⁶⁴`, and byte `i` is the top byte of `sᵢ₊₁`. Each row gives the BLAKE3-256 of the `m × 4096` parity bytes, taken from the crate's portable `NoSimd` engine; every engine must produce the same bytes (`crates/chonkfs-codec/src/recovery.rs` tests this). `(4, 3)` takes the crate's low-rate path, the others its high-rate one.
+
+| k | m | BLAKE3-256 of the parity bytes |
+|---|---|---|
+| 4 | 3 | `98ce94293fb916c8e49fa4223e3005741d6522c486aab099ea7971144545c75a` |
+| 20 | 2 | `5282b93fc7266f8b0344ce48368a4c15837be8226c770e6f9c7ae7dd089220bb` |
+| 257 | 13 | `d3e0e81b1a9abdca0dc79db636e2c0e4f4dc859c805804c5d25ec0d50535147a` |
+| 257 | 129 | `b12e0375c6e79ee3a0cb51e7870e190c05a99a1f4012006d4bcf9deffbc81cf8` |
+
 ### Repair contract
 A block counts as present only if its hash matches, parity blocks included: a corrupted parity block otherwise decodes without error into wrong bytes. With at least k blocks present, the missing data blocks are rebuilt, the result is cut to `pack.extent.len` bytes, and it is used **only if its BLAKE3-256 equals `pack.extent.checksum`**, whatever the block hashes said. Short hashes can therefore lose a repair but never pass wrong bytes. The work is bounded by k, m ≤ 257 shards of 4096 bytes.
 

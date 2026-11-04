@@ -5,13 +5,15 @@
 //! the `zstd-sys` and `liblzma-sys` crates, bundled and statically linked).
 //! The decoders read bytes from an untrusted image, so each one returns
 //! exactly the claimed length or an error and allocates no more than that
-//! length plus fixed codec state (FORMAT.md → Feature `packed`).
+//! length plus fixed codec state (FORMAT.md → Feature `packed`). The
+//! [`recovery`] module holds the erasure code that protects stored packs.
 
 mod codec;
 mod detect;
 mod error;
 mod policy;
 mod raw;
+pub mod recovery;
 mod transform;
 mod xz;
 mod zstd;

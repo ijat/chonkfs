@@ -48,6 +48,10 @@ infer = { version = "0.22.0", default-features = false, features = ["alloc"] }
 # liblzma >= 5.8 (Homebrew's dylib on a Mac) instead of the bundled xz.
 liblzma = { version = "0.4.8", features = ["static"] }
 proptest = "1.12.0"
+# Pinned exactly: this crate's arithmetic *is* recovery scheme 1 (FORMAT.md →
+# Feature `recovery`). Parity on disk must stay reproducible, so bumping it
+# needs the golden vector to hold, or a new scheme with its own feature bit.
+reed-solomon-simd = "=3.1.0"
 # Pinned exactly: redb's file format is part of the chonkfs on-disk format
 # (FORMAT.md → Metadata). Changing it needs a feature bit and a migration.
 redb = "=4.3.0"
