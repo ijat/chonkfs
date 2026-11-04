@@ -1,6 +1,6 @@
 # chonkfs on-disk format
 
-Spec for format **v1** (chonkfs 0.1.0, milestones 2–3: container, metadata store and the file system on top of it) plus the feature bits `packed` (chonkfs 0.2.0, milestone 4) and `compressed-meta` (chonkfs 0.3.0, [below](#feature-compressed-meta-chonkfs-030)). Nothing has been released, so v1 grew in place: the file-system tables below are part of v1, with no feature bit and no schema bump. Everything `packed` adds is in [Feature `packed`](#feature-packed-chonkfs-020); an image without the bit never has any of it. The code in `crates/chonkfs-format` is the reference; any change to either updates both in the same commit, adds a feature bit (DECISIONS.md → Versioning & upgrades) and a golden fixture under `tests/fixtures/images/<version>/`.
+Spec for format **v1** (chonkfs 0.1.0, milestones 2–3: container, metadata store and the file system on top of it) plus the feature bits `packed` (chonkfs 0.2.0, milestone 4), `compressed-meta` (chonkfs 0.3.0, [below](#feature-compressed-meta-chonkfs-030)) and `recovery` (chonkfs 0.4.0, [below](#feature-recovery-chonkfs-040)). Nothing has been released, so v1 grew in place: the file-system tables below are part of v1, with no feature bit and no schema bump. Everything `packed` adds is in [Feature `packed`](#feature-packed-chonkfs-020); an image without the bit never has any of it. The code in `crates/chonkfs-format` is the reference; any change to either updates both in the same commit, adds a feature bit (DECISIONS.md → Versioning & upgrades) and a golden fixture under `tests/fixtures/images/<version>/`.
 
 ## Conventions
 - All integers little-endian. Offsets and lengths in bytes.
@@ -297,6 +297,8 @@ Reed-Solomon over GF(2^16) (the Leopard construction), exactly as the `reed-solo
 | 257 | 129 | `b12e0375c6e79ee3a0cb51e7870e190c05a99a1f4012006d4bcf9deffbc81cf8` |
 
 ### Repair contract
+Chonkfs 0.4.0 writes and checks the data but never applies this contract to an image: `reconstruct` runs only in tests and the fuzz target until the repair commands arrive.
+
 A block counts as present only if its hash matches, parity blocks included: a corrupted parity block otherwise decodes without error into wrong bytes. With at least k blocks present, the missing data blocks are rebuilt, the result is cut to `pack.extent.len` bytes, and it is used **only if its BLAKE3-256 equals `pack.extent.checksum`**, whatever the block hashes said. Short hashes can therefore lose a repair but never pass wrong bytes. The work is bounded by k, m ≤ 257 shards of 4096 bytes.
 
 ### Consistency rules
@@ -315,9 +317,10 @@ A pack without a row is valid: it is unprotected, not inconsistent.
 `chonkfs create` (0.4.0 and later) sets `recovery`, with `packed | compressed-meta`, unless `--recovery 0` asks for no recovery data: such an image holds none either way, and without the bit it stays writable by older builds. `chonkfs upgrade IMAGE` adds the bit, and `packed` if it is missing, with one header-only commit, and says that chonkfs older than 0.4.0 can then open the image read-only only; it leaves an image whose `recovery_percent` is 0 without the bit and says why. Mounting or opening never sets it: an image without the bit gets no table, no rows and no parity extents. There is no downgrade.
 
 ### What older builds do
-Expected for a build older than 0.4.0 that knows the image's `incompat` bits (0.3.0 for an image with `compressed-meta`): a read-only open works and serves every file, never looking at the parity; a writable open fails (unknown `ro_compat` bit); and `check` reports the parity extents as leaked space, because it doesn't know what references them.
+Observed with chonkfs 0.3.0 (commit `e932b30`, built from a throwaway `git archive`) on copies of the 0.4.0 reference image (2026-11-04): `check` opens it read-only, lists `ro_compat 0x1` among the features, checksum-reads every extent, reports exactly the parity as leaked space (`PROBLEM   94208 bytes are allocated but referenced by nothing (leak)`, the image's parity bytes) and exits 1; `squeeze` and `squeeze --compact` stop with `image can only be opened read-only by this chonkfs (unknown ro_compat features 0x1)` and exit 2; none of the commands changed a byte of the file. Not probed: serving files through a mount (the throwaway build had no mount support), so "serves every file" rests on `check` reading every extent and on the rule for `ro_compat` bits. The same holds for any build that knows the image's `incompat` bits and not `recovery`.
 
 ### What chonkfs 0.4.0 writes (informative, not part of the contract)
+Reference image: `tests/fixtures/images/0.4.0/fs-recovery.chonk` (an image made without the bit, upgraded with `Store::enable_features` as `chonkfs upgrade` does, then the 0.3.0 recipe squeezed with backfill off, so 11 of its 12 packs have a row and one is unprotected; read by `crates/chonkfs-core/tests/golden.rs` and `crates/chonkfs-core/tests/recovery.rs`).
 - **New packs.** Squeeze and repack give every pack a row in the transaction that inserts its pack row, with m = max(1, ⌈k × `recovery_percent` / 100⌉), at most k. At 0 % they write no rows.
 - **Backfill.** Squeeze adds a row to any pack that lacks one or whose row is stale, after verifying the pack against its checksum; a stale row's parity is freed. A damaged pack is skipped.
 - **Release.** Freeing a pack frees its parity and removes its row in the same transaction.

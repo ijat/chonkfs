@@ -47,7 +47,7 @@ fn every_parked_volume_repro_is_refused_without_harming_the_caller() {
         .filter(|p| p.is_file())
         .collect();
     files.sort();
-    assert_eq!(files.len(), 62, "the parked volume repros: {files:?}");
+    assert_eq!(files.len(), 65, "the parked volume repros: {files:?}");
 
     for repro in files {
         let name = repro.file_name().unwrap().to_string_lossy().into_owned();

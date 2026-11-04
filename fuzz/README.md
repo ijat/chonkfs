@@ -73,7 +73,7 @@ truncate, squeeze, compaction and fsck) and `image` (a whole image through `Stor
   every finding that was fixed in chonkfs. Replayed by `cargo test` on every
   run. Commit it with the fix, named after what it triggered.
 - **`crates/chonkfs-fuzz/parked/<target>/`**: repros of faults inside redb
-  (62 files, all `volume`; its README has the table). No in-process test
+  (65 files, all `volume`; its README has the table). No in-process test
   reads them, because one may hang, abort or exhaust memory. They are replayed
   only through the real binary by `crates/chonkfs-cli/tests/preflight.rs`,
   where the preflight child takes the crash and its deadline bounds a hang.

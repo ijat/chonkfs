@@ -25,6 +25,17 @@ moved most inputs to a different panic site, so where it could not keep the
 site the repro is the smallest campaign artifact with it (94,210 B is a
 golden-derived redb file; redb's layout fixes its length).
 
+**Added in M5 M2 (2026-11-04, redb 4.3.0): `cached_file-772-13`,
+`page_manager-1731-76`, `transactions-89-37`.** The 300 s `volume` campaign
+of 0.4.0 (seeded with the `recovery` bit, so the volume also opens
+`fs.recovery`) made 1,777 artifacts. Replayed on the driver with
+`RUST_BACKTRACE=1`, every one panics inside redb-4.3.0 (35 distinct sites,
+none in chonkfs code); 32 sites were already parked, and these three are the
+others, one raw campaign artifact each. For these three the "release
+behaviour" column is what the real binary's preflight does in a release
+build (`cargo test --release -p chonkfs-cli --test preflight`), not a
+re-run of the driver without debug assertions.
+
 Kinds: "panic" unwinds (`chonkfs check`/`squeeze`/`import` exit with a
 panic; at the FUSE edge `guard` turns it into EIO; the committer and
 background-squeeze threads catch it and stop). "abort" is a second panic in a
@@ -76,8 +87,10 @@ contains it, so a serving mount daemon dies.
 | buddy_allocator-306-25 | 94210 | panic | `tree_store/page_store/buddy_allocator.rs:306:25` assertion failed: !found | panic `tree_store/page_store/bitmap.rs:384:9` from `chonkfs-meta/src/lib.rs:330:34` | `tree_store/page_store/buddy_allocator.rs:306:25`; caller `chonkfs-meta/src/lib.rs:330:34` |
 | buddy_allocator-441-9 | 94210 | panic | `tree_store/page_store/buddy_allocator.rs:441:9` assertion failed: self.get_order_free_mut(order).get(page_nu | abort (SIGABRT): panic in a redb Drop while unwinding (`WritablePage::drop`, cached_file.rs:45 poison unwrap) | `tree_store/page_store/buddy_allocator.rs:441:9`; caller `chonkfs-core/src/volume.rs:372:5` |
 | cached_file-657-17 | 94210 | panic | `tree_store/page_store/cached_file.rs:657:17` assertion `left == right` failed   left: 4096  right: 8192 | no panic (debug-assert/overflow only) | `tree_store/page_store/cached_file.rs:657:17`; caller `chonkfs-meta/src/lib.rs:415:10` |
+| cached_file-772-13 | 577538 | panic | `tree_store/page_store/cached_file.rs:772:13` assertion `left == right` failed | preflight, release build: integrity check false | `tree_store/page_store/cached_file.rs:772:13`; caller `chonkfs-core/src/volume.rs:217:69` |
 | core-mod-1134-5 | 577538 | panic | `core/num/mod.rs:1134:5` attempt to multiply with overflow (a `u64` multiply inlined into redb) | panic `tree_store/page_store/buddy_allocator.rs:235:28` from `chonkfs-meta/src/lib.rs:415:10` | `tree_store/page_store/region.rs:185:35`; caller `chonkfs-meta/src/lib.rs:415:10` |
 | page_manager-1286-9 | 94210 | panic | `tree_store/page_store/page_manager.rs:1286:9` assertion failed: self.allocated_pages.lock().unwrap().inser | no panic (debug-assert/overflow only) | `tree_store/page_store/page_manager.rs:1286:9`; caller `chonkfs-meta/src/lib.rs:415:10` |
+| page_manager-1731-76 | 577538 | panic | `tree_store/page_store/page_manager.rs:1731:76` called `Result::unwrap()` on an `Err` value: TryFromSliceError(()) | preflight, release build: panic (exit 101) | `tree_store/page_store/page_manager.rs:1731:76`; caller `chonkfs-meta/src/lib.rs:418:10` |
 | page_manager-1749-18 | 577538 | panic | `tree_store/page_store/page_manager.rs:1749:18` called `Option::unwrap()` on a `None` value | panic `tree_store/page_store/page_manager.rs:1749:18` from `chonkfs-meta/src/lib.rs:415:10` | `tree_store/page_store/page_manager.rs:1749:18`; caller `chonkfs-meta/src/lib.rs:415:10` |
 | page_manager-2232-13 | 94210 | panic | `tree_store/page_store/page_manager.rs:2232:13` assertion failed: self.allocated_pages.lock().unwrap().inser | abort (SIGABRT): panic in a redb Drop while unwinding (`WritablePage::drop`, cached_file.rs:45 poison unwrap) | `tree_store/page_store/page_manager.rs:2232:13`; caller `chonkfs-core/src/inode.rs:153:23` |
 | page_manager-364-53 | 94210 | panic | `tree_store/page_store/page_manager.rs:364:53` index out of bounds: the len is 1 but the index is 2 | panic `tree_store/page_store/page_manager.rs:364:53` from `chonkfs-meta/src/lib.rs:330:34` | `tree_store/page_store/page_manager.rs:364:53`; caller `chonkfs-meta/src/lib.rs:330:34` |
@@ -91,6 +104,7 @@ contains it, so a serving mount daemon dies.
 | table_tree_base-439-50 | 94210 | panic | `tree_store/table_tree_base.rs:439:50` range end index 4294967359 out of range for slice of length  | panic `tree_store/table_tree_base.rs:48:18` from `chonkfs-core/src/fsck.rs:279:19` | `tree_store/table_tree_base.rs:439:50`; caller `chonkfs-meta/src/lib.rs:415:10` |
 | table_tree_base-48-18 | 94210 | panic | `tree_store/table_tree_base.rs:48:18` internal error: entered unreachable code | panic `types.rs:721:36` from `chonkfs-meta/src/lib.rs:93:14` | `tree_store/table_tree_base.rs:48:18`; caller `chonkfs-meta/src/lib.rs:415:10` |
 | transactions-235-18 | 65538 | panic | `transactions.rs:235:18` internal error: entered unreachable code | panic `transactions.rs:235:18` from `chonkfs-meta/src/lib.rs:415:10` | `transactions.rs:235:18`; caller `chonkfs-meta/src/lib.rs:415:10` |
+| transactions-89-37 | 94210 | panic | `transactions.rs:89:37` range end index 2 out of range for slice of length 0 | preflight, release build: integrity check false | `transactions.rs:89:37`; caller `chonkfs-meta/src/lib.rs:418:10` |
 | types-104-60 | 94210 | panic | `types.rs:104:60` index out of bounds: the len is 0 but the index is 0 | panic `tree_store/table_tree_base.rs:48:18` from `chonkfs-core/src/fsck.rs:279:19` | `types.rs:104:60`; caller `chonkfs-meta/src/lib.rs:415:10` |
 | types-105-54 | 94210 | panic | `types.rs:105:54` called `Result::unwrap()` on an `Err` value: Utf8Error { val | panic `types.rs:105:54` from `chonkfs-core/src/volume.rs:372:5` | `types.rs:105:54`; caller `chonkfs-meta/src/lib.rs:415:10` |
 | types-43-18 | 94210 | panic | `types.rs:43:18` internal error: entered unreachable code | panic `tree_store/table_tree_base.rs:48:18` from `chonkfs-core/src/fsck.rs:279:19` | `types.rs:43:18`; caller `chonkfs-meta/src/lib.rs:415:10` |
