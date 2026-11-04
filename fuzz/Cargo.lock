@@ -59,7 +59,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "chonkfs-codec"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chonkfs-format",
  "infer",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chonkfs-codec",
  "chonkfs-format",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-format"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "thiserror",
@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-fuzz"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chonkfs-core",
  "chonkfs-format",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-meta"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chonkfs-codec",
  "chonkfs-format",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-store"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chonkfs-format",
  "rustix",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-vfs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "thiserror",
 ]

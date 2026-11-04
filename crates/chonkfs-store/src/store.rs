@@ -914,7 +914,7 @@ mod tests {
                 ..FeatureSet::default()
             },
             FeatureSet {
-                ro_compat: 1,
+                ro_compat: 1 << 1,
                 ..FeatureSet::default()
             },
         ] {

@@ -54,8 +54,9 @@ A reader refuses an image with unknown `incompat` bits, opens it read-only only 
 |---|---|---|---|
 | `incompat` | 0 (`1 << 0`) | `packed` | The image may hold kind-2 extent mappings, the `fs.chunk` and `fs.pack` tables, `next_pack`, and compressed packs (see [Feature `packed`](#feature-packed-chonkfs-020)). An older build can't read that data, can't keep its reference counts, and must refuse the image. |
 | `incompat` | 1 (`1 << 1`) | `compressed-meta` | Metadata blocks may be stored compressed or transformed, and the metadata page table is record kind 3 (see [Feature `compressed-meta`](#feature-compressed-meta-chonkfs-030)). An older build would hand the stored bytes to redb as pages, so it must refuse the image. |
+| `ro_compat` | 0 (`1 << 0`) | `recovery` | Packs may have an `fs.recovery` row and a parity extent (see [Feature `recovery`](#feature-recovery-chonkfs-040)). An older build can read everything else in the image, but would free and move packs without their rows, so it may open the image read-only only. Requires `packed`. |
 
-`compat` and `ro_compat` have no bits yet. Bits are assigned once and never reused. chonkfs 0.2.0 sets `packed` on every image it creates; a 0.1.0 image has no bits.
+`compat` has no bits yet. Bits are assigned once and never reused. chonkfs 0.2.0 sets `packed` on every image it creates; a 0.1.0 image has no bits.
 
 ## Structural records (inside extents)
 Envelope (8 bytes): `kind u16`, `flags u16` (reserved, zero), `len u32` = payload length; then the payload; anything after it in the extent is padding.
@@ -256,6 +257,62 @@ Reference image: `tests/fixtures/images/0.3.0/fs-meta.chonk` (the 0.2.0 recipe o
 - Unless the volume's level is `none`, each changed block is compressed with zstd at level 3 (one frame, no dictionary) and kept only if that saves at least one 4 KiB extent block (stored length ≤ 12,288), else stored raw. Transform 0 only.
 - **Relocation** (`squeeze --compact`) moves a block by copying its stored bytes, as they are, to two new extents that both end below the point it is moving blocks from; a block for which the free space there has no room for both copies stays where it is. So the copies of one image can be any mix of lengths.
 - **Recompression.** `squeeze --compact` on an image with the bit, at a level other than `none`, rewrites compressed every block stored raw whose compressed form would save a 4 KiB extent block (an upgraded image's blocks, or blocks written at level `none`).
+
+## Feature `recovery` (chonkfs 0.4.0)
+`ro_compat` bit 0. Only images with the bit may contain anything in this section. It requires `packed`: an image with `recovery` but not `packed` holding any `fs.recovery` row is corrupt. A pack's stored bytes are the data shards of an erasure code; the parity shards sit in an extent of their own, and one row binds the two. A pack survives up to `m` damaged or unreadable 4096-byte blocks anywhere in pack and parity together. Protection covers packs only: kind-1 data has checksums but no redundancy until squeeze packs it, and metadata stays mirrored.
+
+### Tables and rows
+| Table | Key | Value |
+|---|---|---|
+| `fs.recovery` | pack id (8, big-endian), as in `fs.pack` | recovery record (88 bytes plus 8 per block) |
+
+**Recovery record:**
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 2 | `scheme u16` = 1 |
+| 2 | 2 | `data u16` (k) |
+| 4 | 2 | `parity u16` (m) |
+| 6 | 2 | reserved: written 0, ignored on read |
+| 8 | 32 | `pack_checksum`: the checksum of the pack extent this parity was computed from |
+| 40 | 48 | `parity ExtentRef`: the parity shards back to back; its checksum is the BLAKE3-256 of those `m × 4096` bytes |
+| 88 | 8 × (k + m) | block hashes: k data blocks (zero-padded), then m parity blocks. Each is the first 8 bytes of the BLAKE3 of the 4096-byte block |
+
+**Limits.** 1 ≤ k ≤ 257, 1 ≤ m ≤ k, `parity.len` = m × 4096, and the row holds all k + m hashes. A decoder reads k and m before it allocates, so a row costs at most 514 hashes. A row outside any limit is invalid; trailing bytes after the hashes are ignored. m does not have to match the volume's `recovery_percent`: a row keeps the m it was written with.
+
+**Unknown schemes.** A row whose `scheme` isn't 1 is invalid. Unlike a pack's codec id, it can't be refused at use: the row's length depends on the scheme, so nothing past the fixed fields is readable. A new scheme therefore needs its own feature bit, because a writer must not free or relocate rows it can't read.
+
+**Binding.** A row is current for a pack when k = ⌈`pack.extent.len` / 4096⌉ and `pack_checksum` = `pack.extent.checksum`. The pack's offset plays no part: a pack can move and keep its row. A row that doesn't bind is stale: it is never used for repair, and `check` reports it.
+
+### Scheme 1
+Reed-Solomon over GF(2^16) (the Leopard construction), exactly as the `reed-solomon-simd` crate 3.1.0 computes it, with `original_count` = k, `recovery_count` = m and 4096-byte shards. The k data shards are the pack's stored bytes zero-padded to whole blocks; shard `i` of the parity is bytes `[i·4096, (i+1)·4096)` of the parity extent. Parity is a pure function of k, m and the stored bytes. The crate is pinned exactly: a build whose parity differs is a different scheme.
+
+### Repair contract
+A block counts as present only if its hash matches, parity blocks included: a corrupted parity block otherwise decodes without error into wrong bytes. With at least k blocks present, the missing data blocks are rebuilt, the result is cut to `pack.extent.len` bytes, and it is used **only if its BLAKE3-256 equals `pack.extent.checksum`**, whatever the block hashes said. Short hashes can therefore lose a repair but never pass wrong bytes. The work is bounded by k, m ≤ 257 shards of 4096 bytes.
+
+### Consistency rules
+In addition to those above, an image with `recovery` satisfies (`chonkfs check` verifies them):
+- **Feature bit.** `fs.recovery` holds rows only when the bit is set.
+- **Pack exists.** Every row's key names a row of `fs.pack`.
+- **Binding.** Every row binds its pack, as defined above, so k and the pack's length agree.
+- **Shape.** Every row satisfies the limits above.
+- **Parity extent.** It lies in the extent area, in allocated space, is referenced by exactly one row, and overlaps nothing else live.
+- **Hashes.** Each hash is the hash of its block as stored.
+- **Parity.** The parity extent's bytes equal scheme 1's parity of the pack's stored bytes.
+
+A pack without a row is valid: it is unprotected, not inconsistent.
+
+### Upgrade
+`chonkfs create` (0.4.0 and later) sets `recovery`, with `packed | compressed-meta`, unless `--recovery 0` asks for no recovery data: such an image holds none either way, and without the bit it stays writable by older builds. `chonkfs upgrade IMAGE` adds the bit, and `packed` if it is missing, with one header-only commit, and says that chonkfs older than 0.4.0 can then open the image read-only only; it leaves an image whose `recovery_percent` is 0 without the bit and says why. Mounting or opening never sets it: an image without the bit gets no table, no rows and no parity extents. There is no downgrade.
+
+### What older builds do
+Expected for a build older than 0.4.0 that knows the image's `incompat` bits (0.3.0 for an image with `compressed-meta`): a read-only open works and serves every file, never looking at the parity; a writable open fails (unknown `ro_compat` bit); and `check` reports the parity extents as leaked space, because it doesn't know what references them.
+
+### What chonkfs 0.4.0 writes (informative, not part of the contract)
+- **New packs.** Squeeze and repack give every pack a row in the transaction that inserts its pack row, with m = max(1, ⌈k × `recovery_percent` / 100⌉), at most k. At 0 % they write no rows.
+- **Backfill.** Squeeze adds a row to any pack that lacks one or whose row is stale, after verifying the pack against its checksum; a stale row's parity is freed. A damaged pack is skipped.
+- **Release.** Freeing a pack frees its parity and removes its row in the same transaction.
+- **Compaction.** `squeeze --compact` moves parity extents like pack extents and rewrites only the row's `parity` field.
 
 ## Commit protocol
 1. New extents go to free gaps or `data_end`; nothing referenced by any root in the ring is overwritten.

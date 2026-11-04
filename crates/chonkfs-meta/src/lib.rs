@@ -29,7 +29,10 @@ pub use crate::testing::{coded_blocks, decode_coded_block, logical_bytes, seal_l
 pub use crate::verify::VerifyReport;
 
 /// Version of the table layout inside redb. Bumped (with a feature bit and a
-/// migration) whenever tables or their encodings change.
+/// migration) only when a table every image has changes its encoding. A new
+/// table gated by a feature bit joins v1 without a bump: the bit says whether
+/// it exists, and a bump would make older builds refuse the image outright,
+/// even read-only (FORMAT.md → Metadata).
 pub const SCHEMA_VERSION: u64 = 1;
 
 const SCHEMA: TableDefinition<&str, u64> = TableDefinition::new("chonkfs.schema");

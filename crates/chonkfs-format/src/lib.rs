@@ -13,13 +13,14 @@ mod keys;
 mod names;
 mod packed;
 mod record;
+mod recovery;
 mod wire;
 
 pub use error::{FormatError, Result};
 pub use extent::{Checksum, ExtentRef, MirrorRef};
 pub use features::{
     Access, CREATE_FEATURES, FeatureSet, INCOMPAT_COMPRESSED_META, INCOMPAT_PACKED,
-    KNOWN as KNOWN_FEATURES,
+    KNOWN as KNOWN_FEATURES, RO_COMPAT_RECOVERY,
 };
 pub use fs::{
     ChunkMapping, CodecId, DIRENT_TABLE, DirentRecord, EXTMAP_TABLE, ExtentMapping, FIRST_INO,
@@ -43,6 +44,10 @@ pub use packed::{
 };
 pub use record::{
     AllocState, MAX_META_STORED_LEN, MetaBlock, MetaPageTable, PendingFree, Range, RecordKind,
+};
+pub use recovery::{
+    MAX_RECOVERY_DATA_SHARDS, RECOVERY_SCHEME, RECOVERY_SHARD_LEN, RECOVERY_TABLE, RecoveryRecord,
+    block_hash, data_shards, parity_shards,
 };
 
 /// Allocation unit for extents. Every extent starts on a block boundary.
