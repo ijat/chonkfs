@@ -251,7 +251,20 @@ impl Store {
         {
             let mut g = store.lock()?;
             let oldest = g.header.roots.last().map_or(root.seq, |r| r.seq);
-            alloc.release(oldest)?;
+            if store.writable {
+                alloc.release(oldest)?;
+            } else {
+                // Read-only allocates nothing, so a double free in the
+                // committed list (only a crafted image has one) isn't a
+                // reason to lock the user out of the image, at any root:
+                // `check` lists it, and what it stores can be copied out.
+                // Nothing changes on any other image: the same list comes out.
+                let mut ripe = alloc.clone();
+                match ripe.release(oldest) {
+                    Ok(()) => alloc = ripe,
+                    Err(e) => warn!(error = %e, "pending frees left unreleased"),
+                }
+            }
             g.alloc = alloc;
             if store.writable {
                 store.write_header_only(&mut g, VolumeState::Open)?;
@@ -900,6 +913,79 @@ mod tests {
             space.avail <= space.free && space.free <= space.total,
             "{space:?}"
         );
+    }
+
+    /// The same range freed twice, and a commit for every slot of the ring
+    /// until the second free ripens.
+    fn image_with_a_double_free() -> (Vec<u8>, ExtentRef) {
+        let (disk, store) = new_store();
+        let e = store.write_extent(&[1; 5000]).unwrap();
+        store.commit(None).unwrap();
+        store.free(&e).unwrap();
+        store.free(&e).unwrap();
+        let mut commits = 0;
+        while store.commit(None).is_ok() {
+            commits += 1;
+            assert!(commits <= ROOT_RING_LEN, "the ring turned, nothing failed");
+        }
+        (disk.image(), e)
+    }
+
+    #[test]
+    fn a_double_free_leaves_every_root_open_read_only_and_refuses_writers() {
+        let (image, e) = image_with_a_double_free();
+        let open = |writable, rollback| {
+            Store::open(
+                SimDisk::from_image(image.clone()),
+                OpenOptions { writable, rollback },
+            )
+        };
+        let (newest, _) = open(false, 0).unwrap();
+        let roots = newest.header().unwrap().roots.len();
+        assert_eq!(roots, ROOT_RING_LEN, "every root holds the duplicate");
+        for rollback in 0..roots {
+            let (store, _) = open(false, rollback).unwrap();
+            assert_eq!(store.read_extent(&e).unwrap(), vec![1; 5000]);
+            let held = store.alloc_state().unwrap().pending;
+            assert!(
+                held.iter().filter(|p| p.range.offset == e.offset).count() >= 2,
+                "root {rollback} doesn't show the duplicate: {held:?}"
+            );
+        }
+        assert!(matches!(
+            open(true, 0).map(|_| ()),
+            Err(StoreError::AllocatorCorrupt(_))
+        ));
+    }
+
+    /// What a read-only open reports doesn't depend on the double-free
+    /// handling: ripe frees are free, as a writable open has them.
+    #[test]
+    fn read_only_opens_still_release_ripe_frees() {
+        let (disk, store) = new_store();
+        let e = store.write_extent(&[1; 5000]).unwrap();
+        store.write_extent(&[2; 10]).unwrap();
+        store.commit(None).unwrap();
+        store.free(&e).unwrap();
+        for _ in 0..=ROOT_RING_LEN {
+            store.commit(None).unwrap();
+        }
+        let free = store.free_bytes().unwrap();
+        assert!(free >= 8192, "{free}");
+        let image = disk.image();
+        let opened = |writable| {
+            let (s, _) = Store::open(
+                SimDisk::from_image(image.clone()),
+                OpenOptions {
+                    writable,
+                    rollback: 0,
+                },
+            )
+            .unwrap();
+            (s.free_bytes().unwrap(), s.alloc_state().unwrap())
+        };
+        assert_eq!(opened(false), opened(true));
+        assert_eq!(opened(false).0, free);
     }
 
     fn packed() -> FeatureSet {
