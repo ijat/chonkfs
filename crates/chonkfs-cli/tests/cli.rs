@@ -1174,7 +1174,12 @@ const OLDER_GOLDENS: [&str; 3] = [
 ];
 
 /// Every golden image that holds a file system.
-const FS_GOLDENS: [&str; 3] = OLDER_GOLDENS;
+const FS_GOLDENS: [&str; 4] = [
+    OLDER_GOLDENS[0],
+    OLDER_GOLDENS[1],
+    OLDER_GOLDENS[2],
+    "0.4.0/fs-recovery.chonk",
+];
 
 /// A copy of golden image `rel` in `dir`.
 fn golden_copy(dir: &Path, rel: &str) -> std::path::PathBuf {

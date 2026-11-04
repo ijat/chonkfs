@@ -13,6 +13,11 @@
 //! copy of the 0.2.0 image stays kind 2 and raw when written (I-NOUPGRADE),
 //! and converts fully after `chonkfs upgrade` and one `squeeze --compact`.
 //!
+//! The 0.4.0 image (`fs-recovery.chonk`) is that recipe on an image with
+//! `recovery`, after a real upgrade, with one pack from before it: every pack
+//! has a parity extent and an `fs.recovery` row but that one, which the next
+//! squeeze backfills. `tests/recovery.rs` damages it and rebuilds every pack.
+//!
 //! Regenerate the current version's fixture (only when FORMAT.md changes in
 //! the same commit): `CHONKFS_REGEN_FIXTURES=1 cargo test -p chonkfs-core --test golden`.
 //! Each fixture regenerates only at the version that made it.
@@ -24,11 +29,13 @@ mod common;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chonkfs_core::testing::{fixture, ref_problems, reopen};
+use chonkfs_core::testing::{
+    Fixture, fixture, fixture_featured, pack_rows, recovery_rows, ref_problems, reopen,
+};
 use chonkfs_core::{ManualClock, SqueezeOptions, Volume, fsck};
 use chonkfs_format::{
     CREATE_FEATURES, CodecId, FeatureSet, INCOMPAT_COMPRESSED_META, INCOMPAT_PACKED, Level,
-    Mapping, MetaPageTable,
+    Mapping, MetaPageTable, create_features,
 };
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
@@ -354,11 +361,16 @@ fn big_file(v: &Volume, parent: Ino, name: &str, data: &[u8]) -> Ino {
     ino
 }
 
-/// [`golden_tree`] plus the packed-data files, then (when `squeezed`) one
-/// squeeze pass and the user's edits of squeezed data. With `squeezed` false
-/// the same edits run on raw data, giving the tree the fixture must hold.
+/// [`packed_tree_on`] on a new image.
 fn build_packed(squeezed: bool) -> Vec<u8> {
-    let f = fixture(false);
+    packed_tree_on(fixture(false), squeezed, true)
+}
+
+/// [`golden_tree`] plus the packed-data files on `f`, then (when `squeezed`)
+/// one squeeze pass (backfilling if `backfill`) and the user's edits of
+/// squeezed data. With `squeezed` false the same edits run on raw data, giving
+/// the tree the fixture must hold.
+fn packed_tree_on(f: Fixture, squeezed: bool, backfill: bool) -> Vec<u8> {
     let v = &f.vol;
     golden_tree(v);
     let r = packed_recipe();
@@ -380,6 +392,7 @@ fn build_packed(squeezed: bool) -> Vec<u8> {
             .squeeze(&SqueezeOptions {
                 threads: 2,
                 level: Some(Level::Max),
+                backfill,
                 ..SqueezeOptions::default()
             })
             .unwrap();
@@ -404,7 +417,7 @@ fn build_packed(squeezed: bool) -> Vec<u8> {
     // `chonkfs squeeze --compact` as a user would run it: the raw extents the
     // squeeze replaced are released and the file shrinks (it would be 10 MB
     // otherwise), at the price of the rollback ring: one root is kept.
-    let chonkfs_core::testing::Fixture { disk, vol, .. } = f;
+    let Fixture { disk, vol, .. } = f;
     vol.compact().unwrap();
     disk.image()
 }
@@ -799,4 +812,169 @@ fn an_upgraded_0_2_0_image_compresses_its_metadata_in_one_compact() {
     assert!(snapshot(&open_read_only(img.clone())) == tree);
     let r = chonkfs_core::testing::verify_image(img);
     assert!(r.is_ok(), "{:#?}", r.problems);
+}
+
+// ---- 0.4.0: fs-recovery ----
+
+fn recovery_fixture_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/images/0.4.0")
+        .join("fs-recovery.chonk")
+}
+
+/// The file squeezed before the upgrade: fully live, so its pack outlives
+/// everything that follows without a row.
+fn kept() -> Vec<u8> {
+    text(5, 20_000)
+}
+
+/// The recovery fixture, all of it from real writers: `kept` on an image
+/// without the bit (squeezed if `squeezed`), the upgrade, then the packed
+/// recipe with backfill off, so that one pack stays as the upgrade found it.
+fn build_recovery(squeezed: bool) -> Vec<u8> {
+    let f = fixture_featured(false, create_features(0));
+    file_with(&f.vol, ROOT, "kept", &kept());
+    if squeezed {
+        let report = f
+            .vol
+            .squeeze(&SqueezeOptions {
+                threads: 2,
+                level: Some(Level::Max),
+                ..SqueezeOptions::default()
+            })
+            .unwrap();
+        assert_eq!((report.packs, report.parity_bytes), (1, 0), "{report:?}");
+    }
+    let Fixture { disk, clock, vol } = f;
+    vol.close().unwrap();
+
+    // What `chonkfs upgrade` does.
+    let disk = SimDisk::from_image(disk.image());
+    let (store, _) = Store::open(
+        disk.clone(),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let percent = store.header().unwrap().settings.recovery_percent;
+    store
+        .enable_features(create_features(percent).difference(&store.features().unwrap()))
+        .unwrap();
+    store.close().unwrap();
+
+    let (disk, vol) = reopen(disk.image(), &clock);
+    packed_tree_on(Fixture { disk, clock, vol }, squeezed, false)
+}
+
+#[test]
+fn the_recovery_image_is_deterministic() {
+    assert!(build_recovery(true) == build_recovery(true));
+}
+
+#[test]
+fn reads_0_4_0_fs_recovery() {
+    let path = recovery_fixture_path();
+    if std::env::var_os("CHONKFS_REGEN_FIXTURES").is_some() && env!("CARGO_PKG_VERSION") == "0.4.0"
+    {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, build_recovery(true)).unwrap();
+    }
+    let img = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+
+    // Header: written by 0.4.0 with all three bits, closed cleanly.
+    let (store, report) = Store::open(
+        SimDisk::from_image(img.clone()),
+        OpenOptions {
+            writable: false,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    assert!(report.was_clean);
+    let h = store.header().unwrap();
+    assert_eq!(h.image_uuid, UUID);
+    assert_eq!(h.creator_version, "0.4.0");
+    assert_eq!(h.settings.recovery_percent, 5);
+    assert_eq!(
+        store.features().unwrap().describe(),
+        "packed, compressed-meta, recovery"
+    );
+
+    // fsck: clean, with the 0.2.0 recipe's counts plus `kept`, which is one
+    // file, one mapping, one chunk and one pack, with no row.
+    let mut meta = Meta::open(Arc::new(store)).unwrap();
+    assert!(!meta.repaired_on_open());
+    let r = fsck(&mut meta).unwrap();
+    assert!(r.is_ok(), "{:#?}", r.problems);
+    let s = &r.stats;
+    let (files, dirs, links, specials) = PACKED_FILES_DIRS_LINKS_SPECIALS;
+    assert_eq!(
+        (s.files, s.dirs, s.symlinks, s.specials),
+        (files + 1, dirs, links, specials)
+    );
+    let (extents, mappings, chunks, refs) = PACKED_MAPPINGS_CHUNKS;
+    assert_eq!(
+        (s.extents, s.chunk_mappings, s.chunks, s.chunk_refs),
+        (extents, mappings + 1, chunks + 1, refs + 1)
+    );
+    assert_eq!(s.packs, PACKED_PACKS + 1);
+    assert_eq!(s.dedup_saved_bytes, PACKED_DEDUP_SAVED);
+    assert_eq!(s.file_bytes, PACKED_FILE_BYTES + kept().len() as u64);
+    assert_eq!((s.recovery_rows, s.packs_unprotected), (PACKED_PACKS, 1));
+    assert!(r.metadata.coded_blocks > 0, "{:?}", r.metadata);
+    drop(meta);
+    assert_eq!(raw_blocks_left_to_compress(img.clone()), 0);
+
+    // The tree equals a fresh build of the same recipe that never squeezed.
+    let v = open_read_only(img.clone());
+    assert!(snapshot(&v) == snapshot(&open_read_only(build_recovery(false))));
+    assert!(ref_problems(&v).is_empty());
+    let file = lookup(&v, ROOT, "kept");
+    assert!(read_all(&v, file.ino, file.size) == kept());
+
+    // One small row and one of a full-size pack, so the shapes at both ends
+    // of the code are in the image. The row-less pack is the first one made.
+    let rows = recovery_rows(&v);
+    let shards: Vec<u16> = rows.iter().map(|(_, row)| row.data).collect();
+    assert!(shards.iter().any(|&k| k <= 2), "{shards:?}");
+    assert!(shards.iter().any(|&k| k >= 100), "{shards:?}");
+    assert!(rows.iter().all(|(id, _)| *id != pack_rows(&v)[0].0));
+    drop(v);
+
+    // Opens writable and keeps working: a new file, close, fsck.
+    let clock = Arc::new(ManualClock::new(chonkfs_core::testing::START));
+    let (disk, v) = reopen(img, &clock);
+    let data = lookup(&v, ROOT, "data");
+    file_with(&v, data.ino, "added", &pattern(8, 70_000));
+    v.close().unwrap();
+    let r = chonkfs_core::testing::verify_image(disk.image());
+    assert!(r.is_ok(), "{:#?}", r.problems);
+    assert_eq!(r.stats.files, files + 2);
+    assert_eq!(metadata_shape(disk.image()).0, 3);
+}
+
+/// The next squeeze of the image protects the pack the upgrade found, and
+/// nothing else changes in what fsck sees.
+#[test]
+fn squeezing_the_0_4_0_image_backfills_its_one_pack() {
+    let img = std::fs::read(recovery_fixture_path()).unwrap();
+    let before = snapshot(&open_read_only(img.clone()));
+    let clock = Arc::new(ManualClock::new(chonkfs_core::testing::START));
+    let (disk, v) = reopen(img, &clock);
+    let report = v
+        .squeeze(&SqueezeOptions {
+            threads: 2,
+            ..SqueezeOptions::default()
+        })
+        .unwrap();
+    assert_eq!(report.backfilled_packs, 1, "{report:?}");
+    assert_eq!(report.backfill_skipped, 0, "{report:?}");
+    assert!(snapshot(&v) == before);
+    v.close().unwrap();
+    let r = chonkfs_core::testing::verify_image(disk.image());
+    assert!(r.is_ok(), "{:#?}", r.problems);
+    assert_eq!(r.stats.packs_unprotected, 0);
+    assert_eq!(r.stats.recovery_rows, r.stats.packs);
 }

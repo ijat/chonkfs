@@ -8,20 +8,26 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
+use std::ops::Range;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
+use chonkfs_codec::{CodecError, recovery};
 use chonkfs_core::testing::{
-    Fixture, chunk_rows, committed_sequence, fixture_configured, force_commit, has_recovery_table,
-    image_space, is_bg_dirty, mappings, pack_rows, put_pack_row, put_recovery_bytes,
-    put_recovery_row, recovery_row_for, recovery_rows, ref_problems, reopen, set_race_hook,
-    verify_image,
+    Fixture, chunk_rows, committed_sequence, decode_pack_stored, fixture_configured, force_commit,
+    has_recovery_table, image_space, is_bg_dirty, mappings, pack_rows, put_pack_row,
+    put_recovery_bytes, put_recovery_row, recovery_row_for, recovery_rows, ref_problems, reopen,
+    set_race_hook, verify_image,
 };
-use chonkfs_core::{CoreError, ManualClock, Progress, SqueezeOptions, SqueezeReport, Volume};
+use chonkfs_core::{
+    CoreError, ManualClock, Progress, SqueezeOptions, SqueezeReport, Volume, VolumeOptions,
+};
 use chonkfs_format::{
-    CREATE_FEATURES, Checksum, DATA_START, FeatureSet, HEADER_SIZE, Header, Level, Mapping,
-    RO_COMPAT_RECOVERY, Settings, data_shards, pack_key, parity_shards,
+    CREATE_FEATURES, Checksum, ChunkId, DATA_START, FeatureSet, HEADER_SIZE, Header, Level,
+    Mapping, PackRecord, RECOVERY_SHARD_LEN, RO_COMPAT_RECOVERY, RecoveryRecord, Settings,
+    data_shards, pack_key, parity_shards,
 };
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{OpenOptions, Store};
@@ -843,4 +849,307 @@ fn the_protecting_phase_shows_only_when_there_are_candidates() {
         "bytes read against the candidates' stored bytes"
     );
     assert_eq!(phase_after(&f).0, "repacking");
+}
+
+// ---- the round trip on the golden image (C2 is enough to repair a pack) ----
+
+/// Small deterministic generator: the damage is the same on every run.
+struct Seeded(u64);
+
+impl Seeded {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        self.0 >> 33
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    /// `count` different numbers below `n`.
+    fn distinct(&mut self, count: usize, n: usize) -> Vec<usize> {
+        let mut all: Vec<usize> = (0..n).collect();
+        for i in 0..count {
+            let j = i + self.below(n - i);
+            all.swap(i, j);
+        }
+        all.truncate(count);
+        all
+    }
+}
+
+fn golden_image() -> Vec<u8> {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/images/0.4.0/fs-recovery.chonk");
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// A pack of the golden image and what it must come back as.
+struct Golden {
+    id: u64,
+    pack: PackRecord,
+    row: RecoveryRecord,
+    stored: Vec<u8>,
+    raw: Vec<u8>,
+}
+
+impl Golden {
+    fn k(&self) -> usize {
+        usize::from(self.row.data)
+    }
+
+    fn m(&self) -> usize {
+        usize::from(self.row.parity_shards)
+    }
+
+    /// Where block `index` lives on disk (data blocks first, then parity) and
+    /// how many of its bytes count: the last data block may be short.
+    fn span(&self, index: usize) -> Range<usize> {
+        let block = RECOVERY_SHARD_LEN as usize;
+        let (start, len) = if index < self.k() {
+            let at = index * block;
+            (
+                self.pack.extent.offset as usize + at,
+                block.min(self.pack.extent.len as usize - at),
+            )
+        } else {
+            (
+                self.row.parity.offset as usize + (index - self.k()) * block,
+                block,
+            )
+        };
+        start..start + len
+    }
+}
+
+/// Every row of the golden image, read through `recovery_rows`, with the
+/// pack's bytes from the undamaged image. The raw bytes are checked against
+/// the chunk ids, which nothing here computed.
+fn golden_packs(image: &[u8]) -> Vec<Golden> {
+    let (store, _) = Store::open(
+        SimDisk::from_image(image.to_vec()),
+        OpenOptions {
+            writable: false,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let store = Arc::new(store);
+    let vol = Volume::open(
+        chonkfs_meta::Meta::open(store.clone()).unwrap(),
+        VolumeOptions::default(),
+    )
+    .unwrap();
+    let packs: BTreeMap<u64, PackRecord> = pack_rows(&vol).into_iter().collect();
+    let chunks = chunk_rows(&vol);
+    let found: Vec<Golden> = recovery_rows(&vol)
+        .into_iter()
+        .map(|(id, row)| {
+            let pack = packs[&id];
+            assert!(row.binds(&pack.extent), "pack {id}");
+            let stored = store.read_extent(&pack.extent).unwrap();
+            let raw = decode_pack_stored(&pack, &stored).unwrap();
+            assert_eq!(raw.len(), pack.raw_len as usize, "pack {id}");
+            for (chunk, c) in chunks.iter().filter(|(_, c)| c.pack == id) {
+                let bytes = &raw[c.skip as usize..(c.skip + c.len) as usize];
+                assert_eq!(ChunkId::of(bytes), *chunk, "pack {id}");
+            }
+            Golden {
+                id,
+                pack,
+                row,
+                stored,
+                raw,
+            }
+        })
+        .collect();
+    assert_eq!(found.len() + 1, packs.len(), "all but the one kept pack");
+    found
+}
+
+/// What is done to an image before it is reopened.
+#[derive(Default)]
+struct Damage {
+    /// Bytes to change, as `(offset, xor mask)`.
+    flips: Vec<(usize, u8)>,
+    /// A span that fails to read, like a bad sector.
+    failing: Option<Range<usize>>,
+}
+
+impl Damage {
+    /// One bit flipped somewhere in each of `blocks`.
+    fn flip(p: &Golden, blocks: &[usize], rng: &mut Seeded) -> Self {
+        let flips = blocks
+            .iter()
+            .map(|&b| {
+                let span = p.span(b);
+                (span.start + rng.below(span.len()), 1 << rng.below(8))
+            })
+            .collect();
+        Self {
+            flips,
+            failing: None,
+        }
+    }
+
+    /// `blocks`, the first of them unreadable and the rest flipped.
+    fn fail_first_flip_rest(p: &Golden, blocks: &[usize], rng: &mut Seeded) -> Self {
+        Self {
+            failing: Some(p.span(blocks[0])),
+            ..Self::flip(p, &blocks[1..], rng)
+        }
+    }
+
+    /// Blocks `from..to` of the pack unreadable: one span, as a bad patch of
+    /// the disk would be.
+    fn fail_run(p: &Golden, from: usize, to: usize) -> Self {
+        Self {
+            flips: Vec::new(),
+            failing: Some(p.span(from).start..p.span(to - 1).end),
+        }
+    }
+}
+
+/// Damages a copy of `image`, reopens it read-only and repairs pack `p` from
+/// what the copy holds: the row and the extents come from the damaged image.
+fn repair(image: &[u8], p: &Golden, damage: &Damage) -> chonkfs_codec::Result<Vec<u8>> {
+    let mut copy = image.to_vec();
+    for &(at, mask) in &damage.flips {
+        copy[at] ^= mask;
+    }
+    let disk = SimDisk::from_image(copy);
+    if let Some(span) = &damage.failing {
+        disk.fail_reads(span.start as u64..span.end as u64, ErrorKind::Other);
+    }
+    let (store, _) = Store::open(
+        disk,
+        OpenOptions {
+            writable: false,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let store = Arc::new(store);
+    let vol = Volume::open(
+        chonkfs_meta::Meta::open(store.clone()).unwrap(),
+        VolumeOptions::default(),
+    )
+    .unwrap();
+    let (_, row) = recovery_rows(&vol)
+        .into_iter()
+        .find(|(id, _)| *id == p.id)
+        .unwrap();
+    assert_eq!(row, p.row);
+    let blocks = store.read_extent_blocks(&p.pack.extent).unwrap();
+    let parity = store.read_extent_blocks(&row.parity).unwrap();
+    assert_eq!((blocks.len(), parity.len()), (p.k(), p.m()));
+    recovery::reconstruct(&blocks, &parity, &row.hashes, &p.pack.extent)
+}
+
+#[track_caller]
+fn assert_repaired(image: &[u8], p: &Golden, damage: &Damage, what: &str) {
+    let rebuilt = repair(image, p, damage)
+        .unwrap_or_else(|e| panic!("pack {} (k {}, m {}), {what}: {e}", p.id, p.k(), p.m()));
+    assert!(rebuilt == p.stored, "pack {}, {what}: other bytes", p.id);
+    let raw = decode_pack_stored(&p.pack, &rebuilt).unwrap();
+    assert!(raw == p.raw, "pack {}, {what}: other raw bytes", p.id);
+}
+
+#[test]
+fn every_golden_pack_comes_back_from_m_damaged_blocks() {
+    let image = golden_image();
+    let packs = golden_packs(&image);
+    let mut rng = Seeded(1);
+    for p in &packs {
+        let (k, m) = (p.k(), p.m());
+        for _ in 0..3 {
+            let anywhere = rng.distinct(m, k + m);
+            let data = rng.distinct(m, k);
+            for (what, damage) in [
+                ("flips anywhere", Damage::flip(p, &anywhere, &mut rng)),
+                ("flips in the pack", Damage::flip(p, &data, &mut rng)),
+                (
+                    "a bad block and flips anywhere",
+                    Damage::fail_first_flip_rest(p, &anywhere, &mut rng),
+                ),
+                (
+                    "a bad block and flips in the pack",
+                    Damage::fail_first_flip_rest(p, &data, &mut rng),
+                ),
+            ] {
+                assert_repaired(&image, p, &damage, what);
+            }
+        }
+        let from = rng.below(k - m + 1);
+        assert_repaired(
+            &image,
+            p,
+            &Damage::fail_run(p, from, from + m),
+            "a bad run in the pack",
+        );
+        assert_repaired(&image, p, &Damage::fail_run(p, k, k + m), "all the parity");
+    }
+}
+
+#[test]
+fn m_plus_one_damaged_blocks_are_an_error_and_never_wrong_bytes() {
+    let image = golden_image();
+    let packs = golden_packs(&image);
+    let mut rng = Seeded(2);
+    for p in &packs {
+        let (k, m) = (p.k(), p.m());
+        for _ in 0..3 {
+            let blocks = rng.distinct(m + 1, k + m);
+            for damage in [
+                Damage::flip(p, &blocks, &mut rng),
+                Damage::fail_first_flip_rest(p, &blocks, &mut rng),
+            ] {
+                let r = repair(&image, p, &damage);
+                assert!(
+                    matches!(
+                        r,
+                        Err(CodecError::RecoveryTooDamaged { found, needed })
+                            if found == k - 1 && needed == k
+                    ),
+                    "pack {} (k {k}, m {m}): {:?}",
+                    p.id,
+                    r.map(|b| b.len())
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn damage_in_the_padding_after_a_pack_changes_nothing() {
+    let image = golden_image();
+    let packs = golden_packs(&image);
+    let mut rng = Seeded(3);
+    let block = RECOVERY_SHARD_LEN as usize;
+    let padded: Vec<&Golden> = packs
+        .iter()
+        .filter(|p| !(p.pack.extent.len as usize).is_multiple_of(block))
+        .collect();
+    assert!(!padded.is_empty());
+    for p in padded {
+        let end = p.pack.extent.offset as usize + p.pack.extent.len as usize;
+        let flips: Vec<(usize, u8)> = (end..end.next_multiple_of(block))
+            .map(|at| (at, 0xff))
+            .collect();
+
+        // With nothing else wrong, not one block counts as damaged: m more
+        // can still go, and the pack comes back.
+        let blocks = rng.distinct(p.m(), p.k() + p.m());
+        let mut damage = Damage::flip(p, &blocks, &mut rng);
+        damage.flips.extend(flips.iter().copied());
+        assert_repaired(&image, p, &damage, "padding and m blocks");
+        let quiet = Damage {
+            flips,
+            failing: None,
+        };
+        assert_repaired(&image, p, &quiet, "padding only");
+    }
 }

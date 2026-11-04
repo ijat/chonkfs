@@ -63,7 +63,8 @@ fn the_golden_images_are_found() {
             "0.1.0/basic.chonk",
             "0.1.0/fs-basic.chonk",
             "0.2.0/fs-packed.chonk",
-            "0.3.0/fs-meta.chonk"
+            "0.3.0/fs-meta.chonk",
+            "0.4.0/fs-recovery.chonk"
         ]
     );
 }
