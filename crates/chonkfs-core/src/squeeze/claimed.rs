@@ -24,6 +24,9 @@
 //! made on one snapshot, so an honest image can't fail it: a snapshot names each
 //! allocated block once, however the extents move and get reused around it.
 //!
+//! One more refusal rides on the same scan, as it is the same kind of row: a
+//! chunk row may not name a pack that isn't written yet ([`check_rows`]).
+//!
 //! This compares rows with rows. A row over space the allocator holds free is
 //! one row, and most frees run no scan: those are refused where they free
 //! (`Allocator::free`). What a pass may count as given back is narrower than
@@ -32,21 +35,31 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use chonkfs_format::{BLOCK_SIZE, ExtentRef, Mapping, PackRecord, decode_pack_key};
+use chonkfs_format::{
+    BLOCK_SIZE, ChunkRecord, ExtentRef, FIRST_PACK_ID, Mapping, NEXT_PACK_KEY, PackRecord,
+    decode_pack_key,
+};
 use chonkfs_store::Store;
 use redb::{ReadTransaction, ReadableTable};
 
 use crate::checked::{Checked, KeyOrder};
 use crate::error::{CoreError, Result};
-use crate::schema::{EXTMAP, PACK, RECOVERY, decode_recovery, open_optional};
+use crate::schema::{CHUNK, EXTMAP, PACK, RECOVERY, SUPER, decode_recovery, open_optional};
 
 /// A check for a scan of a whole table.
 pub(super) fn whole_table(scan: &str) -> KeyOrder {
     KeyOrder::new(scan, (Bound::Unbounded, Bound::Unbounded))
 }
 
+/// The pack id the next pack gets: every pack of `txn` has a lower one.
+pub(super) fn next_pack(txn: &ReadTransaction) -> Result<u64> {
+    let sup = txn.open_table(SUPER)?;
+    Ok(sup.get(NEXT_PACK_KEY)?.map_or(FIRST_PACK_ID, |v| v.value()))
+}
+
 /// `Corrupt` if two rows of `txn` that name space share a block: kind-1
-/// mappings, packs and, on an image with the bit (`recovery`), parity.
+/// mappings, packs and, on an image with the bit (`recovery`), parity. Or if a
+/// chunk row names a pack at or past `next_pack` ([`check_chunks`]).
 pub(crate) fn check_rows(txn: &ReadTransaction, recovery: bool) -> Result<()> {
     let mut claimed = ClaimedBlocks::default();
     if let Some(packs) = open_optional(txn, PACK)? {
@@ -56,7 +69,36 @@ pub(crate) fn check_rows(txn: &ReadTransaction, recovery: bool) -> Result<()> {
         }
     }
     claimed.claim_parity(txn, recovery)?;
-    claimed.claim_raw(txn)
+    claimed.claim_raw(txn)?;
+    check_chunks(txn)
+}
+
+/// `Corrupt` if a chunk row names a pack that isn't written yet.
+///
+/// `next_pack` is in the image, so a row can name the id a later pack will get.
+/// Its cell reads as damaged until that pack exists, so nothing remembers it,
+/// and once it reads, the row's death is credited with the pack (`gives_back`)
+/// and can leave it a live byte, so the pack stays: no ring level, and no reopen
+/// needed (S8). The ids a pass hands out are `next_pack` and up, so with this
+/// no row can name a pack of this pass or a later one.
+///
+/// Unlike a row naming a missing chunk this can't be damage, which a pass reads
+/// past: `next_pack` moves in the transaction that writes a pack and its chunks,
+/// and a row lost since leaves an id below it.
+fn check_chunks(txn: &ReadTransaction) -> Result<()> {
+    if let Some(chunks) = open_optional(txn, CHUNK)? {
+        let next = next_pack(txn)?;
+        for row in Checked::new(chunks.iter()?, whole_table("fs.chunk scan")) {
+            let (_, v) = row?;
+            let pack = ChunkRecord::decode(v.value())?.pack;
+            if pack >= next {
+                return Err(CoreError::Corrupt(format!(
+                    "a chunk names pack {pack}, and next_pack is {next}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The blocks that the extent rows of a scan name, as disjoint runs of block

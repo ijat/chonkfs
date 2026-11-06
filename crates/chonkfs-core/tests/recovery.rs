@@ -17,12 +17,12 @@ use std::time::Duration;
 
 use chonkfs_codec::{CodecError, recovery};
 use chonkfs_core::testing::{
-    Fixture, chunk_rows, committed_sequence, credit_chain, decode_pack_stored, edit_inode,
-    fixture_configured, force_commit, free_unchecked, has_failed, has_recovery_table, image_space,
-    is_bg_dirty, left_alone_memos, mappings, orphans, pack_cache_stats, pack_rows, put_chunk_row,
-    put_mapping_row, put_pack_row, put_recovery_bytes, put_recovery_row, recovery_row_for,
-    recovery_rows, ref_problems, remove_chunk_row, reopen, set_next_pack, set_race_hook,
-    try_force_commit, verify_image, write_extent,
+    ChainLink, Fixture, chunk_rows, committed_sequence, credit_chain, decode_pack_stored,
+    edit_inode, fixture_configured, force_commit, free_unchecked, has_failed, has_recovery_table,
+    image_space, is_bg_dirty, left_alone_memos, mappings, orphans, pack_cache_stats, pack_rows,
+    put_chunk_row, put_mapping_row, put_pack_row, put_recovery_bytes, put_recovery_row,
+    recovery_row_for, recovery_rows, ref_problems, remove_chunk_row, reopen, reversed_chains,
+    set_next_pack, set_race_hook, try_force_commit, verify_image, write_extent,
 };
 use chonkfs_core::{
     CoreError, ManualClock, Progress, SqueezeOptions, SqueezeReport, Volume, VolumeOptions,
@@ -2118,12 +2118,14 @@ fn where_a_chain_stops_does_not_depend_on_the_thread_count() {
     assert!(image(1) == image(4), "the images differ");
 }
 
-/// What stays: the cell after the last pack is remembered, so a mount doesn't
-/// read it again, and an open moves the chain one link, on a pack that is old by
-/// then. Later cells find nothing to drain behind, so they are read too early
-/// and count as damaged until the open after. The link before goes each time.
+/// What stays, in scan order: the cell after the last pack is remembered, so a
+/// mount doesn't read it again, and an open moves the chain one link, on a pack
+/// that is old by then. Later cells find nothing to drain behind, so they are
+/// read too early and count as damaged until the open after. The link before
+/// goes each time. Laid out the other way round a chain needs no open:
+/// `a_chain_laid_out_backwards_moves_a_link_a_pass_and_levels_at_the_ring`.
 #[test]
-fn a_chain_moves_one_link_per_open() {
+fn a_chain_in_scan_order_moves_one_link_per_open() {
     let cells = 8;
     let f = credit_chain(cells);
     let o = SqueezeOptions::default();
@@ -2141,6 +2143,52 @@ fn a_chain_moves_one_link_per_open() {
         assert_eq!(r.skipped_damaged, cells - link, "link {link}: {r:?}");
         assert_eq!(pack_rows(&vol).len(), packs, "link {link}");
         image = disk.image();
+    }
+}
+
+/// What stays, the other way round: a cell scanned before the link it needs
+/// reads as damaged, and only a cell read and left alone is remembered, so the
+/// next pass of the same open reads it, on a pack older than that pass. The link
+/// before goes each time, and what it frees comes back with the ring, so the
+/// image levels.
+#[test]
+fn a_chain_laid_out_backwards_moves_a_link_a_pass_and_levels_at_the_ring() {
+    let links = 14;
+    let f = reversed_chains(links, 1, ChainLink::Chunk);
+    let v = &f.vol;
+    let packs = pack_rows(v).len();
+    let mut sizes = vec![f.disk.image().len()];
+    for link in 1..=links {
+        let r = v.squeeze(&service_like()).unwrap();
+        assert_eq!((r.packs, r.left_alone), (1, 0), "link {link}: {r:?}");
+        assert_eq!(r.skipped_damaged, links - link, "link {link}: {r:?}");
+        assert_eq!(pack_rows(v).len(), packs, "link {link}");
+        sizes.push(f.disk.image().len());
+    }
+    let level = sizes[ROOT_RING_LEN];
+    assert!(
+        sizes[ROOT_RING_LEN..].iter().all(|&s| s == level),
+        "{sizes:?}"
+    );
+}
+
+/// S8: a chunk row can name a pack that isn't written yet, as `next_pack` is in
+/// the image. Scanned before that pack exists its cell counts as damaged, so
+/// nothing remembers it; on the next pass it spends a pack and leaves it a byte,
+/// so the ring gives nothing back: 512 links 6,995,968 -> 570,593,280 B in one
+/// open. No writer leaves such a row, as `next_pack` moves in the transaction
+/// that writes a pack and its chunks. Two links is the boundary: its one planted
+/// row names `next_pack` itself.
+#[test]
+fn a_chunk_row_at_or_past_next_pack_ends_the_pass() {
+    for (links, chains) in [(64, 1), (8, 4), (2, 1)] {
+        for o in [SqueezeOptions::default(), service_like()] {
+            let f = reversed_chains(links, chains, ChainLink::Planted);
+            let image = f.disk.image();
+            let r = f.vol.squeeze(&o);
+            assert!(matches!(r, Err(CoreError::Corrupt(_))), "{r:?}");
+            assert!(f.disk.image() == image, "the image changed");
+        }
     }
 }
 

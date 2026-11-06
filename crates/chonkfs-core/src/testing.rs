@@ -899,6 +899,135 @@ pub fn credit_chain(cells: u64) -> Fixture {
     f
 }
 
+/// How a link of [`reversed_chains`] names what it spends.
+#[derive(Clone, Copy, Debug)]
+pub enum ChainLink {
+    /// One byte of the chunk the link before becomes, as in [`credit_chain`].
+    /// The link before goes when this one moves.
+    Chunk,
+    /// S8: a chunk row planted in advance, whatever its id, one byte short of
+    /// the pack the link before will get. `next_pack` is in the image, so that
+    /// id is known. The row reads once that pack exists, its death credits all
+    /// but one block, and the byte left keeps the pack there for good.
+    Planted,
+}
+
+/// `chains` chains of `links` cells of 1 MiB, each cell a raw row of its own,
+/// one row spending the link before and rows of two chunks that stay. The files
+/// are laid out in reverse link order, so a pass scans a link before the one it
+/// needs, finds it damaged and remembers nothing, and the next pass reads it
+/// with the pack it needs older than the pass: one link per chain per pass.
+///
+/// # Panics
+///
+/// On any setup failure; this is test scaffolding.
+#[allow(clippy::expect_used)]
+pub fn reversed_chains(links: u64, chains: u64, link: ChainLink) -> Fixture {
+    const CELL: usize = MAX_PACK_RAW_LEN as usize;
+    let direct = |vol, bytes: &[u8]| {
+        Mapping::Direct(ExtentMapping {
+            codec: CodecId::RAW,
+            transform: TransformId::NONE,
+            logical_len: u32::try_from(bytes.len()).expect("a short row"),
+            extent: write_extent(vol, bytes),
+        })
+    };
+    let chunk = |chunk, len: usize| {
+        Mapping::Chunk(ChunkMapping {
+            chunk,
+            skip: 0,
+            logical_len: u32::try_from(len).expect("a short row"),
+        })
+    };
+    let f = fixture(false);
+    let v = &f.vol;
+    let (base, stable) = (incompressible(5, CELL), incompressible(7, 16));
+    let firsts: Vec<_> = (0..chains)
+        .map(|k| incompressible(6000 + k, CELL))
+        .collect();
+    let seeds = [&base, &stable].into_iter().chain(&firsts);
+    for (n, bytes) in seeds.enumerate() {
+        let ino = crafted_file(v, &format!("seed{n}"));
+        for (i, part) in bytes.chunks(crate::MAX_IO).enumerate() {
+            let at = (i * crate::MAX_IO) as u64;
+            v.write(Ino(ino), None, at, part).expect("write");
+        }
+    }
+    v.commit_now().expect("commit");
+    v.squeeze(&SqueezeOptions {
+        level: Some(Level::None),
+        ..SqueezeOptions::default()
+    })
+    .expect("squeeze");
+    let (base_id, stable_id) = (ChunkId::of(&base), ChunkId::of(&stable));
+    let rows = chunk_rows(v);
+    for (id, rec) in &rows {
+        if *id == base_id || *id == stable_id {
+            let refcount = rec.refcount + (links + 1) * chains;
+            put_chunk_row(v, id, &ChunkRecord { refcount, ..*rec });
+        }
+    }
+    let next = next_pack(v).expect("a pack");
+    let pack_of = |first: &[u8]| {
+        let id = ChunkId::of(first);
+        rows.iter()
+            .find(|r| r.0 == id)
+            .expect("a first cell")
+            .1
+            .pack
+    };
+    let rest = CELL - 17 - stable.len();
+    // Every link's rows first: the bytes of one decide the id the next names.
+    let mut cells = Vec::new();
+    for (k, first) in (0u64..).zip(&firsts) {
+        let (mut before, mut before_first) = (ChunkId::of(first), first[0]);
+        for i in 1..=links {
+            let own = incompressible(100_000 * (k + 1) + i, 16);
+            let spends = match link {
+                ChainLink::Chunk => before,
+                ChainLink::Planted => {
+                    let id = ChunkId::of(format!("planted {i} {k}").as_bytes());
+                    // Each pass writes one pack per chain, in chain order.
+                    let pack = match i {
+                        1 => pack_of(first),
+                        _ => next + (i - 2) * chains + k,
+                    };
+                    let len = u32::try_from(CELL - 1).expect("a cell");
+                    put_chunk_row(
+                        v,
+                        &id,
+                        &ChunkRecord {
+                            pack,
+                            skip: 0,
+                            len,
+                            refcount: 1,
+                        },
+                    );
+                    id
+                }
+            };
+            cells.push((i, k, own.clone(), spends));
+            let mut bytes = own;
+            bytes.push(before_first);
+            bytes.extend_from_slice(&stable);
+            bytes.extend_from_slice(&base[..rest]);
+            (before, before_first) = (ChunkId::of(&bytes), bytes[0]);
+        }
+    }
+    cells.sort_by_key(|&(i, k, ..)| (std::cmp::Reverse(i), k));
+    for (i, k, own, spends) in cells {
+        let ino = crafted_file(v, &format!("cell{i:07}-{k}"));
+        put_mapping_row(v, ino, 0, &direct(v, &own));
+        put_mapping_row(v, ino, 16, &chunk(spends, 1));
+        put_mapping_row(v, ino, 17, &chunk(stable_id, stable.len()));
+        let at = 17 + stable.len() as u64;
+        put_mapping_row(v, ino, at, &chunk(base_id, rest));
+        edit_inode(v, ino, |r| r.size = CELL as u64);
+    }
+    force_commit(v);
+    f
+}
+
 /// How many squeeze units and how many packs the volume remembers leaving
 /// alone.
 ///

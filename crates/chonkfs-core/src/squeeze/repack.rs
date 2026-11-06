@@ -47,8 +47,8 @@ use std::sync::{Arc, PoisonError};
 
 use chonkfs_codec::{Class, detect};
 use chonkfs_format::{
-    BLOCK_SIZE, ChunkId, ChunkMapping, ChunkRecord, ExtentRef, FIRST_PACK_ID, NEXT_PACK_KEY,
-    PackRecord, decode_chunk_key, decode_pack_key, pack_key,
+    BLOCK_SIZE, ChunkId, ChunkMapping, ChunkRecord, ExtentRef, PackRecord, decode_chunk_key,
+    decode_pack_key, pack_key,
 };
 use redb::{ReadTransaction, ReadableTable};
 
@@ -56,12 +56,12 @@ use crate::checked::Checked;
 use crate::data::{Fresh, PackedView};
 use crate::error::{CoreError, Result};
 use crate::release::drop_live_bytes;
-use crate::schema::{RECOVERY, SUPER, Tables, find_chunk, find_pack, find_recovery, open_optional};
+use crate::schema::{RECOVERY, Tables, find_chunk, find_pack, find_recovery, open_optional};
 use crate::volume::{Outcome, Shared};
 
 use super::SqueezeReport;
 use super::apply::{WrittenPack, insert_recovery, packed_tables, take_pack_id, write_pack};
-use super::claimed::{ClaimedBlocks, PassStart, whole_table};
+use super::claimed::{ClaimedBlocks, PassStart, next_pack, whole_table};
 use super::plan::{Entry, PackPlan, SMALL_MAX, SOLID_MAX_SWAPS, SOLID_MIN};
 use super::worker::PackBytes;
 
@@ -534,7 +534,5 @@ fn move_chunks(
 /// The pack id the next pack of this pass gets: packs below it existed
 /// before the pass.
 pub(super) fn first_new_pack(shared: &Shared) -> Result<u64> {
-    let txn = shared.read_txn()?;
-    let sup = txn.open_table(SUPER)?;
-    Ok(sup.get(NEXT_PACK_KEY)?.map_or(FIRST_PACK_ID, |v| v.value()))
+    next_pack(&shared.read_txn()?)
 }
