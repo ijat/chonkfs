@@ -29,11 +29,10 @@
 //! left alone aren't looked at again until their live bytes change, for as
 //! long as the volume stays open.
 //!
-//! The scan ends the pass with `Corrupt` if two pack rows share a block
+//! The scan ends the pass with `Corrupt` if two rows share a block
 //! ([`ClaimedBlocks`]).
 
 use std::collections::BTreeMap;
-use std::ops::Bound;
 use std::sync::{Arc, PoisonError};
 
 use chonkfs_codec::{Class, detect};
@@ -43,7 +42,7 @@ use chonkfs_format::{
 };
 use redb::{ReadTransaction, ReadableTable};
 
-use crate::checked::{Checked, KeyOrder};
+use crate::checked::Checked;
 use crate::data::{Fresh, PackedView};
 use crate::error::{CoreError, Result};
 use crate::release::drop_live_bytes;
@@ -52,6 +51,7 @@ use crate::volume::{Outcome, Shared};
 
 use super::SqueezeReport;
 use super::apply::{WrittenPack, insert_recovery, packed_tables, take_pack_id, write_pack};
+use super::claimed::{ClaimedBlocks, whole_table};
 use super::plan::{Entry, PackPlan, SMALL_MAX, SOLID_MAX_SWAPS, SOLID_MIN};
 use super::worker::PackBytes;
 
@@ -87,75 +87,18 @@ struct Builder {
 /// A chunk of a pack: its id and row.
 pub(super) type PackChunk = (ChunkId, ChunkRecord);
 
-/// A check for a scan of a whole table.
-pub(super) fn whole_table(scan: &str) -> KeyOrder {
-    KeyOrder::new(scan, (Bound::Unbounded, Bound::Unbounded))
-}
-
 /// Bytes `len` takes in the image: whole blocks.
 fn in_blocks(len: u64) -> u64 {
     len.div_ceil(BLOCK_SIZE).saturating_mul(BLOCK_SIZE)
 }
 
-/// The blocks that the extent rows of a scan name, as disjoint runs of block
-/// numbers (start to end). Honest rows never share a block, whatever the
-/// sizes: extents are allocated in whole blocks. Rows that do (a crafted
-/// image) would each be read, moved and given parity again, for as long as
-/// there are rows, so the pass ends with `Corrupt` (D9) at the first one.
-///
-/// It compares blocks, not bytes or sums of bytes: a row costs its reader a
-/// whole block of parity however short its extent is, and what repack writes
-/// follows the raw bytes behind the extent, which no sum of stored lengths sees.
-///
-/// A scan claims every row of the table, not only the packs it lists: what
-/// is a candidate changes from pass to pass (`live_bytes`, `next_pack`, a row
-/// that binds), and the rule that needs no argument about those is that no
-/// two rows share a block.
-///
-/// Memory is one entry per run, so at most one per row: nothing in the format
-/// caps the rows of `fs.pack`, and the preflight reads 512 at most. Rows that
-/// alias cost nothing, as the first ends the scan. Disjoint rows cost about what
-/// the candidate lists beside this already do.
-#[derive(Debug, Default)]
-pub(super) struct ClaimedBlocks {
-    runs: BTreeMap<u64, u64>,
-}
-
-impl ClaimedBlocks {
-    /// Records the blocks of `extent`; `Corrupt` if a row before it named one
-    /// of them. An offset off the block grid can't be read, and still claims
-    /// the blocks it touches.
-    pub fn claim(&mut self, extent: &ExtentRef) -> Result<()> {
-        let mut start = extent.offset / BLOCK_SIZE;
-        let mut end = extent
-            .offset
-            .saturating_add(u64::from(extent.len))
-            .div_ceil(BLOCK_SIZE);
-        if let Some((&from, &to)) = self.runs.range(..end).next_back() {
-            if to > start {
-                return Err(CoreError::Corrupt(format!(
-                    "two rows share blocks at offset {}: extents overlap",
-                    start.max(from).saturating_mul(BLOCK_SIZE)
-                )));
-            }
-            if to == start {
-                self.runs.remove(&from);
-                start = from;
-            }
-        }
-        if let Some(to) = self.runs.remove(&end) {
-            end = to;
-        }
-        self.runs.insert(start, end);
-        Ok(())
-    }
-}
-
 /// Packs worth repacking: those older than the pass (`id < before`) that
 /// are at most half live, in id order, with their chunks in pack order.
-/// One snapshot, closed before anything is applied. Fails with `Corrupt` if
-/// two pack rows share a block ([`ClaimedBlocks`]). A pack left alone because
-/// moving it would make it bigger isn't listed until its live bytes change.
+/// One snapshot, closed before anything is applied. If any are listed, fails
+/// with `Corrupt` if two rows that name space share a block ([`ClaimedBlocks`]):
+/// a pack that goes frees its extent and its parity, and these rows are gone
+/// before backfill's scan could see them. A pack left alone isn't listed until
+/// its live bytes change.
 pub(super) fn candidates(shared: &Shared, before: u64) -> Result<Vec<(u64, Vec<PackChunk>)>> {
     let txn = shared.read_txn()?;
     let view = PackedView::open(&txn)?;
@@ -183,6 +126,8 @@ pub(super) fn candidates(shared: &Shared, before: u64) -> Result<Vec<(u64, Vec<P
     if sparse.is_empty() {
         return Ok(Vec::new());
     }
+    claimed.claim_parity(&txn, shared.recovery)?;
+    claimed.claim_raw(&txn)?;
     for row in Checked::new(chunks.iter()?, whole_table("fs.chunk scan")) {
         let (k, v) = row?;
         let rec = ChunkRecord::decode(v.value())?;
@@ -376,8 +321,10 @@ impl Source {
     /// The pack `id` as `txn` has it, with `here`, its chunks. A pack whose
     /// chunks don't add up to its live bytes never empties, so moving them
     /// frees nothing (`check` reports it; only a crafted image has one). Parity
-    /// counts only behind a row that binds: another row says nothing about
-    /// this pack, and could name any extent.
+    /// counts only behind a row that binds: a row is only ever freed with the
+    /// pack it binds to. `binds` says nothing about the extent the row names,
+    /// but the scan claimed every row's parity, so these blocks are this row's
+    /// alone.
     fn read(
         txn: &ReadTransaction,
         view: &PackedView,
@@ -547,63 +494,4 @@ pub(super) fn first_new_pack(shared: &Shared) -> Result<u64> {
     let txn = shared.read_txn()?;
     let sup = txn.open_table(SUPER)?;
     Ok(sup.get(NEXT_PACK_KEY)?.map_or(FIRST_PACK_ID, |v| v.value()))
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use chonkfs_format::Checksum;
-
-    use super::*;
-
-    fn extent(offset: u64, len: u32) -> ExtentRef {
-        ExtentRef {
-            slice_id: 0,
-            len,
-            offset,
-            checksum: Checksum::of(&[]),
-        }
-    }
-
-    const B: u64 = BLOCK_SIZE;
-
-    #[test]
-    fn neighbouring_extents_are_disjoint_in_any_order() {
-        let mut c = ClaimedBlocks::default();
-        for (block, len) in [(5, 4096), (3, 1), (4, 1), (7, 8192), (6, 4096), (20, 4097)] {
-            c.claim(&extent(block * B, len)).unwrap();
-        }
-        // 3-8 merged, 20-21 apart.
-        assert_eq!(c.runs.len(), 2);
-    }
-
-    #[test]
-    fn one_shared_block_is_an_overlap_whatever_the_lengths() {
-        for (a, b) in [
-            ((10 * B, 1), (10 * B, 1)),
-            ((10 * B, 4097), (11 * B, 1)),
-            ((11 * B, 1), (10 * B, 4097)),
-            ((10 * B, 3 * 4096), (11 * B, 1)),
-            ((11 * B, 1), (10 * B, 3 * 4096)),
-            // Off the grid, inside one block: disjoint in bytes.
-            ((10 * B, 1), (10 * B + 1, 1)),
-            ((10 * B + 100, 1), (10 * B + 200, 1)),
-        ] {
-            let mut c = ClaimedBlocks::default();
-            c.claim(&extent(a.0, a.1)).unwrap();
-            let e = c.claim(&extent(b.0, b.1));
-            assert!(
-                matches!(e, Err(CoreError::Corrupt(_))),
-                "{a:?} {b:?}: {e:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn extents_at_the_end_of_the_offset_range_do_not_overflow() {
-        let mut c = ClaimedBlocks::default();
-        c.claim(&extent(u64::MAX - 1, u32::MAX)).unwrap();
-        let e = c.claim(&extent(u64::MAX, 1));
-        assert!(matches!(e, Err(CoreError::Corrupt(_))), "{e:?}");
-    }
 }

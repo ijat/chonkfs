@@ -16,18 +16,20 @@ use std::sync::{Arc, Mutex};
 
 use chonkfs_codec::{CodecError, recovery};
 use chonkfs_core::testing::{
-    Fixture, chunk_rows, committed_sequence, decode_pack_stored, fixture_configured, force_commit,
-    has_recovery_table, image_space, is_bg_dirty, mappings, pack_rows, put_chunk_row, put_pack_row,
-    put_recovery_bytes, put_recovery_row, recovery_row_for, recovery_rows, ref_problems, reopen,
-    set_next_pack, set_race_hook, try_force_commit, verify_image,
+    Fixture, chunk_rows, committed_sequence, decode_pack_stored, edit_inode, fixture_configured,
+    force_commit, has_recovery_table, image_space, is_bg_dirty, mappings, pack_rows, put_chunk_row,
+    put_mapping_row, put_pack_row, put_recovery_bytes, put_recovery_row, recovery_row_for,
+    recovery_rows, ref_problems, reopen, set_next_pack, set_race_hook, try_force_commit,
+    verify_image, write_extent,
 };
 use chonkfs_core::{
     CoreError, ManualClock, Progress, SqueezeOptions, SqueezeReport, Volume, VolumeOptions,
 };
 use chonkfs_format::{
-    CREATE_FEATURES, Checksum, ChunkId, ChunkRecord, DATA_START, ExtentRef, FeatureSet,
-    HEADER_SIZE, Header, Level, Mapping, PackRecord, RECOVERY_SHARD_LEN, RO_COMPAT_RECOVERY,
-    RecoveryRecord, Settings, data_shards, pack_key, parity_shards,
+    CREATE_FEATURES, Checksum, ChunkId, ChunkMapping, ChunkRecord, CodecId, DATA_START,
+    ExtentMapping, ExtentRef, FeatureSet, HEADER_SIZE, Header, Level, Mapping, PackRecord,
+    RECOVERY_SHARD_LEN, RO_COMPAT_RECOVERY, ROOT_RING_LEN, RecoveryRecord, Settings, TransformId,
+    data_shards, pack_key, parity_shards,
 };
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{OpenOptions, Store};
@@ -1093,6 +1095,283 @@ fn aliases_of_a_small_compressed_pack_are_refused_by_repack() {
     }
     set_next_pack(v, Some(id + 51));
     assert_refused(&f, &service_like());
+}
+
+/// Packs that are all but dead, one per squeeze, each with its parity: the
+/// first chunk of `n` packs stays live.
+fn sparse_packs(v: &Volume, n: u64) {
+    for p in 0..n {
+        for i in 0..4 {
+            file(v, ROOT, &format!("p{p}-{i}"), &noise(p * 10 + i, 40_000));
+        }
+        v.commit_now().unwrap();
+        assert_eq!(v.squeeze(&opts(Level::None)).unwrap().packs, 1);
+    }
+    for p in 0..n {
+        for i in 0..3 {
+            let name = format!("p{p}-{i}");
+            v.unlink(&CTX, ROOT, name.as_bytes()).unwrap();
+        }
+    }
+    v.commit_now().unwrap();
+}
+
+/// A refused pass frees nothing, so the ring can turn and the image opens
+/// writable (the lockout F8 describes needs a double free in the pending list).
+fn assert_still_writable(f: &Fixture) {
+    for _ in 0..=ROOT_RING_LEN {
+        try_force_commit(&f.vol).unwrap();
+    }
+    let opened = Store::open(
+        SimDisk::from_image(f.disk.image()),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    );
+    assert!(opened.is_ok(), "{:?}", opened.err());
+}
+
+/// F9: repack runs first and removes the rows, so backfill's scan can't be what
+/// catches sparse packs sharing a parity extent.
+#[test]
+fn sparse_packs_sharing_parity_are_refused_before_repack_frees_it() {
+    let f = protected(5);
+    let v = &f.vol;
+    sparse_packs(v, 2);
+    let rows = recovery_rows(v);
+    let (other, row) = rows[1].clone();
+    put_recovery_row(
+        v,
+        other,
+        &RecoveryRecord {
+            parity: rows[0].1.parity,
+            ..row
+        },
+    );
+    assert_refused(&f, &service_like());
+    assert_still_writable(&f);
+}
+
+/// The same when only one pack is sparse, and when no backfill follows.
+#[test]
+fn a_sparse_pack_sharing_parity_with_a_full_pack_is_refused() {
+    let f = protected(5);
+    let v = &f.vol;
+    file(v, ROOT, "full", &noise(99, 160_000));
+    v.commit_now().unwrap();
+    assert_eq!(v.squeeze(&opts(Level::None)).unwrap().packs, 1);
+    sparse_packs(v, 1);
+    let rows = recovery_rows(v);
+    let (full, sparse) = (rows[0].clone(), rows[1].clone());
+    put_recovery_row(
+        v,
+        sparse.0,
+        &RecoveryRecord {
+            parity: full.1.parity,
+            ..sparse.1
+        },
+    );
+    assert_refused(
+        &f,
+        &SqueezeOptions {
+            backfill: false,
+            ..service_like()
+        },
+    );
+}
+
+/// D9 at repack's scan: a row that doesn't decode, of a pack repack doesn't
+/// touch, ends the pass before it moves anything.
+#[test]
+fn a_row_that_does_not_decode_ends_repack_before_it_writes() {
+    let f = protected(5);
+    let v = &f.vol;
+    sparse_packs(v, 1);
+    put_recovery_bytes(v, pack_key(1 << 40).as_slice(), b"not a row");
+    force_commit(v);
+    let (seq, chunks, packs) = (committed_sequence(v), chunk_rows(v), pack_rows(v));
+    let r = v.squeeze(&SqueezeOptions {
+        backfill: false,
+        ..service_like()
+    });
+    assert!(matches!(r, Err(CoreError::Corrupt(_))), "{r:?}");
+    assert_eq!(committed_sequence(v), seq);
+    assert_eq!((chunk_rows(v), pack_rows(v)), (chunks, packs));
+    assert!(!is_bg_dirty(v));
+}
+
+/// Kind-1 rows that all name windows of one pool of blocks: `cells` 1 MiB
+/// units of a file, each window with its own valid checksum, each cell different
+/// so dedup finds nothing. Only the shared rows justify the packs they'd become.
+fn aliased_raw_rows(v: &Volume, name: &str, cells: u64) {
+    let pool = noise(11, MIB);
+    let base = write_extent(v, &pool);
+    let ino = touch(v, ROOT, name);
+    let window = 64 * 1024;
+    let mut x = 0x1234_5678_9ABC_DEF1u64;
+    for cell in 0..cells {
+        for j in 0..16 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let block = x % 241;
+            let at = block as usize * 4096;
+            let bytes = &pool[at..at + window];
+            let extent = ExtentRef {
+                offset: base.offset + block * 4096,
+                len: window as u32,
+                checksum: Checksum::of(bytes),
+                ..base
+            };
+            put_mapping_row(
+                v,
+                ino.0,
+                cell * MIB as u64 + j * window as u64,
+                &Mapping::Direct(ExtentMapping {
+                    codec: CodecId::RAW,
+                    transform: TransformId::NONE,
+                    logical_len: window as u32,
+                    extent,
+                }),
+            );
+        }
+    }
+    edit_inode(v, ino.0, |r| r.size = cells * MIB as u64);
+}
+
+/// S5: nothing but `fs.extmap` says these blocks are shared, in `chonkfs
+/// squeeze`'s pass and the service's.
+#[test]
+fn raw_rows_sharing_blocks_are_refused_before_anything_is_written() {
+    for o in [opts(Level::None), service_like()] {
+        let f = protected(5);
+        aliased_raw_rows(&f.vol, "pool", 64);
+        assert_refused(&f, &o);
+        assert_still_writable(&f);
+    }
+}
+
+/// The check doesn't wait for the pass to reach the rows: honest files before
+/// them aren't squeezed first, and a budget that ends the pass before them can't
+/// spread the aliases over passes.
+#[test]
+fn raw_rows_sharing_blocks_are_refused_at_the_first_unit_of_the_pass() {
+    let f = protected(5);
+    let v = &f.vol;
+    file(v, ROOT, "honest", &noise(3, 300_000));
+    aliased_raw_rows(v, "pool", 4);
+    assert_refused(&f, &opts(Level::None));
+    assert_refused(
+        &f,
+        &SqueezeOptions {
+            input_budget: Some(1),
+            ..service_like()
+        },
+    );
+}
+
+/// A kind-1 row over a pack's blocks: the pack and the row would each free them.
+#[test]
+fn a_raw_row_over_a_pack_or_its_parity_is_refused() {
+    for parity in [false, true] {
+        let f = protected(5);
+        let v = &f.vol;
+        file(v, ROOT, "n", &noise(0, 40_000));
+        v.commit_now().unwrap();
+        assert_eq!(v.squeeze(&opts(Level::None)).unwrap().packs, 1);
+        let extent = if parity {
+            recovery_rows(v)[0].1.parity
+        } else {
+            pack_rows(v)[0].1.extent
+        };
+        let ino = touch(v, ROOT, "over");
+        put_mapping_row(
+            v,
+            ino.0,
+            0,
+            &Mapping::Direct(ExtentMapping {
+                codec: CodecId::RAW,
+                transform: TransformId::NONE,
+                logical_len: extent.len,
+                extent,
+            }),
+        );
+        edit_inode(v, ino.0, |r| r.size = u64::from(extent.len));
+        assert_refused(&f, &service_like());
+    }
+}
+
+/// The main path frees packs too: a unit's release empties them through its
+/// kind-2 rows, before repack's scan, and with both packs full nothing else
+/// would look. Pack `id + 1` names the blocks of pack `id`.
+#[test]
+fn packs_sharing_blocks_are_refused_before_a_unit_releases_them() {
+    let f = protected(5);
+    let v = &f.vol;
+    let raw = noise(5, 200_000);
+    let a = file(v, ROOT, "a", &raw);
+    v.commit_now().unwrap();
+    assert_eq!(v.squeeze(&opts(Level::None)).unwrap().packs, 1);
+    let (id, pack) = pack_rows(v)[0];
+    let (whole, _) = chunk_rows(v)[0];
+    let len = 150_000u32;
+    put_pack_row(
+        v,
+        id + 1,
+        &PackRecord {
+            live_bytes: len,
+            ..pack
+        },
+    );
+    let part = ChunkId::of(&raw[..len as usize]);
+    put_chunk_row(
+        v,
+        &part,
+        &ChunkRecord {
+            pack: id + 1,
+            skip: 0,
+            len,
+            refcount: 1,
+        },
+    );
+    set_next_pack(v, Some(id + 2));
+    // Each file: a raw block, so it has a unit, then a chunk of its pack.
+    let block = 65_536u32;
+    let mixed = |ino: Ino, chunk: ChunkId, end: u32, seed: u64| {
+        let extent = write_extent(v, &noise(seed, block as usize));
+        put_mapping_row(
+            v,
+            ino.0,
+            0,
+            &Mapping::Direct(ExtentMapping {
+                codec: CodecId::RAW,
+                transform: TransformId::NONE,
+                logical_len: block,
+                extent,
+            }),
+        );
+        put_mapping_row(
+            v,
+            ino.0,
+            u64::from(block),
+            &Mapping::Chunk(ChunkMapping {
+                chunk,
+                skip: block,
+                logical_len: end - block,
+            }),
+        );
+        edit_inode(v, ino.0, |r| r.size = u64::from(end));
+    };
+    mixed(a, whole, raw.len() as u32, 6);
+    mixed(touch(v, ROOT, "b"), part, len, 7);
+    assert_refused(
+        &f,
+        &SqueezeOptions {
+            backfill: false,
+            ..service_like()
+        },
+    );
 }
 
 /// F8: a double free the scans can't see, through unlink. Once the ring has

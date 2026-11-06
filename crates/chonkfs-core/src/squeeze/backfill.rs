@@ -32,7 +32,7 @@ use crate::schema::{
 use crate::volume::{Outcome, Shared};
 
 use super::apply::{packed_tables, recovery_row, recovery_table};
-use super::repack::{ClaimedBlocks, whole_table};
+use super::claimed::{ClaimedBlocks, whole_table};
 use super::worker::protect;
 
 /// A pack to protect, as the scan saw it.
@@ -54,7 +54,8 @@ pub(super) struct Candidate {
 /// No two rows may share a block ([`ClaimedBlocks`]), checked over every pack
 /// and every parity extent, not only the candidates: pack rows sharing one
 /// would each be read and given their own parity, a write without a limit the
-/// image justifies, and rows sharing a parity extent would each free it.
+/// image justifies, and rows sharing a parity extent would each free it. With
+/// candidates it checks kind-1 rows too: a stale row's parity goes back.
 pub(super) fn candidates(shared: &Shared) -> Result<Vec<Candidate>> {
     let mut claimed = ClaimedBlocks::default();
     let txn = shared.read_txn()?;
@@ -105,6 +106,9 @@ pub(super) fn candidates(shared: &Shared) -> Result<Vec<Candidate>> {
     }
     while row.is_some() {
         row = next_row(&mut claimed)?;
+    }
+    if !out.is_empty() {
+        claimed.claim_raw(&txn)?;
     }
     Ok(out)
 }

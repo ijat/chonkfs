@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex};
 use chonkfs_core::testing::{
     Fixture, committed_sequence, fixture_configured, fixture_featured, fixture_with, force_commit,
     image_space, is_bg_dirty, is_dirty, mappings, namespace_rows, pack_file_as, pack_rows,
-    recovery_rows, ref_problems, reopen, set_race_hook, verify_image, while_squeezing,
+    put_mapping_row, recovery_rows, ref_problems, reopen, set_race_hook, verify_image,
+    while_squeezing,
 };
 use chonkfs_core::{CompactReport, CoreError, SqueezeOptions, Volume};
 use chonkfs_format::{
@@ -377,6 +378,25 @@ fn parity_whose_row_went_before_the_move_is_skipped_and_the_copy_returned() {
     );
     // An unreturned copy would be a leak.
     assert_consistent(&f, "after the race");
+}
+
+/// A move frees the old extent. Two rows naming one would each free it, from
+/// a background pass that no squeeze unit or repack candidate led to (the
+/// file isn't cold yet, say), and the ring would then lock the image.
+#[test]
+fn rows_sharing_a_block_end_a_relocation_pass_before_anything_moves() {
+    let f = quiet();
+    let v = &f.vol;
+    let l = tail_layout(&f);
+    let rows = mappings(v, l.high.0);
+    put_mapping_row(v, l.small[0].0, 1 << 20, &rows[0].1);
+    force_commit(v);
+    let (seq, blocks) = (committed_sequence(v), block_offsets(v, l.high));
+    let r = v.relocate();
+    assert!(matches!(r, Err(CoreError::Corrupt(_))), "{r:?}");
+    assert_eq!(committed_sequence(v), seq);
+    assert_eq!(block_offsets(v, l.high), blocks);
+    assert!(!is_bg_dirty(v));
 }
 
 #[test]

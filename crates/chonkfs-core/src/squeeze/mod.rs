@@ -37,17 +37,22 @@
 //! Then `backfill` gives parity to the packs that have none or whose row no
 //! longer binds; a pass with nothing to backfill changes nothing.
 //!
+//! A pass claims every extent it could count as freed before it writes
+//! anything, and rows that share a block end it with `Corrupt` (`claimed`).
+//!
 //! `service` runs passes in the background of a mounted volume when it is
 //! idle (`BackgroundSqueeze`).
 
 mod apply;
 mod backfill;
+mod claimed;
 mod plan;
 mod repack;
 mod scan;
 mod service;
 mod worker;
 
+pub(crate) use self::claimed::check_rows;
 pub(crate) use self::service::{Activity, Squeezer};
 pub use self::service::{BackgroundSqueeze, BackgroundState, BackgroundStatus};
 
@@ -314,6 +319,8 @@ struct Engine<'a> {
     /// Packs with lower ids existed before this pass (repack takes only
     /// those).
     first_new_pack: u64,
+    /// Whether this pass has checked that no two rows share a block.
+    rows_checked: bool,
 }
 
 impl<'a> Engine<'a> {
@@ -342,6 +349,7 @@ impl<'a> Engine<'a> {
             squeezed: HashSet::new(),
             since_commit: 0,
             first_new_pack: repack::first_new_pack(shared)?,
+            rows_checked: false,
         })
     }
 
@@ -369,6 +377,7 @@ impl<'a> Engine<'a> {
                 let Some(data) = self.planner.read(file.ino, a, &mut self.report) else {
                     continue;
                 };
+                self.check_rows()?;
                 planned += data.len();
                 if let Some(p) = &self.opts.progress {
                     p.set_done(planned);
@@ -391,6 +400,19 @@ impl<'a> Engine<'a> {
         self.backfill(&mut planned)?;
         self.report.files_squeezed = self.squeezed.len() as u64;
         Ok(self.report)
+    }
+
+    /// Once per pass, at its first unit, so before it writes and never on an
+    /// idle pass: a unit's apply frees the raw extents it replaces, and through
+    /// a kind-2 row can empty a pack and free its parity, and those rows are
+    /// gone before repack's scan.
+    fn check_rows(&mut self) -> Result<()> {
+        if !self.rows_checked {
+            let txn = self.shared.read_txn()?;
+            check_rows(&txn, self.shared.recovery)?;
+            self.rows_checked = true;
+        }
+        Ok(())
     }
 
     /// Repacks the packs older than this pass that are at most half live,

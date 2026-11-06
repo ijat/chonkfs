@@ -262,7 +262,10 @@ impl Shared {
     }
 
     /// Every live extent that ends above `line`: kind-1 mappings, packs and
-    /// parity. One snapshot, closed before anything moves.
+    /// parity. One snapshot, closed before anything moves. A move frees the old
+    /// extent, so with anything to move, rows sharing a block end the pass with
+    /// `Corrupt` (the background service gets here with no squeeze unit, and
+    /// so with nothing else having looked at those rows).
     fn relocation_items(&self, line: u64) -> Result<Vec<Item>> {
         // Saturating: the rows come from the image.
         let high = |e: &ExtentRef| e.offset.saturating_add(u64::from(e.len)) > line;
@@ -304,6 +307,9 @@ impl Shared {
                     items.push(Item::Parity { pack, extent });
                 }
             }
+        }
+        if !items.is_empty() {
+            crate::squeeze::check_rows(&txn, self.recovery)?;
         }
         Ok(items)
     }
