@@ -159,11 +159,14 @@ pub(super) struct Unit {
 }
 
 impl Unit {
+    /// The chunks of this unit's pack, if it has one.
+    pub fn entries(&self) -> &[Entry] {
+        self.pack.as_ref().map_or(&[], |p| &p.entries)
+    }
+
     /// The chunks this unit's pack would create.
     pub fn entry_ids(&self) -> impl Iterator<Item = ChunkId> + '_ {
-        self.pack
-            .iter()
-            .flat_map(|p| p.entries.iter().map(|e| e.id))
+        self.entries().iter().map(|e| e.id)
     }
 }
 

@@ -50,7 +50,7 @@ use crate::schema::{PackedTables, Tables, find_chunk, find_inode, find_pack};
 use crate::volume::{Outcome, Shared};
 
 use super::claimed::PassStart;
-use super::plan::{Entry, Swap, Target, Unit, blocks};
+use super::plan::{Swap, Target, Unit, blocks};
 use super::worker::PackBytes;
 
 /// What one apply changed.
@@ -163,7 +163,7 @@ pub(super) fn apply(
     built: Option<PackBytes>,
     start: &PassStart,
 ) -> Result<Applied> {
-    if unit.pack.as_ref().is_none_or(|p| p.entries.is_empty()) != built.is_none() {
+    if unit.entries().is_empty() != built.is_none() {
         return Err(CoreError::Corrupt(
             "squeeze unit and its pack disagree".into(),
         ));
@@ -205,7 +205,7 @@ fn swap_rows<'s>(
     fresh: &mut Fresh<'s>,
     freed: &mut Vec<ExtentRef>,
 ) -> Result<Outcome<Applied>> {
-    let entries: &[Entry] = unit.pack.as_ref().map_or(&[], |p| &p.entries);
+    let entries = unit.entries();
     let mut applied = Applied::default();
     let mut live: Vec<&Swap> = Vec::new();
     for s in &unit.swaps {
