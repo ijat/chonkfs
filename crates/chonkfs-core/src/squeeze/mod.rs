@@ -40,7 +40,9 @@
 //! sparse file at level None grew 172 times, and a raw block beside a row naming
 //! a shared chunk wrote 1 MiB per 4 KiB of image, on images `check` calls clean.
 //! The rule compares blocks, parity aside, on the rows of the apply's own
-//! transaction. A unit it leaves alone writes nothing and commits nothing, and
+//! transaction, and only blocks in use when the pass began count: a pack written
+//! a moment ago must not pay for the next (`claimed::PassStart`). A unit it
+//! leaves alone writes nothing and commits nothing, and
 //! isn't read again until its rows change or the volume reopens (`plan`). Bytes
 //! appended to a cell whose chunk another file shares stay raw until that file
 //! lets go of it. Measured, with what stays open: DECISIONS.md, "M5 M2".
@@ -84,6 +86,7 @@ use crate::error::{CoreError, Result, vfs};
 use crate::progress::{Progress, Unit};
 use crate::volume::{Shared, Volume};
 
+use self::claimed::PassStart;
 use self::plan::Planner;
 use self::worker::{Built, Job};
 
@@ -335,9 +338,9 @@ struct Engine<'a> {
     report: SqueezeReport,
     squeezed: HashSet<u64>,
     since_commit: u64,
-    /// Packs with lower ids existed before this pass (repack takes only
-    /// those).
-    first_new_pack: u64,
+    /// What the image held before this pass wrote anything: repack takes only
+    /// packs older than the pass, and only this counts as given back.
+    start: PassStart,
     /// Whether this pass has checked that no two rows share a block.
     rows_checked: bool,
 }
@@ -367,7 +370,7 @@ impl<'a> Engine<'a> {
             report: SqueezeReport::default(),
             squeezed: HashSet::new(),
             since_commit: 0,
-            first_new_pack: repack::first_new_pack(shared)?,
+            start: PassStart::new(shared.meta.store(), repack::first_new_pack(shared)?)?,
             rows_checked: false,
         })
     }
@@ -442,12 +445,12 @@ impl<'a> Engine<'a> {
             p.phase("repacking", None, Unit::Bytes);
         }
         let mut repacker = repack::Repacker::new(self.shared);
-        for (pack, chunks) in repack::candidates(self.shared, self.first_new_pack)? {
+        for (pack, chunks) in repack::candidates(self.shared, self.start.first_new_pack)? {
             if self.opts.input_budget.is_some_and(|b| *planned >= b) {
                 break;
             }
             self.check_stop()?;
-            let (units, read) = repacker.add_pack(pack, &chunks, &mut self.report)?;
+            let (units, read) = repacker.add_pack(pack, &chunks, &self.start, &mut self.report)?;
             *planned += read;
             if let Some(p) = &self.opts.progress {
                 p.add_done(read);
@@ -637,7 +640,7 @@ impl<'a> Engine<'a> {
                 self.report.left_alone += unit.swaps.len() as u64;
                 continue;
             }
-            let applied = apply::apply(self.shared, &unit, built)?;
+            let applied = apply::apply(self.shared, &unit, built, &self.start)?;
             self.planner.forget(applied.unused.iter().copied());
             if applied.left_alone > 0 {
                 self.planner.left_alone(&unit);

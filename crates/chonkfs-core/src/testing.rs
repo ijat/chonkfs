@@ -4,15 +4,15 @@ use std::sync::Arc;
 
 use chonkfs_codec::{CodecRegistry, detect};
 use chonkfs_format::{
-    CREATE_FEATURES, ChunkId, ChunkMapping, ChunkRecord, CodecId, ExtentRef, FIRST_PACK_ID,
-    FeatureSet, InodeRecord, Level, MAX_PACK_RAW_LEN, Mapping, NEXT_PACK_KEY, PackRecord,
-    RecoveryRecord, Settings, TransformId, decode_chunk_key, decode_extmap_key, decode_pack_key,
-    extmap_key, inode_key, inode_range, pack_key,
+    CREATE_FEATURES, ChunkId, ChunkMapping, ChunkRecord, CodecId, ExtentMapping, ExtentRef,
+    FIRST_PACK_ID, FeatureSet, InodeRecord, Level, MAX_PACK_RAW_LEN, Mapping, NEXT_PACK_KEY,
+    PackRecord, RecoveryRecord, Settings, TransformId, decode_chunk_key, decode_extmap_key,
+    decode_pack_key, extmap_key, inode_key, inode_range, pack_key,
 };
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{CreateOptions, OpenOptions, Store};
-use chonkfs_vfs::{Ino, Timestamp};
+use chonkfs_vfs::{Ctx, Filesystem, Ino, OpenFlags, Timestamp};
 use redb::{ReadableDatabase, ReadableTable};
 
 pub use crate::cache::PackCacheStats;
@@ -769,6 +769,130 @@ pub fn write_extent(vol: &Volume, bytes: &[u8]) -> ExtentRef {
         .store()
         .write_extent(bytes)
         .expect("write extent")
+}
+
+/// A new empty file in the root; its inode.
+///
+/// # Panics
+///
+/// If the file can't be created.
+#[allow(clippy::expect_used)]
+pub fn crafted_file(vol: &Volume, name: &str) -> u64 {
+    let ctx = Ctx {
+        uid: OWNER.uid,
+        gid: OWNER.gid,
+        pid: 0,
+    };
+    let flags = OpenFlags {
+        read: true,
+        write: true,
+        ..OpenFlags::default()
+    };
+    let (entry, fh) = vol
+        .create(&ctx, Ino::ROOT, name.as_bytes(), 0o644, flags, true)
+        .expect("create");
+    vol.release(entry.attr.ino, fh);
+    vol.forget(entry.attr.ino, 1);
+    entry.attr.ino.0
+}
+
+/// `len` bytes that don't compress, the same for the same `seed`.
+fn incompressible(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(2).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// S7's image: a chain of cells, each of which a pass can read only after it
+/// has stored the cell before. `check` lists these rows; a real writer never
+/// names a chunk that doesn't exist.
+///
+/// Cell `i` is a file of 1 MiB: 16 bytes of its own in a raw row, and rows
+/// naming chunks: one byte of the chunk cell `i - 1` becomes, and two chunks
+/// that stay. A chunk's id is the hash of bytes the image's author chose, so
+/// those rows can be written in advance; the first cell names a real 1 MiB
+/// pack. Between the cells sits a small file holding the bytes of one of the
+/// stable chunks, which the pass finds among the chunks queued units release:
+/// it applies everything queued first, so the cell before is there when the
+/// next is read.
+///
+/// # Panics
+///
+/// On any setup failure; this is test scaffolding.
+#[allow(clippy::expect_used)]
+pub fn credit_chain(cells: u64) -> Fixture {
+    const CELL: usize = MAX_PACK_RAW_LEN as usize;
+    let direct = |vol, bytes: &[u8]| {
+        Mapping::Direct(ExtentMapping {
+            codec: CodecId::RAW,
+            transform: TransformId::NONE,
+            logical_len: u32::try_from(bytes.len()).expect("a short row"),
+            extent: write_extent(vol, bytes),
+        })
+    };
+    let chunk = |chunk, len: usize| {
+        Mapping::Chunk(ChunkMapping {
+            chunk,
+            skip: 0,
+            logical_len: u32::try_from(len).expect("a short row"),
+        })
+    };
+    let f = fixture(false);
+    let v = &f.vol;
+    let (base, first, stable) = (
+        incompressible(5, CELL),
+        incompressible(6, CELL),
+        incompressible(7, 16),
+    );
+    for (name, bytes) in [("base", &base), ("first", &first), ("stable", &stable)] {
+        let ino = crafted_file(v, name);
+        for (i, part) in bytes.chunks(crate::MAX_IO).enumerate() {
+            let at = (i * crate::MAX_IO) as u64;
+            v.write(Ino(ino), None, at, part).expect("write");
+        }
+    }
+    v.commit_now().expect("commit");
+    v.squeeze(&SqueezeOptions {
+        level: Some(Level::None),
+        ..SqueezeOptions::default()
+    })
+    .expect("squeeze");
+    let (base_id, stable_id) = (ChunkId::of(&base), ChunkId::of(&stable));
+    for (id, rec) in chunk_rows(v) {
+        if id == base_id || id == stable_id {
+            let refcount = rec.refcount + cells + 1;
+            put_chunk_row(v, &id, &ChunkRecord { refcount, ..rec });
+        }
+    }
+    let (mut before, mut before_first) = (ChunkId::of(&first), first[0]);
+    let rest = CELL - 17 - stable.len();
+    for i in 1..=cells {
+        let own = incompressible(1000 + i, 16);
+        let ino = crafted_file(v, &format!("cell{i:07}"));
+        put_mapping_row(v, ino, 0, &direct(v, &own));
+        put_mapping_row(v, ino, 16, &chunk(before, 1));
+        put_mapping_row(v, ino, 17, &chunk(stable_id, stable.len()));
+        let at = 17 + stable.len() as u64;
+        put_mapping_row(v, ino, at, &chunk(base_id, rest));
+        edit_inode(v, ino, |r| r.size = CELL as u64);
+        let mut bytes = own;
+        bytes.push(before_first);
+        bytes.extend_from_slice(&stable);
+        bytes.extend_from_slice(&base[..rest]);
+        (before, before_first) = (ChunkId::of(&bytes), bytes[0]);
+
+        let settle = crafted_file(v, &format!("settle{i:07}"));
+        put_mapping_row(v, settle, 0, &direct(v, &stable));
+        edit_inode(v, settle, |r| r.size = stable.len() as u64);
+    }
+    force_commit(v);
+    f
 }
 
 /// Writes the raw `fs.pack` row `id` → `rec`, bypassing every check (to plant

@@ -26,12 +26,14 @@
 //!
 //! This compares rows with rows. A row over space the allocator holds free is
 //! one row, and most frees run no scan: those are refused where they free
-//! (`Allocator::free`).
+//! (`Allocator::free`). What a pass may count as given back is narrower than
+//! what it may free: only blocks in use when it began ([`PassStart`]).
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use chonkfs_format::{BLOCK_SIZE, ExtentRef, Mapping, PackRecord, decode_pack_key};
+use chonkfs_store::Store;
 use redb::{ReadTransaction, ReadableTable};
 
 use crate::checked::{Checked, KeyOrder};
@@ -131,6 +133,78 @@ impl ClaimedBlocks {
     }
 }
 
+/// What the image held when a pass began, before it wrote anything: all that
+/// the growth rules may count as given back.
+///
+/// Rows are compared with rows before the pass writes, so a row can name blocks
+/// that are free then, or past the end of the extent area, and that a pack of
+/// this very pass is about to take: by the time it is read it reads, a kind-1
+/// row, a chunk row or an old pack row alike. Each pack would then pay for the
+/// next, and none of it comes back while the pass runs, as freed blocks wait for
+/// the ring: every step adds a pack.
+///
+/// Everything a pass allocates, packs, parity and metadata, comes from blocks
+/// that were free or pending when it began, or from past the end of the area,
+/// until the ring turns inside a pass. So a block counts only if it was none of
+/// those ([`held`](Self::held)), which is also what makes it come back at all:
+/// a free of space that is free or pending is refused. A chunk counts only if
+/// its pack is older than the pass too, for a pass long enough to turn the ring
+/// and reuse what it freed. The rows that remain are the rows of that moment,
+/// and those share no block (`check_rows`), so a pass's packs take at most the
+/// blocks that were in use when it began, each counted once.
+///
+/// The allocator's lists and a later snapshot aren't one view, as `check_rows`
+/// says, but what they get wrong is one way: a row a writer made after the pass
+/// began can name blocks that were free. It earns nothing and its unit waits
+/// for the next pass; nothing is refused for it.
+#[derive(Debug)]
+pub(super) struct PassStart {
+    /// Packs with lower ids existed before this pass.
+    pub first_new_pack: u64,
+    /// End of the extent area.
+    data_end: u64,
+    /// The free and pending ranges as sorted, disjoint runs (start to end):
+    /// one entry per range at most, the size of what a commit stores.
+    unused: Vec<(u64, u64)>,
+}
+
+impl PassStart {
+    /// What `store` holds now. A pass takes this before anything else.
+    pub fn new(store: &Store, first_new_pack: u64) -> Result<Self> {
+        let data_end = store.data_end()?;
+        let state = store.alloc_state()?;
+        let pending = state.pending.iter().map(|p| &p.range);
+        let mut unused: Vec<_> = state
+            .free
+            .iter()
+            .chain(pending)
+            .map(|r| (r.offset, r.offset.saturating_add(r.len)))
+            .collect();
+        unused.sort_unstable();
+        // A pending list from a crafted image needn't be disjoint.
+        unused.dedup_by(|next, run| {
+            let joins = next.0 <= run.1;
+            if joins {
+                run.1 = run.1.max(next.1);
+            }
+            joins
+        });
+        Ok(Self {
+            first_new_pack,
+            data_end,
+            unused,
+        })
+    }
+
+    /// Whether every block of `extent` was in use: below the end of the extent
+    /// area, neither free nor pending. O(log n) in the ranges.
+    pub fn held(&self, extent: &ExtentRef) -> bool {
+        let end = extent.offset.saturating_add(u64::from(extent.len));
+        let next = self.unused.partition_point(|&(_, to)| to <= extent.offset);
+        end <= self.data_end && self.unused.get(next).is_none_or(|&(from, _)| from >= end)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -187,5 +261,81 @@ mod tests {
         c.claim(&extent(u64::MAX - 1, u32::MAX)).unwrap();
         let e = c.claim(&extent(u64::MAX, 1));
         assert!(matches!(e, Err(CoreError::Corrupt(_))), "{e:?}");
+    }
+
+    /// In use: blocks 2-4 and 7. Free or pending: 5-6 and 8-9. The area ends
+    /// at block 10.
+    fn start() -> PassStart {
+        PassStart {
+            first_new_pack: 1,
+            data_end: 10 * B,
+            unused: vec![(5 * B, 7 * B), (8 * B, 10 * B)],
+        }
+    }
+
+    #[test]
+    fn a_block_counts_only_if_it_was_in_use_when_the_pass_began() {
+        let s = start();
+        for (at, len, held) in [
+            (2 * B, 4096, true),
+            (2 * B, 3 * 4096, true),
+            // One byte into the block after: a whole block of it.
+            (2 * B, 3 * 4096 + 1, false),
+            (4 * B, 4096, true),
+            (5 * B, 4096, false),
+            (6 * B, 4096, false),
+            (6 * B, 2 * 4096, false),
+            (7 * B, 4096, true),
+            (7 * B, 4097, false),
+            (9 * B, 4096, false),
+            // Past the end of the area, and across it.
+            (10 * B, 4096, false),
+            (12 * B, 4096, false),
+            (u64::MAX - 1, u32::MAX, false),
+        ] {
+            assert_eq!(s.held(&extent(at, len)), held, "{at}+{len}");
+        }
+    }
+
+    #[test]
+    fn an_area_with_nothing_free_counts_up_to_its_end() {
+        let s = PassStart {
+            unused: Vec::new(),
+            ..start()
+        };
+        assert!(s.held(&extent(9 * B, 4096)));
+        assert!(!s.held(&extent(9 * B, 4097)));
+        assert!(!s.held(&extent(10 * B, 1)));
+    }
+
+    /// The real lists: what the pass is about to take doesn't count, and what
+    /// is pending doesn't, in any order and overlapping as a crafted list may.
+    #[test]
+    fn free_and_pending_ranges_of_a_store_make_disjoint_runs() {
+        use crate::testing::{fixture, force_commit, write_extent};
+
+        let f = fixture(false);
+        let store = f.vol.shared.meta.store();
+        let a = write_extent(&f.vol, &[1; 8192]);
+        let b = write_extent(&f.vol, &[2; 4096]);
+        let c = write_extent(&f.vol, &[3; 4096]);
+        force_commit(&f.vol);
+        let before = PassStart::new(store, 1).unwrap();
+        assert!(before.held(&a) && before.held(&b) && before.held(&c));
+
+        store.free(&c).unwrap();
+        store.free(&a).unwrap();
+        let after = PassStart::new(store, 1).unwrap();
+        assert!(!after.held(&a) && !after.held(&c));
+        assert!(after.held(&b), "between two pending ranges");
+
+        store.free_unchecked(&a).unwrap();
+        let doubled = PassStart::new(store, 1).unwrap();
+        assert_eq!(
+            doubled.unused, after.unused,
+            "a range listed twice is one run"
+        );
+        let past = extent(store.data_end().unwrap(), 4096);
+        assert!(!doubled.held(&past));
     }
 }

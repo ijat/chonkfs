@@ -14,6 +14,7 @@ use std::fs;
 use std::process::Output;
 use std::time::Duration;
 
+use chonkfs_core::testing::credit_chain;
 use common::{Env, text};
 
 /// Bound for one child command; the preflight's own deadline (set below) is
@@ -33,6 +34,37 @@ fn stage(o: &Output) -> String {
         Some(c) => format!("exit {c}"),
         None => "crash: signal".into(),
     }
+}
+
+/// S7 at the shape it was found in: an image of rows written in advance, each
+/// cell's pack meant to pay for the next, offered to the real binary as a file.
+/// The preflight passes it, as it counts unreadable units and refuses none
+/// (they are what a damaged image has too), and `squeeze` went 6,897,664 ->
+/// 289,316,864 B on 256 cells in 3 s. It may spend the real pack the chain
+/// starts on, and no more.
+#[test]
+fn a_chain_of_packs_paying_for_each_other_stops_at_the_first_link() {
+    let env = Env::new();
+    let img = env.dir().join("chain.chonk");
+    let cells = 32;
+    fs::write(&img, credit_chain(cells).disk.image()).unwrap();
+    let size = || fs::metadata(&img).unwrap().len();
+    let before = size();
+
+    let mut pre = env.command();
+    pre.env("CHONKFS_PREFLIGHT_TIMEOUT", DEADLINE_SECS)
+        .args(["__preflight", "--rehearse"])
+        .arg(&img);
+    let pre = common::run_for(&mut pre, LIMIT);
+    assert_eq!(pre.status.code(), Some(0), "{}", stage(&pre));
+
+    let squeezed = env.chonkfs_for(&["squeeze".as_ref(), img.as_os_str()], LIMIT);
+    assert!(squeezed.status.success(), "{squeezed:?}");
+    let out = text(&squeezed.stdout);
+    assert!(out.contains("in 1 packs"), "{out}");
+    assert!(out.contains("1 units"), "{out}");
+    let grew = size() - before;
+    assert!(grew < 2 << 20, "the image grew {grew} B: {out}");
 }
 
 /// Seals each parked `volume` repro into an image and runs `chonkfs

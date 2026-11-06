@@ -17,8 +17,9 @@ use std::time::Duration;
 
 use chonkfs_codec::{CodecError, recovery};
 use chonkfs_core::testing::{
-    Fixture, chunk_rows, committed_sequence, decode_pack_stored, edit_inode, fixture_configured,
-    force_commit, free_unchecked, has_failed, has_recovery_table, image_space, is_bg_dirty,
+    Fixture, chunk_rows, committed_sequence, credit_chain, decode_pack_stored, edit_inode,
+    fixture_configured, force_commit, free_unchecked, has_failed, has_recovery_table, image_space,
+    is_bg_dirty,
     mappings, orphans, pack_cache_stats, pack_rows, put_chunk_row, put_mapping_row, put_pack_row,
     put_recovery_bytes, put_recovery_row, recovery_row_for, recovery_rows, ref_problems,
     remove_chunk_row, reopen, set_next_pack, set_race_hook, try_force_commit, verify_image,
@@ -1648,22 +1649,70 @@ fn parity_over_free_space_is_refused_at_the_free_and_the_ring_turns() {
     assert_still_writable(&f);
 }
 
+/// A file `ghost` of one kind-1 row, `d`, of `size` bytes.
+fn ghost(v: &Volume, d: ExtentMapping, size: u64) -> Ino {
+    let ino = touch(v, ROOT, "ghost");
+    put_mapping_row(v, ino.0, 0, &Mapping::Direct(d));
+    edit_inode(v, ino.0, |r| r.size = size);
+    force_commit(v);
+    ino
+}
+
 /// The same for a kind-1 row over free blocks that hold the bytes it hashes
-/// to: a squeeze unit reads it and frees it.
+/// to: a squeeze unit reads it and frees it. Its bytes are stored already, so
+/// the unit needs no pack and the growth rule has no say in it.
 #[test]
 fn a_raw_row_over_free_space_is_refused_at_the_free_and_the_ring_turns() {
     let f = protected(5);
     let v = &f.vol;
     let (d, bytes) = free_row(&f);
-    let ino = touch(v, ROOT, "ghost");
-    put_mapping_row(v, ino.0, 0, &Mapping::Direct(d));
-    edit_inode(v, ino.0, |r| r.size = bytes.len() as u64);
-    force_commit(v);
+    file(v, ROOT, "copy", &bytes);
+    v.commit_now().unwrap();
+    assert_eq!(v.squeeze(&opts(Level::None)).unwrap().packs, 1);
+    let ino = ghost(v, d, bytes.len() as u64);
     assert_check_lists_the_row(&f);
     let r = v.squeeze(&service_like()).unwrap();
-    assert_eq!(r.units, 2, "the row and the tail file: {r:?}");
+    assert_eq!((r.units, r.dedup_hits, r.packs), (1, 1, 0), "{r:?}");
     assert_eq!(read_all(v, ino, bytes.len() as u64), bytes);
     assert_still_writable(&f);
+}
+
+/// A row over free blocks gives nothing back, as its free is refused: its unit
+/// would write a pack that nothing pays for, and is left as it is, the tail
+/// file with it, as they share a pack. The next pass writes nothing either.
+#[test]
+fn a_raw_row_over_free_space_earns_nothing() {
+    let f = protected(5);
+    let v = &f.vol;
+    let (d, bytes) = free_row(&f);
+    let ino = ghost(v, d, bytes.len() as u64);
+    let image = f.disk.image();
+    for _ in 0..2 {
+        let r = v.squeeze(&service_like()).unwrap();
+        assert_left_alone(&f, &r, 2);
+        assert!(f.disk.image() == image, "the image changed");
+    }
+    assert_eq!(read_all(v, ino, bytes.len() as u64), bytes);
+}
+
+/// Nor over blocks waiting for the ring: they aren't this row's to give back,
+/// and they are already on their way.
+#[test]
+fn a_raw_row_over_pending_space_earns_nothing() {
+    let f = protected(5);
+    let v = &f.vol;
+    let data = noise(900, 65536);
+    let gone = file(v, ROOT, "gone", &data);
+    v.commit_now().unwrap();
+    let Mapping::Direct(d) = mappings(v, gone.0)[0].1 else {
+        panic!("a raw row")
+    };
+    v.unlink(&CTX, ROOT, b"gone").unwrap();
+    v.commit_now().unwrap();
+    let ino = ghost(v, d, data.len() as u64);
+    let r = v.squeeze(&service_like()).unwrap();
+    assert_left_alone(&f, &r, 1);
+    assert_eq!(read_all(v, ino, data.len() as u64), data);
 }
 
 /// And for a pack row, which the last unlink of its file frees unread.
@@ -2014,6 +2063,344 @@ fn windows_of_a_shared_chunk_stay_as_they_are() {
     assert_consistent(&f, "the windows are a legal image");
     let r = v.squeeze(&SqueezeOptions::default()).unwrap();
     assert_left_alone(&f, &r, cells);
+}
+
+/// S7: rows name chunks that don't exist yet, so each cell's chunk would die in
+/// the next cell and pay for its pack: 256 cells 6,889,472 -> 289,193,984 B, 1024
+/// cells 84.6x, one pass, as nothing freed comes back before the ring turns. The
+/// chain starts on the real pack it is given, and ends at the first pack of this
+/// pass it would have to spend. Past that, chunks stay missing.
+#[test]
+fn a_pack_of_this_pass_pays_for_nothing() {
+    let cells = 16;
+    for o in [SqueezeOptions::default(), service_like()] {
+        let f = credit_chain(cells);
+        let v = &f.vol;
+        let (before, packs) = (f.disk.image().len(), pack_rows(v).len());
+        let r = v.squeeze(&o).unwrap();
+        assert_eq!((r.packs, r.left_alone), (1, 1), "{r:?}");
+        assert_eq!(r.skipped_damaged, cells - 2, "{r:?}");
+        assert_eq!(pack_rows(v).len(), packs, "one went, one came");
+        let grew = f.disk.image().len() - before;
+        assert!(grew < 2 * MIB, "grew {grew}: {r:?}");
+    }
+}
+
+/// The control: one cell is not a chain, and spends a pack that was there.
+#[test]
+fn the_first_link_of_a_chain_is_paid_for_by_a_pack_that_was_there() {
+    let r = credit_chain(1)
+        .vol
+        .squeeze(&SqueezeOptions::default())
+        .unwrap();
+    assert_eq!((r.packs, r.left_alone, r.skipped_damaged), (1, 0, 0), "{r:?}");
+}
+
+/// Which pass reads which cell doesn't depend on the workers: the drain before
+/// each small file is what orders the chain.
+#[test]
+fn where_a_chain_stops_does_not_depend_on_the_thread_count() {
+    let image = |threads| {
+        let f = credit_chain(8);
+        let r = f
+            .vol
+            .squeeze(&SqueezeOptions {
+                threads,
+                ..SqueezeOptions::default()
+            })
+            .unwrap();
+        assert_eq!((r.packs, r.left_alone), (1, 1), "{r:?}");
+        f.disk.image()
+    };
+    assert!(image(1) == image(4), "the images differ");
+}
+
+/// What stays: the cell after the last pack is remembered, so a mount doesn't
+/// read it again, and an open moves the chain one link, on a pack that is old by
+/// then. Later cells find nothing to drain behind, so they are read too early
+/// and count as damaged until the open after. The link before goes each time.
+#[test]
+fn a_chain_moves_one_link_per_open() {
+    let cells = 8;
+    let f = credit_chain(cells);
+    let o = SqueezeOptions::default();
+    let r = f.vol.squeeze(&o).unwrap();
+    assert_eq!((r.packs, r.left_alone), (1, 1), "{r:?}");
+    let again = f.vol.squeeze(&o).unwrap();
+    assert_eq!((again.packs, again.left_alone), (0, 0), "{again:?}");
+
+    let packs = pack_rows(&f.vol).len();
+    let mut image = f.disk.image();
+    for link in 2..=4 {
+        let (disk, vol) = reopen(image, &f.clock);
+        let r = vol.squeeze(&o).unwrap();
+        assert_eq!(r.packs, 1, "link {link}: {r:?}");
+        assert_eq!(r.skipped_damaged, cells - link, "link {link}: {r:?}");
+        assert_eq!(pack_rows(&vol).len(), packs, "link {link}");
+        image = disk.image();
+    }
+}
+
+/// Which row of a cell names the blocks of the pack before it.
+#[derive(Clone, Copy, Debug)]
+enum Names {
+    /// Kind-1 rows, 64 KiB at a time.
+    RawRows,
+    /// A chunk in a pack row with an old id.
+    OldPackRow,
+}
+
+/// One cell: 16 bytes of its own, one stable chunk (so the pass drains before
+/// the next cell, as `credit_chain` does), and `MIB - 32` bytes of the pack
+/// before it, which is the cell before, as noise is stored raw.
+fn landing_cells(n: u64, stable: &[u8]) -> Vec<Vec<u8>> {
+    let mut cells: Vec<Vec<u8>> = Vec::new();
+    for i in 1..=n {
+        let mut c = noise(1000 + i, 16);
+        c.extend_from_slice(stable);
+        let rest = MIB - c.len();
+        match cells.last() {
+            Some(before) => c.extend_from_slice(&before[..rest]),
+            None => c.extend_from_slice(&noise(77, rest)),
+        }
+        cells.push(c);
+    }
+    cells
+}
+
+/// An image whose cells name, in advance, the blocks where the pack of the cell
+/// before is about to land. `first_pack` is where the pass puts its first pack.
+/// Returns the end of the extent area the image ended up with.
+fn landing_image(f: &Fixture, n: u64, names: Names, first_pack: u64) -> u64 {
+    let v = &f.vol;
+    let stable = noise(7, 16);
+    file(v, ROOT, "stable", &stable);
+    v.commit_now().unwrap();
+    v.squeeze(&opts(Level::None)).unwrap();
+    let stable_id = ChunkId::of(&stable);
+    let (_, rec) = chunk_rows(v)[0];
+    put_chunk_row(
+        v,
+        &stable_id,
+        &ChunkRecord {
+            refcount: rec.refcount + 2 * n,
+            ..rec
+        },
+    );
+    let direct = |extent: ExtentRef| {
+        Mapping::Direct(ExtentMapping {
+            codec: CodecId::RAW,
+            transform: TransformId::NONE,
+            logical_len: extent.len,
+            extent,
+        })
+    };
+    let chunk = |chunk, logical_len| {
+        Mapping::Chunk(ChunkMapping {
+            chunk,
+            skip: 0,
+            logical_len,
+        })
+    };
+    let old_id = 1000;
+    let cells = landing_cells(n, &stable);
+    for (i, c) in cells.iter().enumerate() {
+        let ino = touch(v, ROOT, &format!("cell{i:04}")).0;
+        put_mapping_row(v, ino, 0, &direct(write_extent(v, &c[..16])));
+        put_mapping_row(v, ino, 16, &chunk(stable_id, 16));
+        let lands = first_pack + (i.max(1) as u64 - 1) * MIB as u64;
+        match names {
+            Names::OldPackRow if i > 0 => {
+                let (id, rest) = (old_id + i as u64, (MIB - 32) as u32);
+                let extent = ExtentRef {
+                    slice_id: 0,
+                    len: MIB as u32,
+                    offset: lands,
+                    checksum: Checksum::of(&cells[i - 1]),
+                };
+                let pack = PackRecord {
+                    extent,
+                    codec: CodecId::RAW,
+                    transform: TransformId::NONE,
+                    raw_len: MIB as u32,
+                    live_bytes: rest,
+                };
+                put_pack_row(v, id, &pack);
+                let name = ChunkId::of(&id.to_le_bytes());
+                let rec = ChunkRecord {
+                    pack: id,
+                    skip: 0,
+                    len: rest,
+                    refcount: 1,
+                };
+                put_chunk_row(v, &name, &rec);
+                put_mapping_row(v, ino, 32, &chunk(name, rest));
+            }
+            _ => {
+                for from in (32..MIB).step_by(65536) {
+                    let bytes = &c[from..(from + 65536).min(MIB)];
+                    let extent = if i == 0 {
+                        write_extent(v, bytes)
+                    } else {
+                        ExtentRef {
+                            slice_id: 0,
+                            len: bytes.len() as u32,
+                            offset: lands + from as u64 - 32,
+                            checksum: Checksum::of(bytes),
+                        }
+                    };
+                    put_mapping_row(v, ino, from as u64, &direct(extent));
+                }
+            }
+        }
+        edit_inode(v, ino, |r| r.size = MIB as u64);
+        let between = touch(v, ROOT, &format!("settle{i:04}")).0;
+        put_mapping_row(v, between, 0, &direct(write_extent(v, &stable)));
+        edit_inode(v, between, |r| r.size = 16);
+    }
+    set_next_pack(v, Some(old_id + n + 1));
+    force_commit(v);
+    image_space(f.disk.image()).data_end
+}
+
+/// `landing_image` with `first_pack` where the pass will really put it: the end
+/// of the extent area, which moves a little with what the rows hold.
+fn landing_chain(n: u64, names: Names) -> Fixture {
+    let settings = Settings {
+        recovery_percent: 0,
+        ..Settings::default()
+    };
+    let mut end = 0;
+    for _ in 0..8 {
+        let f = fixture_configured(settings, with_bit());
+        let now = landing_image(&f, n, names, end);
+        if now == end {
+            return f;
+        }
+        end = now;
+    }
+    panic!("the end of the extent area doesn't settle");
+}
+
+/// S7's class, past the chunk it was found on. A row can name the blocks a pack
+/// of this pass is about to take: they are free or past the end when the pass
+/// checks its rows, so no two rows share them, and by the time the row is read
+/// it reads. `chunk.pack < first_new_pack` doesn't see either route: 64 cells of
+/// kind-1 rows went 2,052,096 -> 69,365,760 B behind it. A block that wasn't in
+/// use when the pass began gives nothing back, so the chain ends where it began.
+#[test]
+fn a_row_over_a_pack_of_this_pass_earns_nothing() {
+    for names in [Names::RawRows, Names::OldPackRow] {
+        let n = 6;
+        let f = landing_chain(n, names);
+        let before = f.disk.image().len();
+        let r = f.vol.squeeze(&SqueezeOptions::default());
+        let grew = f.disk.image().len() - before;
+        assert!(grew < 2 * MIB, "{names:?} grew {grew}: {r:?}");
+        match names {
+            Names::RawRows => {
+                let r = r.unwrap();
+                assert_eq!((r.packs, r.left_alone), (1, 1), "{r:?}");
+                assert_eq!(r.skipped_damaged, n - 2, "{r:?}");
+            }
+            // Its pack row now shares blocks with the pack of this pass, which
+            // repack's scan sees: too late for the chain, were it not for this.
+            Names::OldPackRow => assert!(matches!(r, Err(CoreError::Corrupt(_))), "{r:?}"),
+        }
+    }
+}
+
+/// And such a chain goes no further: a pass later the row and the pack it landed
+/// on are two rows sharing a block, which ends that pass before it writes.
+#[test]
+fn a_chain_of_raw_rows_ends_at_the_next_pass() {
+    let f = landing_chain(5, Names::RawRows);
+    let v = &f.vol;
+    let r = v.squeeze(&SqueezeOptions::default()).unwrap();
+    assert_eq!(r.packs, 1, "{r:?}");
+    let (image, seq) = (f.disk.image(), committed_sequence(v));
+    let r = v.squeeze(&SqueezeOptions::default());
+    assert!(matches!(r, Err(CoreError::Corrupt(_))), "{r:?}");
+    assert_eq!(committed_sequence(v), seq);
+    assert!(f.disk.image() == image, "the image changed");
+}
+
+/// Repack's credit has the same limit: a sparse pack over free blocks, which
+/// its unit could read, gives nothing back and stays.
+#[test]
+fn a_pack_row_over_free_space_gives_repack_nothing() {
+    let f = protected(5);
+    let v = &f.vol;
+    let (d, bytes) = free_row(&f);
+    let live = 30_000u32;
+    let rec = PackRecord {
+        extent: d.extent,
+        codec: CodecId::RAW,
+        transform: TransformId::NONE,
+        raw_len: bytes.len() as u32,
+        live_bytes: live,
+    };
+    let id = 50;
+    put_pack_row(v, id, &rec);
+    set_next_pack(v, Some(id + 1));
+    let name = ChunkId::of(&bytes[..live as usize]);
+    put_chunk_row(
+        v,
+        &name,
+        &ChunkRecord {
+            pack: id,
+            skip: 0,
+            len: live,
+            refcount: 1,
+        },
+    );
+    let ino = touch(v, ROOT, "ghost");
+    put_mapping_row(
+        v,
+        ino.0,
+        0,
+        &Mapping::Chunk(ChunkMapping {
+            chunk: name,
+            skip: 0,
+            logical_len: live,
+        }),
+    );
+    edit_inode(v, ino.0, |r| r.size = u64::from(live));
+    force_commit(v);
+    let r = v.squeeze(&opts(Level::None)).unwrap();
+    assert_eq!((r.repack_left_alone, r.repack_packs), (1, 0), "{r:?}");
+    assert_eq!(read_all(v, ino, u64::from(live)), bytes[..live as usize]);
+}
+
+/// And parity over free blocks is not part of what a pack gives back: a
+/// one-block pack and its parity pay for one block and one of parity; alone,
+/// its block doesn't. The control is the same pack with its parity where it is.
+#[test]
+fn parity_over_free_space_gives_repack_nothing() {
+    let moved = |plant: bool| {
+        let f = protected(5);
+        let v = &f.vol;
+        for i in 0..4 {
+            file(v, ROOT, &format!("s{i}"), &noise(i, 500));
+        }
+        v.commit_now().unwrap();
+        assert_eq!(v.squeeze(&opts(Level::None)).unwrap().packs, 1);
+        for i in 0..3 {
+            v.unlink(&CTX, ROOT, format!("s{i}").as_bytes()).unwrap();
+        }
+        v.commit_now().unwrap();
+        let (d, _) = free_row(&f);
+        if plant {
+            let (id, mut row) = recovery_rows(v)[0].clone();
+            row.parity.offset = d.extent.offset + u64::from(d.extent.len) - u64::from(row.parity.len);
+            put_recovery_row(v, id, &row);
+            force_commit(v);
+        }
+        let r = v.squeeze(&opts(Level::None)).unwrap();
+        (r.repacked_chunks, r.repack_left_alone)
+    };
+    assert_eq!(moved(false), (1, 0));
+    assert_eq!(moved(true), (0, 1));
 }
 
 /// S6 without a shared chunk: a cell of a small zstd pack of its own, refcount

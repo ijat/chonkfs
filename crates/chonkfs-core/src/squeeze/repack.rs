@@ -24,7 +24,8 @@
 //!
 //! A move should not make the image bigger: a new pack and its parity, as the
 //! worker built them, are written only if they take no more blocks than their
-//! share of the old pack gives back. A crafted image can hold a pack whose few
+//! share of the old pack gives back, of the blocks in use when the pass began
+//! (`claimed::PassStart`). A crafted image can hold a pack whose few
 //! stored blocks decode to 128 times as much that compresses to nothing at the
 //! image's level; left to run, that undoes its whole compression ratio. Packs
 //! left alone aren't looked at again until their live bytes change, for as
@@ -60,7 +61,7 @@ use crate::volume::{Outcome, Shared};
 
 use super::SqueezeReport;
 use super::apply::{WrittenPack, insert_recovery, packed_tables, take_pack_id, write_pack};
-use super::claimed::{ClaimedBlocks, whole_table};
+use super::claimed::{ClaimedBlocks, PassStart, whole_table};
 use super::plan::{Entry, PackPlan, SMALL_MAX, SOLID_MAX_SWAPS, SOLID_MIN};
 use super::worker::PackBytes;
 
@@ -180,6 +181,7 @@ impl<'a> Repacker<'a> {
         &mut self,
         pack_id: u64,
         chunks: &[PackChunk],
+        start: &PassStart,
         report: &mut SqueezeReport,
     ) -> Result<(Vec<RepackUnit>, u64)> {
         let mut out = Vec::new();
@@ -195,7 +197,7 @@ impl<'a> Repacker<'a> {
                 here.push((id, rec));
             }
         }
-        let Some(source) = Source::read(&txn, &view, pack_id, &here)? else {
+        let Some(source) = Source::read(&txn, &view, pack_id, &here, start)? else {
             return Ok((out, read));
         };
         if source.frees == 0 {
@@ -360,24 +362,27 @@ impl Source {
     /// The pack `id` as `txn` has it, with `here`, its chunks; `None` if it
     /// went since the scan. A pack whose chunks don't add up to its live bytes
     /// never empties, so moving them frees nothing (`check` reports it; only a
-    /// crafted image has one). Parity counts only behind a row that binds: a
-    /// row is only ever freed with the pack it binds to. `binds` says nothing
-    /// about the extent the row names, but the scan claimed every row's parity,
-    /// so these blocks are this row's alone.
+    /// crafted image has one). Nor does one over blocks that weren't in use
+    /// when the pass began, which may be a new pack of this repack, and parity
+    /// over such blocks counts for nothing. Parity also counts only behind a
+    /// row that binds: a row is only ever freed with the pack it binds to.
+    /// `binds` says nothing about the extent the row names, but the scan
+    /// claimed every row's parity, so these blocks are this row's alone.
     fn read(
         txn: &ReadTransaction,
         view: &PackedView,
         id: u64,
         here: &[(&ChunkId, ChunkRecord)],
+        start: &PassStart,
     ) -> Result<Option<Self>> {
         let Some(pack) = find_pack(view.pack.as_ref(), id)? else {
             return Ok(None);
         };
-        let held: u64 = here.iter().map(|(_, rec)| u64::from(rec.len)).sum();
-        let frees = if held == u64::from(pack.live_bytes) {
+        let named: u64 = here.iter().map(|(_, rec)| u64::from(rec.len)).sum();
+        let frees = if named == u64::from(pack.live_bytes) && start.held(&pack.extent) {
             let table = open_optional(txn, RECOVERY)?;
             let parity = find_recovery(table.as_ref(), id)?
-                .filter(|row| row.binds(&pack.extent))
+                .filter(|row| row.binds(&pack.extent) && start.held(&row.parity))
                 .map_or(0, |row| u64::from(row.parity.len));
             in_blocks(u64::from(pack.extent.len)) + in_blocks(parity)
         } else {
