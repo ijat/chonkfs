@@ -150,13 +150,13 @@ impl ClaimedBlocks {
 /// a free of space that is free or pending is refused. A chunk counts only if
 /// its pack is older than the pass too, for a pass long enough to turn the ring
 /// and reuse what it freed. The rows that remain are the rows of that moment,
-/// and those share no block (`check_rows`), so a pass's packs take at most the
-/// blocks that were in use when it began, each counted once.
+/// and those share no block (`check_rows`), so the packs of a pass's units take
+/// at most the blocks that were in use when it began, each counted once.
 ///
-/// The allocator's lists and a later snapshot aren't one view, as `check_rows`
-/// says, but what they get wrong is one way: a row a writer made after the pass
-/// began can name blocks that were free. It earns nothing and its unit waits
-/// for the next pass; nothing is refused for it.
+/// The allocator's lists and a later snapshot aren't one view, which is why
+/// nothing is refused for this, unlike rows sharing a block. What they get
+/// wrong is one way: a row a writer made after the pass began can name blocks
+/// that were free. It earns nothing, and its unit waits for the next pass.
 #[derive(Debug)]
 pub(super) struct PassStart {
     /// Packs with lower ids existed before this pass.

@@ -25,11 +25,11 @@
 //! A move should not make the image bigger: a new pack and its parity, as the
 //! worker built them, are written only if they take no more blocks than their
 //! share of the old pack gives back, of the blocks in use when the pass began
-//! (`claimed::PassStart`). A crafted image can hold a pack whose few
-//! stored blocks decode to 128 times as much that compresses to nothing at the
-//! image's level; left to run, that undoes its whole compression ratio. Packs
-//! left alone aren't looked at again until their live bytes change, for as
-//! long as the volume stays open (`memo`).
+//! (`claimed::PassStart`). A crafted image can hold a pack whose few stored
+//! blocks decode to 128 times as much that compresses to nothing at the image's
+//! level; left to run, that undoes its whole compression ratio. Packs left alone
+//! aren't looked at again until their live bytes change, for as long as the
+//! volume stays open (`memo`).
 //!
 //! The share isn't a bound on a pack split over units. It is worked out on the
 //! live bytes left, so if one unit is written and another left alone, the rest
