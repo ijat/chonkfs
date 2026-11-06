@@ -740,6 +740,21 @@ pub fn next_pack(vol: &Volume) -> Option<u64> {
     t.get(NEXT_PACK_KEY).expect("get").map(|v| v.value())
 }
 
+/// Queues `extent` for freeing with no check: the double free in the pending
+/// list an image can arrive with, which `Store::free` no longer makes.
+///
+/// # Panics
+///
+/// On a read-only or failed store.
+#[allow(clippy::expect_used)]
+pub fn free_unchecked(vol: &Volume, extent: &ExtentRef) {
+    vol.shared
+        .meta
+        .store()
+        .free_unchecked(extent)
+        .expect("queue free");
+}
+
 /// Writes `bytes` to a new extent of the store, as a crafted pack's body; it
 /// becomes durable with the next commit and counts as a leak until some row
 /// names it.

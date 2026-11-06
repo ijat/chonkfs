@@ -522,10 +522,26 @@ impl Store {
 
     /// Releases an extent. Its space is reused only after every root that
     /// may still reference it has left the rollback ring.
+    ///
+    /// An extent over space that is free or waiting for the ring is refused
+    /// with [`StoreError::AllocatorCorrupt`], changing nothing: only a crafted
+    /// row asks for that. A caller may log it and go on, as the space is free
+    /// either way.
     pub fn free(&self, r: &ExtentRef) -> Result<()> {
         let mut g = self.lock_writable()?;
         let freed_in = g.header.sequence + 1;
         g.alloc.free(r.offset, u64::from(r.len), freed_in)
+    }
+
+    /// Like [`free`](Self::free) with no check: leaves the double free in the
+    /// pending list that an image from an older build or a crafted file can
+    /// arrive with, which `free` no longer produces.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn free_unchecked(&self, r: &ExtentRef) -> Result<()> {
+        let mut g = self.lock_writable()?;
+        let freed_in = g.header.sequence + 1;
+        g.alloc.free_unchecked(r.offset, u64::from(r.len), freed_in);
+        Ok(())
     }
 
     /// Releases both copies of a mirrored structure.
@@ -915,14 +931,38 @@ mod tests {
         );
     }
 
-    /// The same range freed twice, and a commit for every slot of the ring
-    /// until the second free ripens.
+    /// A second free of a range is refused where it is asked for, so the ring
+    /// turns over it: no commit fails, and every open works.
+    #[test]
+    fn a_refused_double_free_leaves_the_image_writable_through_the_ring() {
+        let (disk, store) = new_store();
+        let e = store.write_extent(&[1; 5000]).unwrap();
+        store.commit(None).unwrap();
+        store.free(&e).unwrap();
+        assert!(matches!(
+            store.free(&e),
+            Err(StoreError::AllocatorCorrupt(_))
+        ));
+        for _ in 0..=ROOT_RING_LEN {
+            store.commit(None).unwrap();
+        }
+        for writable in [false, true] {
+            let opts = OpenOptions {
+                writable,
+                rollback: 0,
+            };
+            Store::open(SimDisk::from_image(disk.image()), opts).unwrap();
+        }
+    }
+
+    /// An image that arrives with one range twice in its pending list, and a
+    /// commit for every slot of the ring until the second free ripens.
     fn image_with_a_double_free() -> (Vec<u8>, ExtentRef) {
         let (disk, store) = new_store();
         let e = store.write_extent(&[1; 5000]).unwrap();
         store.commit(None).unwrap();
         store.free(&e).unwrap();
-        store.free(&e).unwrap();
+        store.free_unchecked(&e).unwrap();
         let mut commits = 0;
         while store.commit(None).is_ok() {
             commits += 1;

@@ -11,7 +11,7 @@ use chonkfs_format::{ExtentRef, FileKind, inode_key, inode_range};
 
 use crate::checked::drain;
 use crate::data::drain_mappings;
-use crate::error::{CoreError, Result};
+use crate::error::Result;
 use crate::release::release;
 use crate::schema::{Tables, bounds, find_inode, list_orphans};
 use crate::volume::Shared;
@@ -42,17 +42,11 @@ impl Shared {
         }
         txn.commit()?;
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
-        let mut first_failure = None;
-        for e in &extents {
-            if let Err(err) = self.meta.store().free(e) {
-                tracing::error!(error = %err, "freeing a purged extent failed");
-                first_failure.get_or_insert(err);
-            }
-        }
-        match first_failure {
-            None => Ok(purged),
-            Some(err) => Err(CoreError::Store(err)),
-        }
+        // Nothing names these extents any more. One the allocator refuses is a
+        // crafted row's, and failing here would fail every writable open, as
+        // the rows come back with the commit this stops.
+        self.free_extents(&extents);
+        Ok(purged)
     }
 }
 

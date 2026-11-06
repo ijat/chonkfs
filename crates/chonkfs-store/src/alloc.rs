@@ -5,6 +5,15 @@
 //! [`ROOT_RING_LEN`](chonkfs_format::ROOT_RING_LEN) roots for rollback. So
 //! frees wait in `pending` until every root in the on-disk ring is at least
 //! `S`, which also guarantees the freeing commit is durable.
+//!
+//! A range is freed once. A second free of space that is free or pending is
+//! refused at [`free`](Allocator::free), where it is one failed call. Let
+//! through, it would only be found when the ring turns, inside a commit whose
+//! header is already durable, and then at every writable open. No honest
+//! caller does this: only a crafted image, whose rows name space that isn't
+//! theirs, can ask for it, and whatever else is wrong with such a row (it may
+//! name live space) the allocator can't see. A list that arrives with a
+//! duplicate is refused later, by [`release`](Allocator::release).
 
 use std::collections::BTreeMap;
 
@@ -20,6 +29,12 @@ pub(crate) struct Allocator {
     /// offset → length of reusable gaps; coalesced, non-overlapping.
     free: BTreeMap<u64, u64>,
     pending: Vec<PendingFree>,
+    /// `pending` by offset: offset → length. `free` asks it, so a large unlink
+    /// isn't quadratic; `pending` keeps its order, which is what the image
+    /// stores. Exact while the entries are disjoint, which `free` keeps them; a
+    /// committed list that isn't (crafted) can only make `free` miss an overlap
+    /// that `release` then finds.
+    pending_at: BTreeMap<u64, u64>,
     /// End of the extent area; appends happen here.
     data_end: u64,
 }
@@ -29,11 +44,20 @@ pub(crate) fn blocks_for(len: u64) -> u64 {
     len.div_ceil(BLOCK_SIZE) * BLOCK_SIZE
 }
 
+/// The range of `ranges` (offset → length, disjoint) that overlaps
+/// `[off, end)`, if any. Disjoint, so the last one starting before `end` is
+/// the one that reaches furthest.
+fn overlapping(ranges: &BTreeMap<u64, u64>, off: u64, end: u64) -> Option<(u64, u64)> {
+    let (&at, &len) = ranges.range(..end).next_back()?;
+    (at + len > off).then_some((at, len))
+}
+
 impl Allocator {
     pub(crate) fn empty() -> Self {
         Self {
             free: BTreeMap::new(),
             pending: Vec::new(),
+            pending_at: BTreeMap::new(),
             data_end: DATA_START,
         }
     }
@@ -48,6 +72,7 @@ impl Allocator {
         let mut a = Self {
             free: BTreeMap::new(),
             pending: Vec::new(),
+            pending_at: BTreeMap::new(),
             data_end,
         };
         for r in &state.free {
@@ -56,6 +81,7 @@ impl Allocator {
         }
         for p in &state.pending {
             a.check_range(&p.range)?;
+            a.pending_at.insert(p.range.offset, p.range.len);
         }
         a.pending = state.pending.clone();
         Ok(a)
@@ -151,7 +177,9 @@ impl Allocator {
         }
     }
 
-    /// Queues a range freed by the commit being built (`freed_in`).
+    /// Queues a range freed by the commit being built (`freed_in`). Refuses,
+    /// changing nothing, a range that is free or pending already, in whole or
+    /// in part. O(log n) in the free and pending ranges.
     pub(crate) fn free(&mut self, offset: u64, len: u64, freed_in: u64) -> Result<()> {
         let range = Range {
             slice_id: SLICE_ID,
@@ -159,8 +187,32 @@ impl Allocator {
             len: blocks_for(len),
         };
         self.check_range(&range)?;
+        let end = range.offset + range.len;
+        for (state, ranges) in [("free", &self.free), ("pending", &self.pending_at)] {
+            if let Some((at, n)) = overlapping(ranges, range.offset, end) {
+                return Err(StoreError::AllocatorCorrupt(format!(
+                    "double free refused: {}+{} overlaps {state} {at}+{n}",
+                    range.offset, range.len
+                )));
+            }
+        }
+        self.pending_at.insert(range.offset, range.len);
         self.pending.push(PendingFree { freed_in, range });
         Ok(())
+    }
+
+    /// Queues a range with no check at all: what an image that arrives with a
+    /// double free in its pending list holds, which [`free`](Self::free) can
+    /// no longer produce.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn free_unchecked(&mut self, offset: u64, len: u64, freed_in: u64) {
+        let range = Range {
+            slice_id: SLICE_ID,
+            offset,
+            len: blocks_for(len),
+        };
+        self.pending_at.insert(range.offset, range.len);
+        self.pending.push(PendingFree { freed_in, range });
     }
 
     /// Makes pending frees reusable once no root in the on-disk ring can
@@ -172,6 +224,7 @@ impl Allocator {
             .partition(|p| p.freed_in <= oldest_root_seq);
         self.pending = keep;
         for p in ready {
+            self.pending_at.remove(&p.range.offset);
             self.insert_free(p.range.offset, p.range.len)?;
         }
         Ok(())
@@ -210,9 +263,7 @@ impl Allocator {
     /// Inserts a gap, merging with neighbours; overlap means a double free.
     fn insert_free(&mut self, mut off: u64, mut len: u64) -> Result<()> {
         let end = off + len;
-        if let Some((&p_off, &p_len)) = self.free.range(..end).next_back()
-            && p_off + p_len > off
-        {
+        if let Some((p_off, p_len)) = overlapping(&self.free, off, end) {
             return Err(StoreError::AllocatorCorrupt(format!(
                 "double free: {off}+{len} overlaps free {p_off}+{p_len}"
             )));
@@ -348,14 +399,73 @@ mod tests {
         assert_eq!(a.data_end(), DATA_START);
     }
 
+    fn refused(r: Result<()>) -> bool {
+        matches!(r, Err(StoreError::AllocatorCorrupt(m)) if m.contains("double free"))
+    }
+
+    /// Whole or in part, from either side, of a pending range and then of a
+    /// free one; a refusal changes nothing, and the rest of the image can
+    /// still be freed around it.
     #[test]
     fn rejects_double_free() {
+        let mut a = Allocator::empty();
+        let offs: Vec<u64> = (0..6).map(|_| a.alloc(B)).collect();
+        a.free(offs[2], 2 * B, 1).unwrap();
+        let queued = a.to_state();
+        for (off, len) in [
+            (offs[2], 2 * B),
+            (offs[2], B),
+            (offs[3], B),
+            (offs[1], 2 * B),
+            (offs[3], 2 * B),
+            (offs[1], 4 * B),
+        ] {
+            assert!(refused(a.free(off, len, 2)), "pending: {off}+{len}");
+            assert_eq!(a.to_state(), queued);
+        }
+        a.release(1).unwrap();
+        let released = a.to_state();
+        for (off, len) in [(offs[2], 2 * B), (offs[3], B), (offs[1], 3 * B)] {
+            assert!(refused(a.free(off, len, 2)), "free: {off}+{len}");
+            assert_eq!(a.to_state(), released);
+        }
+        a.free(offs[1], B, 2).unwrap();
+        a.free(offs[4], B, 2).unwrap();
+        a.release(2).unwrap();
+        assert_eq!(a.free_bytes(), 4 * B);
+    }
+
+    /// A pending list that holds a duplicate when it arrives: `from_state`
+    /// takes it (a read-only open has to), `release` refuses it.
+    #[test]
+    fn a_duplicate_in_a_committed_pending_list_fails_at_release() {
         let mut a = Allocator::empty();
         let x = a.alloc(B);
         a.alloc(B);
         a.free(x, B, 1).unwrap();
-        a.free(x, B, 2).unwrap();
+        a.free_unchecked(x, B, 2);
+        let mut a = Allocator::from_state(&a.to_state(), a.data_end()).unwrap();
+        assert_eq!(a.to_state().pending.len(), 2);
         assert!(a.release(2).is_err());
+    }
+
+    /// `pending` is stored in the order of the frees; the index beside it
+    /// doesn't change what an image holds.
+    #[test]
+    fn the_pending_list_keeps_the_order_of_the_frees() {
+        let mut a = Allocator::empty();
+        let offs: Vec<u64> = (0..4).map(|_| a.alloc(B)).collect();
+        for (i, &at) in [2usize, 0, 3, 1].iter().enumerate() {
+            a.free(offs[at], B, i as u64 + 1).unwrap();
+        }
+        a.release(2).unwrap();
+        let order: Vec<u64> = a
+            .to_state()
+            .pending
+            .iter()
+            .map(|p| p.range.offset)
+            .collect();
+        assert_eq!(order, [offs[3], offs[1]]);
     }
 
     #[test]
@@ -387,7 +497,66 @@ mod tests {
         ]
     }
 
+    /// Which of `0..BLOCKS` is free, pending or held by a caller, by plain
+    /// lists: what the allocator's ordered structures must agree with.
+    const BLOCKS: u64 = 24;
+
+    #[derive(Debug, Clone)]
+    enum FreeOp {
+        /// Frees blocks `at..at + n`.
+        Free(u64, u64),
+        /// A commit: frees older than this many commits ripen.
+        Commit(u64),
+    }
+
+    fn free_op() -> impl Strategy<Value = FreeOp> {
+        prop_oneof![
+            (0..BLOCKS, 1u64..5).prop_map(|(at, n)| FreeOp::Free(at, n)),
+            (0u64..3).prop_map(FreeOp::Commit),
+        ]
+    }
+
     proptest! {
+        /// `free` refuses exactly the ranges that touch free or pending space,
+        /// against a list of what was freed, and what it refuses leaves no trace.
+        #[test]
+        fn a_free_is_refused_exactly_when_it_overlaps(
+            ops in proptest::collection::vec(free_op(), 1..120),
+        ) {
+            let mut a = Allocator::empty();
+            for _ in 0..BLOCKS {
+                a.alloc(B);
+            }
+            let block = |i: u64| DATA_START + i * B;
+            let mut gone: Vec<(u64, u64)> = Vec::new();
+            let mut seq = 1u64;
+            for op in ops {
+                match op {
+                    FreeOp::Free(at, n) => {
+                        let n = n.min(BLOCKS - at);
+                        let hits = gone.iter().any(|&(_, b)| (at..at + n).contains(&b));
+                        let before = a.to_state();
+                        prop_assert_eq!(refused(a.free(block(at), n * B, seq)), hits);
+                        if hits {
+                            prop_assert_eq!(a.to_state(), before);
+                        } else {
+                            gone.extend((at..at + n).map(|b| (seq, b)));
+                        }
+                    }
+                    FreeOp::Commit(back) => {
+                        seq += 1;
+                        a.release(seq.saturating_sub(back)).unwrap();
+                    }
+                }
+            }
+            let state = a.to_state();
+            let held: u64 = state.free.iter().map(|r| r.len).sum::<u64>()
+                + state.pending.iter().map(|p| p.range.len).sum::<u64>();
+            prop_assert_eq!(held, gone.len() as u64 * B);
+            let back = Allocator::from_state(&state, a.data_end()).unwrap();
+            prop_assert_eq!(back.pending_at, a.pending_at);
+        }
+
         /// Live allocations never overlap, and a state round-trip through
         /// AllocState preserves the allocator exactly.
         #[test]

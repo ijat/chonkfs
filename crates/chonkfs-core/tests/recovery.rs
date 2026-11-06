@@ -18,10 +18,10 @@ use std::time::Duration;
 use chonkfs_codec::{CodecError, recovery};
 use chonkfs_core::testing::{
     Fixture, chunk_rows, committed_sequence, decode_pack_stored, edit_inode, fixture_configured,
-    force_commit, has_recovery_table, image_space, is_bg_dirty, mappings, pack_cache_stats,
-    pack_rows, put_chunk_row, put_mapping_row, put_pack_row, put_recovery_bytes, put_recovery_row,
-    recovery_row_for, recovery_rows, ref_problems, reopen, set_next_pack, set_race_hook,
-    try_force_commit, verify_image, write_extent,
+    force_commit, free_unchecked, has_failed, has_recovery_table, image_space, is_bg_dirty,
+    mappings, orphans, pack_cache_stats, pack_rows, put_chunk_row, put_mapping_row, put_pack_row,
+    put_recovery_bytes, put_recovery_row, recovery_row_for, recovery_rows, ref_problems, reopen,
+    set_next_pack, set_race_hook, try_force_commit, verify_image, write_extent,
 };
 use chonkfs_core::{
     CoreError, ManualClock, Progress, SqueezeOptions, SqueezeReport, Volume, VolumeOptions,
@@ -1530,9 +1530,10 @@ fn a_chunk_that_can_not_move_keeps_the_rest_of_its_pack_where_it_is() {
     assert_eq!((r.repack_left_alone, r.poisoned_chunks), (0, 0), "{r:?}");
 }
 
-/// F8: a double free the scans can't see, through unlink. Once the ring has
-/// turned every root holds it: no writable open, but every root opens
-/// read-only, `check` lists it, and what the image stores can still be read.
+/// F8: an image that arrives with a double free in its pending list (`free`
+/// refuses to make one now). Once the ring has turned every root holds it: no
+/// writable open, but every root opens read-only, `check` lists it, and what
+/// the image stores can still be read.
 #[test]
 fn a_double_free_keeps_every_root_readable_and_check_lists_it() {
     let f = protected(5);
@@ -1540,29 +1541,22 @@ fn a_double_free_keeps_every_root_readable_and_check_lists_it() {
     let keep = noise(9, 50_000);
     let ino = file(v, ROOT, "keep", &keep);
     file(v, ROOT, "a", &noise(0, 100_000));
-    file(v, ROOT, "b", &noise(1, 100_000));
     v.commit_now().unwrap();
     v.squeeze(&opts(Level::None)).unwrap();
     let rows = recovery_rows(v);
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 2);
     let packs = pack_rows(v);
     let raw_len = |id| packs.iter().find(|(p, _)| *p == id).unwrap().1.raw_len;
-    let dead: Vec<_> = rows
+    let parity = rows
         .iter()
-        .filter(|(id, _)| raw_len(*id) == 100_000)
-        .cloned()
-        .collect();
-    assert_eq!(dead.len(), 2);
-    let shared = RecoveryRecord {
-        parity: dead[0].1.parity,
-        ..dead[1].1.clone()
-    };
-    put_recovery_row(v, dead[1].0, &shared);
-    force_commit(v);
-    v.unlink(&CTX, ROOT, b"a").unwrap();
-    v.unlink(&CTX, ROOT, b"b").unwrap();
+        .find(|(id, _)| raw_len(*id) == 100_000)
+        .unwrap()
+        .1
+        .parity;
+    free_unchecked(v, &parity);
+    free_unchecked(v, &parity);
     let mut commits = 0;
-    while v.commit_now().is_ok() && try_force_commit(v).is_ok() {
+    while try_force_commit(v).is_ok() {
         commits += 1;
         assert!(commits < 16, "the ring turned and nothing failed");
     }
@@ -1590,6 +1584,167 @@ fn a_double_free_keeps_every_root_readable_and_check_lists_it() {
     );
     let ro = open_read_only(image);
     assert_eq!(read_all(&ro, ino, keep.len() as u64), keep);
+}
+
+/// A stretch of free space in the middle of the image, past the ring so it is
+/// free and not pending, and the kind-1 row and bytes of its last 64 KiB, which
+/// nothing is about to reuse. `f` must have room in front: first fit takes the
+/// start of the gap.
+fn free_row(f: &Fixture) -> (ExtentMapping, Vec<u8>) {
+    let v = &f.vol;
+    let data = noise(900, MIB);
+    let ino = file(v, ROOT, "gone", &data);
+    file(v, ROOT, "tail", &noise(901, 4096));
+    force_commit(v);
+    let rows = mappings(v, ino.0);
+    let (at, m) = rows.last().unwrap();
+    let Mapping::Direct(d) = *m else {
+        panic!("{m:?}")
+    };
+    let bytes = data[*at as usize..*at as usize + d.logical_len as usize].to_vec();
+    v.unlink(&CTX, ROOT, b"gone").unwrap();
+    v.commit_now().unwrap();
+    for _ in 0..=ROOT_RING_LEN {
+        force_commit(v);
+    }
+    (d, bytes)
+}
+
+/// `check` lists a row over free space; no pass or preflight reads that.
+fn assert_check_lists_the_row(f: &Fixture) {
+    let report = verify_image(f.disk.image());
+    assert!(!report.is_ok(), "check must list the row");
+}
+
+/// F13, service options, one row and no aliases: a sparse pack whose row's
+/// parity names free blocks passes every row rule, and repack frees it. `free`
+/// refuses, so the commits go on through the ring and the image stays writable.
+#[test]
+fn parity_over_free_space_is_refused_at_the_free_and_the_ring_turns() {
+    let f = protected(5);
+    let v = &f.vol;
+    sparse_packs(v, 1);
+    let (d, _) = free_row(&f);
+    let (id, mut rec) = recovery_rows(v)[0].clone();
+    rec.parity.offset = d.extent.offset + u64::from(d.extent.len) - u64::from(rec.parity.len);
+    put_recovery_row(v, id, &rec);
+    force_commit(v);
+    assert_check_lists_the_row(&f);
+    let r = v.squeeze(&service_like()).unwrap();
+    assert_eq!(r.repack_packs_freed, 1, "{r:?}");
+    assert_still_writable(&f);
+}
+
+/// The same for a kind-1 row over free blocks that hold the bytes it hashes
+/// to: a squeeze unit reads it and frees it.
+#[test]
+fn a_raw_row_over_free_space_is_refused_at_the_free_and_the_ring_turns() {
+    let f = protected(5);
+    let v = &f.vol;
+    let (d, bytes) = free_row(&f);
+    let ino = touch(v, ROOT, "ghost");
+    put_mapping_row(v, ino.0, 0, &Mapping::Direct(d));
+    edit_inode(v, ino.0, |r| r.size = bytes.len() as u64);
+    force_commit(v);
+    assert_check_lists_the_row(&f);
+    let r = v.squeeze(&service_like()).unwrap();
+    assert_eq!(r.units, 2, "the row and the tail file: {r:?}");
+    assert_eq!(read_all(v, ino, bytes.len() as u64), bytes);
+    assert_still_writable(&f);
+}
+
+/// And for a pack row, which the last unlink of its file frees unread.
+#[test]
+fn a_pack_row_over_free_space_is_refused_at_the_free_and_the_ring_turns() {
+    let f = protected(5);
+    let v = &f.vol;
+    file(v, ROOT, "a", &noise(1, 40_000));
+    v.commit_now().unwrap();
+    v.squeeze(&opts(Level::None)).unwrap();
+    let (d, _) = free_row(&f);
+    let (id, mut rec) = pack_rows(v)[0];
+    rec.extent.offset = d.extent.offset;
+    put_pack_row(v, id, &rec);
+    force_commit(v);
+    assert_check_lists_the_row(&f);
+    v.unlink(&CTX, ROOT, b"a").unwrap();
+    v.commit_now().unwrap();
+    assert_still_writable(&f);
+}
+
+/// Two files whose rows share an extent, committed: no pass has seen them.
+fn aliased_files(f: &Fixture) -> (Ino, Ino) {
+    let v = &f.vol;
+    let a = file(v, ROOT, "a", &noise(1, 65536));
+    let b = touch(v, ROOT, "b");
+    force_commit(v);
+    let (_, m) = mappings(v, a.0)[0];
+    put_mapping_row(v, b.0, 0, &m);
+    edit_inode(v, b.0, |r| r.size = 65536);
+    force_commit(v);
+    (a, b)
+}
+
+/// Every free that runs no scan, on rows that share an extent: the second free
+/// is refused, whichever way it comes.
+#[test]
+fn a_second_free_by_any_route_leaves_the_image_writable() {
+    type Route = fn(&Volume, Ino, Ino);
+    let overwrite: Route = |v, a, b| {
+        put(v, a, 0, &noise(2, 65536));
+        put(v, b, 0, &noise(3, 65536));
+    };
+    let shrink: Route = |v, a, b| {
+        truncate(v, a, 0).unwrap();
+        truncate(v, b, 0).unwrap();
+    };
+    let unlink: Route = |v, _, _| {
+        v.unlink(&CTX, ROOT, b"a").unwrap();
+        v.unlink(&CTX, ROOT, b"b").unwrap();
+    };
+    let rename_onto: Route = |v, _, _| {
+        file(v, ROOT, "c", b"c");
+        file(v, ROOT, "d", b"d");
+        rename(v, ROOT, "c", ROOT, "a").unwrap();
+        rename(v, ROOT, "d", ROOT, "b").unwrap();
+    };
+    for route in [overwrite, shrink, unlink, rename_onto] {
+        let f = protected(5);
+        let (a, b) = aliased_files(&f);
+        route(&f.vol, a, b);
+        f.vol.commit_now().unwrap();
+        assert_still_writable(&f);
+        assert!(!has_failed(&f.vol));
+    }
+}
+
+/// The purge at open: an orphan whose extent is already pending. A refused
+/// free there must not fail the open, or every writable open would fail, as
+/// the orphan comes back with the commit that didn't happen.
+#[test]
+fn a_refused_free_in_the_purge_at_open_does_not_fail_the_open() {
+    let f = protected(5);
+    let v = &f.vol;
+    let (_, b) = aliased_files(&f);
+    let held = v.open(&CTX, b, rw()).unwrap();
+    v.unlink(&CTX, ROOT, b"b").unwrap();
+    v.unlink(&CTX, ROOT, b"a").unwrap();
+    v.commit_now().unwrap();
+    assert_eq!(orphans(v), [b.0], "the orphan stays while it is open");
+    let (disk, reopened) = reopen(f.disk.image(), &f.clock);
+    assert!(orphans(&reopened).is_empty());
+    for _ in 0..=ROOT_RING_LEN {
+        force_commit(&reopened);
+    }
+    let opened = Store::open(
+        SimDisk::from_image(disk.image()),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    );
+    assert!(opened.is_ok(), "{:?}", opened.err());
+    v.release(b, held);
 }
 
 /// A disjoint image that `check` calls clean, whose pack holds far more raw
