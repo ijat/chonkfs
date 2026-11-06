@@ -23,3 +23,6 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # A failed flush once panicked in release builds only (DECISIONS.md, "A
+      # failed flush keeps its dirty pages"), and release is what ships.
+      - run: cargo test --release -p chonkfs-core --test crash_squeeze
