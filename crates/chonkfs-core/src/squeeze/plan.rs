@@ -123,7 +123,9 @@ pub(super) struct Swap {
 impl Swap {
     /// Whether its kind-1 rows hold as many blocks as its bytes take stored
     /// raw. A codec that doesn't shrink them falls back to raw, so such a swap
-    /// can't be what makes a pack bigger than its swaps give back.
+    /// can't be what makes a pack bigger than its swaps give back, unless its
+    /// rows are over blocks that don't count (`claimed::PassStart`), which only
+    /// a crafted row or a racing writer has: it is read again by the next pass.
     fn pays_for_itself(&self) -> bool {
         let rows: u64 = self
             .expected

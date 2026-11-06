@@ -534,8 +534,8 @@ mod tests {
         }
     }
 
-    /// The file `name` of one squeezed chunk, as a swap that takes the chunk to
-    /// no references.
+    /// A file of one squeezed chunk, as a swap that takes the chunk to no
+    /// references.
     fn swap_of_a_packed_file(f: &Fixture) -> Swap {
         let bytes: Vec<u8> = (0..20_000u32).map(|i| (i * 31 / 7) as u8).collect();
         let ino = crate::testing::crafted_file(&f.vol, "packed");
