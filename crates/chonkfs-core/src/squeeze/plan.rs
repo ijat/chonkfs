@@ -397,8 +397,8 @@ impl<'a> Planner<'a> {
     }
 
     /// Whether `unit` names a chunk of a pack left alone in this pass. It has
-    /// nothing to point at, and is left alone in turn: asked of each of many
-    /// identical units, the alternative is one pass for each of them.
+    /// nothing to point at, and is left alone in turn, or many identical units
+    /// would take a pass each.
     pub fn names_left_alone(&self, unit: &Unit) -> bool {
         unit.swaps
             .iter()

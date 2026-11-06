@@ -43,7 +43,7 @@
 //! transaction. A unit it leaves alone writes nothing and commits nothing, and
 //! isn't read again until its rows change or the volume reopens (`plan`). Bytes
 //! appended to a cell whose chunk another file shares stay raw until that file
-//! lets go of it.
+//! lets go of it. Measured, with what stays open: DECISIONS.md, "M5 M2".
 //!
 //! After the files, `repack` moves the live chunks of packs that are at most
 //! half live into new packs, through the same workers and in-order applies.
