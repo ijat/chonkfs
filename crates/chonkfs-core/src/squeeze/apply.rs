@@ -176,7 +176,15 @@ pub(super) fn apply(
         let _stripes = shared.locks.lock_many(unit.swaps.iter().map(|s| s.ino));
         let mut freed = Vec::new();
         let applied = shared.run_background_txn(|t| {
-            swap_rows(t, unit, built.as_ref(), start, store, &mut fresh, &mut freed)
+            swap_rows(
+                t,
+                unit,
+                built.as_ref(),
+                start,
+                store,
+                &mut fresh,
+                &mut freed,
+            )
         })?;
         // A pack is written only by a transaction that names it; one that
         // failed returned above, and `fresh` gave the extents back.
@@ -357,9 +365,9 @@ fn swap_rows<'s>(
 /// pack it wrote. Without that a pack written a moment ago pays for the next,
 /// whose blocks pay for the one after, and nothing comes back until the ring
 /// has turned: a chain of rows written in advance took an image 85 times its
-/// size in one pass. With it, what a pass writes in packs is paid for by rows it
-/// found there, each once, and those share no block (`check_rows`): at most the
-/// blocks that were in use when it began.
+/// size in one pass. With it, what a pass's units write in packs is paid for by
+/// rows they found there, each once, and those share no block (`check_rows`): at
+/// most the blocks that were in use when it began.
 ///
 /// A unit is read whole, so its pack holds more than its kind-1 rows do: the
 /// holes as zeros, and every kind-2 row as decoded bytes. Compared with those
@@ -531,9 +539,7 @@ mod tests {
     fn swap_of_a_packed_file(f: &Fixture) -> Swap {
         let bytes: Vec<u8> = (0..20_000u32).map(|i| (i * 31 / 7) as u8).collect();
         let ino = crate::testing::crafted_file(&f.vol, "packed");
-        f.vol
-            .write(chonkfs_vfs::Ino(ino), None, 0, &bytes)
-            .unwrap();
+        f.vol.write(chonkfs_vfs::Ino(ino), None, 0, &bytes).unwrap();
         f.vol.commit_now().unwrap();
         let r = f.vol.squeeze(&SqueezeOptions::default()).unwrap();
         assert_eq!(r.packs, 1, "{r:?}");
