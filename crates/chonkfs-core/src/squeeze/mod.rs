@@ -170,8 +170,9 @@ pub struct SqueezeReport {
     /// Old packs that repack emptied (their space is given back).
     pub repack_packs_freed: u64,
     /// New packs repack didn't write, because they and their parity would
-    /// have taken more of the image than the move gives back. The old packs
-    /// stay, and aren't tried again until their live bytes change.
+    /// have taken more of the image than the move gives back, and old packs it
+    /// didn't take because a chunk can't move, so they could never go. The old
+    /// packs stay, and aren't tried again until their live bytes change.
     pub repack_left_alone: u64,
     /// Older packs given parity, or a new row in place of a stale one.
     pub backfilled_packs: u64,

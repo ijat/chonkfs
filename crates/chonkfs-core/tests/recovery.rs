@@ -17,10 +17,10 @@ use std::sync::{Arc, Mutex};
 use chonkfs_codec::{CodecError, recovery};
 use chonkfs_core::testing::{
     Fixture, chunk_rows, committed_sequence, decode_pack_stored, edit_inode, fixture_configured,
-    force_commit, has_recovery_table, image_space, is_bg_dirty, mappings, pack_rows, put_chunk_row,
-    put_mapping_row, put_pack_row, put_recovery_bytes, put_recovery_row, recovery_row_for,
-    recovery_rows, ref_problems, reopen, set_next_pack, set_race_hook, try_force_commit,
-    verify_image, write_extent,
+    force_commit, has_recovery_table, image_space, is_bg_dirty, mappings, pack_cache_stats,
+    pack_rows, put_chunk_row, put_mapping_row, put_pack_row, put_recovery_bytes, put_recovery_row,
+    recovery_row_for, recovery_rows, ref_problems, reopen, set_next_pack, set_race_hook,
+    try_force_commit, verify_image, write_extent,
 };
 use chonkfs_core::{
     CoreError, ManualClock, Progress, SqueezeOptions, SqueezeReport, Volume, VolumeOptions,
@@ -1372,6 +1372,97 @@ fn packs_sharing_blocks_are_refused_before_a_unit_releases_them() {
             ..service_like()
         },
     );
+}
+
+/// S4: chunk rows that don't add up to the live bytes: the pack can't go, so
+/// nothing of it is read, however many rows name it.
+#[test]
+fn chunk_rows_that_do_not_add_up_are_left_alone_unread() {
+    let f = protected(5);
+    let v = &f.vol;
+    let raw = noise(7, MIB);
+    file(v, ROOT, "a", &raw);
+    v.commit_now().unwrap();
+    assert_eq!(v.squeeze(&opts(Level::None)).unwrap().packs, 1);
+    let (id, pack) = pack_rows(v)[0];
+    put_pack_row(
+        v,
+        id,
+        &PackRecord {
+            live_bytes: 1,
+            ..pack
+        },
+    );
+    for i in 0..200 {
+        let len = 524_288 + i;
+        put_chunk_row(
+            v,
+            &ChunkId::of(&raw[..len as usize]),
+            &ChunkRecord {
+                pack: id,
+                skip: 0,
+                len,
+                refcount: 1,
+            },
+        );
+    }
+    force_commit(v);
+    let (seq, misses) = (committed_sequence(v), pack_cache_stats(v).misses);
+    let r = v.squeeze(&service_like()).unwrap();
+    assert_eq!((r.repack_left_alone, r.repacked_chunks), (1, 0), "{r:?}");
+    assert_eq!(r.poisoned_chunks, 0, "{r:?}");
+    assert_eq!(pack_cache_stats(v).misses, misses, "the pack was decoded");
+    assert_eq!(committed_sequence(v), seq);
+    assert!(!is_bg_dirty(v));
+    let r = v.squeeze(&service_like()).unwrap();
+    assert_eq!(r.repack_left_alone, 0, "looked at again: {r:?}");
+}
+
+/// F10: `held` counts what read. A chunk that fails its hash keeps its pack,
+/// so the chunks that could move stay too: their move would give nothing back.
+#[test]
+fn a_chunk_that_can_not_move_keeps_the_rest_of_its_pack_where_it_is() {
+    let f = protected(5);
+    let v = &f.vol;
+    sparse_packs(v, 1);
+    let (id, pack) = pack_rows(v)[0];
+    let (good, live) = chunk_rows(v)[0];
+    // Read after the good one: `skip` orders them.
+    put_chunk_row(
+        v,
+        &ChunkId([7; 32]),
+        &ChunkRecord {
+            pack: id,
+            skip: live.skip + live.len,
+            len: 1,
+            refcount: 1,
+        },
+    );
+    put_pack_row(
+        v,
+        id,
+        &PackRecord {
+            live_bytes: pack.live_bytes + 1,
+            ..pack
+        },
+    );
+    force_commit(v);
+    let (seq, size) = (committed_sequence(v), f.disk.image().len());
+    let o = SqueezeOptions {
+        backfill: false,
+        ..service_like()
+    };
+    let r = v.squeeze(&o).unwrap();
+    assert_eq!((r.repack_left_alone, r.repacked_chunks), (1, 0), "{r:?}");
+    assert_eq!(r.poisoned_chunks, 1, "{r:?}");
+    assert_eq!((committed_sequence(v), f.disk.image().len()), (seq, size));
+    assert_eq!(
+        chunk_rows(v).iter().find(|(c, _)| *c == good).unwrap().1,
+        live
+    );
+    assert!(!is_bg_dirty(v));
+    let r = v.squeeze(&o).unwrap();
+    assert_eq!((r.repack_left_alone, r.poisoned_chunks), (0, 0), "{r:?}");
 }
 
 /// F8: a double free the scans can't see, through unlink. Once the ring has

@@ -18,16 +18,25 @@
 //! changed meanwhile and is kept as it is now.
 //!
 //! Each chunk's bytes are read through the reader's checks and must hash to
-//! the chunk's id before they move (a damaged or crafted chunk is left
-//! where it is). Snapshots last for one pack.
+//! the chunk's id before they move. All of a pack's chunks move or none do: a
+//! pack that keeps a damaged or crafted chunk never goes, so its good chunks
+//! stay where they are too, readable. Snapshots last for one pack.
 //!
-//! A move must not make the image bigger: a new pack and its parity, as the
+//! A move should not make the image bigger: a new pack and its parity, as the
 //! worker built them, are written only if they take no more blocks than their
-//! share of the old packs gives back. A crafted image can hold a pack whose few
+//! share of the old pack gives back. A crafted image can hold a pack whose few
 //! stored blocks decode to 128 times as much that compresses to nothing at the
 //! image's level; left to run, that undoes its whole compression ratio. Packs
 //! left alone aren't looked at again until their live bytes change, for as
 //! long as the volume stays open.
+//!
+//! The share isn't a bound on a pack split over units. It is worked out on the
+//! live bytes left, so if one unit is written and another left alone, the rest
+//! of the pack gets a bigger share on the next pass, and the shares add up to
+//! more than the pack gives back: 1.7 to 2.1 times the old pack and its parity,
+//! measured, for good. Closing that would need every unit of a pack decided
+//! together; solid builders span packs, and the case needs units that compress
+//! much worse apart than together (DECISIONS.md, "M5 M2").
 //!
 //! The scan ends the pass with `Corrupt` if two rows share a block
 //! ([`ClaimedBlocks`]).
@@ -157,8 +166,16 @@ impl<'a> Repacker<'a> {
     }
 
     /// Reads the live chunks of pack `pack_id` (as the scan listed them) on
-    /// one fresh snapshot and adds every one that is still there and intact;
-    /// returns the packs that filled up, in order, and the input bytes read.
+    /// one fresh snapshot and adds them; returns the packs that filled up, in
+    /// order, and the input bytes read.
+    ///
+    /// All of a pack's chunks move or none do: a pack that keeps one never
+    /// goes, so moving the rest gives nothing back. Chunks that don't add up to
+    /// the live bytes are found before a byte is read. That is also what bounds
+    /// the memory: the chunks read add up to `live_bytes`, at most half of
+    /// `raw_len`, however many rows name the pack, and the pass budget is only
+    /// looked at between packs. A chunk that can't be read is found as it is
+    /// read, and the rest of the pack isn't. Both are left alone.
     pub fn add_pack(
         &mut self,
         pack_id: u64,
@@ -178,13 +195,24 @@ impl<'a> Repacker<'a> {
                 here.push((id, rec));
             }
         }
-        let source = Source::read(&txn, &view, pack_id, &here)?;
+        let Some(source) = Source::read(&txn, &view, pack_id, &here)? else {
+            return Ok((out, read));
+        };
+        if source.frees == 0 {
+            self.leave_alone(&source, pack_id, report);
+            return Ok((out, read));
+        }
+        let mut moving = Vec::with_capacity(here.len());
         let mut pack = None;
         for (id, rec) in here {
             let Some(bytes) = self.chunk_bytes(&view, id, &rec, &mut pack, report) else {
-                continue;
+                self.leave_alone(&source, pack_id, report);
+                return Ok((out, read));
             };
             read += bytes.len() as u64;
+            moving.push((id, rec, bytes));
+        }
+        for (id, rec, bytes) in moving {
             let mv = |entry| Move {
                 entry,
                 from_pack: pack_id,
@@ -222,6 +250,17 @@ impl<'a> Repacker<'a> {
             }
         }
         Ok((out, read))
+    }
+
+    /// Pack `id` stays where it is, and isn't tried again until its live
+    /// bytes change.
+    fn leave_alone(&self, source: &Source, id: u64, report: &mut SqueezeReport) {
+        self.shared
+            .repack_left_alone
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, source.live_bytes);
+        report.repack_left_alone += 1;
     }
 
     /// The open packs, in slot order, at the end of the pass.
@@ -318,24 +357,21 @@ struct Source {
 }
 
 impl Source {
-    /// The pack `id` as `txn` has it, with `here`, its chunks. A pack whose
-    /// chunks don't add up to its live bytes never empties, so moving them
-    /// frees nothing (`check` reports it; only a crafted image has one). Parity
-    /// counts only behind a row that binds: a row is only ever freed with the
-    /// pack it binds to. `binds` says nothing about the extent the row names,
-    /// but the scan claimed every row's parity, so these blocks are this row's
-    /// alone.
+    /// The pack `id` as `txn` has it, with `here`, its chunks; `None` if it
+    /// went since the scan. A pack whose chunks don't add up to its live bytes
+    /// never empties, so moving them frees nothing (`check` reports it; only a
+    /// crafted image has one). Parity counts only behind a row that binds: a
+    /// row is only ever freed with the pack it binds to. `binds` says nothing
+    /// about the extent the row names, but the scan claimed every row's parity,
+    /// so these blocks are this row's alone.
     fn read(
         txn: &ReadTransaction,
         view: &PackedView,
         id: u64,
         here: &[(&ChunkId, ChunkRecord)],
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
         let Some(pack) = find_pack(view.pack.as_ref(), id)? else {
-            return Ok(Self {
-                live_bytes: 0,
-                frees: 0,
-            });
+            return Ok(None);
         };
         let held: u64 = here.iter().map(|(_, rec)| u64::from(rec.len)).sum();
         let frees = if held == u64::from(pack.live_bytes) {
@@ -347,10 +383,10 @@ impl Source {
         } else {
             0
         };
-        Ok(Self {
+        Ok(Some(Self {
             live_bytes: pack.live_bytes,
             frees,
-        })
+        }))
     }
 
     /// The share of what the pack frees that belongs to a chunk of `len`
