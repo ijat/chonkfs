@@ -174,7 +174,8 @@ pub(super) fn apply(shared: &Shared, unit: &Unit, built: Option<PackBytes>) -> R
                 &unit.swaps,
                 entries,
                 built.as_ref(),
-                (store, &mut fresh),
+                store,
+                &mut fresh,
                 &mut freed,
             )
         })?;
@@ -186,14 +187,15 @@ pub(super) fn apply(shared: &Shared, unit: &Unit, built: Option<PackBytes>) -> R
     })
 }
 
-/// The transaction of [`apply`]. `out` is where a pack is written and what
-/// holds it until a row names it.
+/// The transaction of [`apply`]. A pack goes to `store`, and `fresh` holds it
+/// until the transaction is over.
 fn swap_rows<'s>(
     t: &mut Tables<'_>,
     swaps: &[Swap],
     entries: &[Entry],
     built: Option<&PackBytes>,
-    out: (&'s Store, &mut Fresh<'s>),
+    store: &'s Store,
+    fresh: &mut Fresh<'s>,
     freed: &mut Vec<ExtentRef>,
 ) -> Result<Outcome<Applied>> {
     let mut applied = Applied::default();
@@ -239,7 +241,6 @@ fn swap_rows<'s>(
         Some(_) => Some(take_pack_id(t)?),
         None => None,
     };
-    let (store, fresh) = out;
     let pack = match built {
         Some(bytes) => Some((write_pack(store, bytes, fresh)?, bytes)),
         None => None,

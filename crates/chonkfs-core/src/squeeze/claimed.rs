@@ -5,8 +5,7 @@
 //! rows name each block once, so an honest pass stays within that. Rows that
 //! share blocks (a crafted image) would each be read, each be credited with the
 //! same space and each free it: the same few blocks pay for writes without a
-//! limit, and the second free fails a commit once the ring turns, after which no
-//! writable open works.
+//! limit.
 //!
 //! So a pass claims every extent it could count as freed, before it writes
 //! anything, and the first overlap ends it with `Corrupt` (D9), the image as it
@@ -24,6 +23,10 @@
 //! block. It also means a budget can't spread aliases over passes. A claim is
 //! made on one snapshot, so an honest image can't fail it: a snapshot names each
 //! allocated block once, however the extents move and get reused around it.
+//!
+//! This compares rows with rows. A row over space the allocator holds free is
+//! one row, and most frees run no scan: those are refused where they free
+//! (`Allocator::free`).
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
