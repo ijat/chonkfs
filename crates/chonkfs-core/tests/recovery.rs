@@ -13,6 +13,7 @@ use std::io::ErrorKind;
 use std::ops::Range;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chonkfs_codec::{CodecError, recovery};
 use chonkfs_core::testing::{
@@ -1300,6 +1301,70 @@ fn a_raw_row_over_a_pack_or_its_parity_is_refused() {
         edit_inode(v, ino.0, |r| r.size = u64::from(extent.len));
         assert_refused(&f, &service_like());
     }
+}
+
+/// A row over `extent` in a file too young for the pass to read: no unit runs
+/// the check, so what repack or backfill frees has to.
+fn hot_raw_row_over(f: &Fixture, extent: ExtentRef) -> SqueezeOptions {
+    let v = &f.vol;
+    let ino = touch(v, ROOT, "over");
+    put_mapping_row(
+        v,
+        ino.0,
+        0,
+        &Mapping::Direct(ExtentMapping {
+            codec: CodecId::RAW,
+            transform: TransformId::NONE,
+            logical_len: extent.len,
+            extent,
+        }),
+    );
+    edit_inode(v, ino.0, |r| r.size = u64::from(extent.len));
+    SqueezeOptions {
+        cold_age: Duration::from_secs(1 << 40),
+        ..service_like()
+    }
+}
+
+#[test]
+fn a_raw_row_over_a_sparse_pack_is_refused_by_repack() {
+    let f = protected(5);
+    sparse_packs(&f.vol, 1);
+    let extent = pack_rows(&f.vol)[0].1.extent;
+    let o = hot_raw_row_over(
+        &f,
+        ExtentRef {
+            len: 4096,
+            ..extent
+        },
+    );
+    assert_refused(
+        &f,
+        &SqueezeOptions {
+            backfill: false,
+            ..o
+        },
+    );
+}
+
+/// A stale row's parity goes back when backfill replaces it.
+#[test]
+fn a_raw_row_over_a_stale_rows_parity_is_refused_by_backfill() {
+    let f = protected(5);
+    let v = &f.vol;
+    noise_packs(v, 1);
+    let (id, row) = recovery_rows(v)[0].clone();
+    let parity = row.parity;
+    put_recovery_row(
+        v,
+        id,
+        &RecoveryRecord {
+            pack_checksum: Checksum::of(b"another pack"),
+            ..row
+        },
+    );
+    let o = hot_raw_row_over(&f, parity);
+    assert_refused(&f, &o);
 }
 
 /// The main path frees packs too: a unit's release empties them through its
