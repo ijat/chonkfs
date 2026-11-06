@@ -23,14 +23,27 @@
 //!
 //! Concurrency with live operations (lock order in `locks.rs`): nothing is
 //! held while reading, hashing or compressing. An apply takes the epoch read
-//! lock, writes its pack and parity, takes the stripe locks of its files in ascending
-//! order (the stripes writers and truncates hold from planning to commit, so
-//! no writer sees its rows change under it), then runs one transaction that
-//! compares every row and the file's inode with the plan and skips any file
-//! that differs: the user's change always wins, and the unit is retried by a
-//! later pass. Changes set `bg_dirty`, never arm the committer; the engine
-//! commits every `commit_every` input bytes and once at the end, and only if
-//! it changed something (I-RING, I-IDLE).
+//! lock and the stripe locks of its files in ascending order (the stripes
+//! writers and truncates hold from planning to commit, so no writer sees its
+//! rows change under it), then runs one transaction that compares every row
+//! and the file's inode with the plan and skips any file that differs: the
+//! user's change always wins, and the unit is retried by a later pass. Only
+//! then does it write its pack and parity, inside the transaction. Changes set
+//! `bg_dirty`, never arm the committer; the engine commits every `commit_every`
+//! input bytes and once at the end, and only if it changed something (I-RING,
+//! I-IDLE).
+//!
+//! A pack is written only if it takes no more blocks than the rows it replaces
+//! give back (the growth rule, `apply::gives_back`). A unit is read whole, so its
+//! pack holds its holes as zeros and its kind-2 rows as decoded bytes, while only
+//! its raw rows and the chunks it takes to no references go: left to run, a
+//! sparse file at level None grew 172 times, and a raw block beside a row naming
+//! a shared chunk wrote 1 MiB per 4 KiB of image, on images `check` calls clean.
+//! The rule compares blocks, parity aside, on the rows of the apply's own
+//! transaction. A unit it leaves alone writes nothing and commits nothing, and
+//! isn't read again until its rows change or the volume reopens (`plan`). Bytes
+//! appended to a cell whose chunk another file shares stay raw until that file
+//! lets go of it.
 //!
 //! After the files, `repack` moves the live chunks of packs that are at most
 //! half live into new packs, through the same workers and in-order applies.
@@ -151,6 +164,11 @@ pub struct SqueezeReport {
     pub zero_units: u64,
     /// Units left alone because the file changed between plan and apply.
     pub skipped_changed: u64,
+    /// Units left alone because their pack would have taken more blocks of the
+    /// image than they give back (`apply`, the growth rule). Nothing is written
+    /// for them, and they aren't read again until their rows change, for as
+    /// long as the volume stays open.
+    pub left_alone: u64,
     /// Files (or units) left alone because a mapping crosses a unit boundary.
     pub skipped_layout: u64,
     /// Units left alone because their data couldn't be read.
@@ -263,7 +281,7 @@ impl Shared {
                     .map_err(CoreError::Thread)?;
             }
             drop(done_tx);
-            let engine = Engine::new(self, opts, threads, stop, job_tx, done_rx)?;
+            let engine = Engine::new(self, opts, level, stop, job_tx, done_rx)?;
             // Returning drops the job sender: idle workers stop, busy ones
             // finish their job and then stop; the scope joins them.
             engine.run()
@@ -328,7 +346,7 @@ impl<'a> Engine<'a> {
     fn new(
         shared: &'a Shared,
         opts: &'a SqueezeOptions,
-        threads: usize,
+        level: Level,
         stop: Stop<'a>,
         jobs: Sender<Job>,
         done: Receiver<(u64, Built)>,
@@ -338,10 +356,10 @@ impl<'a> Engine<'a> {
             shared,
             opts,
             stop,
-            planner: Planner::new(shared, cutoff),
+            planner: Planner::new(shared, cutoff, level),
             jobs,
             done,
-            max_in_flight: threads.saturating_mul(2),
+            max_in_flight: opts.threads.max(1).saturating_mul(2),
             in_flight: 0,
             pending: BTreeMap::new(),
             next_seq: 0,
@@ -614,8 +632,17 @@ impl<'a> Engine<'a> {
                     continue;
                 }
             };
+            if self.planner.names_left_alone(&unit) {
+                self.planner.remember(&unit);
+                self.report.left_alone += unit.swaps.len() as u64;
+                continue;
+            }
             let applied = apply::apply(self.shared, &unit, built)?;
             self.planner.forget(applied.unused.iter().copied());
+            if applied.left_alone > 0 {
+                self.planner.left_alone(&unit);
+            }
+            self.report.left_alone += applied.left_alone;
             self.report.units += applied.units;
             self.report.bytes_in += applied.bytes_in;
             self.report.zero_units += applied.zero_units;

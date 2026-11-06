@@ -12,6 +12,7 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -585,7 +586,7 @@ fn squeeze_pausing(
 ) -> SqueezeReport {
     enum Msg {
         Paused,
-        Done(Result<SqueezeReport, CoreError>),
+        Done(Box<Result<SqueezeReport, CoreError>>),
     }
     let (tx, rx) = mpsc::channel::<Msg>();
     let (go_tx, go_rx) = mpsc::channel::<()>();
@@ -597,7 +598,7 @@ fn squeeze_pausing(
         }
     });
     let report = std::thread::scope(|s| {
-        s.spawn(|| tx.send(Msg::Done(v.squeeze(o))).unwrap());
+        s.spawn(|| tx.send(Msg::Done(Box::new(v.squeeze(o)))).unwrap());
         let mut n = 0;
         loop {
             match rx.recv().unwrap() {
@@ -1379,6 +1380,155 @@ fn a_pack_left_alone_costs_the_service_no_commit_and_no_repeated_work() {
     assert!(status.caught_up, "{status:?}");
     assert_eq!(status.totals.repack_left_alone, 1, "{status:?}");
     assert_eq!(status.totals.repacked_chunks, 0, "{status:?}");
+    vol.destroy();
+}
+
+/// A codec that doesn't shrink anything (so packs store raw) and holds every
+/// pack until `open` is set.
+struct Gated {
+    open: Arc<AtomicBool>,
+}
+
+impl Codec for Gated {
+    fn id(&self) -> CodecId {
+        CodecId::ZSTD
+    }
+    fn name(&self) -> &'static str {
+        "gated"
+    }
+    fn score(&self, _: Class, _: Level) -> Option<u8> {
+        Some(99)
+    }
+    fn compress(&self, raw: &[u8], _: Level, _: Class) -> Result<Vec<u8>, CodecError> {
+        wait_until("the gate", || self.open.load(Ordering::Acquire));
+        Ok(raw.to_vec())
+    }
+    fn decompress(&self, stored: &[u8], _: usize) -> Result<Vec<u8>, CodecError> {
+        Ok(stored.to_vec())
+    }
+}
+
+/// I-DETERMINISTIC at the one place the rule could break it. `c` has the bytes
+/// of `a`, whose pack is left alone. When that apply happens against `c`'s plan
+/// depends on the workers, so `c` must come to the same end either way: it
+/// names `a`'s pack whether it was planned before the apply or after it. One
+/// thread applies `a` before `c` is planned (two packs in flight are all it may
+/// have, so `g` waits for `a`), and a closed gate after.
+#[test]
+fn what_a_left_alone_unit_shares_does_not_depend_on_when_it_was_planned() {
+    let run = |threads, held: bool| {
+        let f = fixture_configured(Settings::default(), create_features(5));
+        let v = &f.vol;
+        let mut cell = noise(1, 4096);
+        cell.resize(MIB, 0);
+        let a = touch(v, ROOT, "a");
+        put(v, a, 0, &cell[..4096]);
+        v.setattr(
+            &CTX,
+            a,
+            None,
+            &SetAttr {
+                size: Some(MIB as u64),
+                ..SetAttr::default()
+            },
+        )
+        .unwrap();
+        file(v, ROOT, "e", &noise(2, MIB));
+        file(v, ROOT, "g", &noise(3, MIB));
+        file(v, ROOT, "c", &cell);
+        v.commit_now().unwrap();
+        let open = Arc::new(AtomicBool::new(!held));
+        let (gate, planned) = (open.clone(), Arc::new(AtomicUsize::new(0)));
+        set_race_hook(v, move |p| {
+            if p == "squeeze:planned" && planned.fetch_add(1, Ordering::AcqRel) == 3 {
+                gate.store(true, Ordering::Release);
+            }
+        });
+        let codecs = CodecRegistry::builtin().with(Arc::new(Gated { open }));
+        let o = SqueezeOptions {
+            threads,
+            ..opts(Level::Balanced)
+        };
+        let r = squeeze_with_codecs(v, &o, &codecs).unwrap();
+        assert_eq!((r.packs, r.left_alone), (2, 2), "{r:?}");
+        force_commit(v);
+        f.disk.image()
+    };
+    assert!(run(1, false) == run(4, true), "the images differ");
+}
+
+/// A file of `cells` 1 MiB cells, a block of noise at the start of each and a
+/// hole after it, on an image at level None. Packing any of them would take 256
+/// blocks for the one it gives back.
+fn sparse_at_level_none(cells: u64) -> Fixture {
+    let f = fixture_configured(
+        Settings {
+            level: Level::None,
+            ..Settings::default()
+        },
+        create_features(5),
+    );
+    let v = &f.vol;
+    let ino = touch(v, ROOT, "sparse");
+    for c in 0..cells {
+        put(v, ino, c * MIB as u64, &noise(c, 4096));
+    }
+    v.setattr(
+        &CTX,
+        ino,
+        None,
+        &SetAttr {
+            size: Some(cells * MIB as u64),
+            ..SetAttr::default()
+        },
+    )
+    .unwrap();
+    v.commit_now().unwrap();
+    force_commit(v);
+    f
+}
+
+/// F14: a unit the growth rule leaves alone keeps nobody busy. The first pass
+/// decides, no pass commits or decides again, and the service reports it has
+/// caught up (I-IDLE).
+#[test]
+fn a_unit_left_alone_costs_the_service_no_commit_and_no_repeated_work() {
+    let f = sparse_at_level_none(8);
+    let (disk, vol) = reopen_with(f.disk.image(), &f.clock, |o| {
+        o.background_squeeze = Some(background(30))
+    });
+    let (seq, image) = (committed_sequence(&vol), disk.image());
+    vol.init().unwrap();
+    wait_until("three passes", || background_stats(&vol).completed >= 3);
+    let s = background_stats(&vol);
+    assert_eq!((s.commits, s.interrupted, s.failed), (0, 0, false), "{s:?}");
+    assert_eq!(committed_sequence(&vol), seq);
+    let status = vol.background_squeeze();
+    assert!(status.caught_up, "{status:?}");
+    assert_eq!(status.totals.left_alone, 8, "{status:?}");
+    assert_eq!(status.totals.units, 0, "{status:?}");
+    assert!(disk.image() == image, "a pass wrote something");
+    vol.destroy();
+}
+
+/// A budget spreads the reading over passes, and units left alone don't use it
+/// up: what a pass read isn't read again, so the next one gets further.
+#[test]
+fn units_left_alone_do_not_starve_the_ones_after_them() {
+    let f = sparse_at_level_none(8);
+    let (_, vol) = reopen_with(f.disk.image(), &f.clock, |o| {
+        o.background_squeeze = Some(BackgroundSqueeze {
+            pass_budget: 2 << 20,
+            ..background(30)
+        });
+    });
+    vol.init().unwrap();
+    wait_until("every unit", || {
+        vol.background_squeeze().totals.left_alone == 8
+    });
+    let s = background_stats(&vol);
+    assert!(s.completed >= 4, "{s:?}");
+    assert_eq!((s.commits, s.failed), (0, false), "{s:?}");
     vol.destroy();
 }
 

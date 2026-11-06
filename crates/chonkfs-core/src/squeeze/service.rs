@@ -167,6 +167,7 @@ fn add_report(t: &mut SqueezeReport, r: &SqueezeReport) {
     t.dedup_bytes += r.dedup_bytes;
     t.zero_units += r.zero_units;
     t.skipped_changed += r.skipped_changed;
+    t.left_alone += r.left_alone;
     t.skipped_layout += r.skipped_layout;
     t.skipped_damaged += r.skipped_damaged;
     t.poisoned_chunks += r.poisoned_chunks;

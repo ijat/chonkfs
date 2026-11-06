@@ -16,7 +16,9 @@
 //! Squeeze's apply holds the stripes of every file in its pack at once and
 //! takes them through [`InodeLocks::lock_many`], in ascending stripe order and
 //! each stripe once; so a squeeze waiting for a stripe only ever waits for a
-//! holder that needs nothing squeeze holds, and no cycle can form.
+//! holder that needs nothing squeeze holds, and no cycle can form. It writes its
+//! pack inside the transaction, so it also allocates under the redb writer: the
+//! store mutex is a leaf, held for the allocation and not for the write.
 
 use std::sync::{Mutex, MutexGuard};
 

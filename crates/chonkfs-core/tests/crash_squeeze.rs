@@ -485,6 +485,38 @@ fn a_pass_that_repacks_survives_power_loss_at_every_write() {
     assert_survives(&sc, &op);
 }
 
+/// The growth rule in one pass: sparse cells of noise stay as they are, and a
+/// squeezed cell that was cut short and appended to replaces its pack, whose
+/// write now sits inside the transaction.
+#[test]
+fn a_pass_that_leaves_units_alone_survives_power_loss_at_every_write() {
+    let setup = |v: &Volume, known: &mut Vec<Tree>| {
+        let sparse = touch(v, ROOT, "sparse");
+        for c in 0..3u64 {
+            put(v, sparse, c << 20, &noise(c, 4096));
+        }
+        truncate(v, sparse, 3 << 20).unwrap();
+        let cell = file_with(v, ROOT, "cell", &noise(9, 300_000));
+        commit(v, known);
+        let r = v.squeeze(&squeeze_opts(2, u64::MAX)).unwrap();
+        assert_eq!((r.packs, r.left_alone), (1, 3), "{r:?}");
+        commit(v, known);
+        truncate(v, cell, 196_608).unwrap();
+        put(v, cell, 196_608, &noise(10, 100));
+        commit(v, known);
+    };
+    let op = |vol: Volume, ctx: &mut Ctx<'_>| {
+        let r = vol.squeeze(&squeeze_opts(2, u64::MAX));
+        if !ctx.disk.crashed() {
+            let r = r.unwrap();
+            assert_eq!((r.packs, r.left_alone), (1, 3), "{r:?}");
+        }
+        0
+    };
+    let sc = Scenario::new("left alone", false, setup, &op);
+    assert_survives(&sc, &op);
+}
+
 /// `CREATE_FEATURES` with the recovery bit, or without it, whatever it holds.
 fn recovery_bit(on: bool) -> FeatureSet {
     FeatureSet {

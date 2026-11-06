@@ -20,8 +20,9 @@ use chonkfs_core::testing::{
     Fixture, chunk_rows, committed_sequence, decode_pack_stored, edit_inode, fixture_configured,
     force_commit, free_unchecked, has_failed, has_recovery_table, image_space, is_bg_dirty,
     mappings, orphans, pack_cache_stats, pack_rows, put_chunk_row, put_mapping_row, put_pack_row,
-    put_recovery_bytes, put_recovery_row, recovery_row_for, recovery_rows, ref_problems, reopen,
-    set_next_pack, set_race_hook, try_force_commit, verify_image, write_extent,
+    put_recovery_bytes, put_recovery_row, recovery_row_for, recovery_rows, ref_problems,
+    remove_chunk_row, reopen, set_next_pack, set_race_hook, try_force_commit, verify_image,
+    write_extent,
 };
 use chonkfs_core::{
     CoreError, ManualClock, Progress, SqueezeOptions, SqueezeReport, Volume, VolumeOptions,
@@ -138,11 +139,21 @@ fn squeeze_pausing(
     v: &Volume,
     o: &SqueezeOptions,
     point: &'static str,
-    mut at: impl FnMut(&Volume, usize),
+    at: impl FnMut(&Volume, usize),
 ) -> SqueezeReport {
+    try_squeeze_pausing(v, o, point, at).unwrap()
+}
+
+/// [`squeeze_pausing`] for a pass that may fail.
+fn try_squeeze_pausing(
+    v: &Volume,
+    o: &SqueezeOptions,
+    point: &'static str,
+    mut at: impl FnMut(&Volume, usize),
+) -> Result<SqueezeReport, CoreError> {
     enum Msg {
         Paused,
-        Done(Result<SqueezeReport, CoreError>),
+        Done(Box<Result<SqueezeReport, CoreError>>),
     }
     let (tx, rx) = mpsc::channel::<Msg>();
     let (go_tx, go_rx) = mpsc::channel::<()>();
@@ -154,7 +165,7 @@ fn squeeze_pausing(
         }
     });
     let report = std::thread::scope(|s| {
-        s.spawn(|| tx.send(Msg::Done(v.squeeze(o))).unwrap());
+        s.spawn(|| tx.send(Msg::Done(Box::new(v.squeeze(o)))).unwrap());
         let mut n = 0;
         loop {
             match rx.recv().unwrap() {
@@ -163,7 +174,7 @@ fn squeeze_pausing(
                     n += 1;
                     go_tx.send(()).unwrap();
                 }
-                Msg::Done(r) => break r.unwrap(),
+                Msg::Done(r) => break *r,
             }
         }
     });
@@ -376,8 +387,10 @@ fn repack_frees_old_rows_writes_new_ones_and_counts_each_pack_once() {
 
 // ---- nothing left behind ----
 
+/// The swap is checked inside the transaction, before the pack is written, so
+/// a dropped one costs neither extent.
 #[test]
-fn a_swap_dropped_by_a_race_returns_pack_and_parity() {
+fn a_swap_dropped_by_a_race_writes_neither_pack_nor_parity() {
     let f = protected(5);
     let v = &f.vol;
     file(v, ROOT, "a", &noise(1, 100_000));
@@ -1774,6 +1787,796 @@ fn level_none(percent: u8) -> Settings {
         recovery_percent: percent,
         ..Settings::default()
     }
+}
+
+// ---- the growth rule of the main path (F14, S6) ----
+
+/// A file of `cells` whole 1 MiB cells, with `block(c)` at the start of cell
+/// `c` and a hole after it.
+fn sparse_file(v: &Volume, name: &str, cells: u64, block: impl Fn(u64) -> Vec<u8>) -> Ino {
+    let ino = touch(v, ROOT, name);
+    for c in 0..cells {
+        put(v, ino, c * MIB as u64, &block(c));
+    }
+    truncate(v, ino, cells * MIB as u64).unwrap();
+    ino
+}
+
+fn read_range(v: &Volume, ino: Ino, at: u64, len: u32) -> Vec<u8> {
+    v.read(ino, None, at, len).unwrap()
+}
+
+/// Runs a pass and returns it with how many units it read.
+fn squeeze_counting(v: &Volume, o: &SqueezeOptions) -> (SqueezeReport, usize) {
+    let read = Arc::new(Mutex::new(0));
+    let count = read.clone();
+    set_race_hook(v, move |p| {
+        if p == "squeeze:planned" {
+            *count.lock().unwrap() += 1;
+        }
+    });
+    let r = v.squeeze(o).unwrap();
+    set_race_hook(v, |_| {});
+    let n = *read.lock().unwrap();
+    (r, n)
+}
+
+/// Nothing a pass left alone reached the image: not a block, not a commit.
+fn assert_left_alone(f: &Fixture, r: &SqueezeReport, units: u64) {
+    assert_eq!(r.left_alone, units, "{r:?}");
+    assert_eq!(
+        (r.units, r.packs, r.parity_bytes, r.commits),
+        (0, 0, 0, 0),
+        "{r:?}"
+    );
+    assert!(!is_bg_dirty(&f.vol));
+}
+
+/// F14, honest: a sparse file at level None. Read whole, each cell is 1 MiB of
+/// mostly zeros that the image stores raw: 256 cells went 172x, 326x at 100 %.
+/// Each pass is the first one again without the rule, so the image, the rows
+/// and the commit count stay put, and the file's next pass reads nothing.
+#[test]
+fn a_sparse_file_at_level_none_stays_as_it_is() {
+    for percent in [5, 100] {
+        let f = fixture_configured(level_none(percent), with_bit());
+        let v = &f.vol;
+        let ino = sparse_file(v, "s", 64, |c| noise(c, 4096));
+        v.commit_now().unwrap();
+        let (image, seq) = (f.disk.image(), committed_sequence(v));
+        let rows = mappings(v, ino.0);
+        let r = v.squeeze(&SqueezeOptions::default()).unwrap();
+        assert_left_alone(&f, &r, 64);
+        assert_eq!(committed_sequence(v), seq);
+        assert!(f.disk.image() == image, "the image changed");
+        assert_eq!(mappings(v, ino.0), rows);
+        for c in 0..64 {
+            let at = c * MIB as u64;
+            assert_eq!(read_range(v, ino, at, 4096), noise(c, 4096), "cell {c}");
+        }
+        let (again, read) = squeeze_counting(v, &SqueezeOptions::default());
+        assert_eq!(
+            (again.left_alone, again.packs, read),
+            (0, 0, 0),
+            "{again:?}"
+        );
+        assert_consistent(&f, "a sparse file left alone");
+    }
+}
+
+/// A block of noise can't shrink, so a cell of one takes two blocks at any
+/// level: the rule leaves it. Text does shrink, and squeezes as it always did.
+#[test]
+fn a_sparse_cell_is_packed_only_if_its_pack_fits_its_blocks() {
+    let f = protected(5);
+    let v = &f.vol;
+    sparse_file(v, "noise", 4, |c| noise(c, 4096));
+    v.commit_now().unwrap();
+    let r = v.squeeze(&SqueezeOptions::default()).unwrap();
+    assert_left_alone(&f, &r, 4);
+
+    let f = protected(5);
+    let v = &f.vol;
+    let ino = sparse_file(v, "text", 4, |c| text(c, 4096));
+    v.commit_now().unwrap();
+    let r = v.squeeze(&SqueezeOptions::default()).unwrap();
+    assert_eq!((r.left_alone, r.packs), (0, 4), "{r:?}");
+    assert_eq!(read_range(v, ino, 0, 4096), text(0, 4096));
+    assert_consistent(&f, "sparse cells of text");
+}
+
+/// The rule compares blocks, and dense data pays for itself exactly: a noise
+/// file takes the blocks it gives back, and still gets its pack and parity.
+#[test]
+fn incompressible_data_still_gets_its_pack_and_its_parity() {
+    for level in [Level::None, Level::Balanced, Level::Max] {
+        let f = protected(5);
+        let v = &f.vol;
+        let data = noise(7, 3 * MIB + 5000);
+        let ino = file(v, ROOT, "n", &data);
+        v.commit_now().unwrap();
+        let r = v.squeeze(&opts(level)).unwrap();
+        assert_eq!((r.left_alone, r.units, r.packs), (0, 4, 4), "{r:?}");
+        assert!(r.parity_bytes > 0, "{r:?}");
+        assert_eq!(read_all(v, ino, data.len() as u64), data);
+        assert_rows_match_packs(v, 5);
+        assert_consistent(&f, "dense noise");
+    }
+}
+
+/// One noise chunk of `MIB` bytes in its own pack, stored at level None.
+fn noise_chunk(v: &Volume) -> (ChunkId, ChunkRecord) {
+    file(v, ROOT, "seed", &noise(5, MIB));
+    v.commit_now().unwrap();
+    assert_eq!(v.squeeze(&opts(Level::None)).unwrap().packs, 1);
+    chunk_rows(v)[0]
+}
+
+/// S6: cells of a raw block and a kind-2 row naming one shared noise chunk. No
+/// two rows share a block, the refcounts are right, and `check` calls the image
+/// clean. Each cell gives back its block and would write 1 MiB: 167x at any
+/// level. Only comparing what is written with what is given back can see that.
+#[test]
+fn cells_of_a_raw_block_beside_a_shared_chunk_stay_as_they_are() {
+    for level in [Level::None, Level::Balanced] {
+        let f = fixture_configured(
+            Settings {
+                level,
+                recovery_percent: 5,
+                ..Settings::default()
+            },
+            with_bit(),
+        );
+        let v = &f.vol;
+        let (id, rec) = noise_chunk(v);
+        let ino = touch(v, ROOT, "big");
+        let cells = 32u64;
+        let tail = (MIB - 4096) as u32;
+        for c in 0..cells {
+            let at = c * MIB as u64;
+            let extent = write_extent(v, &noise(100 + c, 4096));
+            put_mapping_row(
+                v,
+                ino.0,
+                at,
+                &Mapping::Direct(ExtentMapping {
+                    codec: CodecId::RAW,
+                    transform: TransformId::NONE,
+                    logical_len: 4096,
+                    extent,
+                }),
+            );
+            put_mapping_row(
+                v,
+                ino.0,
+                at + 4096,
+                &Mapping::Chunk(ChunkMapping {
+                    chunk: id,
+                    skip: 0,
+                    logical_len: tail,
+                }),
+            );
+        }
+        put_chunk_row(
+            v,
+            &id,
+            &ChunkRecord {
+                refcount: rec.refcount + cells,
+                ..rec
+            },
+        );
+        edit_inode(v, ino.0, |r| r.size = cells * MIB as u64);
+        force_commit(v);
+        assert_consistent(&f, "the crafted cells are a legal image");
+        let image = f.disk.image();
+        let r = v.squeeze(&SqueezeOptions::default()).unwrap();
+        assert_left_alone(&f, &r, cells);
+        assert!(f.disk.image() == image, "the image changed");
+    }
+}
+
+/// F14, crafted, any level: a raw row and three kind-2 rows at the legal
+/// spacing, naming 256 KiB windows of one noise chunk (27x).
+#[test]
+fn windows_of_a_shared_chunk_stay_as_they_are() {
+    let f = protected(5);
+    let v = &f.vol;
+    let (id, rec) = noise_chunk(v);
+    let ino = touch(v, ROOT, "w");
+    let cells = 16u64;
+    let window = 256 * 1024u32;
+    for c in 0..cells {
+        let base = c * MIB as u64;
+        put(v, ino, base, &noise(1000 + c, 4096));
+        for j in 1..4u64 {
+            put_mapping_row(
+                v,
+                ino.0,
+                base + j * u64::from(window),
+                &Mapping::Chunk(ChunkMapping {
+                    chunk: id,
+                    skip: ((c * 3 + j) % 64) as u32 * 4096,
+                    logical_len: window,
+                }),
+            );
+        }
+    }
+    put_chunk_row(
+        v,
+        &id,
+        &ChunkRecord {
+            refcount: rec.refcount + cells * 3,
+            ..rec
+        },
+    );
+    edit_inode(v, ino.0, |r| r.size = cells * MIB as u64);
+    force_commit(v);
+    assert_consistent(&f, "the windows are a legal image");
+    let r = v.squeeze(&SqueezeOptions::default()).unwrap();
+    assert_left_alone(&f, &r, cells);
+}
+
+/// S6 without a shared chunk: a cell of a small zstd pack of its own, refcount
+/// 1, and a raw row, at level None. A rule on refcounts passes it (100x): its
+/// chunk goes, and gives back the one block its pack takes.
+#[test]
+fn a_chunk_of_its_own_gives_back_its_pack_and_no_more() {
+    let f = fixture_configured(level_none(5), with_bit());
+    let v = &f.vol;
+    let ino = touch(v, ROOT, "big");
+    let cells = 8u64;
+    let tail = MIB - 65536;
+    for c in 0..cells {
+        let mut raw = vec![0x41u8; tail];
+        raw[..8].copy_from_slice(&c.to_le_bytes());
+        let enc = chonkfs_codec::encode(
+            &chonkfs_codec::CodecRegistry::builtin(),
+            &raw,
+            chonkfs_codec::Class::Text,
+            Level::Balanced,
+        )
+        .unwrap();
+        assert!(enc.bytes.len() <= 4096, "{}", enc.bytes.len());
+        let pack = 100 + c;
+        let extent = write_extent(v, &enc.bytes);
+        put_pack_row(
+            v,
+            pack,
+            &PackRecord {
+                extent,
+                codec: enc.codec,
+                transform: TransformId::NONE,
+                raw_len: tail as u32,
+                live_bytes: tail as u32,
+            },
+        );
+        let id = ChunkId::of(&raw);
+        put_chunk_row(
+            v,
+            &id,
+            &ChunkRecord {
+                pack,
+                skip: 0,
+                len: tail as u32,
+                refcount: 1,
+            },
+        );
+        let at = c * MIB as u64;
+        put_mapping_row(
+            v,
+            ino.0,
+            at,
+            &Mapping::Chunk(ChunkMapping {
+                chunk: id,
+                skip: 0,
+                logical_len: tail as u32,
+            }),
+        );
+        let extent = write_extent(v, &noise(c + 7, 16));
+        put_mapping_row(
+            v,
+            ino.0,
+            at + tail as u64,
+            &Mapping::Direct(ExtentMapping {
+                codec: CodecId::RAW,
+                transform: TransformId::NONE,
+                logical_len: 16,
+                extent,
+            }),
+        );
+    }
+    set_next_pack(v, Some(100 + cells));
+    edit_inode(v, ino.0, |r| {
+        r.size = (cells - 1) * MIB as u64 + tail as u64 + 16;
+    });
+    force_commit(v);
+    let r = v
+        .squeeze(&SqueezeOptions {
+            backfill: false,
+            ..SqueezeOptions::default()
+        })
+        .unwrap();
+    assert_left_alone(&f, &r, cells);
+}
+
+/// `n` files of one chunk, each cut short and appended to, by real writers
+/// only: a cell of a shortened kind-2 row and a raw row of 16 bytes. Returns the
+/// files and their contents.
+fn appended_copies(v: &Volume, n: u64) -> Vec<(Ino, Vec<u8>)> {
+    let seed = noise(5, MIB);
+    let inos: Vec<Ino> = (0..n)
+        .map(|i| file(v, ROOT, &format!("f{i}"), &seed))
+        .collect();
+    v.commit_now().unwrap();
+    assert_eq!(v.squeeze(&opts(Level::None)).unwrap().packs, 1);
+    let cut = MIB - 65536;
+    let out = inos
+        .into_iter()
+        .enumerate()
+        .map(|(i, ino)| {
+            truncate(v, ino, cut as u64).unwrap();
+            let tail = noise(1000 + i as u64, 16);
+            put(v, ino, cut as u64, &tail);
+            let mut data = seed[..cut].to_vec();
+            data.extend_from_slice(&tail);
+            (ino, data)
+        })
+        .collect();
+    v.commit_now().unwrap();
+    out
+}
+
+/// S6 with no crafted row at all: `check` is clean before and after, and each
+/// file would have written its whole cell again (2 MB of data, 252 MB of packs).
+/// The stated cost of the rule: what was appended stays raw while the chunk has
+/// another reference.
+#[test]
+fn files_sharing_a_chunk_keep_their_appended_bytes_raw() {
+    let f = protected(5);
+    let v = &f.vol;
+    let files = appended_copies(v, 8);
+    let r = v.squeeze(&opts(Level::None)).unwrap();
+    assert_left_alone(&f, &r, 8);
+    for (ino, data) in &files {
+        assert_eq!(read_all(v, *ino, data.len() as u64), *data);
+    }
+    assert_eq!(pack_rows(v).len(), 1);
+    assert_consistent(&f, "appended copies");
+}
+
+/// F14's trap: an honest squeezed cell that was cut short and appended to is one
+/// raw row of 16 bytes beside a pack with dead bytes. Compared with that row its
+/// new pack is huge, and left alone the dead bytes would stay for good. Its
+/// chunk goes with the swap, so its pack counts: the cell moves, and the old
+/// pack and its parity go.
+#[test]
+fn a_cell_that_was_appended_to_replaces_its_pack_and_the_dead_bytes_go() {
+    for level in [Level::None, Level::Balanced] {
+        let f = protected(5);
+        let v = &f.vol;
+        let files = appended_copies(v, 1);
+        let (ino, data) = &files[0];
+        let (old, _) = pack_rows(v)[0];
+        let held = u64::from(pack_rows(v)[0].1.extent.len);
+        let r = v.squeeze(&opts(level)).unwrap();
+        assert_eq!((r.left_alone, r.units, r.packs), (0, 1, 1), "{r:?}");
+        let packs = pack_rows(v);
+        assert_eq!(packs.len(), 1);
+        assert_ne!(packs[0].0, old, "the old pack went");
+        assert!(u64::from(packs[0].1.extent.len) < held, "{packs:?}");
+        assert_rows_match_packs(v, 5);
+        assert_eq!(read_all(v, *ino, data.len() as u64), *data);
+        assert!(matches!(mappings(v, ino.0)[..], [(0, Mapping::Chunk(_))]));
+        assert_consistent(&f, "the replaced cell");
+    }
+}
+
+/// While another file keeps the chunk nothing moves. Once it goes the cell can
+/// replace its pack, from the next open on: within one, a unit left alone isn't
+/// looked at again until its own rows change.
+#[test]
+fn a_cell_left_alone_for_a_shared_chunk_moves_after_the_other_file_goes() {
+    let f = protected(5);
+    let v = &f.vol;
+    let files = appended_copies(v, 2);
+    let r = v.squeeze(&opts(Level::None)).unwrap();
+    assert_left_alone(&f, &r, 2);
+    v.unlink(&CTX, ROOT, b"f1").unwrap();
+    v.commit_now().unwrap();
+    let (r, read) = squeeze_counting(v, &opts(Level::None));
+    assert_eq!((r.packs, read), (0, 0), "{r:?}");
+
+    force_commit(v);
+    let (_, vol) = reopen(f.disk.image(), &f.clock);
+    let r = vol.squeeze(&opts(Level::None)).unwrap();
+    assert_eq!((r.left_alone, r.packs), (0, 1), "{r:?}");
+    let (ino, data) = &files[0];
+    assert_eq!(read_all(&vol, *ino, data.len() as u64), *data);
+    assert_eq!(pack_rows(&vol).len(), 1);
+}
+
+/// The rule reads the rows the transaction sees, not the plan's: a reference
+/// that goes between the two counts.
+#[test]
+fn the_rule_sees_a_reference_that_goes_after_the_plan() {
+    let f = protected(5);
+    let v = &f.vol;
+    appended_copies(v, 2);
+    let r = squeeze_pausing(v, &opts(Level::None), "squeeze:before-apply", |v, n| {
+        if n == 0 {
+            v.unlink(&CTX, ROOT, b"f1").unwrap();
+            v.commit_now().unwrap();
+        }
+    });
+    assert_eq!((r.left_alone, r.packs), (0, 1), "{r:?}");
+    assert_consistent(&f, "after the other file went");
+}
+
+/// And a reference that appears takes the credit away: nothing is written,
+/// though the plan saw a chunk with no other reference.
+#[test]
+fn the_rule_sees_a_reference_that_arrives_after_the_plan() {
+    let f = protected(5);
+    let v = &f.vol;
+    appended_copies(v, 1);
+    let other = touch(v, ROOT, "other");
+    force_commit(v);
+    let image_len = f.disk.image().len();
+    let r = squeeze_pausing(v, &opts(Level::None), "squeeze:before-apply", |v, n| {
+        if n == 0 {
+            let (id, rec) = chunk_rows(v)[0];
+            put_mapping_row(
+                v,
+                other.0,
+                0,
+                &Mapping::Chunk(ChunkMapping {
+                    chunk: id,
+                    skip: 0,
+                    logical_len: 4096,
+                }),
+            );
+            edit_inode(v, other.0, |r| r.size = 4096);
+            put_chunk_row(
+                v,
+                &id,
+                &ChunkRecord {
+                    refcount: rec.refcount + 1,
+                    ..rec
+                },
+            );
+        }
+    });
+    assert_eq!((r.left_alone, r.packs), (1, 0), "{r:?}");
+    assert_eq!(f.disk.image().len(), image_len);
+    assert_eq!(pack_rows(v).len(), 1);
+}
+
+/// A row naming a chunk that went is what `release` would refuse.
+#[test]
+fn a_chunk_that_vanished_after_the_plan_ends_the_pass() {
+    let f = protected(5);
+    let v = &f.vol;
+    appended_copies(v, 1);
+    let r = try_squeeze_pausing(v, &opts(Level::None), "squeeze:before-apply", |v, _| {
+        remove_chunk_row(v, &chunk_rows(v)[0].0);
+    });
+    assert!(matches!(r, Err(CoreError::Corrupt(_))), "{r:?}");
+}
+
+/// A pack's shares don't move as its chunks go. Two cells of half a pack each:
+/// the second gets its half, not all that is left of the pack, so a cell that
+/// needs more stays, where dividing by the live bytes would write past what the
+/// pack gives back.
+#[test]
+fn a_packs_shares_add_up_to_at_most_its_blocks() {
+    let f = fixture_configured(level_none(5), with_bit());
+    let v = &f.vol;
+    let half = MIB / 2;
+    let raw = noise(3, MIB);
+    let (a, b) = (&raw[..half], &raw[half..]);
+    let extent = write_extent(v, &raw);
+    put_pack_row(
+        v,
+        100,
+        &PackRecord {
+            extent,
+            codec: CodecId::RAW,
+            transform: TransformId::NONE,
+            raw_len: MIB as u32,
+            live_bytes: MIB as u32,
+        },
+    );
+    set_next_pack(v, Some(101));
+    // A file of half the pack and a block right after it, then a file of the
+    // other half and a block far enough on that it reads more than its half.
+    for (c, (id, gap)) in [(ChunkId::of(a), 0u64), (ChunkId::of(b), 192 * 1024)]
+        .into_iter()
+        .enumerate()
+    {
+        put_chunk_row(
+            v,
+            &id,
+            &ChunkRecord {
+                pack: 100,
+                skip: (c * half) as u32,
+                len: half as u32,
+                refcount: 1,
+            },
+        );
+        let ino = touch(v, ROOT, &format!("half{c}"));
+        put_mapping_row(
+            v,
+            ino.0,
+            0,
+            &Mapping::Chunk(ChunkMapping {
+                chunk: id,
+                skip: 0,
+                logical_len: half as u32,
+            }),
+        );
+        let extent = write_extent(v, &noise(50 + c as u64, 4096));
+        put_mapping_row(
+            v,
+            ino.0,
+            half as u64 + gap,
+            &Mapping::Direct(ExtentMapping {
+                codec: CodecId::RAW,
+                transform: TransformId::NONE,
+                logical_len: 4096,
+                extent,
+            }),
+        );
+        edit_inode(v, ino.0, |r| r.size = half as u64 + gap + 4096);
+    }
+    force_commit(v);
+    let r = v
+        .squeeze(&SqueezeOptions {
+            backfill: false,
+            ..opts(Level::None)
+        })
+        .unwrap();
+    assert_eq!((r.packs, r.left_alone), (1, 1), "{r:?}");
+}
+
+/// A chunk too small for a whole block of its pack earns none: rounded up, each
+/// of many small chunks would earn a block it doesn't give back.
+#[test]
+fn a_small_chunk_earns_no_block_of_its_pack() {
+    let f = fixture_configured(level_none(5), with_bit());
+    let v = &f.vol;
+    let raw = noise(3, MIB);
+    let extent = write_extent(v, &raw);
+    put_pack_row(
+        v,
+        100,
+        &PackRecord {
+            extent,
+            codec: CodecId::RAW,
+            transform: TransformId::NONE,
+            raw_len: MIB as u32,
+            live_bytes: 1000,
+        },
+    );
+    set_next_pack(v, Some(101));
+    let id = ChunkId::of(&raw[..1000]);
+    put_chunk_row(
+        v,
+        &id,
+        &ChunkRecord {
+            pack: 100,
+            skip: 0,
+            len: 1000,
+            refcount: 1,
+        },
+    );
+    let ino = touch(v, ROOT, "f");
+    put_mapping_row(
+        v,
+        ino.0,
+        0,
+        &Mapping::Chunk(ChunkMapping {
+            chunk: id,
+            skip: 0,
+            logical_len: 1000,
+        }),
+    );
+    let extent = write_extent(v, &noise(4, 4096));
+    put_mapping_row(
+        v,
+        ino.0,
+        4096,
+        &Mapping::Direct(ExtentMapping {
+            codec: CodecId::RAW,
+            transform: TransformId::NONE,
+            logical_len: 4096,
+            extent,
+        }),
+    );
+    edit_inode(v, ino.0, |r| r.size = 8192);
+    force_commit(v);
+    let r = v.squeeze(&opts(Level::None)).unwrap();
+    assert_eq!((r.packs, r.left_alone), (0, 1), "{r:?}");
+}
+
+/// The rule counts the swaps the transaction kept. A file that changed gives
+/// nothing back, so its neighbour alone can't pay for their pack; it paid for
+/// its own bytes, so it isn't remembered, and the next pass packs both.
+#[test]
+fn a_swap_dropped_by_a_race_gives_nothing_back() {
+    let f = fixture_configured(level_none(5), with_bit());
+    let v = &f.vol;
+    let a = file(v, ROOT, "a", &noise(1, 40_960));
+    file(v, ROOT, "b", &noise(2, 40_960));
+    v.commit_now().unwrap();
+    let r = squeeze_pausing(v, &opts(Level::None), "squeeze:before-apply", |v, n| {
+        if n == 0 {
+            put(v, a, 0, &noise(3, 40_960));
+            v.commit_now().unwrap();
+        }
+    });
+    assert_eq!(
+        (r.skipped_changed, r.left_alone, r.packs),
+        (1, 1, 0),
+        "{r:?}"
+    );
+    let r = v.squeeze(&opts(Level::None)).unwrap();
+    assert_eq!((r.left_alone, r.packs, r.units), (0, 1, 2), "{r:?}");
+    assert_consistent(&f, "after the dropped swap");
+}
+
+/// Identical cells: the first is planned with a pack, the rest name it. They
+/// are left alone with it in one pass, whatever order the applies and the
+/// planning run in, and none is read again.
+#[test]
+fn identical_cells_are_left_alone_in_one_pass() {
+    let f = fixture_configured(level_none(5), with_bit());
+    let v = &f.vol;
+    sparse_file(v, "s", 16, |_| noise(1, 4096));
+    v.commit_now().unwrap();
+    let (r, read) = squeeze_counting(v, &opts(Level::None));
+    assert_eq!((r.left_alone, read), (16, 16), "{r:?}");
+    assert_left_alone(&f, &r, 16);
+    let (r, read) = squeeze_counting(v, &opts(Level::None));
+    assert_eq!((r.left_alone, read), (0, 0), "{r:?}");
+}
+
+/// A dense copy of a sparse cell has the same bytes, so it names the sparse
+/// cell's pack and is left alone with it, but it pays for itself: the next pass
+/// gives it a pack, and the next open dedups the sparse one against that.
+#[test]
+fn a_dense_copy_of_a_cell_left_alone_gets_its_pack_on_the_next_pass() {
+    let f = protected(5);
+    let v = &f.vol;
+    let sparse = sparse_file(v, "a", 1, |_| noise(1, 4096));
+    let mut cell = noise(1, 4096);
+    cell.resize(MIB, 0);
+    let dense = file(v, ROOT, "b", &cell);
+    v.commit_now().unwrap();
+    let r = v.squeeze(&opts(Level::Balanced)).unwrap();
+    assert_left_alone(&f, &r, 2);
+    let r = v.squeeze(&opts(Level::Balanced)).unwrap();
+    assert_eq!((r.left_alone, r.packs, r.units), (0, 1, 1), "{r:?}");
+    force_commit(v);
+    let (_, vol) = reopen(f.disk.image(), &f.clock);
+    let r = vol.squeeze(&opts(Level::Balanced)).unwrap();
+    assert_eq!((r.left_alone, r.packs, r.dedup_hits), (0, 0, 1), "{r:?}");
+    assert_eq!(read_all(&vol, sparse, MIB as u64), cell);
+    assert_eq!(read_all(&vol, dense, MIB as u64), cell);
+}
+
+/// A solid pack is decided whole. A sparse small file that makes one too big
+/// must not keep its neighbours raw, on this pass's grouping, for good: only
+/// what can't pay for itself is remembered, and the rest get a pack without it.
+#[test]
+fn a_sparse_small_file_does_not_keep_its_neighbours_out_of_a_pack() {
+    let f = fixture_configured(level_none(5), with_bit());
+    let v = &f.vol;
+    // Written out, the zeros the sparse file has as a hole: one class, one pack.
+    let dense: Vec<(Ino, Vec<u8>)> = (0..3)
+        .map(|i| {
+            let mut data = noise(i, 4096);
+            data.resize(16 * 1024, 0);
+            (file(v, ROOT, &format!("d{i}"), &data), data)
+        })
+        .collect();
+    let sparse = file(v, ROOT, "s", &noise(9, 4096));
+    truncate(v, sparse, 60_000).unwrap();
+    v.commit_now().unwrap();
+    let (r, read) = squeeze_counting(v, &opts(Level::None));
+    assert_left_alone(&f, &r, 4);
+    assert_eq!(read, 4);
+
+    let (r, read) = squeeze_counting(v, &opts(Level::None));
+    assert_eq!(
+        (r.left_alone, r.packs, r.units, read),
+        (0, 1, 3, 3),
+        "{r:?}"
+    );
+    for (ino, data) in &dense {
+        assert_eq!(read_all(v, *ino, data.len() as u64), *data);
+    }
+    assert!(matches!(mappings(v, sparse.0)[0].1, Mapping::Direct(_)));
+
+    let (r, read) = squeeze_counting(v, &opts(Level::None));
+    assert_eq!((r.packs, read), (0, 0), "{r:?}");
+    assert_consistent(&f, "a sparse neighbour");
+}
+
+/// A unit left alone is read again as soon as its rows change.
+#[test]
+fn a_unit_left_alone_is_looked_at_again_once_its_rows_change() {
+    let f = fixture_configured(level_none(5), with_bit());
+    let v = &f.vol;
+    let ino = sparse_file(v, "s", 1, |c| noise(c, 4096));
+    v.commit_now().unwrap();
+    let r = v.squeeze(&opts(Level::None)).unwrap();
+    assert_left_alone(&f, &r, 1);
+    let data = noise(2, MIB);
+    put(v, ino, 0, &data);
+    v.commit_now().unwrap();
+    let r = v.squeeze(&opts(Level::None)).unwrap();
+    assert_eq!((r.left_alone, r.packs), (0, 1), "{r:?}");
+    assert_eq!(read_all(v, ino, MIB as u64), data);
+}
+
+/// So is one a stronger level may make fit: what it was left alone by depends
+/// on the level.
+#[test]
+fn a_unit_left_alone_is_looked_at_again_at_another_level() {
+    let f = fixture_configured(level_none(5), with_bit());
+    let v = &f.vol;
+    let ino = sparse_file(v, "s", 2, |c| text(c, 4096));
+    v.commit_now().unwrap();
+    let r = v.squeeze(&opts(Level::None)).unwrap();
+    assert_left_alone(&f, &r, 2);
+    let r = v.squeeze(&opts(Level::Balanced)).unwrap();
+    assert_eq!((r.left_alone, r.packs), (0, 2), "{r:?}");
+    assert_eq!(read_range(v, ino, MIB as u64, 4096), text(1, 4096));
+}
+
+/// The rule doesn't need the recovery table.
+#[test]
+fn the_rule_holds_on_an_image_without_the_bit() {
+    let f = fixture_configured(level_none(5), without_bit());
+    let v = &f.vol;
+    sparse_file(v, "s", 4, |c| noise(c, 4096));
+    v.commit_now().unwrap();
+    let r = v.squeeze(&SqueezeOptions::default()).unwrap();
+    assert_left_alone(&f, &r, 4);
+    assert!(!has_recovery_table(v));
+}
+
+/// I-DETERMINISTIC with everything the rule does in one pass: units left alone
+/// alone and in solid packs, units that name their packs, units that go through.
+/// Which of them a worker finishes first must not change the image.
+#[test]
+fn leaving_units_alone_does_not_depend_on_the_thread_count() {
+    let run = |threads| {
+        let f = fixture_configured(level_none(5), with_bit());
+        let v = &f.vol;
+        sparse_file(v, "same", 12, |_| noise(1, 4096));
+        sparse_file(v, "other", 6, |c| noise(c + 2, 4096));
+        let mut cell = noise(1, 4096);
+        cell.resize(MIB, 0);
+        file(v, ROOT, "dense", &cell);
+        for i in 0..8 {
+            file(v, ROOT, &format!("small{i}"), &noise(40 + i, 16 * 1024));
+        }
+        let sparse = file(v, ROOT, "s", &noise(9, 4096));
+        truncate(v, sparse, 60_000).unwrap();
+        v.commit_now().unwrap();
+        let o = SqueezeOptions {
+            threads,
+            ..service_like()
+        };
+        let reports = [v.squeeze(&o).unwrap(), v.squeeze(&o).unwrap()];
+        force_commit(v);
+        (reports, f.disk.image())
+    };
+    let (one, four) = (run(1), run(4));
+    assert_eq!(one.0, four.0);
+    assert!(one.0[0].left_alone > 0, "{:?}", one.0);
+    assert!(one.1 == four.1, "the images differ");
 }
 
 #[test]

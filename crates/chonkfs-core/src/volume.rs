@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use chonkfs_format::{
-    FIRST_INO, FileKind, InodeRecord, MAX_NAME_LEN, NEXT_INO_KEY, ROOT_INO, SUPER_TABLE, Timestamp,
-    inode_key,
+    Checksum, FIRST_INO, FileKind, InodeRecord, MAX_NAME_LEN, NEXT_INO_KEY, ROOT_INO, SUPER_TABLE,
+    Timestamp, inode_key,
 };
 use chonkfs_meta::Meta;
 use chonkfs_vfs::{StatFs, VfsError};
@@ -102,6 +102,11 @@ pub(crate) struct Shared {
     /// and their live bytes then: the next passes skip them until those
     /// change. For this open only; the format doesn't record it.
     pub repack_left_alone: Mutex<HashMap<u64, u32>>,
+    /// Squeeze units left alone because their pack would have grown the image,
+    /// by file and offset, with what they were known by then: the next passes
+    /// skip them until that changes. For this open only; the format doesn't
+    /// record it. Only the squeeze engine touches it, one pass at a time.
+    pub units_left_alone: Mutex<HashMap<(u64, u64), Checksum>>,
     /// Codecs and transforms for decoding packs.
     pub pipeline: Pipeline,
     /// Decoded packs, so small reads inside one pack decode it once.
@@ -363,6 +368,7 @@ impl Volume {
             recovery,
             recovery_percent,
             repack_left_alone: Mutex::default(),
+            units_left_alone: Mutex::default(),
             pipeline: Pipeline::builtin(),
             cache: PackCache::new(opts.pack_cache_bytes),
             epoch: RwLock::new(()),

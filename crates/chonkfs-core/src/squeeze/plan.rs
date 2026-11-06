@@ -27,12 +27,25 @@
 //! open across many applies keeps redb from reusing the pages they free, and
 //! the metadata grows by gigabytes on a large tree (measured: 17 MB → 1 GB
 //! for 39,000 units).
+//!
+//! A unit whose pack would take more of the image than it gives back is left
+//! as it is (the growth rule, `apply`), which only the worker's bytes can
+//! decide. It isn't read again while its rows stay the same and the volume
+//! stays open: [`Shared::units_left_alone`] remembers it, without the rows, in
+//! a few tens of bytes. So a unit left alone costs one read, one compression
+//! and one parity computation per open, and no write and no commit; what it
+//! gives back can only be looked at again by the next open. Only units that
+//! can't pay for themselves are remembered ([`Swap::pays_for_itself`]): one of
+//! those is what made a solid pack too big, and the others get a pack without
+//! it on the next pass.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::PoisonError;
 
 use chonkfs_codec::{Class, detect};
 use chonkfs_format::{
-    ChunkId, ChunkMapping, ChunkRecord, FileKind, MAX_PACK_RAW_LEN, Mapping, Timestamp,
+    BLOCK_SIZE, Checksum, ChunkId, ChunkMapping, ChunkRecord, FileKind, Level, MAX_PACK_RAW_LEN,
+    Mapping, Timestamp,
 };
 use chonkfs_store::StoreError;
 use chonkfs_vfs::Ino;
@@ -62,6 +75,25 @@ const _: () = assert!(
     "a solid pack must stay within the pack limit"
 );
 
+/// Blocks `len` bytes take in the image.
+pub(super) fn blocks(len: u64) -> u64 {
+    len.div_ceil(BLOCK_SIZE)
+}
+
+/// What a unit left alone is known by: the level it was compressed at, as a
+/// stronger one may make it fit, its length and its rows, which say what its
+/// bytes are and what it gives back. Not its chunks' refcounts: when a planner
+/// reads those depends on how far the applies have got (I-DETERMINISTIC).
+fn fingerprint(level: Level, len: u64, rows: &[Mapped]) -> Checksum {
+    let mut bytes = vec![level as u8];
+    bytes.extend_from_slice(&len.to_le_bytes());
+    for (start, m) in rows {
+        bytes.extend_from_slice(&start.to_le_bytes());
+        bytes.extend_from_slice(&m.encode());
+    }
+    Checksum::of(&bytes)
+}
+
 /// What a unit's new row names.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Target {
@@ -86,6 +118,21 @@ pub(super) struct Swap {
     /// The rows starting in `[a, b)` when planned; the apply requires the same.
     pub expected: Vec<Mapped>,
     pub target: Target,
+}
+
+impl Swap {
+    /// Whether its kind-1 rows hold as many blocks as its bytes take stored
+    /// raw. A codec that doesn't shrink them falls back to raw, so such a swap
+    /// can't be what makes a pack bigger than its swaps give back.
+    fn pays_for_itself(&self) -> bool {
+        let rows: u64 = self
+            .expected
+            .iter()
+            .filter_map(|(_, m)| m.direct())
+            .map(|d| blocks(u64::from(d.extent.len)))
+            .sum();
+        rows >= blocks(self.b - self.a)
+    }
 }
 
 /// A chunk stored in a pack: its id and place in the pack's raw bytes.
@@ -157,7 +204,8 @@ impl UnitData {
 }
 
 enum Read {
-    /// Nothing to do (gone, unlinked, shrunk, or no raw rows left).
+    /// Nothing to do (gone, unlinked, shrunk, no raw rows left, or left alone
+    /// by an earlier pass as it still is).
     Skip,
     /// A row crosses the unit's boundary.
     Layout,
@@ -168,22 +216,28 @@ enum Read {
 pub(super) struct Planner<'a> {
     shared: &'a Shared,
     cutoff: Timestamp,
+    /// The level packs of this pass are compressed at.
+    level: Level,
     ours: HashMap<ChunkId, Owner>,
     /// Chunks that queued units (applied or not, since the last settle)
     /// release a reference to.
     released: HashSet<ChunkId>,
+    /// Chunks of this pass whose pack was left alone.
+    unstored: HashSet<ChunkId>,
     /// Open solid packs; slots never move, so `Owner::Open` stays valid, and
     /// are flushed in slot order (first use), which is deterministic.
     builders: Vec<Builder>,
 }
 
 impl<'a> Planner<'a> {
-    pub fn new(shared: &'a Shared, cutoff: Timestamp) -> Self {
+    pub fn new(shared: &'a Shared, cutoff: Timestamp, level: Level) -> Self {
         Self {
             shared,
             cutoff,
+            level,
             ours: HashMap::new(),
             released: HashSet::new(),
+            unstored: HashSet::new(),
             builders: Vec::new(),
         }
     }
@@ -332,6 +386,57 @@ impl<'a> Planner<'a> {
         Ok(out)
     }
 
+    /// The pack of `unit` was left alone. Its chunks stay in `ours`, unlike
+    /// the chunks of a pack that failed: a later unit with the same bytes then
+    /// names one whether it was planned before this apply or after it, and
+    /// [`names_left_alone`](Self::names_left_alone) settles it in apply order,
+    /// so the image doesn't depend on the thread count (I-DETERMINISTIC).
+    pub fn left_alone(&mut self, unit: &Unit) {
+        self.unstored.extend(unit.entry_ids());
+        self.remember(unit);
+    }
+
+    /// Whether `unit` names a chunk of a pack left alone in this pass. It has
+    /// nothing to point at, and is left alone in turn: asked of each of many
+    /// identical units, the alternative is one pass for each of them.
+    pub fn names_left_alone(&self, unit: &Unit) -> bool {
+        unit.swaps
+            .iter()
+            .any(|s| matches!(s.target, Target::ThisPass(id) if self.unstored.contains(&id)))
+    }
+
+    /// Passes don't read the swaps of `unit` again, if they can't pay for
+    /// themselves, until their rows change.
+    pub fn remember(&self, unit: &Unit) {
+        let mut memo = self
+            .shared
+            .units_left_alone
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for s in unit.swaps.iter().filter(|s| !s.pays_for_itself()) {
+            let known = fingerprint(self.level, s.b - s.a, &s.expected);
+            memo.insert((s.ino, s.a), known);
+        }
+    }
+
+    /// Whether unit `[a, b)` of `ino`, with `rows` now, was left alone as it
+    /// is.
+    fn was_left_alone(&self, ino: u64, a: u64, b: u64, rows: &[Mapped]) -> bool {
+        let mut memo = self
+            .shared
+            .units_left_alone
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match memo.get(&(ino, a)) {
+            Some(known) if *known == fingerprint(self.level, b - a, rows) => true,
+            Some(_) => {
+                memo.remove(&(ino, a));
+                false
+            }
+            None => false,
+        }
+    }
+
     /// The open solid packs, in slot order, at the end of the pass.
     pub fn finish(&mut self) -> Vec<Unit> {
         (0..self.builders.len())
@@ -474,6 +579,9 @@ impl<'a> Planner<'a> {
             .iter()
             .any(|(_, m)| matches!(m, Mapping::Direct(_)))
         {
+            return Ok(Read::Skip);
+        }
+        if self.was_left_alone(ino, a, b, &expected) {
             return Ok(Read::Skip);
         }
         // `b − a ≤ CELL = MAX_IO`, so this is one read.
