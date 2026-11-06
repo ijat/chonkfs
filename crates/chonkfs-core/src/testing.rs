@@ -798,7 +798,11 @@ pub fn crafted_file(vol: &Volume, name: &str) -> u64 {
 
 /// `len` bytes that don't compress, the same for the same `seed`.
 fn incompressible(seed: u64, len: usize) -> Vec<u8> {
-    let mut x = seed.wrapping_mul(2).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut x = seed
+        .wrapping_mul(2)
+        .wrapping_add(1)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        | 1;
     (0..len)
         .map(|_| {
             x ^= x << 13;
@@ -893,6 +897,20 @@ pub fn credit_chain(cells: u64) -> Fixture {
     }
     force_commit(v);
     f
+}
+
+/// How many squeeze units and how many packs the volume remembers leaving
+/// alone.
+///
+/// # Panics
+///
+/// If a pass panicked while holding one of them.
+#[allow(clippy::expect_used)]
+pub fn left_alone_memos(vol: &Volume) -> (usize, usize) {
+    let s = &vol.shared;
+    let units = s.units_left_alone.lock().expect("units").len();
+    let packs = s.repack_left_alone.lock().expect("packs").len();
+    (units, packs)
 }
 
 /// Writes the raw `fs.pack` row `id` → `rec`, bypassing every check (to plant

@@ -32,12 +32,12 @@
 //! as it is (the growth rule, `apply`), which only the worker's bytes can
 //! decide. It isn't read again while its rows stay the same and the volume
 //! stays open: [`Shared::units_left_alone`] remembers it, without the rows, in
-//! a few tens of bytes. So a unit left alone costs one read, one compression
-//! and one parity computation per open, and no write and no commit; what it
-//! gives back can only be looked at again by the next open. Only units that
-//! can't pay for themselves are remembered ([`Swap::pays_for_itself`]): one of
-//! those is what made a solid pack too big, and the others get a pack without
-//! it on the next pass.
+//! a few tens of bytes, and forgets it once it is gone (`memo`). So a unit left
+//! alone costs one read, one compression and one parity computation per open,
+//! and no write and no commit; what it gives back can only be looked at again
+//! by the next open. Only units that can't pay for themselves are remembered
+//! ([`Swap::pays_for_itself`]): one of those is what made a solid pack too big,
+//! and the others get a pack without it on the next pass.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::PoisonError;

@@ -1,7 +1,6 @@
 //! The volume: ownership of the metadata store, the epoch lock every mutation
 //! runs under, and format/open/init/destroy/close. Commits are in `commit.rs`.
 
-use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -24,7 +23,7 @@ use crate::locks::InodeLocks;
 use crate::pipeline::Pipeline;
 use crate::refs::Refs;
 use crate::schema::{SUPER, Tables, View};
-use crate::squeeze::{Activity, BackgroundSqueeze, BackgroundStatus, Squeezer};
+use crate::squeeze::{Activity, BackgroundSqueeze, BackgroundStatus, Memo, Squeezer};
 
 /// Who owns the root directory of a new volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,12 +100,12 @@ pub(crate) struct Shared {
     /// Packs repack left alone because moving them would make them bigger,
     /// and their live bytes then: the next passes skip them until those
     /// change. For this open only; the format doesn't record it.
-    pub repack_left_alone: Mutex<HashMap<u64, u32>>,
+    pub repack_left_alone: Mutex<Memo<u64, u32>>,
     /// Squeeze units left alone because their pack would have grown the image,
     /// by file and offset, with what they were known by then: the next passes
     /// skip them until that changes. For this open only; the format doesn't
     /// record it. Only the squeeze engine touches it, one pass at a time.
-    pub units_left_alone: Mutex<HashMap<(u64, u64), Checksum>>,
+    pub units_left_alone: Mutex<Memo<(u64, u64), Checksum>>,
     /// Codecs and transforms for decoding packs.
     pub pipeline: Pipeline,
     /// Decoded packs, so small reads inside one pack decode it once.

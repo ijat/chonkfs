@@ -19,20 +19,19 @@ use chonkfs_codec::{CodecError, recovery};
 use chonkfs_core::testing::{
     Fixture, chunk_rows, committed_sequence, credit_chain, decode_pack_stored, edit_inode,
     fixture_configured, force_commit, free_unchecked, has_failed, has_recovery_table, image_space,
-    is_bg_dirty,
-    mappings, orphans, pack_cache_stats, pack_rows, put_chunk_row, put_mapping_row, put_pack_row,
-    put_recovery_bytes, put_recovery_row, recovery_row_for, recovery_rows, ref_problems,
-    remove_chunk_row, reopen, set_next_pack, set_race_hook, try_force_commit, verify_image,
-    write_extent,
+    is_bg_dirty, left_alone_memos, mappings, orphans, pack_cache_stats, pack_rows, put_chunk_row,
+    put_mapping_row, put_pack_row, put_recovery_bytes, put_recovery_row, recovery_row_for,
+    recovery_rows, ref_problems, remove_chunk_row, reopen, set_next_pack, set_race_hook,
+    try_force_commit, verify_image, write_extent,
 };
 use chonkfs_core::{
     CoreError, ManualClock, Progress, SqueezeOptions, SqueezeReport, Volume, VolumeOptions,
 };
 use chonkfs_format::{
     CREATE_FEATURES, Checksum, ChunkId, ChunkMapping, ChunkRecord, CodecId, DATA_START,
-    ExtentMapping, ExtentRef, FeatureSet, HEADER_SIZE, Header, Level, Mapping, PackRecord,
-    RECOVERY_SHARD_LEN, RO_COMPAT_RECOVERY, ROOT_RING_LEN, RecoveryRecord, Settings, TransformId,
-    data_shards, pack_key, parity_shards,
+    ExtentMapping, ExtentRef, FeatureSet, FileKind, HEADER_SIZE, Header, Level, Mapping,
+    PackRecord, RECOVERY_SHARD_LEN, RO_COMPAT_RECOVERY, ROOT_RING_LEN, RecoveryRecord, Settings,
+    TransformId, data_shards, pack_key, parity_shards,
 };
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{OpenOptions, Store};
@@ -2093,7 +2092,11 @@ fn the_first_link_of_a_chain_is_paid_for_by_a_pack_that_was_there() {
         .vol
         .squeeze(&SqueezeOptions::default())
         .unwrap();
-    assert_eq!((r.packs, r.left_alone, r.skipped_damaged), (1, 0, 0), "{r:?}");
+    assert_eq!(
+        (r.packs, r.left_alone, r.skipped_damaged),
+        (1, 0, 0),
+        "{r:?}"
+    );
 }
 
 /// Which pass reads which cell doesn't depend on the workers: the drain before
@@ -2392,7 +2395,8 @@ fn parity_over_free_space_gives_repack_nothing() {
         let (d, _) = free_row(&f);
         if plant {
             let (id, mut row) = recovery_rows(v)[0].clone();
-            row.parity.offset = d.extent.offset + u64::from(d.extent.len) - u64::from(row.parity.len);
+            row.parity.offset =
+                d.extent.offset + u64::from(d.extent.len) - u64::from(row.parity.len);
             put_recovery_row(v, id, &row);
             force_commit(v);
         }
@@ -2580,6 +2584,130 @@ fn a_cell_left_alone_for_a_shared_chunk_moves_after_the_other_file_goes() {
     let (ino, data) = &files[0];
     assert_eq!(read_all(&vol, *ino, data.len() as u64), *data);
     assert_eq!(pack_rows(&vol).len(), 1);
+}
+
+/// F17: what is gone is never planned again, so nothing took its entry out,
+/// and inode numbers aren't reused: a mount that keeps making and deleting
+/// sparse files grew its memo for as long as it ran. A pass prunes once the memo
+/// has doubled, here at each pass, as nothing lives.
+#[test]
+fn a_memo_does_not_grow_with_files_that_are_gone() {
+    let f = fixture_configured(level_none(5), with_bit());
+    let v = &f.vol;
+    let cells = 4;
+    for round in 0..40 {
+        sparse_file(v, "s", cells, |c| noise(round * 100 + c, 4096));
+        v.commit_now().unwrap();
+        let r = v.squeeze(&SqueezeOptions::default()).unwrap();
+        assert_left_alone(&f, &r, cells);
+        let (units, _) = left_alone_memos(v);
+        assert_eq!(units as u64, cells, "round {round}");
+        v.unlink(&CTX, ROOT, b"s").unwrap();
+        v.commit_now().unwrap();
+    }
+}
+
+/// What still stands stays remembered through a prune, which is the point of a
+/// memo: a prune that dropped it would read it all again.
+#[test]
+fn a_prune_keeps_what_is_still_there_and_reads_nothing_again() {
+    let f = fixture_configured(level_none(5), with_bit());
+    let v = &f.vol;
+    let o = SqueezeOptions::default;
+    sparse_file(v, "live", 8, |c| noise(c, 4096));
+    v.commit_now().unwrap();
+    assert_left_alone(&f, &v.squeeze(&o()).unwrap(), 8);
+    let (again, read) = squeeze_counting(v, &o());
+    assert_eq!((again.left_alone, read), (0, 0), "{again:?}");
+    assert_eq!(left_alone_memos(v).0, 8);
+
+    // Up to twice what the last prune kept, it stays as it is.
+    sparse_file(v, "gone", 8, |c| noise(100 + c, 4096));
+    v.commit_now().unwrap();
+    let (r, read) = squeeze_counting(v, &o());
+    assert_eq!((r.left_alone, read), (8, 8), "{r:?}");
+    v.unlink(&CTX, ROOT, b"gone").unwrap();
+    v.commit_now().unwrap();
+    let (r, read) = squeeze_counting(v, &o());
+    assert_eq!((r.left_alone, read), (0, 0), "{r:?}");
+    assert_eq!(left_alone_memos(v).0, 16, "not doubled yet");
+
+    // One more makes it double, and the next pass prunes.
+    sparse_file(v, "more", 1, |c| noise(200 + c, 4096));
+    v.commit_now().unwrap();
+    let (r, read) = squeeze_counting(v, &o());
+    assert_eq!((r.left_alone, read), (1, 1), "{r:?}");
+    assert_eq!(left_alone_memos(v).0, 17);
+    let (r, read) = squeeze_counting(v, &o());
+    assert_eq!((r.left_alone, read), (0, 0), "{r:?}");
+    assert_eq!(left_alone_memos(v).0, 9, "the live file and the new one");
+}
+
+/// The cells past a truncate go; the ones before it stay.
+#[test]
+fn a_prune_drops_the_cells_past_a_truncate() {
+    let f = fixture_configured(level_none(5), with_bit());
+    let v = &f.vol;
+    let o = SqueezeOptions::default;
+    let ino = sparse_file(v, "s", 6, |c| noise(c, 4096));
+    v.commit_now().unwrap();
+    assert_left_alone(&f, &v.squeeze(&o()).unwrap(), 6);
+    let (r, read) = squeeze_counting(v, &o());
+    assert_eq!((r.left_alone, read), (0, 0), "{r:?}");
+    assert_eq!(left_alone_memos(v).0, 6, "what the prune kept");
+
+    truncate(v, ino, 2 * MIB as u64).unwrap();
+    sparse_file(v, "t", 7, |c| noise(100 + c, 4096));
+    v.commit_now().unwrap();
+    assert_left_alone(&f, &v.squeeze(&o()).unwrap(), 7);
+    assert_eq!(left_alone_memos(v).0, 13);
+    let (r, read) = squeeze_counting(v, &o());
+    assert_eq!((r.left_alone, read), (0, 0), "{r:?}");
+    assert_eq!(left_alone_memos(v).0, 9, "two cells of s, seven of t");
+}
+
+/// A file an open handle keeps after its unlink is never planned again, and
+/// nor is an inode that isn't a file any more.
+#[test]
+fn a_prune_drops_files_that_can_not_be_planned() {
+    let f = fixture_configured(level_none(5), with_bit());
+    let v = &f.vol;
+    let held = sparse_file(v, "held", 2, |c| noise(c, 4096));
+    let changed = sparse_file(v, "changed", 2, |c| noise(10 + c, 4096));
+    v.commit_now().unwrap();
+    assert_left_alone(&f, &v.squeeze(&SqueezeOptions::default()).unwrap(), 4);
+    assert_eq!(left_alone_memos(v).0, 4);
+    let fh = v.open(&CTX, held, rw()).unwrap();
+    v.unlink(&CTX, ROOT, b"held").unwrap();
+    edit_inode(v, changed.0, |r| r.kind = FileKind::Symlink);
+    force_commit(v);
+    assert_eq!(orphans(v), [held.0], "the file stays while it is open");
+    v.squeeze(&SqueezeOptions::default()).unwrap();
+    assert_eq!(left_alone_memos(v).0, 0);
+    v.release(held, fh);
+}
+
+/// A pack left alone leaves the memo once its row has gone. One whose live
+/// bytes moved is tried again, and known by them from then on.
+#[test]
+fn a_prune_drops_packs_that_are_gone() {
+    let gone = |names: &[&str]| {
+        let f = fixture_configured(level_none(5), with_bit());
+        let v = &f.vol;
+        sparse_compressed_pack(&f);
+        let r = v.squeeze(&service_like()).unwrap();
+        assert_eq!(r.repack_left_alone, 1, "{r:?}");
+        assert_eq!(left_alone_memos(v).1, 1);
+        for name in names {
+            v.unlink(&CTX, ROOT, name.as_bytes()).unwrap();
+        }
+        v.commit_now().unwrap();
+        let r = v.squeeze(&service_like()).unwrap();
+        (r.repack_left_alone, left_alone_memos(v).1)
+    };
+    assert_eq!(gone(&["t4", "t5"]), (0, 0), "the pack went");
+    assert_eq!(gone(&["t4"]), (1, 1), "tried again at its new live bytes");
+    assert_eq!(gone(&[]), (0, 1), "it stands, and stays remembered");
 }
 
 /// The rule reads the rows the transaction sees, not the plan's: a reference

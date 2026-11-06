@@ -61,6 +61,7 @@
 mod apply;
 mod backfill;
 mod claimed;
+mod memo;
 mod plan;
 mod repack;
 mod scan;
@@ -68,6 +69,7 @@ mod service;
 mod worker;
 
 pub(crate) use self::claimed::check_rows;
+pub(crate) use self::memo::Memo;
 pub(crate) use self::service::{Activity, Squeezer};
 pub use self::service::{BackgroundSqueeze, BackgroundState, BackgroundStatus};
 
@@ -376,6 +378,7 @@ impl<'a> Engine<'a> {
     }
 
     fn run(mut self) -> Result<SqueezeReport> {
+        memo::prune(self.shared)?;
         if let Some(p) = &self.opts.progress {
             p.phase(
                 "squeezing",

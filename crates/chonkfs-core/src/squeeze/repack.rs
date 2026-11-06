@@ -29,7 +29,7 @@
 //! stored blocks decode to 128 times as much that compresses to nothing at the
 //! image's level; left to run, that undoes its whole compression ratio. Packs
 //! left alone aren't looked at again until their live bytes change, for as
-//! long as the volume stays open.
+//! long as the volume stays open (`memo`).
 //!
 //! The share isn't a bound on a pack split over units. It is worked out on the
 //! live bytes left, so if one unit is written and another left alone, the rest
@@ -440,7 +440,9 @@ pub(super) fn apply(shared: &Shared, unit: &RepackUnit, built: &PackBytes) -> Re
             .repack_left_alone
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        left_alone.extend(unit.moves.iter().map(|m| (m.from_pack, m.from_live)));
+        for m in &unit.moves {
+            left_alone.insert(m.from_pack, m.from_live);
+        }
         return Ok(Repacked {
             left_alone: true,
             ..Repacked::default()
