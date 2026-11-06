@@ -20,10 +20,11 @@ use std::time::{Duration, Instant};
 use chonkfs_codec::{Class, Codec, CodecError, CodecRegistry};
 use chonkfs_core::testing::{
     background_stats, chunk_rows, committed_sequence, extmap_row, fixture_configured,
-    fixture_featured, fixture_v1, fixture_with, force_commit, has_failed, is_bg_dirty, is_dirty,
-    mappings, namespace_rows, next_pack, pack_file_as, pack_rows, put_chunk_row, put_mapping_row,
-    put_pack_row, recovery_rows, ref_problems, reopen, reopen_with, set_background_codecs,
-    set_next_pack, set_race_hook, squeeze_with_codecs, verify_image, while_squeezing, write_extent,
+    fixture_featured, fixture_v1, fixture_with, force_commit, free_unchecked, has_failed,
+    is_bg_dirty, is_dirty, mappings, namespace_rows, next_pack, pack_file_as, pack_rows,
+    put_chunk_row, put_mapping_row, put_pack_row, recovery_rows, ref_problems, remove_pack_row,
+    reopen, reopen_with, set_background_codecs, set_next_pack, set_race_hook, squeeze_with_codecs,
+    verify_image, while_squeezing, write_extent,
 };
 use chonkfs_core::{BackgroundSqueeze, CoreError, SqueezeOptions, SqueezeReport, Volume};
 use chonkfs_format::{
@@ -366,26 +367,48 @@ fn squeeze_refuses_old_images_read_only_volumes_and_a_second_pass() {
     );
 }
 
+/// I-ID at the apply: a pack row at `next_pack` that no chunk names passes
+/// `check_rows`, so only `take_pack_id` stops the pass from overwriting it. (A
+/// chunk row on that pack ends the pass earlier, in `check_chunks`.) No
+/// recovery row, so `insert_recovery` can't answer in its place.
 #[test]
-fn a_planted_next_pack_fails_the_apply_closed() {
+fn a_pack_row_at_next_pack_is_never_overwritten() {
     let f = fixture(false);
     let v = &f.vol;
     file(v, ROOT, "a", &text(1, 10_000));
     v.squeeze(&opts(Level::None)).unwrap();
-    assert_eq!(next_pack(v), Some(2));
+    let next = next_pack(v).unwrap();
+    assert_eq!(next, 2);
+    let bytes = vec![7u8; 4000];
+    let extent = write_extent(v, &bytes);
+    put_pack_row(
+        v,
+        next,
+        &PackRecord {
+            extent,
+            codec: CodecId::RAW,
+            transform: TransformId::NONE,
+            raw_len: 4000,
+            live_bytes: 4000,
+        },
+    );
     let b = file(v, ROOT, "b", &text(2, 10_000));
     v.commit_now().unwrap();
-    set_next_pack(v, Some(1));
     let (rows, packs, chunks) = (mappings(v, b.0), pack_rows(v), chunk_rows(v));
     let r = v.squeeze(&opts(Level::None));
     assert!(matches!(r, Err(CoreError::Corrupt(_))), "{r:?}");
     assert_eq!(mappings(v, b.0), rows);
-    assert_eq!(pack_rows(v), packs, "pack 1 was overwritten");
+    assert_eq!(
+        pack_rows(v),
+        packs,
+        "the pack row at next_pack was overwritten"
+    );
     assert_eq!(chunk_rows(v), chunks);
-    assert_eq!(next_pack(v), Some(1));
+    assert_eq!(next_pack(v), Some(next));
     assert!(!is_bg_dirty(v));
-    // The pack extent written for the failed apply was returned.
-    set_next_pack(v, Some(2));
+    // The planted row and its extent go, so the image can be checked.
+    remove_pack_row(v, next);
+    free_unchecked(v, &extent);
     assert_consistent(&f, "after the refused apply");
 }
 
@@ -1260,7 +1283,7 @@ fn a_failing_pass_stops_the_service_once_and_nothing_else_notices() {
     v.squeeze(&opts(Level::None)).unwrap();
     let b = file(v, ROOT, "b", &text(2, 10_000));
     v.commit_now().unwrap();
-    // Pack 1 exists: the apply for `b` must fail closed (I-ID).
+    // Pack 1 exists and a chunk row names it: `check_chunks` ends the pass, before any apply.
     set_next_pack(v, Some(1));
     force_commit(v);
     let seq = committed_sequence(v);

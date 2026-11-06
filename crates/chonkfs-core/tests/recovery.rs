@@ -19,8 +19,8 @@ use chonkfs_codec::{CodecError, recovery};
 use chonkfs_core::testing::{
     ChainLink, Fixture, chunk_rows, committed_sequence, credit_chain, decode_pack_stored,
     edit_inode, fixture_configured, force_commit, free_unchecked, has_failed, has_recovery_table,
-    image_space, is_bg_dirty, left_alone_memos, mappings, orphans, pack_cache_stats, pack_rows,
-    put_chunk_row, put_mapping_row, put_pack_row, put_recovery_bytes, put_recovery_row,
+    image_space, is_bg_dirty, left_alone_memos, mappings, next_pack, orphans, pack_cache_stats,
+    pack_rows, put_chunk_row, put_mapping_row, put_pack_row, put_recovery_bytes, put_recovery_row,
     recovery_row_for, recovery_rows, ref_problems, remove_chunk_row, reopen, reversed_chains,
     set_next_pack, set_race_hook, try_force_commit, verify_image, write_extent,
 };
@@ -2190,6 +2190,33 @@ fn a_chunk_row_at_or_past_next_pack_ends_the_pass() {
             assert!(f.disk.image() == image, "the image changed");
         }
     }
+}
+
+/// A missing `next_pack` row reads as the first id (`claimed::next_pack`). On an
+/// image with no pack yet nothing else answers: a chunk row naming pack 1 must
+/// end the pass, not be written under pack 1's id.
+#[test]
+fn a_chunk_row_naming_pack_1_ends_a_pass_on_an_image_with_no_next_pack_row() {
+    let f = protected(5);
+    let v = &f.vol;
+    assert_eq!((next_pack(v), pack_rows(v).len()), (None, 0));
+    put_chunk_row(
+        v,
+        &ChunkId::of(b"planted"),
+        &ChunkRecord {
+            pack: 1,
+            skip: 0,
+            len: 1,
+            refcount: 1,
+        },
+    );
+    file(v, ROOT, "a", &text(1, 10_000));
+    v.commit_now().unwrap();
+    let image = f.disk.image();
+    let r = v.squeeze(&opts(Level::None));
+    assert!(matches!(r, Err(CoreError::Corrupt(_))), "{r:?}");
+    assert!(f.disk.image() == image, "the image changed");
+    assert_eq!((next_pack(v), pack_rows(v).len()), (None, 0));
 }
 
 /// Which row of a cell names the blocks of the pack before it.
