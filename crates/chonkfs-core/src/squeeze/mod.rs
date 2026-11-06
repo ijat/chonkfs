@@ -42,10 +42,10 @@
 //! The rule compares blocks, parity aside, on the rows of the apply's own
 //! transaction, and only blocks in use when the pass began count: a pack written
 //! a moment ago must not pay for the next (`claimed::PassStart`). A unit it
-//! leaves alone writes nothing and commits nothing, and
-//! isn't read again until its rows change or the volume reopens (`plan`). Bytes
-//! appended to a cell whose chunk another file shares stay raw until that file
-//! lets go of it. Measured, with what stays open: DECISIONS.md, "M5 M2".
+//! leaves alone writes nothing and commits nothing, and isn't read again until
+//! its rows change or the volume reopens (`plan`, `memo`). Bytes appended to a
+//! cell whose chunk another file shares stay raw until that file lets go of it.
+//! Measured, with what stays open: DECISIONS.md, "M5 M2".
 //!
 //! After the files, `repack` moves the live chunks of packs that are at most
 //! half live into new packs, through the same workers and in-order applies.

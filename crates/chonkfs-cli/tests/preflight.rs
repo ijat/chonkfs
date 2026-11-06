@@ -61,8 +61,8 @@ fn a_chain_of_packs_paying_for_each_other_stops_at_the_first_link() {
     let squeezed = env.chonkfs_for(&["squeeze".as_ref(), img.as_os_str()], LIMIT);
     assert!(squeezed.status.success(), "{squeezed:?}");
     let out = text(&squeezed.stdout);
-    assert!(out.contains("in 1 packs"), "{out}");
-    assert!(out.contains("1 units"), "{out}");
+    assert!(out.contains(" in 1 packs "), "{out}");
+    assert!(out.contains("left      1 units as they are"), "{out}");
     let grew = size() - before;
     assert!(grew < 2 << 20, "the image grew {grew} B: {out}");
 }
