@@ -2150,6 +2150,14 @@ fn where_a_chain_stops_does_not_depend_on_the_thread_count() {
 /// read too early and count as damaged until the open after. The link before
 /// goes each time. Laid out the other way round a chain needs no open:
 /// `a_chain_laid_out_backwards_moves_a_link_a_pass_and_levels_at_the_ring`.
+///
+/// M2-OBS2: after a reopen the settle files are gone, so nothing drains between
+/// the link that packs and the cell after it. That cell reads as damaged if the
+/// worker hasn't finished the link's pack when the scan reaches it (the usual
+/// case), and is left alone if the pass applied the pack first (a coordinator
+/// descheduled under load). Either way it gets no pack and every table reads
+/// the same, so the count asserts that each later cell is one or the other, and
+/// that only that one cell can be left alone; the exact split is worker timing.
 #[test]
 fn a_chain_in_scan_order_moves_one_link_per_open() {
     let cells = 8;
@@ -2166,7 +2174,12 @@ fn a_chain_in_scan_order_moves_one_link_per_open() {
         let (disk, vol) = reopen(image, &f.clock);
         let r = vol.squeeze(&o).unwrap();
         assert_eq!(r.packs, 1, "link {link}: {r:?}");
-        assert_eq!(r.skipped_damaged, cells - link, "link {link}: {r:?}");
+        assert!(r.left_alone <= 1, "link {link}: {r:?}");
+        assert_eq!(
+            r.skipped_damaged + r.left_alone,
+            cells - link,
+            "link {link}: {r:?}"
+        );
         assert_eq!(pack_rows(&vol).len(), packs, "link {link}");
         image = disk.image();
     }
