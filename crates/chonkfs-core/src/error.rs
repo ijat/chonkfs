@@ -66,6 +66,10 @@ pub enum CoreError {
     /// whole); the next pass picks up the rest.
     #[error("the background pass was interrupted")]
     Interrupted,
+    /// A scrub's writable reopen didn't find the image its read-only pass
+    /// planned from (another ring or sequence): nothing was restored.
+    #[error("the image changed while it was being scrubbed; nothing was repaired")]
+    ImageChanged,
     /// A volume thread (the committer, a squeeze worker) could not be started.
     #[error("starting a volume thread failed")]
     Thread(#[source] std::io::Error),

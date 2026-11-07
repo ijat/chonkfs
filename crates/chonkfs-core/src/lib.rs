@@ -30,6 +30,7 @@ mod progress;
 mod refs;
 mod release;
 mod schema;
+mod scrub;
 mod squeeze;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -46,6 +47,10 @@ pub use fsck::{
 };
 pub use inherit::InheritedXattrs;
 pub use progress::{Progress, ProgressState, Unit};
+pub use scrub::{
+    MAX_ITEMS_WITH_FILES, Refused, Repair, RepairSource, ScrubItem, ScrubOptions, ScrubReport,
+    Unrepairable, scrub,
+};
 pub use squeeze::{
     BackgroundSqueeze, BackgroundState, BackgroundStatus, SqueezeOptions, SqueezeReport,
 };
