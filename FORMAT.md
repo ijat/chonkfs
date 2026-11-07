@@ -297,7 +297,13 @@ Reed-Solomon over GF(2^16) (the Leopard construction), exactly as the `reed-solo
 | 257 | 129 | `b12e0375c6e79ee3a0cb51e7870e190c05a99a1f4012006d4bcf9deffbc81cf8` |
 
 ### Repair contract
-Chonkfs 0.4.0 writes and checks the data but never applies this contract to an image: `reconstruct` runs only in tests and the fuzz target until the repair commands arrive.
+No format change: this section only says what the readers and `chonkfs scrub` may do with the rows 0.4.0 already writes. No bit, record or id was added, and every 0.4.0 image is read, healed and scrubbed unchanged.
+
+Two places apply the contract:
+- **Reads heal in memory.** A pack whose checksum fails is rebuilt from its row and parity if the row binds, and the result is served and cached. Nothing is written to the image, even by a writable volume. A failed rebuild (no row, a stale row, an undecodable row, more than `m` bad blocks) leaves the read failing with the error the damaged pack gives without recovery data.
+- **`chonkfs scrub` restores in place.** It rewrites a damaged pack from the rebuilt bytes, and a damaged parity extent from the parity that scheme 1 computes from the pack, only when the parity's BLAKE3-256 equals the row's `parity.checksum`. See the commit protocol's exception below.
+
+Neither uses a row that doesn't bind. A pack without a row, and kind-1 data, have no second copy to repair from: scrub names them and leaves them.
 
 A block counts as present only if its hash matches, parity blocks included: a corrupted parity block otherwise decodes without error into wrong bytes. With at least k blocks present, the missing data blocks are rebuilt, the result is cut to `pack.extent.len` bytes, and it is used **only if its BLAKE3-256 equals `pack.extent.checksum`**, whatever the block hashes said. Short hashes can therefore lose a repair but never pass wrong bytes. The work is bounded by k, m ≤ 257 shards of 4096 bytes.
 
@@ -337,6 +343,15 @@ Reference image: `tests/fixtures/images/0.4.0/fs-recovery.chonk` (an image made 
 
 **Header-only commits** (marking the image open/clean, writable rollback) write steps 5–6 only, with the same or a truncated root ring.
 
+**The one exception to step 1: a restore.** `chonkfs scrub` writes bytes over an extent that already exists, in place, with no commit, no new root and no ring slot. Each restore must satisfy all of these, and the store refuses the whole batch before writing anything if one item fails:
+- the bytes equal the extent's checksum and length (so they are exactly what every writer of that extent wrote, zero padding of the last block included);
+- the extent's blocks lie inside the extent area, below the newest root's `data_end`, over **allocated** space: live or pending, never free;
+- no two items of one batch overlap, and the caller has shown that no other live extent overlaps the target (`check` reports overlaps; scrub restores nothing on an image where it finds one).
+
+Why that is sound for every root in the ring: rule 1 says nothing a ring root references is overwritten, and the deferred frees below keep a range out of reuse until every ring root is newer than the commit that freed it. So all roots that reference a range reference the same extent there, and bytes matching that extent's checksum are right for all of them; pending space is allowed because an older root's own structures live there. One barrier follows the batch. A power cut mid-write leaves an extent with old bytes, new bytes or a mix; a mix fails its checksum like the damage it was repairing, and a rerun finishes it. No header changes, so the image opens at every root as it did before (tested by cutting power at every write of a scrub). Scrub never frees, allocates or relocates anything.
+
+**Tail copy and file length.** `chonkfs scrub` rewrites a tail copy that does not decode with the current header, at the newest root's `data_end` (it refuses when uncommitted extents lie there). `chonkfs rollback IMAGE N` is a writable open at ring entry N followed by a header-only commit, a tail copy written at that root's `data_end` and a trim of the file to `data_end + 4096`, so the dropped commits' tail cannot bring their roots back if both start slots are lost later. The space of the dropped commits is reused by later writes. A lost start slot is not repaired: it looks exactly like a torn commit, and every open already uses the other slot.
+
 **Deferred frees:** a range freed while building commit `S` is recorded as pending with `freed_in = S` and becomes reusable only once every root in the on-disk ring has `seq ≥ S`, so every root kept for rollback stays intact.
 
 ## Opening
@@ -344,4 +359,4 @@ Reference image: `tests/fixtures/images/0.4.0/fs-recovery.chonk` (an image made 
 2. Check feature bits (above).
 3. Pick ring entry `rollback` (default 0). The newest root's `data_end` must not exceed the file length (else: truncated image). An older root's may: commits trim the file's tail, and no retained root references what the trim cut off (space reaches the free list only once every root in the ring is newer than the commit that freed it), so its `data_end` is a stale upper bound. Such a root opens if its allocator state and metadata root (both copies of each) lie inside the file, else it is refused as truncated; its allocator then ends at the extent area's real end (free and pending ranges past it are dropped) and its recorded `data_end` is lowered to match.
 4. Read the allocator state (first copy, else the mirror) and release pending frees allowed by the ring.
-5. A writable open performs a header-only commit with state = open; a clean close performs one with state = closed.
+5. A writable open performs a header-only commit with state = open; a clean close performs one with state = closed. `chonkfs scrub` and `chonkfs rollback` close with the state the image was opened with, so a crash marker stays: the state is display-only and only `check` shows it.

@@ -31,7 +31,7 @@ and the alternatives each miss something:
 | Strong, per-file-type compression | one codec | weak, manual | weak (LZNT1) | none / one codec | ✅ |
 | New files compressed automatically | n/a | ❌ | ✅ | ZFS only | ✅ |
 | Duplicates stored once | ❌ | ❌ | ❌ | ZFS only (RAM-hungry) | ✅ |
-| Detects and repairs corruption | ❌ | ❌ | ❌ | ZFS with extra disks | detects ✅; recovery data is written, repair is planned |
+| Detects and repairs corruption | ❌ | ❌ | ❌ | ZFS with extra disks | detects ✅; repairs from a mirror copy or recovery data ✅ (`chonkfs scrub`, packs and metadata; pending merge) |
 | Image file shrinks when you delete | ❌ | n/a (not a file) | n/a (not a file) | ❌ | ✅ (`squeeze --compact`) |
 | One portable file | ✅ | ❌ | ❌ | ✅ | ✅ |
 | Works on a Mac without a kernel extension | ✅ | ✅ | ❌ (no NTFS write) | VeraCrypt via macFUSE; ZFS needs a kext | ✅ (macFUSE FSKit backend) |
@@ -43,7 +43,7 @@ and the alternatives each miss something:
 - **Smart per file type.** Detected from the file's contents: source and text get zstd-19 (and LZMA at the `max` level), ARM64 executables an executable filter, and already-compressed media is stored as-is. Nothing is ever stored larger than the original. (Trained dictionaries are not built yet.)
 - **Tiny files packed together.** Thousands of small files share compressed blocks, where most of a dev folder's savings come from.
 - **Duplicates stored once.** Twelve copies of the same package take the space of one, found when squeeze runs (identical files and identical 1 MiB blocks); each copy still behaves as an independent file.
-- **Paranoid about your data.** Append-only, crash-safe commits (`F_FULLFSYNC`), checksums on every block, metadata stored twice, and 5% recovery data per pack by default (`squeeze` writes it, `chonkfs check` verifies it). Repairing damage from it, with `chonkfs scrub`, is planned and not built yet.
+- **Paranoid about your data.** Append-only, crash-safe commits (`F_FULLFSYNC`), checksums on every block, metadata stored twice, and 5% recovery data per pack by default (`squeeze` writes it, `chonkfs check` verifies it). `chonkfs scrub` repairs damage from it (and from the second copy of the metadata), and reads of a damaged pack are served from the recovery data meanwhile. Data squeeze hasn't packed yet has no recovery data: damage there is found and named, not repaired.
 - **Built to last.** Feature-flagged on-disk format: newer versions always open older images, and upgrades are never silent.
 
 Rough expectation for a typical 200 GB dev folder: about **half the size**. That's an estimate, not a measurement: dependencies and build output shrink a lot, while git history and media barely shrink.
@@ -60,7 +60,7 @@ Rough expectation for a typical 200 GB dev folder: about **half the size**. That
 3. ~~File-system core + libfuse adapter, POSIX tests, benchmarks~~ ✅ (pending review)
 4. ~~Compression pipeline: type detection, packing, deduplication, squeeze~~ ✅ (pending review)
 5. Sync-friendly split images: ~512 MB slices so Syncthing/Dropbox only rescan and send what changed
-6. Safety: fuzzing and the preflight ✅ (pending merge), recovery data written and checked ✅ (0.4.0, pending merge); repair with `scrub`, rollback: planned
+6. Safety: fuzzing and the preflight ✅ (pending merge), recovery data written and checked ✅ (0.4.0, pending merge), repair with `scrub`, read-path self-heal, `rollback` ✅ (built, pending merge; benchmark of the recovery cost and the merge gate still to do)
 7. `chonkfs.app`: double-click mounting and a menu bar item
 8. Later: encryption, snapshots, JPEG/zip recompression, NFS add-on, parity across slices, Linux, Windows
 
@@ -77,6 +77,9 @@ chonkfs check work.chonk       # verify headers, every metadata copy, allocator,
 chonkfs squeeze work.chonk     # unmounted: compress, pack and deduplicate everything now (--threads N)
 chonkfs squeeze --compact work.chonk   # ...and shrink the file to its live data; keeps only the newest rollback slot
 chonkfs upgrade work.chonk     # image made by an older chonkfs: enable the features of this version (--dry-run to look)
+chonkfs scrub work.chonk       # unmounted: find damage and repair it in place (--dry-run to look; keep a backup first)
+chonkfs rollback work.chonk    # list the older commits the image keeps; `rollback work.chonk 2` makes the one 2 commits back the newest
+chonkfs mount work.chonk --rollback 2   # look at the image as it was 2 commits ago, read-only, changing nothing
 ```
 
 `chonkfs mount` runs in the background and prints `mounted …` once the volume is live; `--foreground` serves in the terminal (Ctrl-C unmounts), `--readonly` refuses all changes, `--sync` makes every change durable before it returns (much slower), `--no-squeeze` turns off background squeeze. Logs go to `~/Library/Logs/chonkfs/`.
@@ -89,7 +92,11 @@ Every command says what it is doing: results on stdout, steps (`• …`) and pr
 
 While a writable volume is mounted and has had no requests for 30 s, chonkfs squeezes files that haven't changed for 5 minutes: compresses, packs and deduplicates them, at most 64 MiB per pass, using half the cores. Any request stops a pass before its next step; what it finished stays. Each pass that changed something is one commit, so it takes one of the 8 rollback slots. Squeezing never changes anything you can see (names, sizes, times, contents); a write to a squeezed file turns the touched 1 MiB (at most) back into plain blocks until it is squeezed again.
 
-Space comes back in steps: deleting or squeezing frees the old data only once the 8 rollback slots have moved past it, so the file shrinks as later commits happen. `chonkfs squeeze --compact` gives it back at once by dropping every rollback slot but the newest (it says so), and leaves up to about 1 MB of slack. `chonkfs create` makes images with the `packed` feature that squeeze needs and, since 0.3.0, `compressed-meta`, which stores the metadata compressed too, and, since 0.4.0, `recovery` (unless `--recovery 0`): `squeeze` then writes Reed-Solomon parity for every pack, about 8% more space on a tree like the benchmark's at the default 5% (7.8% on the 36,067-file tree: 6.9% parity, 0.9% metadata; DECISIONS.md → "M5 M2"), and `chonkfs check` prints how many packs are protected. Nothing uses that data to repair a pack yet. `chonkfs upgrade` adds what an older image lacks and says which older chonkfs can no longer open it afterwards (0.1.x for `packed`, 0.2.x for `compressed-meta`; for `recovery` any older chonkfs opens the image read-only only); there is no downgrade, so keep a copy if you may need one. On an upgraded image metadata is compressed as it changes, and `chonkfs squeeze --compact` converts the rest at once.
+`chonkfs scrub IMAGE` (the image must not be mounted) reads everything `check` reads, then repairs what has a good copy left: a metadata copy from its mirror, a pack from its recovery data (up to as many bad 4 KiB blocks as the pack has parity blocks, 5 % by default), recovery data from its pack, a header copy. It prints what it repaired, what it could not (with the files that breaks) and exits 0 when nothing `check` would flag is left, 1 when something is, 2 when it couldn't scrub; `--dry-run` writes nothing and says what it would do. **It writes in place, into your image, and a write can't be undone: keep a backup before you run it**, and run `--dry-run` first. It only writes bytes that match their recorded checksum, over space the image already uses, and a power cut during a scrub leaves an image you can scrub again; it does not touch names, contents or older commits. What it can't repair is named and left as it is: data squeeze hasn't packed yet (one copy, no recovery data; `check`'s "N of N packs protected" doesn't count it), a pack with more bad blocks than its recovery data covers, a metadata block whose two copies are both bad. A mounted volume heals damaged packs in memory as it reads them (nothing is written), and `chonkfs status` then says to eject and scrub.
+
+`chonkfs rollback IMAGE` lists the commits an image keeps, newest first. The image keeps the last 8, and a commit comes about 1 s after activity stops and at least every 5 s while busy, so on a busy volume that reaches back seconds to minutes, not days; `squeeze --compact` keeps only 1. `chonkfs mount IMAGE --rollback N` shows the state N commits ago, read-only, without changing the file. `chonkfs rollback IMAGE N` makes that state the image itself, for when the newest commits are damaged beyond `scrub`: everything written since is gone and the space is reused by the next writes, so it can't be undone (`--dry-run` names the commits it would drop).
+
+Space comes back in steps: deleting or squeezing frees the old data only once the 8 rollback slots have moved past it, so the file shrinks as later commits happen. `chonkfs squeeze --compact` gives it back at once by dropping every rollback slot but the newest (it says so), and leaves up to about 1 MB of slack. `chonkfs create` makes images with the `packed` feature that squeeze needs and, since 0.3.0, `compressed-meta`, which stores the metadata compressed too, and, since 0.4.0, `recovery` (unless `--recovery 0`): `squeeze` then writes Reed-Solomon parity for every pack, about 8% more space on a tree like the benchmark's at the default 5% (7.8% on the 36,067-file tree: 6.9% parity, 0.9% metadata; DECISIONS.md → "M5 M2"), and `chonkfs check` prints how many packs are protected. `scrub` and reads use that data to repair a pack. `chonkfs upgrade` adds what an older image lacks and says which older chonkfs can no longer open it afterwards (0.1.x for `packed`, 0.2.x for `compressed-meta`; for `recovery` any older chonkfs opens the image read-only only); there is no downgrade, so keep a copy if you may need one. On an upgraded image metadata is compressed as it changes, and `chonkfs squeeze --compact` converts the rest at once.
 
 ### When your data reaches the disk
 
