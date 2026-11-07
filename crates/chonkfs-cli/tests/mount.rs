@@ -846,6 +846,90 @@ fn a_stale_entry_is_reported_and_blocks_its_mount_point() {
     );
 }
 
+/// `mount --rollback N` (plan D12): the image as it was N commits ago,
+/// read-only, and the image's bytes never change.
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn mount_rollback_serves_the_older_tree_read_only() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.image("rb");
+    // One session per file, so root 1 is the image without `new.txt`.
+    create_files_with(&img, &[("old.txt", b"old")]);
+    create_files_with(&img, &[("new.txt", b"new")]);
+    let before = fs::read(&img).unwrap();
+    let mp = env.mountpoint();
+
+    let o = env.mount_bg(&img, &mp, &["--rollback", "1"]);
+    assert!(
+        text(&o.stdout).contains("read-only view of the root 1 commit back"),
+        "{o:?}"
+    );
+    assert_eq!(read_file(mp.join("old.txt")), b"old");
+    let newer = mp.join("new.txt");
+    let err = within("lookup", move || fs::metadata(newer)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+    let target = mp.join("created.txt");
+    let err = within("write", move || fs::write(target, b"no")).unwrap_err();
+    assert_eq!(
+        err.raw_os_error(),
+        Some(rustix::io::Errno::ROFS.raw_os_error()),
+        "{err}"
+    );
+
+    let o = env.chonkfs(&[Path::new("status"), &mp]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(
+        text(&o.stdout).contains(", read-only, rolled back 1, pid "),
+        "{o:?}"
+    );
+
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert_eq!(
+        fs::read(&img).unwrap(),
+        before,
+        "a rolled-back mount changed the image"
+    );
+    env.assert_check_clean(&img);
+    // The newest root is untouched by it: both files are still there.
+    env.mount_bg(&img, &mp, &["--readonly"]);
+    assert_eq!(read_file(mp.join("new.txt")), b"new");
+    assert_eq!(env.eject(&mp).status.code(), Some(0));
+}
+
+/// `--rollback` and `--sync` contradict each other: refused while parsing,
+/// before any process is started or mount point touched.
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn mount_rollback_with_sync_exits_2_and_mounts_nothing() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.image("rbsync");
+    create_files(&img, &["a.txt"]);
+    let before = fs::read(&img).unwrap();
+    let mp = env.mountpoint();
+    let unique = mp.file_name().unwrap().to_string_lossy().into_owned();
+    let o = env.chonkfs(&[
+        Path::new("mount"),
+        Path::new("--rollback=1"),
+        Path::new("--sync"),
+        &img,
+        &mp,
+    ]);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(text(&o.stderr).contains("cannot be used with"), "{o:?}");
+    assert!(text(&o.stdout).is_empty(), "{o:?}");
+    assert!(!process_mentions(&mp), "no mount process may be left");
+    assert!(!mount_table_mentions(&unique), "mounted anyway");
+    assert!(env.registry_entries().is_empty());
+    assert_eq!(fs::read(&img).unwrap(), before, "image untouched");
+}
+
 /// A small tree to copy in: `(relative path, content)`; text, duplicates,
 /// a file of more than one squeeze unit and one of incompressible bytes.
 fn small_tree() -> Vec<(String, Vec<u8>)> {

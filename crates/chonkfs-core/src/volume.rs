@@ -433,6 +433,17 @@ impl Volume {
         self.shared.healed.load(Ordering::Relaxed)
     }
 
+    /// How many metadata reads the store served from a mirror's second copy
+    /// since this volume opened, for a status display: anything above 0 means
+    /// the image needs `chonkfs scrub`.
+    ///
+    /// # Errors
+    ///
+    /// If the store is poisoned.
+    pub fn degraded_reads(&self) -> Result<u64> {
+        Ok(self.shared.meta.store().degraded_reads()?)
+    }
+
     /// The image's latest commit number and where its data ends (the file
     /// is about that long), for a status display.
     pub fn image_position(&self) -> Result<(u64, u64)> {

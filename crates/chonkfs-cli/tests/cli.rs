@@ -1445,3 +1445,303 @@ fn scrub_quiet_still_prints_damage() {
     assert!(stdout(&o).contains("DAMAGE    pack 1"), "{}", both(&o));
     assert!(!stdout(&o).contains("image     "), "{}", both(&o));
 }
+
+// ---- rollback ----
+
+/// Creates `names` as empty files in the root of `img`, one writable volume
+/// session (open, create, close) per name, so each leaves its own commit.
+fn add_files_one_session_each(img: &Path, names: &[&str]) {
+    use std::sync::Arc;
+
+    use chonkfs_core::Volume;
+    use chonkfs_meta::Meta;
+    use chonkfs_vfs::{Ctx, Filesystem, Ino, OpenFlags};
+
+    for name in names {
+        let (store, _) = Store::open(
+            open_backing(img, true),
+            OpenOptions {
+                writable: true,
+                rollback: 0,
+            },
+        )
+        .unwrap();
+        let volume =
+            Volume::open(Meta::open(Arc::new(store)).unwrap(), Default::default()).unwrap();
+        let ctx = Ctx {
+            uid: 0,
+            gid: 0,
+            pid: 0,
+        };
+        let flags = OpenFlags {
+            read: true,
+            write: true,
+            ..OpenFlags::default()
+        };
+        let (e, fh) = volume
+            .create(&ctx, Ino::ROOT, name.as_bytes(), 0o644, flags, true)
+            .unwrap();
+        volume.release(e.attr.ino, fh);
+        volume.close().unwrap();
+    }
+}
+
+/// Which of `names` exist in the root folder of `img` at the root `rollback`
+/// commits back, read through a read-only volume.
+fn present_at(img: &Path, rollback: usize, names: &[&str]) -> Vec<bool> {
+    use std::sync::Arc;
+
+    use chonkfs_core::Volume;
+    use chonkfs_meta::Meta;
+    use chonkfs_vfs::{Filesystem, Ino};
+
+    let (store, _) = Store::open(
+        open_backing(img, false),
+        OpenOptions {
+            writable: false,
+            rollback,
+        },
+    )
+    .unwrap();
+    let volume = Volume::open(Meta::open(Arc::new(store)).unwrap(), Default::default()).unwrap();
+    assert!(volume.properties().read_only);
+    names
+        .iter()
+        .map(|n| volume.lookup(Ino::ROOT, n.as_bytes()).is_ok())
+        .collect()
+}
+
+/// The commit numbers of `img`'s root ring, newest first, and the newest
+/// root's `data_end`.
+fn ring_of(img: &Path) -> (Vec<u64>, u64) {
+    let (store, _) = Store::open(open_backing(img, false), OpenOptions::default()).unwrap();
+    let roots = store.header().unwrap().roots;
+    (roots.iter().map(|r| r.seq).collect(), roots[0].data_end)
+}
+
+/// An image with three files, each added by its own session, so the ring's
+/// root `n` is the image without the `n` newest of `f1`, `f2`, `f3`.
+fn three_commit_image(dir: &Path) -> std::path::PathBuf {
+    let img = dir.join("a.chonk");
+    created(&img);
+    add_files_one_session_each(&img, &["f1", "f2", "f3"]);
+    assert_eq!(present_at(&img, 0, &["f1", "f2", "f3"]), [true; 3]);
+    assert_eq!(
+        present_at(&img, 1, &["f1", "f2", "f3"]),
+        [true, true, false]
+    );
+    img
+}
+
+#[test]
+fn rollback_without_a_number_lists_the_ring_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = three_commit_image(dir.path());
+    let before = std::fs::read(&img).unwrap();
+    let (seqs, _) = ring_of(&img);
+    let o = chonkfs(&["rollback"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains(&format!("roots     {} kept, newest first", seqs.len())),
+        "{}",
+        both(&o)
+    );
+    // Newest first: each commit's line follows the previous one's.
+    let mut at = 0;
+    for (i, seq) in seqs.iter().enumerate() {
+        let line = format!("  {i:>2}  commit {seq}  image ");
+        let found = out[at..]
+            .find(&line)
+            .unwrap_or_else(|| panic!("{line:?} missing or out of order: {}", both(&o)));
+        at += found + line.len();
+    }
+    assert!(std::fs::read(&img).unwrap() == before, "listing wrote");
+}
+
+#[test]
+fn rollback_dry_run_names_the_commits_and_leaves_the_bytes_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = three_commit_image(dir.path());
+    let before = std::fs::read(&img).unwrap();
+    let (seqs, _) = ring_of(&img);
+    let o = chonkfs(&["rollback", "--dry-run"], &img);
+    assert_eq!(o.status.code(), Some(2), "a dry run needs N: {}", both(&o));
+    let o = run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
+        .args(["rollback"])
+        .arg(&img)
+        .args(["2", "--dry-run"]));
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(
+        stdout(&o).contains(&format!(
+            "would roll back 2 commits: drops commit {}, commit {}; commit {} becomes the newest",
+            seqs[0], seqs[1], seqs[2]
+        )),
+        "{}",
+        both(&o)
+    );
+    assert!(std::fs::read(&img).unwrap() == before, "a dry run wrote");
+}
+
+/// `chonkfs rollback <img> <args…>`.
+fn rollback(img: &Path, args: &[&str]) -> Output {
+    run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
+        .arg("rollback")
+        .arg(img)
+        .args(args))
+}
+
+#[test]
+fn rollback_zero_and_too_far_write_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = three_commit_image(dir.path());
+    let before = std::fs::read(&img).unwrap();
+    let (seqs, _) = ring_of(&img);
+
+    let o = rollback(&img, &["0"]);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(stdout(&o).contains("nothing to do"), "{}", both(&o));
+    let o = rollback(&img, &["0", "--dry-run"]);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+
+    for n in [&seqs.len().to_string()[..], "99"] {
+        let o = rollback(&img, &[n]);
+        assert_eq!(o.status.code(), Some(2), "{n}: {}", both(&o));
+        assert!(
+            stderr(&o).contains(&format!(
+                "keeps {} roots (0 to {})",
+                seqs.len(),
+                seqs.len() - 1
+            )),
+            "{}",
+            both(&o)
+        );
+    }
+    assert!(std::fs::read(&img).unwrap() == before, "a no-op wrote");
+}
+
+#[test]
+fn rollback_makes_the_older_root_the_newest_and_check_is_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = three_commit_image(dir.path());
+    let (before, _) = ring_of(&img);
+
+    let o = rollback(&img, &["2"]);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains(&format!(
+            "rolled back 2 commits: dropped commit {}, commit {}; commit {} is the newest",
+            before[0], before[1], before[2]
+        )),
+        "{}",
+        both(&o)
+    );
+    assert!(out.contains("can't be got back"), "{}", both(&o));
+
+    // The ring is the old ring from root 2 on, and the file ends with the
+    // tail copy of the new newest root, not the dropped commits' data.
+    let (after, data_end) = ring_of(&img);
+    assert_eq!(after, before[2..], "{before:?} -> {after:?}");
+    assert_eq!(std::fs::metadata(&img).unwrap().len(), data_end + 4096);
+    // Older content, seen through a read-only volume.
+    assert_eq!(
+        present_at(&img, 0, &["f1", "f2", "f3"]),
+        [true, false, false]
+    );
+
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let out = stdout(&o);
+    assert!(!out.contains("PROBLEM"), "{}", both(&o));
+    assert!(out.contains("header    Tail: commit "), "{}", both(&o));
+    assert!(out.contains("state     closed cleanly"), "{}", both(&o));
+    assert!(
+        out.contains(&format!("roots     {} kept", after.len())),
+        "{}",
+        both(&o)
+    );
+}
+
+#[test]
+fn rollback_keeps_the_not_closed_cleanly_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = three_commit_image(dir.path());
+    let crashed = crashed_copy(&img);
+    let o = rollback(&crashed, &["1"]);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(!was_clean(&crashed), "rollback hid a crash from `check`");
+    let o = chonkfs(&["check"], &crashed);
+    assert!(stdout(&o).contains("not closed cleanly"), "{}", both(&o));
+}
+
+#[test]
+fn rollback_refuses_before_writing_when_it_cannot_screen_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = three_commit_image(dir.path());
+    let before = std::fs::read(&img).unwrap();
+    let o = run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
+        .env("CHONKFS_PREFLIGHT_TIMEOUT", "abc")
+        .arg("rollback")
+        .arg(&img)
+        .arg("1"));
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    assert!(
+        stderr(&o).contains("CHONKFS_PREFLIGHT_TIMEOUT"),
+        "{}",
+        both(&o)
+    );
+    assert!(std::fs::read(&img).unwrap() == before, "a refusal wrote");
+}
+
+#[test]
+fn rollback_refuses_an_image_in_use_and_things_that_are_not_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = three_commit_image(dir.path());
+    let (writer, _) = Store::open(
+        open_backing(&img, true),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    for args in [&[][..], &["1"], &["1", "--dry-run"]] {
+        let o = rollback(&img, args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", both(&o));
+        assert!(
+            stderr(&o).contains("in use by another process"),
+            "{args:?}: {}",
+            both(&o)
+        );
+    }
+    writer.close().unwrap();
+    let o = rollback(&dir.path().join("missing.chonk"), &["1"]);
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    let junk = dir.path().join("junk.chonk");
+    std::fs::write(&junk, vec![7u8; 64 * 1024]).unwrap();
+    let o = rollback(&junk, &["1"]);
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+}
+
+#[test]
+fn mount_rollback_refuses_sync_at_parse_time_and_mounts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = three_commit_image(dir.path());
+    let before = std::fs::read(&img).unwrap();
+    let mp = dir.path().join("mp");
+    std::fs::create_dir(&mp).unwrap();
+    let o = run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
+        .env("HOME", dir.path())
+        .arg("mount")
+        .arg(&img)
+        .arg(&mp)
+        .args(["--rollback", "1", "--sync"]));
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    assert!(stderr(&o).contains("cannot be used with"), "{}", both(&o));
+    assert!(std::fs::read(&img).unwrap() == before);
+    assert!(
+        !dir.path().join("Library").exists(),
+        "no registry or log: nothing started"
+    );
+}

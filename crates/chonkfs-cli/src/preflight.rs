@@ -170,8 +170,11 @@ pub(crate) fn preflight(image: &Path, rehearse: bool) -> Result<Verdict> {
 }
 
 /// Runs the preflight child on the root of `image` that is `rollback` commits
-/// back, read-only, so `check --rollback` screens the root it will read. It
-/// never rehearses writes: nothing opens an older root for writing.
+/// back, read-only, so `check --rollback`, `mount --rollback` and `rollback`
+/// screen the root they will read or make the newest. It never rehearses
+/// writes: `chonkfs rollback` opens the older root for writing, but through
+/// the store alone (no redb, no volume), and `Store::open` is what refuses
+/// there.
 pub(crate) fn preflight_root(image: &Path, rollback: usize) -> Result<Verdict> {
     run_child(image, Some(format!("--rollback={rollback}")))
 }
@@ -208,6 +211,23 @@ pub(crate) fn screen(image: &Path, rehearse: bool) -> Result<Option<String>> {
     let outcome = judge(preflight(image, rehearse)?, rehearse)?;
     if let Some(warning) = &outcome {
         tracing::warn!(image = %image.display(), "{warning}");
+    }
+    Ok(outcome)
+}
+
+/// Screens the root of `image` that is `rollback` commits back, like
+/// [`screen`] does the newest. With `refuse_damaged`, a failed integrity check
+/// refuses (a command that makes the root the newest); without it, it is the
+/// `Ok(Some(warning))` of a read-only mount. Call it before this process
+/// opens the image.
+pub(crate) fn screen_root(
+    image: &Path,
+    rollback: usize,
+    refuse_damaged: bool,
+) -> Result<Option<String>> {
+    let outcome = judge(preflight_root(image, rollback)?, refuse_damaged)?;
+    if let Some(warning) = &outcome {
+        tracing::warn!(image = %image.display(), rollback, "{warning}");
     }
     Ok(outcome)
 }
