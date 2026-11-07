@@ -41,7 +41,9 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use compact::{CompactReport, RelocateReport};
 pub use data::{FILE_BLOCK, MAX_FILE_SIZE, MAX_IO};
 pub use error::{CoreError, Result};
-pub use fsck::{FsStats, FsckReport, fsck, fsck_with};
+pub use fsck::{
+    AffectedFiles, FsDamage, FsStats, FsckReport, MAX_LISTED_FILES, files_of, fsck, fsck_with,
+};
 pub use inherit::InheritedXattrs;
 pub use progress::{Progress, ProgressState, Unit};
 pub use squeeze::{
