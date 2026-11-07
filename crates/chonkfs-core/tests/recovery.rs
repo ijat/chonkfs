@@ -385,6 +385,32 @@ fn repack_frees_old_rows_writes_new_ones_and_counts_each_pack_once() {
     assert_consistent(&f, "after the repack");
 }
 
+/// F12 (M2 review): an image without the bit never opens `fs.recovery`, in
+/// repack either. A planted row that doesn't decode would end the pass with
+/// `Corrupt` if repack read it; here the pack moves.
+#[test]
+fn repack_on_an_image_without_the_bit_never_opens_fs_recovery() {
+    let f = fixture_configured(Settings::default(), without_bit());
+    let v = &f.vol;
+    for i in 0..6 {
+        file(v, ROOT, &format!("r-{i}"), &text(i as u64, 40_000));
+    }
+    v.commit_now().unwrap();
+    assert_eq!(v.squeeze(&opts(Level::None)).unwrap().packs, 1);
+    let old = pack_rows(v)[0].0;
+    for i in 0..4 {
+        v.unlink(&CTX, ROOT, format!("r-{i}").as_bytes()).unwrap();
+    }
+    v.commit_now().unwrap();
+    put_recovery_bytes(v, pack_key(old).as_slice(), b"not a row");
+    force_commit(v);
+
+    let r = v.squeeze(&opts(Level::None)).unwrap();
+    assert_eq!((r.repack_packs, r.repack_packs_freed), (1, 1), "{r:?}");
+    assert_eq!(r.repacked_chunks, 2, "{r:?}");
+    assert_ne!(pack_rows(v)[0].0, old);
+}
+
 // ---- nothing left behind ----
 
 /// The swap is checked inside the transaction, before the pack is written, so
@@ -2177,8 +2203,8 @@ fn a_chain_laid_out_backwards_moves_a_link_a_pass_and_levels_at_the_ring() {
 /// nothing remembers it; on the next pass it spends a pack and leaves it a byte,
 /// so the ring gives nothing back: 512 links 6,995,968 -> 570,593,280 B in one
 /// open. No writer leaves such a row, as `next_pack` moves in the transaction
-/// that writes a pack and its chunks. Two links is the boundary: its one planted
-/// row names `next_pack` itself.
+/// that writes a pack and its chunks. Two links is the boundary: of its two
+/// planted rows, one names `next_pack` itself.
 #[test]
 fn a_chunk_row_at_or_past_next_pack_ends_the_pass() {
     for (links, chains) in [(64, 1), (8, 4), (2, 1)] {

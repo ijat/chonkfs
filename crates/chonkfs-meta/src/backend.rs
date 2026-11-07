@@ -508,6 +508,34 @@ mod tests {
         assert!(p.blocks[1].is_none());
     }
 
+    /// F11 (M2 review): a failed flush keeps every dirty page, so redb, which
+    /// reads them after the failure, still sees what it wrote; the next flush
+    /// is refused and writes nothing. Debug-build guard for `flush_inner`
+    /// emptying `dirty` only once the table is written: with `mem::take` up
+    /// front the unwritten page reads back as zeros.
+    #[test]
+    fn a_failed_flush_keeps_its_pages_and_a_second_flush_is_refused() {
+        let disk = SimDisk::new();
+        let s = Arc::new(Store::create(disk.clone(), CreateOptions::default()).unwrap());
+        let mut p = Pages::empty(s);
+        let pages: Vec<Vec<u8>> = (1..=3u8).map(|n| vec![n; BLOCK_SIZE as usize]).collect();
+        for (idx, page) in pages.iter().enumerate() {
+            p.write(idx as u64 * BLOCK, page).unwrap();
+        }
+        // One page's copies get written, a later write fails.
+        disk.fail_write(2, io::ErrorKind::StorageFull);
+        assert!(p.flush().is_err());
+        assert!(p.is_poisoned());
+        for (idx, page) in pages.iter().enumerate() {
+            let mut out = vec![0; BLOCK_SIZE as usize];
+            p.read(idx as u64 * BLOCK, &mut out).unwrap();
+            assert!(out == *page, "block {idx}: {}", out[0]);
+        }
+        let image = disk.image();
+        assert!(matches!(p.flush(), Err(MetaError::Poisoned)));
+        assert!(disk.image() == image, "a refused flush wrote");
+    }
+
     /// S1 (class review): a page table whose page pointer claims more than a
     /// block is refused at load, before any page is read through it.
     #[test]

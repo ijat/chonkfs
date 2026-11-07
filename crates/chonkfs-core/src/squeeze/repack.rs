@@ -197,7 +197,8 @@ impl<'a> Repacker<'a> {
                 here.push((id, rec));
             }
         }
-        let Some(source) = Source::read(&txn, &view, pack_id, &here, start)? else {
+        let Some(source) = Source::read(&txn, &view, pack_id, &here, start, self.shared.recovery)?
+        else {
             return Ok((out, read));
         };
         if source.frees == 0 {
@@ -365,22 +366,30 @@ impl Source {
     /// crafted image has one). Nor does one over blocks that weren't in use
     /// when the pass began, which may be a new pack of this repack, and parity
     /// over such blocks counts for nothing. Parity also counts only behind a
-    /// row that binds: a row is only ever freed with the pack it binds to.
-    /// `binds` says nothing about the extent the row names, but the scan
-    /// claimed every row's parity, so these blocks are this row's alone.
+    /// row that binds: a stale row's extent is unverified, so it earns no
+    /// credit, though `drop_live_bytes` frees a stale row's parity with the
+    /// pack all the same. `binds` says nothing about the extent the row names,
+    /// but the scan claimed every row's parity, so these blocks are this
+    /// row's alone.
     fn read(
         txn: &ReadTransaction,
         view: &PackedView,
         id: u64,
         here: &[(&ChunkId, ChunkRecord)],
         start: &PassStart,
+        recovery: bool,
     ) -> Result<Option<Self>> {
         let Some(pack) = find_pack(view.pack.as_ref(), id)? else {
             return Ok(None);
         };
         let named: u64 = here.iter().map(|(_, rec)| u64::from(rec.len)).sum();
         let frees = if named == u64::from(pack.live_bytes) && start.held(&pack.extent) {
-            let table = open_optional(txn, RECOVERY)?;
+            // An image without the bit never opens the table.
+            let table = if recovery {
+                open_optional(txn, RECOVERY)?
+            } else {
+                None
+            };
             let parity = find_recovery(table.as_ref(), id)?
                 .filter(|row| row.binds(&pack.extent) && start.held(&row.parity))
                 .map_or(0, |row| u64::from(row.parity.len));
