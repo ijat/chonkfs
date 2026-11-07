@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chonkfs_core::testing::{
-    START, force_commit, mappings, pack_rows, put_recovery_row, recovery_rows, reopen, verify_image,
+    START, force_commit, mappings, pack_rows, put_recovery_row, recovery_rows, reopen,
+    verify_image, write_extent,
 };
 use chonkfs_core::{ManualClock, RepairSource, ScrubItem, ScrubOptions, ScrubReport, scrub};
 use chonkfs_format::{
@@ -144,7 +145,7 @@ fn assert_repairs(damaged: &[u8], expect: &[(ScrubItem, RepairSource)]) -> Vec<u
 
     let (r, after) = run(damaged, false);
     assert!(r.unrepairable.is_empty() && r.refused.is_empty(), "{r:#?}");
-    assert_eq!(r.exit_code(), 0);
+    assert_eq!(r.exit_code(), 0, "{r:#?}");
     let got: Vec<_> = r
         .repairs
         .iter()
@@ -194,6 +195,25 @@ fn clean_goldens_are_left_byte_identical() {
             assert_eq!(r.exit_code(), 0);
             assert!(after == img, "{v}/{n}: written (dry run {dry_run})");
         }
+    }
+}
+
+#[test]
+fn a_problem_no_repair_covers_keeps_the_exit_code_at_1() {
+    // An extent nothing references: `check` flags it as a leak, and scrub has
+    // nothing to restore for it, so it is not "no damage left" (Q10).
+    let clock = Arc::new(ManualClock::new(START));
+    let (disk, vol) = reopen(golden_recovery(), &clock);
+    write_extent(&vol, &[7u8; 5000]);
+    force_commit(&vol);
+    let img = disk.image();
+    drop(vol);
+    for dry_run in [false, true] {
+        let (r, after) = run(&img, dry_run);
+        assert!(r.repairs.is_empty() && r.unrepairable.is_empty() && r.refused.is_empty());
+        assert_eq!(r.other_problems, 1, "{:#?}", r.problems);
+        assert_eq!(r.exit_code(), 1, "dry run {dry_run}");
+        assert!(after == img, "written (dry run {dry_run})");
     }
 }
 

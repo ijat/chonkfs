@@ -1268,3 +1268,180 @@ fn a_bad_preflight_timeout_is_refused_by_name() {
         .arg(&img));
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
 }
+
+// ---- scrub ----
+
+/// A packed, raw, protected `/data.bin` (5 blocks of data, 1 block of parity,
+/// so one bad block per pack is repairable and two are not), then `damage`
+/// applied to the image's bytes. The marker run sits at the end of the pack:
+/// `at` is the offset of its last copy.
+fn damaged_pack_image(dir: &Path, damage: impl FnOnce(&mut [u8], usize)) -> std::path::PathBuf {
+    let img = dir.join("a.chonk");
+    created(&img);
+    write_a_file(&img);
+    pack_the_file(&img, true);
+    let mut bytes = std::fs::read(&img).unwrap();
+    let marker = b"CHONKFS-GOLDEN-MARKER.";
+    let at = bytes
+        .windows(marker.len())
+        .rposition(|w| w == marker)
+        .unwrap_or_else(|| panic!("a raw pack holds the bytes as they are"));
+    damage(&mut bytes, at);
+    std::fs::write(&img, bytes).unwrap();
+    img
+}
+
+#[test]
+fn scrub_leaves_a_clean_image_byte_identical_and_says_ok() {
+    let dir = tempfile::tempdir().unwrap();
+    for rel in FS_GOLDENS {
+        let img = golden_copy(dir.path(), rel);
+        let before = std::fs::read(&img).unwrap();
+        for args in [&["scrub"][..], &["scrub", "--dry-run"]] {
+            let o = chonkfs(args, &img);
+            assert_eq!(o.status.code(), Some(0), "{rel} {args:?}: {}", both(&o));
+            assert!(stdout(&o).ends_with("OK\n"), "{rel}: {}", both(&o));
+            assert!(
+                std::fs::read(&img).unwrap() == before,
+                "{rel} {args:?}: the image changed"
+            );
+        }
+    }
+}
+
+#[test]
+fn scrub_repairs_a_pack_within_what_its_recovery_data_covers() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = damaged_pack_image(dir.path(), |b, at| b[at + 3] ^= 0x01);
+    assert_eq!(chonkfs(&["check"], &img).status.code(), Some(1));
+    let o = chonkfs(&["scrub"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains("repaired  pack 1 at ") && out.contains("from the recovery data"),
+        "{}",
+        both(&o)
+    );
+    assert!(
+        out.contains("summary   1 repaired, 0 damaged"),
+        "{}",
+        both(&o)
+    );
+    assert!(out.ends_with("OK\n"), "{}", both(&o));
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let o = chonkfs(&["scrub"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(stdout(&o).contains("summary   0 repaired"), "{}", both(&o));
+}
+
+#[test]
+fn scrub_names_the_file_when_a_pack_is_past_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = damaged_pack_image(dir.path(), |b, at| {
+        b[at + 3] ^= 0x01;
+        b[at - 8192] ^= 0x01;
+    });
+    let before = std::fs::read(&img).unwrap();
+    let o = chonkfs(&["scrub"], &img);
+    assert_eq!(o.status.code(), Some(1), "{}", both(&o));
+    let out = stdout(&o);
+    assert!(out.contains("DAMAGE    pack 1 at "), "{}", both(&o));
+    assert!(out.contains("file /data.bin"), "{}", both(&o));
+    assert!(out.contains("note      damage is left"), "{}", both(&o));
+    assert!(!out.contains("OK"), "{}", both(&o));
+    assert!(
+        std::fs::read(&img).unwrap() == before,
+        "an unrepairable pack must leave the image as it was"
+    );
+    assert_eq!(chonkfs(&["check"], &img).status.code(), Some(1));
+}
+
+#[test]
+fn scrub_dry_run_reports_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = damaged_pack_image(dir.path(), |b, at| b[at + 3] ^= 0x01);
+    let before = std::fs::read(&img).unwrap();
+    let o = chonkfs(&["scrub", "--dry-run"], &img);
+    assert_eq!(o.status.code(), Some(1), "{}", both(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains("would repair pack 1 at ") && out.contains("nothing written"),
+        "{}",
+        both(&o)
+    );
+    assert!(
+        std::fs::read(&img).unwrap() == before,
+        "a dry run changed the image"
+    );
+    // The same image, repaired for real afterwards.
+    assert_eq!(chonkfs(&["scrub"], &img).status.code(), Some(0));
+}
+
+#[test]
+fn scrub_keeps_the_not_closed_cleanly_marker_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    created(&img);
+    write_a_file(&img);
+    let crashed = crashed_copy(&img);
+    let o = chonkfs(&["scrub"], &crashed);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(
+        stdout(&o).contains("note      the image was not closed cleanly"),
+        "{}",
+        both(&o)
+    );
+    assert!(!was_clean(&crashed), "scrub cleared the marker");
+}
+
+#[test]
+fn scrub_refuses_an_image_in_use_and_things_that_are_not_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    created(&img);
+    let (writer, _) = Store::open(
+        open_backing(&img, true),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let before = std::fs::read(&img).unwrap();
+    for args in [&["scrub"][..], &["scrub", "--dry-run"]] {
+        let o = chonkfs(args, &img);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", both(&o));
+        assert!(
+            stderr(&o).contains("in use by another process"),
+            "{args:?}: {}",
+            both(&o)
+        );
+    }
+    assert!(
+        std::fs::read(&img).unwrap() == before,
+        "a refused scrub changed the image"
+    );
+    writer.close().unwrap();
+
+    let o = chonkfs(&["scrub"], &dir.path().join("missing"));
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    let text = dir.path().join("text.chonk");
+    std::fs::write(&text, b"not an image").unwrap();
+    let o = chonkfs(&["scrub"], &text);
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    assert!(std::fs::read(&text).unwrap() == b"not an image");
+}
+
+#[test]
+fn scrub_quiet_still_prints_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = damaged_pack_image(dir.path(), |b, at| {
+        b[at + 3] ^= 0x01;
+        b[at - 8192] ^= 0x01;
+    });
+    let o = chonkfs(&["-q", "scrub"], &img);
+    assert_eq!(o.status.code(), Some(1), "{}", both(&o));
+    assert!(stdout(&o).contains("DAMAGE    pack 1"), "{}", both(&o));
+    assert!(!stdout(&o).contains("image     "), "{}", both(&o));
+}

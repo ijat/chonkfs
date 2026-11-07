@@ -238,6 +238,10 @@ pub struct ScrubReport {
     /// `check`'s problem lines for the newest root, as found before any
     /// repair.
     pub problems: Vec<String>,
+    /// How many of those problems no repair covers (namespace errors, leaks,
+    /// a failed redb check, ...): [`FsckReport::uncovered_problems`](crate::FsckReport::uncovered_problems). They
+    /// stay after a repair, so `chonkfs check` would still flag them.
+    pub other_problems: usize,
     /// Repairs done and read back (or that would be done).
     pub repairs: Vec<Repair>,
     /// Damage left: nothing holds the right bytes, or a restore didn't read
@@ -253,11 +257,13 @@ impl ScrubReport {
         self.repairs.is_empty() && self.unrepairable.is_empty() && self.refused.is_empty()
     }
 
-    /// The process exit code (FORMAT.md → Repair): 0 = no damage left (none
-    /// found, or all repaired and read back), 1 = damage left. Under
-    /// `dry_run`: 0 = clean, 1 = damage found. An `Err` from [`scrub`] is 2.
+    /// The process exit code (FORMAT.md → Repair): 0 = nothing `check` would
+    /// flag is left (none found, or all repaired and read back), 1 = damage
+    /// or another problem left. Under `dry_run`: 0 = clean, 1 = damage found.
+    /// An `Err` from [`scrub`] is 2.
     pub fn exit_code(&self) -> i32 {
-        let left = !self.unrepairable.is_empty() || !self.refused.is_empty();
+        let left =
+            !self.unrepairable.is_empty() || !self.refused.is_empty() || self.other_problems > 0;
         if left || (self.dry_run && !self.repairs.is_empty()) {
             1
         } else {
@@ -425,6 +431,7 @@ pub fn scrub(
     let mut meta = Meta::open(store.clone())?;
     let fsck = fsck_with(&mut meta, progress)?;
     report.problems = fsck.problems.clone();
+    report.other_problems = fsck.uncovered_problems;
     let mut files_left = MAX_ITEMS_WITH_FILES;
     for d in &fsck.damage {
         plan_damage(&meta, d, &mut planned, &mut report, &mut files_left);

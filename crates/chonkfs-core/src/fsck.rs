@@ -122,6 +122,11 @@ pub struct FsckReport {
     pub metadata: VerifyReport,
     /// One line per problem, the first [`MAX_LISTED_PROBLEMS`] in full.
     pub problems: Vec<String>,
+    /// How many problems no [`FsDamage`] stands behind (namespace errors,
+    /// leaks, a failed redb check, a pack that reads but doesn't decode, ...),
+    /// counted past the cap of `problems`. A repair of damaged extents leaves
+    /// them as they are.
+    pub uncovered_problems: usize,
     /// The damaged extents and recovery rows behind the problem lines, each
     /// with its owner and where a repair can take the right bytes from. Built
     /// where the lines are pushed, so `check` and `scrub` read the same walk;
@@ -256,6 +261,7 @@ pub fn fsck_with(meta: &mut Meta, progress: Option<&Progress>) -> Result<FsckRep
         row_mismatches,
         packs,
         recovery_rows,
+        read_failures,
         ..
     } = scan;
     if let Some(p) = progress {
@@ -288,10 +294,16 @@ pub fn fsck_with(meta: &mut Meta, progress: Option<&Progress>) -> Result<FsckRep
         })
         .collect();
     damage.extend(row_mismatches);
+    // Each damaged extent has a line from `verify` and every damaged pack a
+    // second one from the scan's decode of it (`read_failures`).
+    let uncovered_problems = problems
+        .count()
+        .saturating_sub(damage.len() + read_failures);
     Ok(FsckReport {
         stats,
         overlap: metadata.overlap,
         metadata,
+        uncovered_problems,
         problems: problems.finish(),
         damage,
     })
@@ -342,6 +354,10 @@ impl Problems {
         } else {
             self.suppressed += 1;
         }
+    }
+
+    fn count(&self) -> usize {
+        self.listed.len() + self.suppressed
     }
 
     fn finish(mut self) -> Vec<String> {
@@ -416,6 +432,9 @@ struct Scan {
     owners: Vec<Owner>,
     /// Rows whose parity or hashes differ from what their pack makes.
     row_mismatches: Vec<FsDamage>,
+    /// Packs whose decode failed in the store read: the damage `verify`
+    /// lists for them is the same event, with a second problem line.
+    read_failures: usize,
     inodes: BTreeMap<u64, InodeRecord>,
     /// Inodes whose row exists but doesn't decode: reported once, then
     /// excluded from cross-checks so one bad row isn't reported a dozen times.
@@ -459,6 +478,7 @@ impl Scan {
             extents: Vec::new(),
             owners: Vec::new(),
             row_mismatches: Vec::new(),
+            read_failures: 0,
             inodes: BTreeMap::new(),
             broken: BTreeSet::new(),
             orphans: BTreeSet::new(),
@@ -1289,7 +1309,13 @@ impl Scan {
     ) {
         let raw = match self.pipeline.decode_pack(&self.store, rec) {
             Ok(raw) => raw,
-            Err(e) => return self.problems.add(format!("pack {id}: {e}")),
+            Err(e) => {
+                // A failed read is the damage `verify` lists for this extent.
+                if matches!(e, CoreError::Store(_)) {
+                    self.read_failures += 1;
+                }
+                return self.problems.add(format!("pack {id}: {e}"));
+            }
         };
         for key in self.chunks_by_pack.get(&id).map_or(&[][..], Vec::as_slice) {
             let Some(info) = chunks.get(key) else {

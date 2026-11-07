@@ -135,3 +135,43 @@ fn every_parked_volume_repro_is_refused_without_harming_the_caller() {
         );
     }
 }
+
+/// `scrub` on every parked `volume` repro: it must refuse with exit 2 (never
+/// a panic of its own, exit 101 or a signal), say so as a problem line or an
+/// error, and leave the image as it found it. Prints one `SCRUB <file>: exit
+/// <n>` line per repro (`--nocapture`).
+#[test]
+fn scrub_ends_normally_on_every_parked_volume_repro_and_changes_nothing() {
+    let env = Env::new();
+    let mut files: Vec<_> = fs::read_dir(common::parked_dir())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+    for repro in files {
+        let name = repro.file_name().unwrap().to_string_lossy().into_owned();
+        let (img, bytes) = env.parked_image(&name);
+        for dry in [false, true] {
+            let mut cmd = env.command();
+            cmd.env("CHONKFS_PREFLIGHT_TIMEOUT", DEADLINE_SECS)
+                .arg("scrub")
+                .args(dry.then_some("--dry-run"))
+                .arg(&img);
+            let o = common::run_for(&mut cmd, LIMIT);
+            let shown = format!("{name} (dry run {dry}): {o:?}");
+            println!("SCRUB {name} dry={dry}: exit {:?}", o.status.code());
+            assert_eq!(o.status.code(), Some(2), "scrub: {shown}");
+            assert!(!text(&o.stdout).contains("panicked"), "{shown}");
+            let said = format!("{}{}", text(&o.stdout), text(&o.stderr));
+            assert!(
+                said.contains("PROBLEM") || said.contains("chonkfs: "),
+                "scrub said nothing about it: {shown}"
+            );
+            assert!(
+                fs::read(&img).unwrap() == bytes,
+                "{name}: the scrub changed the image (dry run {dry})"
+            );
+        }
+    }
+}

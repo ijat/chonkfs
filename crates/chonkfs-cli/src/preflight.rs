@@ -4,7 +4,7 @@
 //!
 //! **Crash screen.** redb can panic or abort on crafted or damaged metadata
 //! (the M1 fuzz campaign found both; an abort kills a serving mount). So
-//! `mount`, `squeeze`, `import` and `check` first run `chonkfs __preflight`
+//! `mount`, `squeeze`, `import`, `check` and `scrub` first run `chonkfs __preflight`
 //! ([`child`]) under [`supervise`]: it opens the image, runs redb's integrity
 //! check, a bounded walk and a bounded scan of `fs.recovery`, and (for
 //! commands that write) rehearses a writable open, one write and a commit in

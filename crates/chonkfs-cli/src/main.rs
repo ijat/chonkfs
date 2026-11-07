@@ -10,6 +10,7 @@ mod mount;
 mod preflight;
 mod profile;
 mod registry;
+mod scrub;
 mod squeeze;
 mod status;
 mod ui;
@@ -66,6 +67,34 @@ enum Command {
         #[arg(long, default_value_t = 0)]
         rollback: usize,
         /// Internal: the check itself, in the child `check` supervises.
+        #[arg(long, hide = true)]
+        supervised_child: bool,
+    },
+    /// Find damaged copies and packs in an image and restore them in place.
+    ///
+    /// Restores a damaged copy of the metadata from its mirror copy, a damaged
+    /// pack or recovery data from the rest of the pack's recovery data, and
+    /// the header and tail copies from the current header. It writes only
+    /// bytes that equal their recorded checksum, over space the image already
+    /// uses, and never commits or changes a file: names, contents and the
+    /// history of older commits stay as they are. Damage with no right bytes
+    /// left anywhere (file data of an image without recovery data, a pack with
+    /// more bad blocks than its recovery data covers) is named with the files
+    /// it breaks and left as it is.
+    ///
+    /// The image must not be mounted. Exit status: 0 nothing `check` would
+    /// flag is left (none found, or all repaired and read back); 1 damage or
+    /// another problem is left; 2 couldn't scrub (image in use, not an image,
+    /// its metadata unreadable, or it changed while being scrubbed). With
+    /// `--dry-run` nothing is written: 0 clean, 1 damage found, 2 couldn't
+    /// scrub.
+    Scrub {
+        /// Image to scrub.
+        path: PathBuf,
+        /// Say what would be repaired and what is left; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Internal: the scrub itself, in the child `scrub` supervises.
         #[arg(long, hide = true)]
         supervised_child: bool,
     },
@@ -299,6 +328,16 @@ fn main() -> ExitCode {
             rollback,
             supervised_child: false,
         } => check::supervise(&path, rollback),
+        Command::Scrub {
+            path,
+            dry_run,
+            supervised_child: true,
+        } => scrub::run(&path, dry_run),
+        Command::Scrub {
+            path,
+            dry_run,
+            supervised_child: false,
+        } => scrub::supervise(&path, dry_run),
         Command::Upgrade { path, dry_run } => upgrade::run(&path, dry_run),
         Command::Import {
             image,
