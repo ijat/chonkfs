@@ -16,7 +16,8 @@ use chonkfs_core::testing::{
     write_extent,
 };
 use chonkfs_core::{
-    AffectedFiles, FsDamage, FsckReport, MAX_LISTED_FILES, ManualClock, Volume, files_of, fsck,
+    AffectedFiles, FsDamage, FsckReport, MAX_LISTED_FILES, MAX_PATH_BYTES, ManualClock, Volume,
+    files_of, fsck,
 };
 use chonkfs_format::{
     CREATE_FEATURES, Checksum, ChunkId, ChunkMapping, ChunkRecord, CodecId, DIRENT_TABLE,
@@ -1950,6 +1951,44 @@ fn files_of_shows_control_characters_in_names_as_question_marks() {
     let meta = open_meta(img);
     let files = files_of(&meta, &[kind1_of(b.f)]).unwrap();
     assert_eq!(files.listed, [(b.f, Some("/a/x?y?[0m".into()))]);
+}
+
+/// Moves the file `b.f` under a chain of `depth` directories named `name(i)`
+/// (their inodes are made up: paths come from the entries alone), and returns
+/// the path `files_of` gives it.
+fn deep_path(b: &Base, depth: u64, name: impl Fn(u64) -> String) -> String {
+    let img = edit(&b.image, |t| {
+        for n in ["f", "h"] {
+            let key = dirent_key(b.a, &name_key(n, false));
+            t.dirent.remove(key.as_slice()).unwrap();
+        }
+        let mut parent = ROOT.0;
+        for i in 0..depth {
+            let ino = 1_000_000 + i;
+            t.add_dirent(parent, &name(i), ino, FileKind::Dir);
+            parent = ino;
+        }
+        t.add_dirent(parent, "the-file", b.f, FileKind::File);
+    });
+    let meta = open_meta(img);
+    let files = files_of(&meta, &[kind1_of(b.f)]).unwrap();
+    files.listed[0].1.clone().unwrap()
+}
+
+#[test]
+fn files_of_caps_the_path_at_its_last_components() {
+    let b = base();
+    // 60 levels of 255-byte names: about 15 KB of path uncapped.
+    let path = deep_path(&b, 60, |i| format!("{i:02}{}", "d".repeat(253)));
+    assert!(path.len() <= MAX_PATH_BYTES, "{} bytes", path.len());
+    assert!(path.starts_with("\u{2026}/"), "{path}");
+    assert!(path.ends_with(&format!("/59{}/the-file", "d".repeat(253))));
+    assert!(path.len() > MAX_PATH_BYTES - 256, "keeps what fits");
+
+    // A path just under the cap is unchanged.
+    let path = deep_path(&b, 3, |i| format!("{i}{}", "d".repeat(253)));
+    assert!(!path.starts_with('\u{2026}'), "{path}");
+    assert_eq!(path.matches('/').count(), 4);
 }
 
 /// The problem lines `chonkfs check` prints are the build's before the damage

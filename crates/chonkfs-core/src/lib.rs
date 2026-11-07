@@ -43,7 +43,8 @@ pub use compact::{CompactReport, RelocateReport};
 pub use data::{FILE_BLOCK, MAX_FILE_SIZE, MAX_IO};
 pub use error::{CoreError, Result};
 pub use fsck::{
-    AffectedFiles, FsDamage, FsStats, FsckReport, MAX_LISTED_FILES, files_of, fsck, fsck_with,
+    AffectedFiles, FsDamage, FsStats, FsckReport, MAX_LISTED_FILES, MAX_PATH_BYTES, files_of, fsck,
+    fsck_with,
 };
 pub use inherit::InheritedXattrs;
 pub use progress::{Progress, ProgressState, Unit};

@@ -1390,7 +1390,8 @@ pub struct AffectedFiles {
 /// the damage came from, after a check that found the tables sound: rows it
 /// can't trust end its scans with an error, and a damaged image gets a
 /// partial answer only through that error, never a guess. Control characters
-/// in names are shown as `?`.
+/// in names are shown as `?`; a path over [`MAX_PATH_BYTES`] keeps its last
+/// components behind `…/`.
 ///
 /// # Errors
 ///
@@ -1474,24 +1475,54 @@ pub fn files_of(meta: &Meta, damage: &[FsDamage]) -> Result<AffectedFiles> {
     Ok(found)
 }
 
+/// The longest path [`files_of`] returns, in bytes, prefix included. A
+/// directory chain is bounded only by the metadata it takes (about 500 bytes
+/// a level), and up to `MAX_LISTED_FILES` files for each damaged item are
+/// named, so an uncapped path would multiply a deep tree into the report.
+pub const MAX_PATH_BYTES: usize = 1024;
+
+/// Marks a path whose leading directories were dropped to fit
+/// [`MAX_PATH_BYTES`].
+const PATH_CUT: &str = "\u{2026}/";
+
 /// The path from the root to `ino` through the first entry that names each
-/// step, or `None` if the chain breaks or loops before the root.
+/// step, or `None` if the chain breaks or loops before the root. A path
+/// longer than [`MAX_PATH_BYTES`] keeps its last components (the ones that
+/// name the file) behind a leading `…/`; the walk still checks that the chain
+/// reaches the root, but holds only what it keeps.
 fn path_of(ino: u64, names: &BTreeMap<u64, (u64, String)>) -> Option<String> {
+    let budget = MAX_PATH_BYTES - PATH_CUT.len();
+    // Nearest the file first, as the walk meets them.
     let mut parts: Vec<String> = Vec::new();
+    let mut used = 0;
+    let mut cut = false;
     let mut at = ino;
     // A chain longer than the entries we kept loops.
     for _ in 0..=names.len() {
         if at == ROOT_INO {
             parts.reverse();
             let path: String = parts.iter().flat_map(|p| ["/", p.as_str()]).collect();
-            return Some(if path.is_empty() { "/".into() } else { path });
+            return Some(match (cut, path.is_empty()) {
+                (true, _) => format!("{PATH_CUT}{}", path.trim_start_matches('/')),
+                (false, true) => "/".into(),
+                (false, false) => path,
+            });
         }
         let (parent, name) = names.get(&at)?;
-        parts.push(
-            name.chars()
+        if !cut {
+            let part: String = name
+                .chars()
                 .map(|c| if c.is_control() { '?' } else { c })
-                .collect(),
-        );
+                .collect();
+            // A name is at most 255 bytes (the row decoder refuses longer
+            // ones), far under the budget, so the nearest always fits.
+            if used + 1 + part.len() <= budget {
+                used += 1 + part.len();
+                parts.push(part);
+            } else {
+                cut = true;
+            }
+        }
         at = *parent;
     }
     None
