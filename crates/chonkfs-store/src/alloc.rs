@@ -230,6 +230,12 @@ impl Allocator {
         Ok(())
     }
 
+    /// Whether any part of `[offset, end)` is a reusable gap. Pending ranges
+    /// don't count: older roots still reference them.
+    pub(crate) fn overlaps_free(&self, offset: u64, end: u64) -> bool {
+        overlapping(&self.free, offset, end).is_some()
+    }
+
     /// Gives free space at the very end back to the file.
     pub(crate) fn trim_tail(&mut self) {
         while let Some((&off, &len)) = self.free.last_key_value() {

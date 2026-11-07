@@ -16,4 +16,4 @@ pub mod testing;
 pub use backing::{Backing, FileBacking, HostSpace};
 pub use error::{Result, StoreError};
 pub use overlay::{DEFAULT_OVERLAY_CAP, OverlayBacking};
-pub use store::{CreateOptions, OpenOptions, OpenReport, Store};
+pub use store::{CreateOptions, ExtentRead, OpenOptions, OpenReport, Store};
