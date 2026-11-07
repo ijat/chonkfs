@@ -24,8 +24,9 @@
 //! made on one snapshot, so an honest image can't fail it: a snapshot names each
 //! allocated block once, however the extents move and get reused around it.
 //!
-//! One more refusal rides on the same scan, as it is the same kind of row: a
-//! chunk row may not name a pack that isn't written yet ([`check_rows`]).
+//! One more refusal sits beside it, as it is the same kind of row, but it is a
+//! scan of its own, of `fs.chunk`: a chunk row may not name a pack that isn't
+//! written yet ([`check_rows`]).
 //!
 //! This compares rows with rows. A row over space the allocator holds free is
 //! one row, and most frees run no scan: those are refused where they free
@@ -79,8 +80,9 @@ pub(crate) fn check_rows(txn: &ReadTransaction, recovery: bool) -> Result<()> {
 /// Its cell reads as damaged until that pack exists, so nothing remembers it,
 /// and once it reads, the row's death is credited with the pack (`gives_back`)
 /// and can leave it a live byte, so the pack stays: no ring level, and no reopen
-/// needed (S8). The ids a pass hands out are `next_pack` and up, so with this
-/// no row can name a pack of this pass or a later one.
+/// needed (S8). The ids a pass hands out are `next_pack` and up, so in a pass
+/// that ran this check no row can name a pack of this pass or a later one. A
+/// pass in which no unit reads doesn't run it.
 ///
 /// Unlike a row naming a missing chunk this can't be damage, which a pass reads
 /// past: `next_pack` moves in the transaction that writes a pack and its chunks,
@@ -198,7 +200,8 @@ impl ClaimedBlocks {
 /// The allocator's lists and a later snapshot aren't one view, which is why
 /// nothing is refused for this, unlike rows sharing a block. What they get
 /// wrong is one way: a row a writer made after the pass began can name blocks
-/// that were free. It earns nothing, and its unit waits for the next pass.
+/// that were free. It earns nothing, and its unit waits for the next pass, or
+/// for the next open if it can't pay for itself (a pass remembers those).
 #[derive(Debug)]
 pub(super) struct PassStart {
     /// Packs with lower ids existed before this pass.

@@ -39,7 +39,8 @@
 //! ([`Swap::pays_for_itself`]): one of those is what made a solid pack too big,
 //! and the others get a pack without it on the next pass. A unit that reads as
 //! damaged isn't left alone, so nothing remembers it: the next pass reads it
-//! again, and if its chunk exists by then it gets a pack there and then.
+//! again, and if its chunk is on a pack older than that pass by then, and the
+//! unit pays for itself, it gets a pack there and then.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::PoisonError;

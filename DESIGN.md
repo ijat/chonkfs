@@ -203,7 +203,7 @@ Adapters whose OS delivers `fsync` (a Linux FUSE adapter, NFS, WinFsp) get the b
 Crates (verified in a scratch build, 2026-10-14; details and licences: DECISIONS.md → Milestone 4):
 - `zstd` 0.14.2 (bundles libzstd 1.5.7, BSD-3-Clause).
 - `liblzma` 0.4.8 with the `static` feature (bundles xz 5.8.4; exposes the ARM64 filter; MIT OR Apache-2.0). Without `static` its build script links a pkg-config liblzma when it finds one (Homebrew's, here).
-- `infer` 0.22.0 (`alloc` only, no `std` feature, no dependencies), `blake3` (in use since M2). `file-format`, `fastcdc` and `lzma-rust2` are not used. `reed-solomon-simd` 3.1.0 (pinned exactly, MIT OR Apache-2.0) is the recovery scheme's erasure code since 0.4.0 (below, §7; FORMAT.md → Feature `recovery`).
+- `infer` 0.22.0 (`alloc` only, no `std` feature, no dependencies), `blake3` (in use since M2). `file-format`, `fastcdc` and `lzma-rust2` are not used. `reed-solomon-simd` 3.1.0 (pinned exactly, MIT AND BSD-3-Clause) is the recovery scheme's erasure code since 0.4.0 (below, §7; FORMAT.md → Feature `recovery`).
 
 ## 7. Corruption safety (paranoid by default)
 - **Crash:** append-only writes plus ordered `F_FULLFSYNC` commits and an A/B header pair → opening always finds the last complete version.
