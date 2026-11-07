@@ -168,6 +168,17 @@ fn scrub_ends_normally_on_every_parked_volume_repro_and_changes_nothing() {
                 said.contains("PROBLEM") || said.contains("chonkfs: "),
                 "scrub said nothing about it: {shown}"
             );
+            // A dry run writes nothing, so no line of it may say otherwise
+            // (review F4: a phase-1 crash once printed "may have been
+            // written" under --dry-run).
+            if dry {
+                let out = text(&o.stdout);
+                assert!(!out.contains("may have been written"), "{shown}");
+                assert!(!out.contains("repairs already written"), "{shown}");
+                if out.contains("stopped abnormally") {
+                    assert!(out.contains("nothing was written"), "{shown}");
+                }
+            }
             assert!(
                 fs::read(&img).unwrap() == bytes,
                 "{name}: the scrub changed the image (dry run {dry})"

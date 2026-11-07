@@ -61,10 +61,10 @@ pub(crate) fn supervise(path: &Path, dry_run: bool) -> Result<u8> {
     Ok(match preflight::run_supervised(cmd, None, false)? {
         Ended::Exited { status, .. } => match status.code().map(u8::try_from) {
             Some(Ok(code @ 0..=2)) => code,
-            _ => stopped(&preflight::describe(status)),
+            _ => stopped(&preflight::describe(status), dry_run),
         },
         // Unreachable without a deadline; a crash all the same.
-        Ended::TimedOut => stopped("timed out"),
+        Ended::TimedOut => stopped("timed out", dry_run),
     })
 }
 
@@ -79,14 +79,27 @@ fn crashed(kind: &str) -> u8 {
 }
 
 /// Prints the problem line for a scrub child that ended abnormally and
-/// returns the exit status for "couldn't scrub". Phase 2 runs no redb and
-/// writes, so the line names no cause and says repairs may have been written:
-/// a cut mid-restore is a power cut, and a rerun finishes it.
-fn stopped(kind: &str) -> u8 {
-    println!(
-        "PROBLEM   the scrub stopped abnormally ({kind}); some repairs may have been written; \
-         run `chonkfs scrub` again"
-    );
+/// returns the exit status for "couldn't scrub". The child may have stopped
+/// in phase 1, which only reads (redb panicking on damaged or crafted
+/// metadata: the case seen so far), or in phase 2, which writes. A dry run
+/// never writes, so its line says nothing was written. In repair mode the
+/// parent can't tell the phases apart, so the line covers both: a restore cut
+/// short is a power cut that a rerun finishes, and a rerun that stops the
+/// same way points at the metadata rather than an interruption.
+fn stopped(kind: &str, dry_run: bool) -> u8 {
+    if dry_run {
+        println!(
+            "PROBLEM   the scrub stopped abnormally ({kind}): image damaged or crafted; \
+             nothing was written"
+        );
+    } else {
+        println!(
+            "PROBLEM   the scrub stopped abnormally ({kind}): image damaged or crafted, or \
+             interrupted while repairing; repairs already written are whole or cut like a \
+             power cut, and a rerun finishes them; if it stops the same way again, the \
+             metadata is what crashes it"
+        );
+    }
     2
 }
 
