@@ -26,7 +26,7 @@ use crate::error::db_err;
 pub use crate::error::{MetaError, Result};
 #[cfg(feature = "testing")]
 pub use crate::testing::{coded_blocks, decode_coded_block, logical_bytes, seal_logical};
-pub use crate::verify::VerifyReport;
+pub use crate::verify::{DamageSource, Damaged, RootMirrors, VerifyReport, root_mirrors};
 
 /// Version of the table layout inside redb. Bumped (with a feature bit and a
 /// migration) only when a table every image has changes its encoding. A new
