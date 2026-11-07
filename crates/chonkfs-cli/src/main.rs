@@ -73,14 +73,14 @@ enum Command {
     /// Find damaged copies and packs in an image and restore them in place.
     ///
     /// Restores a damaged copy of the metadata from its mirror copy, a damaged
-    /// pack or recovery data from the rest of the pack's recovery data, and
+    /// pack from its recovery data, damaged recovery data from the pack, and
     /// the header and tail copies from the current header. It writes only
     /// bytes that equal their recorded checksum, over space the image already
-    /// uses, and never commits or changes a file: names, contents and the
-    /// history of older commits stay as they are. Damage with no right bytes
-    /// left anywhere (file data of an image without recovery data, a pack with
-    /// more bad blocks than its recovery data covers) is named with the files
-    /// it breaks and left as it is.
+    /// uses; it makes no commit of its own, so names, contents and older
+    /// commits stay as they are. Damage with no right bytes left anywhere
+    /// (file data of an image without recovery data, a pack with more bad
+    /// blocks than its recovery data covers) is named with the files it
+    /// breaks and left as it is.
     ///
     /// The image must not be mounted. Exit status: 0 nothing `check` would
     /// flag is left (none found, or all repaired and read back); 1 damage or
