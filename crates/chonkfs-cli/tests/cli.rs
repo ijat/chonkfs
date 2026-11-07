@@ -4,9 +4,10 @@
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::thread::ThreadId;
 
-use chonkfs_store::{FileBacking, OpenOptions, Store};
+use chonkfs_store::{Backing, FileBacking, HostSpace, OpenOptions, Store};
 
 /// `chonkfs create` on `img`, which must succeed.
 fn created(img: &Path) {
@@ -14,23 +15,98 @@ fn created(img: &Path) {
     assert!(o.status.success(), "{}", both(&o));
 }
 
-/// Held while a child process is being spawned and while an image is opened
-/// (locked) in this process. Tests run in parallel threads, and a spawned
-/// child briefly holds copies of every descriptor open at that moment, flock
-/// included, until it execs: a sibling test that closed its image and reopens
-/// it in that window gets `Locked`, and so does a child that starts in it.
-/// Serialising the two removes the window (measured with a scratch program:
-/// 712 of 20,000 reopen attempts failed with six spawning threads, 0 without).
-static SPAWN: Mutex<()> = Mutex::new(());
+/// Keeps every image this process opens apart from every child it spawns.
+/// Tests run in parallel threads, and a spawned child holds copies of every
+/// descriptor open at that moment, flock included, until it execs: a sibling
+/// test that closes its image and reopens it then gets `Locked`. Holding a
+/// lock only around the spawn and the open is not enough on Linux, where the
+/// child's copies can outlive `spawn()`'s return (the vfork parent resumes
+/// before close-on-exec runs, as `chonkfs-core/tests/process_crash.rs` notes;
+/// its children print a first line to wait for, these may print nothing).
+/// A scratch probe (six spawning threads, an image held 300 µs between opens)
+/// saw 2 of 30,000 reopens under that lock fail on Linux, 0 of 20,000 on
+/// macOS. So a thread holds [`EXCL`]
+/// for as long as an image it opened stays open, and every spawn takes it
+/// too: no child of another thread ever inherits an open image. The lock is
+/// reentrant per thread, as the in-use tests spawn while holding an image.
+static EXCL: Excl = Excl {
+    owner: Mutex::new((None, 0)),
+    free: Condvar::new(),
+};
 
-fn spawn_guard() -> MutexGuard<'static, ()> {
-    SPAWN.lock().unwrap_or_else(PoisonError::into_inner)
+/// A lock one thread may take many times (its owner and depth), which another
+/// thread waits for until the owner's depth is back to 0.
+struct Excl {
+    owner: Mutex<(Option<ThreadId>, usize)>,
+    free: Condvar,
+}
+
+/// One level of [`EXCL`], released on drop (on whichever thread drops it: a
+/// store may drop its backing anywhere).
+struct Hold;
+
+impl Excl {
+    fn hold(&'static self) -> Hold {
+        let me = std::thread::current().id();
+        let mut st = self.owner.lock().unwrap_or_else(PoisonError::into_inner);
+        while st.0.is_some_and(|t| t != me) {
+            st = self.free.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+        *st = (Some(me), st.1 + 1);
+        Hold
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut st = EXCL.owner.lock().unwrap_or_else(PoisonError::into_inner);
+        st.1 -= 1;
+        if st.1 == 0 {
+            st.0 = None;
+            EXCL.free.notify_all();
+        }
+    }
+}
+
+/// A [`FileBacking`] that keeps its thread's [`EXCL`] level while it lives.
+/// Field order matters: the file (and its lock) closes before the level goes.
+#[derive(Debug)]
+struct Guarded {
+    file: FileBacking,
+    _hold: Hold,
+}
+
+impl std::fmt::Debug for Hold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hold")
+    }
+}
+
+impl Backing for Guarded {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.file.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.file.write_at(offset, data)
+    }
+    fn len(&self) -> std::io::Result<u64> {
+        self.file.len()
+    }
+    fn set_len(&self, len: u64) -> std::io::Result<()> {
+        self.file.set_len(len)
+    }
+    fn sync(&self) -> std::io::Result<()> {
+        self.file.sync()
+    }
+    fn host_space(&self) -> std::io::Result<Option<HostSpace>> {
+        self.file.host_space()
+    }
 }
 
 /// Runs `cmd` to completion, capturing its output.
 fn run(cmd: &mut Command) -> Output {
     let child = {
-        let _guard = spawn_guard();
+        let _hold = EXCL.hold();
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -40,14 +116,20 @@ fn run(cmd: &mut Command) -> Output {
     child.wait_with_output().unwrap()
 }
 
-fn open_backing(path: &Path, writable: bool) -> FileBacking {
-    let _guard = spawn_guard();
-    FileBacking::open(path, writable).unwrap()
+fn open_backing(path: &Path, writable: bool) -> Guarded {
+    let hold = EXCL.hold();
+    Guarded {
+        file: FileBacking::open(path, writable).unwrap(),
+        _hold: hold,
+    }
 }
 
-fn create_backing(path: &Path) -> FileBacking {
-    let _guard = spawn_guard();
-    FileBacking::create(path).unwrap()
+fn create_backing(path: &Path) -> Guarded {
+    let hold = EXCL.hold();
+    Guarded {
+        file: FileBacking::create(path).unwrap(),
+        _hold: hold,
+    }
 }
 
 fn chonkfs(args: &[&str], path: &Path) -> Output {
