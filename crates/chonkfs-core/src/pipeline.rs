@@ -11,12 +11,12 @@
 
 use std::borrow::Cow;
 
-use chonkfs_codec::{CodecRegistry, TransformRegistry};
+use chonkfs_codec::{CodecRegistry, TransformRegistry, recovery};
 use chonkfs_format::{
     CodecId, ExtentMapping, ExtentRef, MAX_MAPPED_EXTENT_LEN, MAX_MAPPING_LEN, MAX_PACK_STORED_LEN,
-    PackRecord, TransformId,
+    PackRecord, RecoveryRecord, TransformId,
 };
-use chonkfs_store::Store;
+use chonkfs_store::{ExtentRead, Store};
 
 use crate::error::{CoreError, Result};
 
@@ -112,6 +112,41 @@ impl Pipeline {
         self.decode_stored(pack, &stored)
     }
 
+    /// Like [`decode_pack`](Self::decode_pack), but a pack whose extent
+    /// doesn't verify is rebuilt from its recovery row when it can be (the
+    /// reader's self-heal); [`Decoded::healed`] says which happened.
+    ///
+    /// The pack is read once (`read_extent_or_blocks`): a verified extent
+    /// costs exactly what `decode_pack` costs, and `row` isn't called. A
+    /// damaged one costs at most its parity extent on top (`row.parity`, at
+    /// most `MAX_PACK_STORED_LEN` by the row decoder's limits and
+    /// bounds-checked before it is read), so the stored bytes loaded and
+    /// hashed stay at most `2 × MAX_PACK_STORED_LEN`. `row` gives the
+    /// snapshot's row for the pack, `None` if there is none or it can't be
+    /// read. Any failure to rebuild (no row, a row that doesn't bind to this
+    /// extent, parity refused, too much damage) returns the read's own error
+    /// unchanged: a pack relocated under a stale snapshot must still fail
+    /// with `CorruptExtent`, which the reader retries on a fresh one.
+    pub(crate) fn decode_pack_healing(
+        &self,
+        store: &Store,
+        pack: &PackRecord,
+        row: impl FnOnce() -> Option<RecoveryRecord>,
+    ) -> Result<Decoded> {
+        self.check_pack_ids(pack)?;
+        let (stored, healed) = match store.read_extent_or_blocks(&pack.extent)? {
+            ExtentRead::Verified(stored) => (stored, false),
+            ExtentRead::Damaged { blocks, error } => match rebuild(store, pack, &blocks, row) {
+                Some(stored) => (stored, true),
+                None => return Err(error.into()),
+            },
+        };
+        Ok(Decoded {
+            raw: self.decode_stored(pack, &stored)?,
+            healed,
+        })
+    }
+
     /// The half of [`decode_pack`](Self::decode_pack) after the read: the
     /// transform undone on the extent's `stored` bytes, then the codec
     /// decoded to `raw_len` bytes. Split out so tests can feed it bytes
@@ -122,6 +157,49 @@ impl Pipeline {
         let compressed = transform.undo(stored, MAX_PACK_STORED_LEN as usize)?;
         Ok(codec.decompress(&compressed, pack.raw_len as usize)?)
     }
+}
+
+/// A decoded pack, and whether its stored bytes had to be rebuilt.
+pub(crate) struct Decoded {
+    /// The pack's `raw_len` bytes.
+    pub raw: Vec<u8>,
+    /// The extent didn't verify and was rebuilt from its recovery row.
+    pub healed: bool,
+}
+
+/// The stored bytes of `pack` rebuilt from its damaged `blocks` and the row
+/// `row` gives, or `None` (with the reason at debug level) if they can't be.
+fn rebuild(
+    store: &Store,
+    pack: &PackRecord,
+    blocks: &[Option<Vec<u8>>],
+    row: impl FnOnce() -> Option<RecoveryRecord>,
+) -> Option<Vec<u8>> {
+    let Some(row) = row() else {
+        tracing::debug!(
+            offset = pack.extent.offset,
+            "damaged pack has no recovery row"
+        );
+        return None;
+    };
+    if !row.binds(&pack.extent) {
+        tracing::debug!(
+            offset = pack.extent.offset,
+            "damaged pack's recovery row is stale"
+        );
+        return None;
+    }
+    let parity = store
+        .read_extent_blocks(&row.parity)
+        .inspect_err(|e| {
+            tracing::debug!(offset = pack.extent.offset, error = %e, "parity extent refused");
+        })
+        .ok()?;
+    recovery::reconstruct(blocks, &parity, &row.hashes, &pack.extent)
+        .inspect_err(|e| {
+            tracing::debug!(offset = pack.extent.offset, error = %e, "pack can't be rebuilt");
+        })
+        .ok()
 }
 
 /// Reads the file bytes `m` covers.

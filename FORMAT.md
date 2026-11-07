@@ -192,12 +192,12 @@ A record outside any limit here is invalid (decoders refuse it); trailing bytes 
 Pack codecs are 0 raw, 1 zstd, 2 xz (ids above). A decoder must produce **exactly `raw_len` bytes and consume the whole stored input**; anything shorter, longer or followed by trailing bytes is corruption. Decoders never allocate more than `raw_len` plus codec state: zstd decodes into a buffer of `raw_len` bytes and errors if the output would be larger; xz decodes with a memory limit of 4 MiB (`MAX_XZ_DECODER_MEMORY`), so writers cap the xz dictionary at 1 MiB. Kind-1 mappings stay raw-only. The extent's checksum is verified before any decoder sees its bytes.
 
 ### Limits that bound a read
-All mapping kinds: consecutive starts at least 4096 apart. Kind 2 additionally: consecutive kind-2 starts at least 262,144 apart (`MIN_CHUNK_MAPPING_SPACING`). A read of `L` bytes therefore meets at most `N = 1 + ⌈(L − 1) / 4096⌉` mappings, at most `N₂ = 1 + ⌈(L − 1) / 262,144⌉` of them kind 2. Stored bytes loaded are at most `N × 69,632 + N₂ × 1,052,672`; bytes decoded are at most `N₂ × 1,048,576`.
+All mapping kinds: consecutive starts at least 4096 apart. Kind 2 additionally: consecutive kind-2 starts at least 262,144 apart (`MIN_CHUNK_MAPPING_SPACING`). A read of `L` bytes therefore meets at most `N = 1 + ⌈(L − 1) / 4096⌉` mappings, at most `N₂ = 1 + ⌈(L − 1) / 262,144⌉` of them kind 2. Stored bytes loaded are at most `N × 69,632 + N₂ × 1,052,672`; bytes decoded are at most `N₂ × 1,048,576`. A reader that heals damaged packs from their recovery data (feature `recovery`) loads, per kind-2 mapping, the pack once and at most its parity extent on top (at most `257 × 4096 = 1,052,672` bytes by the row's limits): degraded, stored bytes loaded are at most `N × 69,632 + N₂ × 2 × 1,052,672`, plus Reed-Solomon work bounded by k, m ≤ 257; bytes decoded don't change.
 
-| Read `L` | N | N₂ | Stored bytes loaded | Bytes decoded |
-|---|---|---|---|---|
-| 4 KiB | 2 | 2 | 2 × 69,632 + 2 × 1,052,672 = 2,244,608 (≈ 2.2 MB) | 2 MiB |
-| 1 MiB | 257 | 5 | 257 × 69,632 + 5 × 1,052,672 = 23,158,784 (≈ 23.2 MB) | 5 MiB |
+| Read `L` | N | N₂ | Stored bytes loaded | Degraded (packs healed) | Bytes decoded |
+|---|---|---|---|---|---|
+| 4 KiB | 2 | 2 | 2 × 69,632 + 2 × 1,052,672 = 2,244,608 (≈ 2.2 MB) | 2 × 69,632 + 2 × 2 × 1,052,672 = 4,349,952 (≈ 4.3 MB) | 2 MiB |
+| 1 MiB | 257 | 5 | 257 × 69,632 + 5 × 1,052,672 = 23,158,784 (≈ 23.2 MB) | 257 × 69,632 + 5 × 2 × 1,052,672 = 28,422,144 (≈ 28.4 MB) | 5 MiB |
 
 (The bound counts the mapping that begins before the read and reaches into it, which is why a 4 KiB read can meet two.)
 

@@ -1,7 +1,7 @@
 //! The volume: ownership of the metadata store, the epoch lock every mutation
 //! runs under, and format/open/init/destroy/close. Commits are in `commit.rs`.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -110,6 +110,9 @@ pub(crate) struct Shared {
     pub pipeline: Pipeline,
     /// Decoded packs, so small reads inside one pack decode it once.
     pub cache: PackCache,
+    /// Damaged packs a read rebuilt from their recovery data since open (one
+    /// per decode; a healed pack stays cached and isn't counted again).
+    pub healed: AtomicU64,
     /// Read side: held by every mutation for its whole body. Write side: held
     /// by commits, so a commit never captures half an operation.
     pub epoch: RwLock<()>,
@@ -370,6 +373,7 @@ impl Volume {
             units_left_alone: Mutex::default(),
             pipeline: Pipeline::builtin(),
             cache: PackCache::new(opts.pack_cache_bytes),
+            healed: AtomicU64::new(0),
             epoch: RwLock::new(()),
             dirty: AtomicBool::new(false),
             bg_dirty: AtomicBool::new(false),
@@ -420,6 +424,13 @@ impl Volume {
     /// What the background squeeze service is doing, for a status display.
     pub fn background_squeeze(&self) -> BackgroundStatus {
         self.squeezer.status(&self.shared.activity)
+    }
+
+    /// How many times a read served a damaged pack from its recovery data
+    /// since this volume opened, for a status display: anything above 0
+    /// means the image needs `chonkfs scrub`.
+    pub fn healed_reads(&self) -> u64 {
+        self.shared.healed.load(Ordering::Relaxed)
     }
 
     /// The image's latest commit number and where its data ends (the file

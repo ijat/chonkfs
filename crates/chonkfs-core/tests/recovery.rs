@@ -3690,3 +3690,157 @@ fn damage_in_the_padding_after_a_pack_changes_nothing() {
         assert_repaired(&image, p, &quiet, "padding only");
     }
 }
+
+// ---- self-heal on read (step 7: D7, D8, roadmap D10) ----
+
+/// One file `f` of incompressible bytes in one pack, committed: the image,
+/// the file's bytes, the pack and its row. With the bit (`features`) at 10 %
+/// it has a row; `row` is `None` without one.
+struct Healable {
+    image: Vec<u8>,
+    data: Vec<u8>,
+    pack: PackRecord,
+    row: Option<RecoveryRecord>,
+}
+
+fn healable(features: FeatureSet, plant_row: bool) -> Healable {
+    let f = fixture_configured(
+        Settings {
+            recovery_percent: 10,
+            ..Settings::default()
+        },
+        features,
+    );
+    let v = &f.vol;
+    let data = noise(4, 300_000);
+    file(v, ROOT, "f", &data);
+    v.commit_now().unwrap();
+    assert_eq!(v.squeeze(&opts(Level::None)).unwrap().packs, 1);
+    let (id, pack) = pack_rows(v)[0];
+    if plant_row {
+        // A valid row with real parity, whether or not the image has the bit.
+        put_recovery_row(v, id, &recovery_row_for(v, id, 8));
+    }
+    force_commit(v);
+    let row = recovery_rows(v).into_iter().find(|(k, _)| *k == id);
+    Healable {
+        image: f.disk.image(),
+        data,
+        pack,
+        row: row.map(|(_, r)| r),
+    }
+}
+
+impl Healable {
+    fn m(&self) -> usize {
+        usize::from(self.row.as_ref().unwrap().parity_shards)
+    }
+
+    /// The image with one byte flipped in each of the pack's first `n` blocks.
+    fn flipped(&self, n: usize) -> Vec<u8> {
+        let mut img = self.image.clone();
+        for i in 0..n {
+            img[self.pack.extent.offset as usize + i * RECOVERY_SHARD_LEN as usize + 7] ^= 0x40;
+        }
+        img
+    }
+}
+
+/// Opens `image` on its own disk, writable or not, as a mount would.
+fn open_on(image: Vec<u8>, writable: bool) -> (Arc<SimDisk>, Volume) {
+    let disk = SimDisk::from_image(image);
+    let (store, _) = Store::open(
+        disk.clone(),
+        OpenOptions {
+            writable,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let meta = chonkfs_meta::Meta::open(Arc::new(store)).unwrap();
+    (disk, Volume::open(meta, VolumeOptions::default()).unwrap())
+}
+
+/// Reads all of `f`, twice (the second from the cache).
+fn read_f(v: &Volume, len: usize) -> Result<Vec<u8>, VfsError> {
+    let ino = find(v, ROOT, "f")?.ino;
+    let mut out = Vec::new();
+    for _ in 0..2 {
+        out.clear();
+        while out.len() < len {
+            let part = v.read(ino, None, out.len() as u64, MIB as u32)?;
+            assert!(!part.is_empty());
+            out.extend(part);
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn a_pack_with_m_damaged_blocks_reads_from_its_parity_and_nothing_is_written() {
+    let h = healable(with_bit(), false);
+    let m = h.m();
+    assert!(m >= 2, "{m}");
+    // m flipped blocks; and m − 1 flipped plus one more that can't be read.
+    let unreadable = {
+        let at = h.pack.extent.offset + (m as u64 - 1) * u64::from(RECOVERY_SHARD_LEN);
+        at..at + 1
+    };
+    for (what, img, failing) in [
+        ("m flips", h.flipped(m), None),
+        (
+            "m - 1 flips, a bad block",
+            h.flipped(m - 1),
+            Some(unreadable),
+        ),
+    ] {
+        for writable in [true, false] {
+            let (disk, v) = open_on(img.clone(), writable);
+            if let Some(span) = &failing {
+                disk.fail_reads(span.clone(), ErrorKind::Other);
+            }
+            let (before, ops) = (disk.image(), disk.ops());
+            let got = read_f(&v, h.data.len()).unwrap();
+            assert!(got == h.data, "{what}, writable {writable}: other bytes");
+            assert_eq!(v.healed_reads(), 1, "{what}, writable {writable}");
+            assert_eq!(disk.ops(), ops, "{what}, writable {writable}: a write");
+            assert!(disk.image() == before, "{what}, writable {writable}");
+        }
+    }
+}
+
+#[test]
+fn a_pack_with_m_plus_one_damaged_blocks_fails_as_it_did_without_parity() {
+    let h = healable(with_bit(), false);
+    let damaged = h.flipped(h.m() + 1);
+    let (_, v) = open_on(damaged.clone(), false);
+    let got = read_f(&v, h.data.len());
+    assert_eq!(v.healed_reads(), 0);
+
+    // Today's error: the same damage with the row gone.
+    let (_, w) = open_on(damaged, true);
+    let id = pack_rows(&w)[0].0;
+    chonkfs_core::testing::remove_recovery_row(&w, id);
+    let today = read_f(&w, h.data.len());
+    assert!(matches!(today, Err(VfsError::Io(_))), "{today:?}");
+    assert_eq!(got, today);
+}
+
+/// F12's class on the read path: without the bit, a valid row with real
+/// parity is never used (were `fs.recovery` opened, the pack would heal).
+#[test]
+fn an_image_without_the_bit_never_heals_from_a_planted_row() {
+    let h = healable(without_bit(), true);
+    assert!(h.row.is_some(), "the planted row is there");
+    let damaged = h.flipped(1);
+    let (_, v) = open_on(damaged.clone(), false);
+    let got = read_f(&v, h.data.len());
+    assert!(matches!(got, Err(VfsError::Io(_))), "{got:?}");
+    assert_eq!(v.healed_reads(), 0);
+
+    // The control: the same row on an image with the bit heals.
+    let h = healable(with_bit(), false);
+    let (_, v) = open_on(h.flipped(1), false);
+    assert!(read_f(&v, h.data.len()).unwrap() == h.data);
+    assert_eq!(v.healed_reads(), 1);
+}
