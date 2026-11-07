@@ -116,9 +116,9 @@ impl Pipeline {
     /// doesn't verify is rebuilt from its recovery row when it can be (the
     /// reader's self-heal); [`Decoded::healed`] says which happened.
     ///
-    /// The pack is read once (`read_extent_or_blocks`): a verified extent
-    /// costs exactly what `decode_pack` costs, and `row` isn't called. A
-    /// damaged one costs at most its parity extent on top (`row.parity`, at
+    /// The pack is read once (`read_extent_or_blocks`; after a read error,
+    /// block by block once more): a verified extent costs exactly what
+    /// `decode_pack` costs, and `row` isn't called. A damaged one costs at most its parity extent on top (`row.parity`, at
     /// most `MAX_PACK_STORED_LEN` by the row decoder's limits and
     /// bounds-checked before it is read), so the stored bytes loaded and
     /// hashed stay at most `2 × MAX_PACK_STORED_LEN`. `row` gives the
