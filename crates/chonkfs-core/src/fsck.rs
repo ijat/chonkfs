@@ -1390,8 +1390,8 @@ pub struct AffectedFiles {
 /// the damage came from, after a check that found the tables sound: rows it
 /// can't trust end its scans with an error, and a damaged image gets a
 /// partial answer only through that error, never a guess. Control characters
-/// in names are shown as `?`; a path over [`MAX_PATH_BYTES`] keeps its last
-/// components behind `…/`.
+/// in names are shown as `?`; a path longer than [`MAX_PATH_BYTES`] − 4
+/// (room for the `…/` it may need) keeps its last components behind `…/`.
 ///
 /// # Errors
 ///
@@ -1487,8 +1487,9 @@ const PATH_CUT: &str = "\u{2026}/";
 
 /// The path from the root to `ino` through the first entry that names each
 /// step, or `None` if the chain breaks or loops before the root. A path
-/// longer than [`MAX_PATH_BYTES`] keeps its last components (the ones that
-/// name the file) behind a leading `…/`; the walk still checks that the chain
+/// longer than [`MAX_PATH_BYTES`] − 4 (room for the `…/` prefix, so every
+/// path stays under the cap) keeps its last components (the ones that name
+/// the file) behind a leading `…/`; the walk still checks that the chain
 /// reaches the root, but holds only what it keeps.
 fn path_of(ino: u64, names: &BTreeMap<u64, (u64, String)>) -> Option<String> {
     let budget = MAX_PATH_BYTES - PATH_CUT.len();

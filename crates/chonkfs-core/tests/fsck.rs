@@ -1989,6 +1989,23 @@ fn files_of_caps_the_path_at_its_last_components() {
     let path = deep_path(&b, 3, |i| format!("{i}{}", "d".repeat(253)));
     assert!(!path.starts_with('\u{2026}'), "{path}");
     assert_eq!(path.matches('/').count(), 4);
+
+    // The boundary: room for the `…/` prefix is kept back, so a path of
+    // `MAX_PATH_BYTES - 4` bytes stays whole and one byte more is cut. Four
+    // directories (252, 252, 252 and `last` bytes) plus `/the-file`.
+    let boundary = |last: usize| {
+        deep_path(&b, 4, |i| {
+            let len = if i == 3 { last } else { 252 };
+            format!("{i}{}", "d".repeat(len - 1))
+        })
+    };
+    let whole = boundary(251);
+    assert_eq!(whole.len(), MAX_PATH_BYTES - 4, "{whole}");
+    assert!(whole.starts_with("/0d"), "{whole}");
+    let cut = boundary(252);
+    assert!(cut.starts_with("\u{2026}/"), "{cut}");
+    assert!(cut.len() <= MAX_PATH_BYTES, "{} bytes", cut.len());
+    assert!(cut.ends_with("/the-file"), "{cut}");
 }
 
 /// The problem lines `chonkfs check` prints are the build's before the damage
