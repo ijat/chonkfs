@@ -15,11 +15,13 @@ use chonkfs_format::{
     KNOWN_FEATURES, Mapping, ORPHAN_TABLE, PACK_TABLE, PackRecord, RECOVERY_SHARD_LEN,
     RECOVERY_TABLE, RO_COMPAT_RECOVERY, RecoveryRecord, SYMLINK_TABLE, XATTR_TABLE,
 };
-use chonkfs_meta::{coded_blocks, logical_bytes};
+use chonkfs_meta::{coded_blocks, logical_bytes, root_mirrors};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
 use crate::targets::sim::{open_meta, open_store};
-use crate::targets::{CHECKSUM_OF_BLOCKS, HASHES_OF_BLOCKS, sel, volume};
+use crate::targets::{
+    CHECKSUM_OF_BLOCKS, HASHES_OF_BLOCKS, REPAIR_WHOLE_IMAGE, seal_volume_image, sel, volume,
+};
 
 /// Most rows taken from any one table of an image.
 const ROWS_PER_TABLE: usize = 64;
@@ -78,6 +80,7 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
         "meta_block" => meta_block(),
         "volume" => volume_seeds(),
         "image" => image(),
+        "repair" => repair(),
         _ => Vec::new(),
     };
     let mut seen = HashSet::new();
@@ -351,4 +354,164 @@ fn image() -> Vec<Vec<u8>> {
         .iter()
         .map(|(_, image)| tagged(&[0], image))
         .collect()
+}
+
+/// Packs per image that get their own damage seeds.
+const PACKS_PER_IMAGE: usize = 2;
+
+/// Damage kinds of the `repair` target: flip the first byte of the block, or
+/// make it and the next one unreadable.
+const FLIP: u8 = 0;
+const FAIL_TWO: u8 = 3;
+
+/// The block number of the first block of `e`, as `repair` selectors name it.
+fn block_of(e: &ExtentRef) -> Option<u16> {
+    u16::try_from(e.offset / chonkfs_format::BLOCK_SIZE).ok()
+}
+
+/// The `repair` selectors for the first `count` blocks of `e`.
+fn blocks_of(e: &ExtentRef, count: usize, kind: u8) -> Vec<(u16, u8)> {
+    let blocks = (e.len as usize).div_ceil(RECOVERY_SHARD_LEN as usize);
+    block_of(e)
+        .into_iter()
+        .flat_map(|first| (0..blocks.min(count)).map(move |i| (first + i as u16, kind)))
+        .collect()
+}
+
+fn repair_input(flags: u8, damage: &[(u16, u8)], rest: &[u8]) -> Vec<u8> {
+    let mut out = vec![flags, u8::try_from(damage.len()).unwrap_or_default()];
+    for (block, kind) in damage {
+        out.extend_from_slice(&block.to_le_bytes());
+        out.push(*kind);
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
+/// Whole images and sealed volumes with damage the repair code is meant to
+/// meet: a copy of each kind of mirrored metadata structure, a header slot,
+/// the tail copy, a kind-1 extent, and, for packs with a recovery row, a
+/// block, m blocks, m + 1 blocks and an unreadable span of the pack, a block
+/// of its parity, and both.
+fn repair() -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for (_, image) in golden_images() {
+        let Some((_, store)) = open_store(image.clone(), false, 0) else {
+            continue;
+        };
+        let Ok(header) = store.header() else {
+            continue;
+        };
+        let whole = |damage: &[(u16, u8)]| repair_input(REPAIR_WHOLE_IMAGE, damage, image);
+        out.push(whole(&[]));
+        let mut meta_copies = Vec::new();
+        let mut table_copy = None;
+        if let Some(root) = header.roots.first() {
+            meta_copies.extend(block_of(&root.alloc.copies[0]).map(|b| (b, FLIP)));
+            table_copy = root.meta.as_ref().and_then(|m| block_of(&m.copies[0]));
+            if let Ok(mirrors) = root_mirrors(&store, root)
+                && let Some(block) = mirrors.blocks.first()
+            {
+                meta_copies.extend(block_of(&block.copies[1]).map(|b| (b, FLIP)));
+            }
+            out.push(whole(&meta_copies));
+            let tail = root.data_end / chonkfs_format::BLOCK_SIZE;
+            out.push(whole(&[
+                (0, FLIP),
+                (u16::try_from(tail).unwrap_or(0), FLIP),
+            ]));
+        }
+        let older_alloc = header
+            .roots
+            .get(1)
+            .and_then(|r| block_of(&r.alloc.copies[0]));
+        for block in table_copy.into_iter().chain(older_alloc) {
+            out.push(whole(&[(block, FLIP)]));
+        }
+        out.extend(sealed_repair_seed(image));
+        out.extend(pack_damage(image).iter().map(|damage| whole(damage)));
+    }
+    out
+}
+
+/// The redb bytes of `image` sealed into a fresh image, with an allocator
+/// copy and a metadata block copy of that image damaged.
+fn sealed_repair_seed(image: &[u8]) -> Option<Vec<u8>> {
+    let (_, meta) = open_meta(image.to_vec(), false)?;
+    let header = meta.store().header().ok()?;
+    let logical = logical_bytes(&meta).ok()?;
+    let mut features =
+        u8::try_from(header.features.incompat & KNOWN_FEATURES.incompat).unwrap_or_default();
+    if header.features.ro_compat & RO_COMPAT_RECOVERY != 0 {
+        features |= volume::RECOVERY;
+    }
+    let flags = u8::from(header.settings.case_sensitive);
+    let sealed = seal_volume_image(flags, features, &logical)?;
+    let (_, store) = open_store(sealed, false, 0)?;
+    let root = store.header().ok()?.roots.first().copied()?;
+    let mut damage: Vec<(u16, u8)> = block_of(&root.alloc.copies[0])
+        .map(|b| (b, FLIP))
+        .into_iter()
+        .collect();
+    let mirrors = root_mirrors(&store, &root).ok()?;
+    damage.extend(
+        mirrors
+            .blocks
+            .first()
+            .and_then(|b| block_of(&b.copies[0]))
+            .map(|b| (b, FLIP)),
+    );
+    let mut rest = vec![features];
+    rest.extend_from_slice(&logical);
+    Some(repair_input(flags, &damage, &rest))
+}
+
+/// Damage lists for the first [`PACKS_PER_IMAGE`] packs of `image` that have a
+/// bound recovery row, and for its first kind-1 extent.
+fn pack_damage(image: &[u8]) -> Vec<Vec<(u16, u8)>> {
+    let mut out = Vec::new();
+    let Some((_, meta)) = open_meta(image.to_vec(), false) else {
+        return out;
+    };
+    let Ok(db) = meta.db() else {
+        return out;
+    };
+    let kind_one =
+        table_rows(db, EXTMAP_TABLE)
+            .into_iter()
+            .find_map(|(_, v)| match Mapping::decode(&v) {
+                Ok(Mapping::Direct(m)) => Some(m.extent),
+                _ => None,
+            });
+    if let Some(extent) = kind_one {
+        out.push(blocks_of(&extent, 1, FLIP));
+    }
+    let packs: HashMap<_, _> = table_rows(db, PACK_TABLE)
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, PackRecord::decode(&v).ok()?)))
+        .collect();
+    let mut taken = 0;
+    for (key, value) in table_rows(db, RECOVERY_TABLE) {
+        let (Ok(row), Some(pack)) = (RecoveryRecord::decode(&value), packs.get(&key)) else {
+            continue;
+        };
+        if !row.binds(&pack.extent) || taken == PACKS_PER_IMAGE {
+            continue;
+        }
+        taken += 1;
+        let m = usize::from(row.parity_shards);
+        // The pack's blocks, then its parity's: m of them are repairable,
+        // m + 1 are not.
+        let mut shards = blocks_of(&pack.extent, usize::MAX, FLIP);
+        shards.extend(blocks_of(&row.parity, usize::MAX, FLIP));
+        out.push(blocks_of(&pack.extent, 1, FLIP));
+        out.push(shards[..m.min(shards.len())].to_vec());
+        out.push(shards[..(m + 1).min(shards.len())].to_vec());
+        out.push(blocks_of(&pack.extent, 1, FAIL_TWO));
+        out.push(blocks_of(&row.parity, 1, FLIP));
+        let mut both = blocks_of(&pack.extent, 1, FLIP);
+        both.extend(blocks_of(&row.parity, 1, FLIP));
+        out.push(both);
+    }
+    out
 }

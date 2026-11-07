@@ -71,7 +71,7 @@ pub fn volume(data: &[u8]) {
     }
 }
 
-fn options() -> VolumeOptions {
+pub(crate) fn options() -> VolumeOptions {
     VolumeOptions {
         clock: Arc::new(ManualClock::new(START)),
         pack_cache_bytes: PACK_CACHE_BYTES,

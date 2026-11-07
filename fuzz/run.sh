@@ -16,7 +16,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 1
 
-TARGETS="header records rows pack recovery meta_block volume image"
+TARGETS="header records rows pack recovery meta_block volume image repair"
 HOST=$(rustc -vV | sed -n 's/^host: //p')
 BIN_DIR="fuzz/target/$HOST/release"
 
@@ -80,7 +80,7 @@ largest_file() {
     echo "$max"
 }
 
-# -max_len per target: the parsers' fixed input sizes, and for the two
+# -max_len per target: the parsers' fixed input sizes, and for the three
 # whole-image targets the largest seed plus room to grow.
 max_len() {
     case $1 in
@@ -92,7 +92,7 @@ max_len() {
         # bound reconstruct do not depend on k; every k is reached by the
         # unit tests and the seeds.
         recovery) echo 135168 ;;
-        volume | image) echo $(($(largest_file "fuzz/corpus/$1") + 65536)) ;;
+        volume | image | repair) echo $(($(largest_file "fuzz/corpus/$1") + 65536)) ;;
         *) die "unknown target $1" ;;
     esac
 }

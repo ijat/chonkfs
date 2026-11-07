@@ -13,7 +13,9 @@ use chonkfs_core::{ManualClock, Volume, VolumeOptions, scan_recovery_rows};
 use chonkfs_format::{AllocState, HEADER_SIZE, Header, MetaPageTable, PackRecord};
 use chonkfs_fuzz::TARGETS;
 use chonkfs_fuzz::seeds::{golden_images, seeds};
-use chonkfs_fuzz::targets::{recovery_op, reseal_image_headers, rows_op, seal_volume_image};
+use chonkfs_fuzz::targets::{
+    RepairOutcome, recovery_op, repair_op, reseal_image_headers, rows_op, seal_volume_image,
+};
 use chonkfs_meta::{Meta, decode_coded_block};
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{OpenOptions, Store};
@@ -245,6 +247,34 @@ fn image_seeds_open_after_the_reseal() {
         reseal_image_headers(&mut image);
         assert!(open_ro(image).is_some());
     }
+}
+
+#[test]
+fn repair_seeds_reach_every_kind_of_repair_and_every_heal() {
+    let seeds = seeds("repair");
+    assert!(seeds.len() >= 2 * golden_images().len(), "{}", seeds.len());
+    let mut total = RepairOutcome::default();
+    for (i, s) in seeds.iter().enumerate() {
+        eprintln!("repair: seed {i} ({} bytes)", s.len());
+        let r = repair_op(s);
+        total.compared += r.compared;
+        total.healed += r.healed;
+        total.copies += r.copies;
+        total.packs += r.packs;
+        total.parity += r.parity;
+        total.headers += r.headers;
+        total.left += r.left;
+    }
+    eprintln!("repair: {} seeds, {total:?}", seeds.len());
+    // A seed that quietly reaches nothing would leave the campaign fuzzing
+    // from nothing.
+    assert!(total.compared > 0, "no read was compared: {total:?}");
+    assert!(total.healed > 0, "no pack read was healed: {total:?}");
+    assert!(total.copies > 0, "no metadata copy was restored: {total:?}");
+    assert!(total.packs > 0, "no pack was restored: {total:?}");
+    assert!(total.parity > 0, "no parity extent was restored: {total:?}");
+    assert!(total.headers > 0, "no header copy was rewritten: {total:?}");
+    assert!(total.left > 0, "no seed leaves damage behind: {total:?}");
 }
 
 #[test]

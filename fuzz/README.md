@@ -51,8 +51,15 @@ loses a pack with at most m damaged blocks), `meta_block` (a coded metadata
 block), `volume` (redb bytes sealed into a valid image on a `SimDisk`, with
 the `recovery` bit when the features byte has bit 2, then `Meta`/`Volume`
 open read-only and writable, a bounded walk, a bounded scan of `fs.recovery`,
-truncate, squeeze, compaction and fsck) and `image` (a whole image through `Store::open` with resealed headers, rollback
-0-8). Volumes and stores live in memory; no target does host I/O.
+truncate, squeeze, compaction and fsck), `image` (a whole image through
+`Store::open` with resealed headers, rollback 0-8) and `repair` (a whole image, or redb bytes sealed as in `volume`, plus up
+to 32 selectors that flip or make unreadable blocks of it; a read-only walk
+that self-heals, a dry-run scrub and a repairing scrub on `SimDisk` copies. It
+aborts if a read of the damaged or scrubbed image returns other bytes than the
+undamaged image's, if the walk or the dry run writes, if the scrub changes a
+byte outside the header slots, the tail copy and the extents it reports, or if
+an extent it reports restored doesn't read back verified). Volumes and stores
+live in memory; no target does host I/O.
 
 ## Adding a target
 
