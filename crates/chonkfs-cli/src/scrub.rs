@@ -61,18 +61,31 @@ pub(crate) fn supervise(path: &Path, dry_run: bool) -> Result<u8> {
     Ok(match preflight::run_supervised(cmd, None, false)? {
         Ended::Exited { status, .. } => match status.code().map(u8::try_from) {
             Some(Ok(code @ 0..=2)) => code,
-            _ => crashed(&preflight::describe(status)),
+            _ => stopped(&preflight::describe(status)),
         },
         // Unreachable without a deadline; a crash all the same.
-        Ended::TimedOut => crashed("timed out"),
+        Ended::TimedOut => stopped("timed out"),
     })
 }
 
-/// Prints the problem line for a child that crashed (or timed out) and
-/// returns the exit status for "couldn't scrub".
+/// Prints the problem line for a preflight child that crashed (or timed out)
+/// and returns the exit status for "couldn't scrub". The wording blames redb
+/// because the preflight runs nothing else.
 fn crashed(kind: &str) -> u8 {
     println!(
         "PROBLEM   the metadata crashed redb ({kind}): image damaged or crafted; not scrubbed"
+    );
+    2
+}
+
+/// Prints the problem line for a scrub child that ended abnormally and
+/// returns the exit status for "couldn't scrub". Phase 2 runs no redb and
+/// writes, so the line names no cause and says repairs may have been written:
+/// a cut mid-restore is a power cut, and a rerun finishes it.
+fn stopped(kind: &str) -> u8 {
+    println!(
+        "PROBLEM   the scrub stopped abnormally ({kind}); some repairs may have been written; \
+         run `chonkfs scrub` again"
     );
     2
 }
