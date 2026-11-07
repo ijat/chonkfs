@@ -109,3 +109,11 @@ contains it, so a serving mount daemon dies.
 | types-105-54 | 94210 | panic | `types.rs:105:54` called `Result::unwrap()` on an `Err` value: Utf8Error { val | panic `types.rs:105:54` from `chonkfs-core/src/volume.rs:372:5` | `types.rs:105:54`; caller `chonkfs-meta/src/lib.rs:415:10` |
 | types-43-18 | 94210 | panic | `types.rs:43:18` internal error: entered unreachable code | panic `tree_store/table_tree_base.rs:48:18` from `chonkfs-core/src/fsck.rs:279:19` | `types.rs:43:18`; caller `chonkfs-meta/src/lib.rs:415:10` |
 | types-721-36 | 94210 | panic | `types.rs:721:36` called `Result::unwrap()` on an `Err` value: Utf8Error { val | panic `types.rs:721:36` from `chonkfs-meta/src/lib.rs:415:10` | `types.rs:721:36`; caller `chonkfs-meta/src/lib.rs:415:10` |
+
+## repair (M5 M3 step 10, 2026-11-07, redb 4.3.0)
+
+Found by the 600 s `repair` campaign (5 workers, 155,008 executions) and its 60 s smoke. The target seals redb bytes into an image like `volume` (input `[flags][damage count][damage selectors][features][redb bytes]`), so its findings are redb panics again; the campaign made 16 artifacts, all inside redb-4.3.0 (none in chonkfs code, none an oracle abort of the target). 15 are sites already parked under `volume` (`table_tree_base-369-9`, `btree_base-261-42`, `btree-1112-22`, `btree-145-18`, `bitmap-282-9`); one site is new and parked here as the raw `repair` input. It is **not** a `volume` repro: it panics in redb's drop at the end of the read-only `Volume::close` after the target's read walk (up to 512 KiB of each of 16 files), which the preflight's 64 KiB walk does not read, so `preflight.rs` does not replay it and nothing in `cargo test` opens it.
+
+| file | bytes | kind | signature (debug build) | release behaviour | redb location; chonkfs caller |
+|---|---|---|---|---|---|
+| region-81-32 | 565257 | panic | `tree_store/page_store/region.rs:81:32` index out of bounds: the len is 0 but the index is 0 | not measured (driver build only) | `tree_store/page_store/region.rs:81:32`; caller `chonkfs-meta/src/lib.rs:400:9` (`Meta::close_with_len`, from `Volume::close`) |
