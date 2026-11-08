@@ -132,8 +132,8 @@ impl Pages {
         &self.blocks
     }
 
-    /// Whether a flush failed: blocks it had taken may now read as zeros,
-    /// so redb must not be reopened on them.
+    /// Whether a flush failed: the page table is half rewritten, so redb must
+    /// not be reopened on it (only `dirty` still holds what redb wrote).
     pub(crate) fn is_poisoned(&self) -> bool {
         self.poisoned
     }
@@ -303,14 +303,17 @@ impl Pages {
         }
         self.blocks.resize(self.len.div_ceil(BLOCK) as usize, None);
         self.relocate()?;
-        for (idx, data) in std::mem::take(&mut self.dirty) {
+        // `dirty` is emptied only once the table is written: after a failed
+        // flush redb still reads these pages (a read-only volume keeps
+        // serving, and redb's close commits), and their slots are gone or old.
+        for (&idx, data) in &self.dirty {
             let slot = &mut self.blocks[idx as usize];
             if let Some(old) = slot.take() {
                 self.store.free_mirrored(&old.mirror)?;
             }
             // All-zero blocks are stored as holes.
             if data.iter().any(|&b| b != 0) {
-                let (codec, transform, stored) = self.coding.encode(&data, compress)?;
+                let (codec, transform, stored) = self.coding.encode(data, compress)?;
                 *slot = Some(MetaBlock {
                     codec,
                     transform,
@@ -330,6 +333,7 @@ impl Pages {
         }
         let root = self.store.write_mirrored(&encoded)?;
         self.root = Some(root);
+        self.dirty.clear();
         Ok(root)
     }
 }
@@ -502,6 +506,34 @@ mod tests {
         p.flush().unwrap();
         assert!(p.blocks[0].is_some());
         assert!(p.blocks[1].is_none());
+    }
+
+    /// F11 (M2 review): a failed flush keeps every dirty page, so redb, which
+    /// reads them after the failure, still sees what it wrote; the next flush
+    /// is refused and writes nothing. Debug-build guard for `flush_inner`
+    /// emptying `dirty` only once the table is written: with `mem::take` up
+    /// front the unwritten page reads back as zeros.
+    #[test]
+    fn a_failed_flush_keeps_its_pages_and_a_second_flush_is_refused() {
+        let disk = SimDisk::new();
+        let s = Arc::new(Store::create(disk.clone(), CreateOptions::default()).unwrap());
+        let mut p = Pages::empty(s);
+        let pages: Vec<Vec<u8>> = (1..=3u8).map(|n| vec![n; BLOCK_SIZE as usize]).collect();
+        for (idx, page) in pages.iter().enumerate() {
+            p.write(idx as u64 * BLOCK, page).unwrap();
+        }
+        // One page's copies get written, a later write fails.
+        disk.fail_write(2, io::ErrorKind::StorageFull);
+        assert!(p.flush().is_err());
+        assert!(p.is_poisoned());
+        for (idx, page) in pages.iter().enumerate() {
+            let mut out = vec![0; BLOCK_SIZE as usize];
+            p.read(idx as u64 * BLOCK, &mut out).unwrap();
+            assert!(out == *page, "block {idx}: {}", out[0]);
+        }
+        let image = disk.image();
+        assert!(matches!(p.flush(), Err(MetaError::Poisoned)));
+        assert!(disk.image() == image, "a refused flush wrote");
     }
 
     /// S1 (class review): a page table whose page pointer claims more than a

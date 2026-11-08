@@ -41,6 +41,9 @@ pub(crate) struct Entry {
     pub uuid: String,
     /// Mounted read-only: the image's header isn't rewritten at eject.
     pub read_only: bool,
+    /// How many commits back the mounted root is (`mount --rollback N`); 0 =
+    /// the newest. Entries written before this field existed read as 0.
+    pub rollback: usize,
 }
 
 /// Whether a registered daemon is still serving.
@@ -98,7 +101,13 @@ impl Registration {
 
 impl Entry {
     /// A new entry for this process.
-    pub fn new(image: PathBuf, mountpoint: PathBuf, uuid: String, read_only: bool) -> Self {
+    pub fn new(
+        image: PathBuf,
+        mountpoint: PathBuf,
+        uuid: String,
+        read_only: bool,
+        rollback: usize,
+    ) -> Self {
         let pid = rustix::process::getpid().as_raw_nonzero().get();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -110,17 +119,19 @@ impl Entry {
             mountpoint,
             uuid,
             read_only,
+            rollback,
         }
     }
 
     fn encode(&self) -> String {
         format!(
-            "pid={}\nimage={}\nmountpoint={}\nuuid={}\nreadonly={}\n",
+            "pid={}\nimage={}\nmountpoint={}\nuuid={}\nreadonly={}\nrollback={}\n",
             self.pid,
             self.image.display(),
             self.mountpoint.display(),
             self.uuid,
-            u8::from(self.read_only)
+            u8::from(self.read_only),
+            self.rollback
         )
     }
 
@@ -130,6 +141,7 @@ impl Entry {
         let mut mountpoint = None;
         let mut uuid = String::new();
         let mut read_only = false;
+        let mut rollback = 0;
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -140,6 +152,7 @@ impl Entry {
                 "mountpoint" => mountpoint = Some(PathBuf::from(value)),
                 "uuid" => uuid = value.to_owned(),
                 "readonly" => read_only = value == "1",
+                "rollback" => rollback = value.parse().unwrap_or(0),
                 _ => {}
             }
         }
@@ -150,6 +163,7 @@ impl Entry {
             mountpoint: mountpoint?,
             uuid,
             read_only,
+            rollback,
         })
     }
 
@@ -404,6 +418,7 @@ mod tests {
             mountpoint: "/Volumes/x".into(),
             uuid: "00ff".into(),
             read_only: true,
+            rollback: 3,
         }
     }
 
@@ -420,9 +435,12 @@ mod tests {
         assert_eq!(Entry::decode("x", "pid=1\nimage=/a\n"), None);
         let e = Entry::decode("x", "pid=1\nimage=/a\nmountpoint=/b=c\nfuture=1\n");
         assert_eq!(
-            e.map(|e| (e.mountpoint, e.read_only)),
-            Some(("/b=c".into(), false))
+            e.map(|e| (e.mountpoint, e.read_only, e.rollback)),
+            Some(("/b=c".into(), false, 0)),
+            "an entry without `rollback` reads as the newest root"
         );
+        let e = Entry::decode("x", "pid=1\nimage=/a\nmountpoint=/b\nrollback=oops\n");
+        assert_eq!(e.map(|e| e.rollback), Some(0), "a bad value reads as 0");
     }
 
     #[test]
@@ -443,7 +461,7 @@ mod tests {
     }
 
     fn own_entry(image: &str) -> Entry {
-        Entry::new(image.into(), "/Volumes/mp".into(), "00".into(), false)
+        Entry::new(image.into(), "/Volumes/mp".into(), "00".into(), false, 0)
     }
 
     fn only(dir: &Path) -> Result<(Entry, Liveness)> {

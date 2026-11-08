@@ -9,17 +9,22 @@ mod common;
 use std::sync::Arc;
 
 use chonkfs_core::testing::{
-    START, chunk_rows, fixture, fixture_v1, force_commit, mappings, next_pack, pack_file,
-    pack_rows, put_chunk_row, put_mapping_row, put_pack_row, remove_chunk_row, remove_pack_row,
-    reopen, set_next_pack, verify_image, write_extent,
+    START, chunk_rows, fixture, fixture_configured, fixture_featured, fixture_v1, force_commit,
+    mappings, next_pack, pack_file, pack_file_as, pack_rows, put_chunk_row, put_mapping_row,
+    put_pack_row, put_recovery_bytes, put_recovery_row, recovery_row_for, recovery_rows,
+    remove_chunk_row, remove_pack_row, remove_recovery_row, reopen, set_next_pack, verify_image,
+    write_extent,
 };
-use chonkfs_core::{FsckReport, ManualClock, Volume, fsck};
+use chonkfs_core::{
+    AffectedFiles, FsDamage, FsckReport, MAX_LISTED_FILES, MAX_PATH_BYTES, ManualClock, Volume,
+    files_of, fsck,
+};
 use chonkfs_format::{
-    Checksum, ChunkId, ChunkMapping, ChunkRecord, CodecId, DIRENT_TABLE, DirentRecord,
-    EXTMAP_TABLE, ExtentMapping, FileKind, INODE_TABLE, InodeRecord, MAX_PACK_RAW_LEN,
-    MAX_PACK_STORED_LEN, Mapping, NEXT_INO_KEY, ORPHAN_TABLE, PackRecord, SUPER_TABLE,
-    SYMLINK_TABLE, TransformId, XATTR_TABLE, dirent_key, extmap_key, inode_key, name_key,
-    xattr_key,
+    CREATE_FEATURES, Checksum, ChunkId, ChunkMapping, ChunkRecord, CodecId, DIRENT_TABLE,
+    DirentRecord, EXTMAP_TABLE, ExtentMapping, FileKind, INODE_TABLE, InodeRecord,
+    MAX_PACK_RAW_LEN, MAX_PACK_STORED_LEN, Mapping, NEXT_INO_KEY, ORPHAN_TABLE, PackRecord,
+    RO_COMPAT_RECOVERY, RecoveryRecord, SUPER_TABLE, SYMLINK_TABLE, Settings, TransformId,
+    XATTR_TABLE, dirent_key, extmap_key, inode_key, name_key, xattr_key,
 };
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
@@ -1274,4 +1279,788 @@ fn a_chunk_mapping_larger_than_the_pack_cap_never_reaches_a_decoder() {
             },
         );
     });
+}
+
+// ---- recovery rows: fs.recovery against fs.pack and the parity extents ----
+
+/// An image with the `recovery` bit and two packs: pack 1 (3000 bytes of
+/// pattern, one block, k = 1) and pack 2 (10000 raw bytes, k = 3), each given
+/// one parity shard by the real encoder.
+struct RecBase {
+    image: Vec<u8>,
+}
+
+fn recovery_features() -> chonkfs_format::FeatureSet {
+    chonkfs_format::FeatureSet {
+        ro_compat: RO_COMPAT_RECOVERY,
+        ..CREATE_FEATURES
+    }
+}
+
+/// The base image; `protect` lists the packs that get a row. At 0 % packing
+/// makes no rows of its own, so these are all there are.
+fn recovery_base(protect: &[u64]) -> RecBase {
+    let settings = Settings {
+        recovery_percent: 0,
+        ..Settings::default()
+    };
+    let f = fixture_configured(settings, recovery_features());
+    let v = &f.vol;
+    let small = file_with(v, ROOT, "small", &pattern(2, 3000));
+    let raw = file_with(v, ROOT, "raw", &noise(1, 10_000));
+    pack_file(v, small.0);
+    pack_file_as(v, raw.0, Some(CodecId::RAW));
+    let ids: Vec<u64> = pack_rows(v).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids, [1, 2]);
+    for &id in protect {
+        let row = recovery_row_for(v, id, 1);
+        put_recovery_row(v, id, &row);
+    }
+    force_commit(v);
+    let chonkfs_core::testing::Fixture { disk, vol, .. } = f;
+    vol.close().unwrap();
+    RecBase {
+        image: disk.image(),
+    }
+}
+
+/// The control image: both packs protected, and clean.
+fn protected_base() -> RecBase {
+    let b = recovery_base(&[1, 2]);
+    let r = report(&b.image);
+    assert!(
+        r.is_ok(),
+        "the control image must be clean: {:#?}",
+        r.problems
+    );
+    b
+}
+
+fn recovery_mutate(b: &RecBase, f: impl FnOnce(&Volume)) -> Vec<u8> {
+    let clock = Arc::new(ManualClock::new(START));
+    let (disk, vol) = reopen(b.image.clone(), &clock);
+    f(&vol);
+    force_commit(&vol);
+    disk.image()
+}
+
+#[track_caller]
+fn recovery_problem(b: &RecBase, needle: &str, f: impl FnOnce(&Volume)) -> FsckReport {
+    let r = report(&recovery_mutate(b, f));
+    assert!(
+        r.problems.iter().any(|p| p.contains(needle)),
+        "no problem mentioning {needle:?}; got {:#?}",
+        r.problems
+    );
+    r
+}
+
+fn row_of(vol: &Volume, id: u64) -> RecoveryRecord {
+    recovery_rows(vol)
+        .into_iter()
+        .find(|(k, _)| *k == id)
+        .unwrap()
+        .1
+}
+
+#[test]
+fn good_recovery_rows_pass_and_are_counted() {
+    let r = report(&protected_base().image);
+    assert!(r.is_ok(), "{:#?}", r.problems);
+    let s = &r.stats;
+    assert_eq!((s.packs, s.recovery_rows, s.packs_unprotected), (2, 2, 0));
+    assert_eq!(s.recovery_parity_bytes, 2 * 4096);
+    // 88 + 8 (k + m) per row, twice: (88 + 16) + (88 + 32) = 224.
+    assert_eq!(s.recovery_row_bytes, 2 * 224);
+}
+
+#[test]
+fn a_pack_without_a_row_is_unprotected_not_a_problem() {
+    let r = report(&recovery_base(&[1]).image);
+    assert!(r.is_ok(), "{:#?}", r.problems);
+    assert_eq!(r.stats.recovery_rows, 1);
+    assert_eq!(r.stats.packs_unprotected, 1);
+}
+
+#[test]
+fn an_image_with_the_bit_and_no_rows_counts_every_pack_unprotected() {
+    let r = report(&recovery_base(&[]).image);
+    assert!(r.is_ok(), "{:#?}", r.problems);
+    assert_eq!((r.stats.recovery_rows, r.stats.packs_unprotected), (0, 2));
+}
+
+#[test]
+fn a_recovery_key_of_the_wrong_shape_is_found() {
+    let b = protected_base();
+    recovery_problem(&b, "fs.recovery: bad key", |v| {
+        put_recovery_bytes(v, &[1, 2, 3], &row_of(v, 1).encode());
+    });
+}
+
+#[test]
+fn a_recovery_row_that_does_not_decode_is_found() {
+    let b = protected_base();
+    let r = recovery_problem(&b, "recovery row of pack 1:", |v| {
+        put_recovery_bytes(v, &chonkfs_format::pack_key(1), &[0; 10]);
+    });
+    // Its parity extent is now named by no row, which is also true.
+    assert!(
+        r.problems.iter().any(|p| p.contains("leak")),
+        "{:#?}",
+        r.problems
+    );
+}
+
+#[test]
+fn a_recovery_row_of_a_missing_pack_is_found_and_its_parity_is_not_a_leak() {
+    let b = protected_base();
+    let r = recovery_problem(&b, "recovery row of pack 99: the pack doesn't exist", |v| {
+        let row = recovery_row_for(v, 1, 1);
+        put_recovery_row(v, 99, &row);
+    });
+    assert_eq!(r.problems.len(), 1, "{:#?}", r.problems);
+}
+
+#[test]
+fn a_stale_recovery_row_is_found_and_its_parity_is_not_a_leak() {
+    let b = protected_base();
+    let r = recovery_problem(&b, "recovery row of pack 1 is stale", |v| {
+        let mut row = row_of(v, 1);
+        row.pack_checksum = Checksum([9; 32]);
+        put_recovery_row(v, 1, &row);
+    });
+    assert_eq!(r.problems.len(), 1, "{:#?}", r.problems);
+    assert_eq!(r.stats.packs_unprotected, 1, "a stale row protects nothing");
+}
+
+#[test]
+fn a_row_for_a_pack_of_another_length_is_stale() {
+    let b = protected_base();
+    // Pack 2 is 10000 bytes (k = 3); a row made for one of 4 blocks no longer
+    // binds, whatever its checksum says.
+    recovery_problem(&b, "recovery row of pack 2 is stale", |v| {
+        let mut row = row_of(v, 2);
+        row.data = 4;
+        row.hashes.push([0; 8]);
+        put_recovery_row(v, 2, &row);
+    });
+}
+
+#[test]
+fn a_parity_extent_outside_the_extent_area_is_found() {
+    let b = protected_base();
+    recovery_problem(&b, "pack 1: parity: extent", |v| {
+        let mut row = row_of(v, 1);
+        row.parity.offset += 1 << 40;
+        put_recovery_row(v, 1, &row);
+    });
+}
+
+#[test]
+fn a_parity_extent_over_a_pack_is_an_overlap() {
+    let b = protected_base();
+    recovery_problem(&b, "overlaps", |v| {
+        let pack = pack_rows(v)[1].1.extent;
+        let mut row = row_of(v, 1);
+        row.parity.offset = pack.offset + 4096;
+        put_recovery_row(v, 1, &row);
+    });
+}
+
+#[test]
+fn a_parity_extent_no_row_names_is_a_leak() {
+    let b = protected_base();
+    recovery_problem(&b, "referenced by nothing (leak)", |v| {
+        remove_recovery_row(v, 2);
+    });
+}
+
+#[test]
+fn hashes_or_parity_that_differ_from_the_pack_are_found() {
+    let b = protected_base();
+    recovery_problem(&b, "differ from what the pack makes", |v| {
+        let mut row = row_of(v, 2);
+        row.hashes[0][0] ^= 1;
+        put_recovery_row(v, 2, &row);
+    });
+    // Parity that is a valid extent but the wrong bytes: the checksum agrees
+    // with the row, so only the recomputation can tell.
+    recovery_problem(&b, "differ from what the pack makes", |v| {
+        let mut row = row_of(v, 2);
+        row.parity = write_extent(v, &[0x5a; 4096]);
+        put_recovery_row(v, 2, &row);
+        // The old parity extent is now a leak; that is not what is tested.
+    });
+}
+
+#[test]
+fn damaged_parity_or_pack_blocks_are_checksum_problems_and_nothing_else() {
+    let b = protected_base();
+    let clock = Arc::new(ManualClock::new(START));
+    let (_disk, vol) = reopen(b.image.clone(), &clock);
+    let parity = row_of(&vol, 2).parity.offset as usize;
+    let pack = pack_rows(&vol)[1].1.extent.offset as usize;
+    vol.close().unwrap();
+    for (what, at) in [("parity", parity + 5), ("pack", pack + 5)] {
+        let mut img = b.image.clone();
+        img[at] ^= 0x10;
+        let r = report(&img);
+        assert!(
+            r.problems.iter().any(|p| p.contains("checksum mismatch")),
+            "{what}: {:#?}",
+            r.problems
+        );
+        assert!(
+            !r.problems.iter().any(|p| p.contains("differ from")),
+            "{what}: a failed read skips the comparison: {:#?}",
+            r.problems
+        );
+    }
+}
+
+#[test]
+fn recovery_rows_on_an_image_without_the_bit_are_found() {
+    let f = fixture_featured(
+        false,
+        chonkfs_format::FeatureSet {
+            incompat: chonkfs_format::INCOMPAT_PACKED,
+            ..Default::default()
+        },
+    );
+    let ino = file_with(&f.vol, ROOT, "f", &pattern(1, 3000));
+    pack_file(&f.vol, ino.0);
+    let row = recovery_row_for(&f.vol, 1, 1);
+    put_recovery_row(&f.vol, 1, &row);
+    force_commit(&f.vol);
+    let r = verify_image(f.disk.image());
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("fs.recovery exists but the image lacks the recovery feature")),
+        "{:#?}",
+        r.problems
+    );
+    assert_eq!(r.stats.recovery_rows, 0, "an unwanted table isn't scanned");
+}
+
+#[test]
+fn recovery_rows_on_an_image_without_packs_are_found() {
+    let f = fixture_featured(
+        false,
+        chonkfs_format::FeatureSet {
+            ro_compat: RO_COMPAT_RECOVERY,
+            ..Default::default()
+        },
+    );
+    put_recovery_bytes(&f.vol, &chonkfs_format::pack_key(1), &[0; 4]);
+    force_commit(&f.vol);
+    let r = verify_image(f.disk.image());
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("fs.recovery has 1 rows but the image lacks the packed feature")),
+        "{:#?}",
+        r.problems
+    );
+}
+
+// ---- the damage list: which extents, whose, and where the right bytes are ----
+
+fn golden_recovery() -> Vec<u8> {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/images/0.4.0/fs-recovery.chonk");
+    std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn open_meta(image: Vec<u8>) -> Meta {
+    let (store, _) = Store::open(
+        SimDisk::from_image(image),
+        OpenOptions {
+            writable: false,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    Meta::open(Arc::new(store)).unwrap()
+}
+
+/// fsck of `image`, with the metadata it ran on (for `files_of`).
+fn check(image: &[u8]) -> (Meta, FsckReport) {
+    let mut meta = open_meta(image.to_vec());
+    let r = fsck(&mut meta).unwrap();
+    (meta, r)
+}
+
+/// Flips one bit `at` bytes into the extent.
+fn flip(image: &mut [u8], e: &chonkfs_format::ExtentRef, at: usize) {
+    image[e.offset as usize + at] ^= 0x10;
+}
+
+/// What a golden image's volume says about its packs.
+struct Golden {
+    packs: Vec<(u64, PackRecord)>,
+    rows: Vec<(u64, RecoveryRecord)>,
+}
+
+fn golden_facts(image: &[u8]) -> Golden {
+    let v = open_read_only(image.to_vec());
+    Golden {
+        packs: pack_rows(&v),
+        rows: recovery_rows(&v),
+    }
+}
+
+#[test]
+fn a_clean_image_has_no_damage_and_no_overlap() {
+    let (_, r) = check(&golden_recovery());
+    assert!(r.is_ok(), "{:#?}", r.problems);
+    assert!(r.damage.is_empty(), "{:#?}", r.damage);
+    assert!(!r.overlap);
+}
+
+#[test]
+fn a_flipped_pack_block_is_a_pack_with_its_row() {
+    let img = golden_recovery();
+    let g = golden_facts(&img);
+    let (id, rec) = g
+        .packs
+        .iter()
+        .find(|(id, _)| g.rows.iter().any(|(r, _)| r == id))
+        .unwrap();
+    let row = &g.rows.iter().find(|(r, _)| r == id).unwrap().1;
+    let mut bad = img.clone();
+    flip(&mut bad, &rec.extent, 5);
+    let (_, r) = check(&bad);
+    assert_eq!(
+        r.damage,
+        [FsDamage::Pack {
+            id: *id,
+            extent: rec.extent,
+            row: Some(row.clone()),
+        }]
+    );
+    assert!(!r.overlap);
+}
+
+#[test]
+fn a_flipped_block_of_a_pack_without_a_row_has_none() {
+    let img = golden_recovery();
+    let g = golden_facts(&img);
+    let (id, rec) = g
+        .packs
+        .iter()
+        .find(|(id, _)| !g.rows.iter().any(|(r, _)| r == id))
+        .unwrap();
+    let mut bad = img.clone();
+    flip(&mut bad, &rec.extent, 5);
+    let (_, r) = check(&bad);
+    assert_eq!(
+        r.damage,
+        [FsDamage::Pack {
+            id: *id,
+            extent: rec.extent,
+            row: None,
+        }]
+    );
+}
+
+#[test]
+fn a_flipped_parity_block_is_parity_with_its_pack_and_row() {
+    let img = golden_recovery();
+    let g = golden_facts(&img);
+    let (id, row) = &g.rows[0];
+    let pack = g.packs.iter().find(|(p, _)| p == id).unwrap().1.extent;
+    let mut bad = img.clone();
+    flip(&mut bad, &row.parity, 5);
+    let (_, r) = check(&bad);
+    assert_eq!(
+        r.damage,
+        [FsDamage::Parity {
+            pack: *id,
+            pack_extent: pack,
+            row: row.clone(),
+        }]
+    );
+}
+
+#[test]
+fn parity_of_a_stale_row_is_unowned() {
+    let b = protected_base();
+    let mut img = recovery_mutate(&b, |v| {
+        let mut row = row_of(v, 1);
+        row.pack_checksum = Checksum([9; 32]);
+        put_recovery_row(v, 1, &row);
+    });
+    let parity = {
+        let v = open_read_only(img.clone());
+        row_of(&v, 1).parity
+    };
+    flip(&mut img, &parity, 5);
+    let (_, r) = check(&img);
+    assert_eq!(
+        r.damage,
+        [FsDamage::Unowned {
+            what: "parity",
+            extent: parity
+        }]
+    );
+}
+
+#[test]
+fn a_flipped_kind_1_block_names_its_mapping_and_its_file() {
+    let img = golden_recovery();
+    let v = open_read_only(img.clone());
+    let big = find(&v, ROOT, "big").unwrap().ino;
+    let three = find(&v, big, "three-mib").unwrap().ino;
+    let (offset, extent) = mappings(&v, three.0)
+        .into_iter()
+        .find_map(|(o, m)| match m {
+            Mapping::Direct(d) => Some((o, d.extent)),
+            Mapping::Chunk(_) => None,
+        })
+        .unwrap();
+    drop(v);
+    let mut bad = img.clone();
+    flip(&mut bad, &extent, 5);
+    let (meta, r) = check(&bad);
+    assert_eq!(
+        r.damage,
+        [FsDamage::Kind1 {
+            ino: three.0,
+            offset,
+            extent,
+        }]
+    );
+    let files = files_of(&meta, &r.damage).unwrap();
+    assert_eq!(
+        files,
+        AffectedFiles {
+            listed: vec![(three.0, Some("/big/three-mib".into()))],
+            more: 0,
+        }
+    );
+}
+
+#[test]
+fn a_flipped_metadata_copy_names_the_other_copy() {
+    let img = golden_recovery();
+    let meta = open_meta(img.clone());
+    let header = meta.store().header().unwrap();
+    let root = header.current_root().unwrap();
+    let block = chonkfs_meta::root_mirrors(meta.store(), root)
+        .unwrap()
+        .blocks[0];
+    drop(meta);
+    for (bad, good) in [
+        (block.copies[0], block.copies[1]),
+        (block.copies[1], block.copies[0]),
+    ] {
+        let mut broken = img.clone();
+        flip(&mut broken, &bad, 5);
+        let (_, r) = check(&broken);
+        assert_eq!(
+            r.damage,
+            [FsDamage::MetaCopy {
+                what: "metadata block",
+                bad,
+                good
+            }]
+        );
+    }
+}
+
+#[test]
+fn a_row_that_differs_from_its_pack_is_a_mismatch() {
+    let b = protected_base();
+    let r = recovery_problem(&b, "differ from what the pack makes", |v| {
+        let mut row = row_of(v, 2);
+        row.hashes[0][0] ^= 1;
+        put_recovery_row(v, 2, &row);
+    });
+    assert_eq!(r.damage, [FsDamage::RowMismatch { pack: 2 }]);
+}
+
+#[test]
+fn a_parity_extent_planted_over_a_pack_sets_overlap() {
+    let b = protected_base();
+    let r = recovery_problem(&b, "overlaps", |v| {
+        let pack = pack_rows(v)[1].1.extent;
+        let mut row = row_of(v, 1);
+        row.parity.offset = pack.offset + 4096;
+        put_recovery_row(v, 1, &row);
+    });
+    assert!(r.overlap);
+    assert!(r.metadata.overlap);
+}
+
+/// The inodes whose kind-2 mappings name a chunk of pack `id`, by walking the
+/// tree through the file-system API: an answer independent of `files_of`.
+fn readers_of_pack(v: &Volume, id: u64) -> Vec<u64> {
+    let chunks: Vec<ChunkId> = chunk_rows(v)
+        .into_iter()
+        .filter(|(_, c)| c.pack == id)
+        .map(|(k, _)| k)
+        .collect();
+    let mut out = Vec::new();
+    for ino in attrs(v).keys() {
+        let hit = mappings(v, *ino)
+            .into_iter()
+            .any(|(_, m)| matches!(m, Mapping::Chunk(c) if chunks.contains(&c.chunk)));
+        if hit {
+            out.push(*ino);
+        }
+    }
+    out
+}
+
+/// Resolves an absolute path through lookups.
+fn resolve(v: &Volume, path: &str) -> u64 {
+    path.split('/')
+        .filter(|p| !p.is_empty())
+        .fold(ROOT, |dir, name| find(v, dir, name).unwrap().ino)
+        .0
+}
+
+#[test]
+fn a_damaged_pack_names_every_file_with_a_chunk_in_it_and_its_path() {
+    let img = golden_recovery();
+    let v = open_read_only(img.clone());
+    let g = golden_facts(&img);
+    let mut tried = 0;
+    let mut any_readers = false;
+    for (id, rec) in &g.packs {
+        let readers = readers_of_pack(&v, *id);
+        any_readers |= !readers.is_empty();
+        let mut bad = img.clone();
+        flip(&mut bad, &rec.extent, 5);
+        let (meta, r) = check(&bad);
+        let files = files_of(&meta, &r.damage).unwrap();
+        assert_eq!(files.more, 0);
+        let got: Vec<u64> = files.listed.iter().map(|(i, _)| *i).collect();
+        assert_eq!(got, readers, "pack {id}");
+        for (ino, path) in &files.listed {
+            let path = path.as_deref().unwrap();
+            assert_eq!(resolve(&v, path), *ino, "{path}");
+        }
+        tried += 1;
+    }
+    assert!(tried >= 2, "the golden must hold several packs");
+    assert!(
+        any_readers,
+        "some pack must have a reader, or the loop proves nothing"
+    );
+}
+
+#[test]
+fn damage_that_breaks_no_file_names_none() {
+    let img = golden_recovery();
+    let g = golden_facts(&img);
+    let mut bad = img.clone();
+    flip(&mut bad, &g.rows[0].1.parity, 5);
+    let (meta, r) = check(&bad);
+    assert_eq!(
+        files_of(&meta, &r.damage).unwrap(),
+        AffectedFiles::default()
+    );
+}
+
+#[test]
+fn files_of_lists_a_bounded_number_and_counts_the_rest() {
+    let total = MAX_LISTED_FILES + 5;
+    let f = fixture(false);
+    let v = &f.vol;
+    let dir = mkdir(v, ROOT, "d");
+    let inos: Vec<u64> = (0..total)
+        .map(|i| file_with(v, dir, &format!("f{i:02}"), &pattern(i as u8, 5000)).0)
+        .collect();
+    let chonkfs_core::testing::Fixture { disk, vol, .. } = f;
+    vol.close().unwrap();
+    let mut img = disk.image();
+    let v = open_read_only(img.clone());
+    for ino in &inos {
+        let extent = match mappings(&v, *ino)[0].1 {
+            Mapping::Direct(d) => d.extent,
+            Mapping::Chunk(_) => panic!("fresh data is kind 1"),
+        };
+        flip(&mut img, &extent, 7);
+    }
+    drop(v);
+    let (meta, r) = check(&img);
+    assert_eq!(r.damage.len(), total, "the damage list is not capped");
+    let files = files_of(&meta, &r.damage).unwrap();
+    assert_eq!(files.listed.len(), MAX_LISTED_FILES);
+    assert_eq!(files.more, 5);
+    let got: Vec<u64> = files.listed.iter().map(|(i, _)| *i).collect();
+    assert_eq!(got, inos[..MAX_LISTED_FILES], "in inode order");
+    assert_eq!(files.listed[3].1.as_deref(), Some("/d/f03"));
+}
+
+/// A kind-1 damage entry for `ino`, as `check` would have listed it.
+fn kind1_of(ino: u64) -> FsDamage {
+    FsDamage::Kind1 {
+        ino,
+        offset: 0,
+        extent: Default::default(),
+    }
+}
+
+#[test]
+fn files_of_gives_no_path_to_an_inode_nothing_names_and_breaks_loops() {
+    let b = base();
+    let meta = open_meta(b.image.clone());
+    let files = files_of(&meta, &[kind1_of(b.f)]).unwrap();
+    assert_eq!(
+        files.listed,
+        [(b.f, Some("/a/f".into()))],
+        "first entry wins"
+    );
+
+    // No entry names the file.
+    let orphan = edit(&b.image, |t| {
+        for name in ["f", "h"] {
+            let key = dirent_key(b.a, &name_key(name, false));
+            t.dirent.remove(key.as_slice()).unwrap();
+        }
+    });
+    let meta = open_meta(orphan);
+    let files = files_of(&meta, &[kind1_of(b.f)]).unwrap();
+    assert_eq!(files.listed, [(b.f, None)]);
+
+    // `a` and `b` name each other: the chain never reaches the root.
+    let looped = edit(&b.image, |t| {
+        t.dirent
+            .remove(dirent_key(ROOT.0, &name_key("a", false)).as_slice())
+            .unwrap();
+        t.add_dirent(b.b, "a", b.a, FileKind::Dir);
+    });
+    let meta = open_meta(looped);
+    let files = files_of(&meta, &[kind1_of(b.f)]).unwrap();
+    assert_eq!(files.listed, [(b.f, None)]);
+}
+
+#[test]
+fn files_of_shows_control_characters_in_names_as_question_marks() {
+    let b = base();
+    let img = edit(&b.image, |t| {
+        for name in ["f", "h"] {
+            let key = dirent_key(b.a, &name_key(name, false));
+            t.dirent.remove(key.as_slice()).unwrap();
+        }
+        t.add_dirent(b.a, "x\ny\x1b[0m", b.f, FileKind::File);
+    });
+    let meta = open_meta(img);
+    let files = files_of(&meta, &[kind1_of(b.f)]).unwrap();
+    assert_eq!(files.listed, [(b.f, Some("/a/x?y?[0m".into()))]);
+}
+
+/// Moves the file `b.f` under a chain of `depth` directories named `name(i)`
+/// (their inodes are made up: paths come from the entries alone), and returns
+/// the path `files_of` gives it.
+fn deep_path(b: &Base, depth: u64, name: impl Fn(u64) -> String) -> String {
+    let img = edit(&b.image, |t| {
+        for n in ["f", "h"] {
+            let key = dirent_key(b.a, &name_key(n, false));
+            t.dirent.remove(key.as_slice()).unwrap();
+        }
+        let mut parent = ROOT.0;
+        for i in 0..depth {
+            let ino = 1_000_000 + i;
+            t.add_dirent(parent, &name(i), ino, FileKind::Dir);
+            parent = ino;
+        }
+        t.add_dirent(parent, "the-file", b.f, FileKind::File);
+    });
+    let meta = open_meta(img);
+    let files = files_of(&meta, &[kind1_of(b.f)]).unwrap();
+    files.listed[0].1.clone().unwrap()
+}
+
+#[test]
+fn files_of_caps_the_path_at_its_last_components() {
+    let b = base();
+    // 60 levels of 255-byte names: about 15 KB of path uncapped.
+    let path = deep_path(&b, 60, |i| format!("{i:02}{}", "d".repeat(253)));
+    assert!(path.len() <= MAX_PATH_BYTES, "{} bytes", path.len());
+    assert!(path.starts_with("\u{2026}/"), "{path}");
+    assert!(path.ends_with(&format!("/59{}/the-file", "d".repeat(253))));
+    assert!(path.len() > MAX_PATH_BYTES - 256, "keeps what fits");
+
+    // A path just under the cap is unchanged.
+    let path = deep_path(&b, 3, |i| format!("{i}{}", "d".repeat(253)));
+    assert!(!path.starts_with('\u{2026}'), "{path}");
+    assert_eq!(path.matches('/').count(), 4);
+
+    // The boundary: room for the `…/` prefix is kept back, so a path of
+    // `MAX_PATH_BYTES - 4` bytes stays whole and one byte more is cut. Four
+    // directories (252, 252, 252 and `last` bytes) plus `/the-file`.
+    let boundary = |last: usize| {
+        deep_path(&b, 4, |i| {
+            let len = if i == 3 { last } else { 252 };
+            format!("{i}{}", "d".repeat(len - 1))
+        })
+    };
+    let whole = boundary(251);
+    assert_eq!(whole.len(), MAX_PATH_BYTES - 4, "{whole}");
+    assert!(whole.starts_with("/0d"), "{whole}");
+    let cut = boundary(252);
+    assert!(cut.starts_with("\u{2026}/"), "{cut}");
+    assert!(cut.len() <= MAX_PATH_BYTES, "{} bytes", cut.len());
+    assert!(cut.ends_with("/the-file"), "{cut}");
+}
+
+/// The problem lines `chonkfs check` prints are the build's before the damage
+/// list existed (recorded from that build, then compared here).
+#[test]
+fn check_strings_are_what_they_were() {
+    for (v, n) in [
+        ("0.1.0", "fs-basic.chonk"),
+        ("0.2.0", "fs-packed.chonk"),
+        ("0.3.0", "fs-meta.chonk"),
+        ("0.4.0", "fs-recovery.chonk"),
+    ] {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/images")
+            .join(v)
+            .join(n);
+        let r = report(&std::fs::read(path).unwrap());
+        assert!(r.problems.is_empty(), "{v}/{n}: {:#?}", r.problems);
+    }
+    let img = golden_recovery();
+    let g = golden_facts(&img);
+    let with_row = g
+        .packs
+        .iter()
+        .find(|(id, _)| g.rows.iter().any(|(r, _)| r == id))
+        .unwrap();
+    let no_row = g
+        .packs
+        .iter()
+        .find(|(id, _)| !g.rows.iter().any(|(r, _)| r == id))
+        .unwrap();
+    for (at, want) in [
+        (
+            with_row.1.extent,
+            [
+                "pack 2: extent 2326528+277 in slice 0: checksum mismatch",
+                "pack: extent 2326528+277 in slice 0: checksum mismatch",
+            ]
+            .as_slice(),
+        ),
+        (
+            no_row.1.extent,
+            [
+                "pack 1: extent 151552+69 in slice 0: checksum mismatch",
+                "pack: extent 151552+69 in slice 0: checksum mismatch",
+            ]
+            .as_slice(),
+        ),
+        (
+            g.rows[0].1.parity,
+            ["parity: extent 2322432+4096 in slice 0: checksum mismatch"].as_slice(),
+        ),
+    ] {
+        let mut bad = img.clone();
+        flip(&mut bad, &at, 5);
+        assert_eq!(report(&bad).problems, want);
+    }
 }

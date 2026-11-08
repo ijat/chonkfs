@@ -1,39 +1,56 @@
 //! Applying a planned unit: one short epoch section, one transaction.
 //!
-//! Order inside the section: write the pack extent (if any), take the stripe
-//! locks of every file in the unit (ascending, `InodeLocks::lock_many`), then
-//! one transaction:
+//! Order inside the section: take the stripe locks of every file in the unit
+//! (ascending, `InodeLocks::lock_many`), then one transaction:
 //! 1. C-CAS: per swap, the inode is still a linked regular file at least as
 //!    long as the unit, no row reaches into the unit from before it, the rows
 //!    in the unit are exactly the planned ones, and an existing or this-pass
 //!    chunk it names is still there (at the same place). A swap that fails
 //!    any of these is dropped: the user's change wins, a later pass retries.
-//! 2. A pack id from `next_pack`, failing closed if that id is taken (I-ID).
-//! 3. New references first: insert this pack's chunks (failing closed if one
+//! 2. The growth rule: a pack that would take more blocks than the swaps left
+//!    give back, of those in use when the pass began, is not written, and the
+//!    unit is left alone ([`gives_back`]).
+//! 3. A pack id from `next_pack`, failing closed if that id is taken (I-ID).
+//! 4. The pack extent and right after it the parity extent, if the pack has
+//!    parity.
+//! 5. New references first: insert this pack's chunks (failing closed if one
 //!    exists, I-ID) with the number of swaps naming them, bump the refcount of
 //!    existing and this-pass chunks.
-//! 4. Swap the rows, then release every replaced row (C-RELEASE). Adding
+//! 6. Swap the rows, then release every replaced row (C-RELEASE). Adding
 //!    before releasing keeps a chunk alive that a swap both drops and names.
-//! 5. The pack row, with the live bytes of the chunks inserted.
+//! 7. The pack row, with the live bytes of the chunks inserted, and its
+//!    `fs.recovery` row if the pack has parity.
 //!
-//! After the commit: the pack extent is kept if the pack row went in, else
-//! returned (C-LEAK); released space is freed inside the same epoch section
-//! (I-DEFER). The transaction sets `bg_dirty`, never arms the committer.
+//! The writes come after the rule, inside the transaction, so that the rule
+//! sees the rows the swap replaces and a unit left alone writes nothing: an
+//! extent written first could only go back through the ring, a pack per unit,
+//! however many units a pass leaves alone. The price is that the stripes and
+//! the redb writer are held for one pack write; a background pass stops at any
+//! request, so a request meets at most one.
+//!
+//! A transaction that fails after the writes returns both extents (C-LEAK);
+//! released space is freed inside the same epoch section (I-DEFER). The
+//! transaction sets `bg_dirty`, never arms the committer.
 
+use std::collections::HashMap;
+
+use chonkfs_codec::recovery::Protection;
 use chonkfs_format::{
     ChunkId, ChunkMapping, ChunkRecord, ExtentRef, FIRST_PACK_ID, FileKind, Mapping, NEXT_PACK_KEY,
-    PackRecord, extmap_key, pack_key,
+    PackRecord, RECOVERY_SHARD_LEN, RecoveryRecord, data_shards, extmap_key, pack_key,
 };
+use chonkfs_store::Store;
 
 use redb::ReadableTable;
 
 use crate::data::{Fresh, mapping_at_or_before, mappings_in};
 use crate::error::{CoreError, Result};
 use crate::release::release;
-use crate::schema::{PackedTables, Tables, find_chunk, find_inode};
+use crate::schema::{PackedTables, Tables, find_chunk, find_inode, find_pack};
 use crate::volume::{Outcome, Shared};
 
-use super::plan::{Entry, Swap, Target, Unit};
+use super::claimed::PassStart;
+use super::plan::{Swap, Target, Unit, blocks};
 use super::worker::PackBytes;
 
 /// What one apply changed.
@@ -48,19 +65,105 @@ pub(super) struct Applied {
     pub dedup_bytes: u64,
     /// Swaps dropped because their file changed.
     pub skipped: u64,
-    /// Whether the pack was stored (its row inserted), and its stored size.
+    /// Swaps left alone because their pack would have grown the image: nothing
+    /// was written, and the transaction changed nothing.
+    pub left_alone: u64,
+    /// Whether the pack was stored (its row inserted), its stored size and
+    /// its parity bytes.
     pub pack_used: bool,
     pub stored_bytes: u64,
+    pub parity_bytes: u64,
     /// Files with a swap applied.
     pub inos: Vec<u64>,
     /// This unit's chunks that weren't stored.
     pub unused: Vec<ChunkId>,
 }
 
-/// Applies `unit`, whose pack (if it has one) is `built`.
-pub(super) fn apply(shared: &Shared, unit: &Unit, built: Option<PackBytes>) -> Result<Applied> {
-    let entries: &[Entry] = unit.pack.as_ref().map_or(&[], |p| &p.entries);
-    if entries.is_empty() != built.is_none() {
+/// Where a pack just went: its extent and, if it has parity, the parity's.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WrittenPack {
+    pub extent: ExtentRef,
+    pub parity: Option<ExtentRef>,
+}
+
+/// Writes `bytes`: the pack, then its parity, both held by `fresh` until a
+/// transaction names them. A failed parity write leaves the pack's extent in
+/// `fresh`, to be returned.
+pub(super) fn write_pack<'s>(
+    store: &'s Store,
+    bytes: &PackBytes,
+    fresh: &mut Fresh<'s>,
+) -> Result<WrittenPack> {
+    let extent = store.write_extent(&bytes.stored)?;
+    fresh.push(extent);
+    let parity = match &bytes.recovery {
+        Some(p) => {
+            let parity = store.write_extent(&p.parity)?;
+            fresh.push(parity);
+            Some(parity)
+        }
+        None => None,
+    };
+    Ok(WrittenPack { extent, parity })
+}
+
+/// The recovery row binding `pack` to `protection`, stored in `parity`.
+pub(super) fn recovery_row(
+    pack: &ExtentRef,
+    parity: ExtentRef,
+    protection: &Protection,
+) -> Result<RecoveryRecord> {
+    let m = u16::try_from(parity.len / RECOVERY_SHARD_LEN)
+        .map_err(|_| CoreError::Corrupt("parity extent too long".into()))?;
+    Ok(RecoveryRecord {
+        data: data_shards(pack.len),
+        parity_shards: m,
+        pack_checksum: pack.checksum,
+        parity,
+        hashes: protection.hashes.clone(),
+    })
+}
+
+/// `fs.recovery` of a transaction on an image with the bit.
+pub(super) fn recovery_table<'a, 't>(
+    p: &'a mut PackedTables<'t>,
+) -> Result<&'a mut redb::Table<'t, &'static [u8], &'static [u8]>> {
+    p.recovery
+        .as_mut()
+        .ok_or_else(|| CoreError::Corrupt("parity on an image without fs.recovery".into()))
+}
+
+/// Inserts the recovery row of pack `id`, just inserted, if it has parity;
+/// returns the parity bytes. Fails closed (I-ID) if `id` already has a row: a
+/// new pack's id names nothing yet, and overwriting would leak that parity.
+pub(super) fn insert_recovery(
+    p: &mut PackedTables<'_>,
+    id: u64,
+    written: WrittenPack,
+    bytes: &PackBytes,
+) -> Result<u64> {
+    let (Some(parity), Some(protection)) = (written.parity, &bytes.recovery) else {
+        return Ok(0);
+    };
+    let row = recovery_row(&written.extent, parity, protection)?;
+    let old = recovery_table(p)?.insert(pack_key(id).as_slice(), row.encode().as_slice())?;
+    if old.is_some() {
+        return Err(CoreError::Corrupt(format!(
+            "new pack {id} already has a recovery row"
+        )));
+    }
+    Ok(u64::from(parity.len))
+}
+
+/// Applies `unit`, whose pack (if it has one) is `built`, in the pass that
+/// began as `start`.
+pub(super) fn apply(
+    shared: &Shared,
+    unit: &Unit,
+    built: Option<PackBytes>,
+    start: &PassStart,
+) -> Result<Applied> {
+    if unit.entries().is_empty() != built.is_none() {
         return Err(CoreError::Corrupt(
             "squeeze unit and its pack disagree".into(),
         ));
@@ -70,40 +173,42 @@ pub(super) fn apply(shared: &Shared, unit: &Unit, built: Option<PackBytes>) -> R
     shared.epoch_section(|| {
         let store = shared.meta.store();
         let mut fresh = Fresh::new(store);
-        let pack = match &built {
-            Some(p) => {
-                let extent = store.write_extent(&p.stored)?;
-                fresh.push(extent);
-                Some((extent, p))
-            }
-            None => None,
-        };
         let _stripes = shared.locks.lock_many(unit.swaps.iter().map(|s| s.ino));
         let mut freed = Vec::new();
-        let applied =
-            shared.run_background_txn(|t| swap_rows(t, &unit.swaps, entries, pack, &mut freed))?;
-        if applied.pack_used {
-            fresh.keep();
-        } else {
-            // Unreferenced: returned now.
-            drop(fresh);
-        }
+        let applied = shared.run_background_txn(|t| {
+            swap_rows(
+                t,
+                unit,
+                built.as_ref(),
+                start,
+                store,
+                &mut fresh,
+                &mut freed,
+            )
+        })?;
+        // A pack is written only by a transaction that names it; one that
+        // failed returned above, and `fresh` gave the extents back.
+        fresh.keep();
         shared.free_extents(&freed);
         Ok(applied)
     })
 }
 
-/// The transaction of [`apply`].
-fn swap_rows(
+/// The transaction of [`apply`]. A pack goes to `store`, and `fresh` holds it
+/// until the transaction is over.
+fn swap_rows<'s>(
     t: &mut Tables<'_>,
-    swaps: &[Swap],
-    entries: &[Entry],
-    pack: Option<(ExtentRef, &PackBytes)>,
+    unit: &Unit,
+    built: Option<&PackBytes>,
+    start: &PassStart,
+    store: &'s Store,
+    fresh: &mut Fresh<'s>,
     freed: &mut Vec<ExtentRef>,
 ) -> Result<Outcome<Applied>> {
+    let entries = unit.entries();
     let mut applied = Applied::default();
     let mut live: Vec<&Swap> = Vec::new();
-    for s in swaps {
+    for s in &unit.swaps {
         if still_planned(t, s)? {
             live.push(s);
         } else {
@@ -118,24 +223,38 @@ fn swap_rows(
                 .ok_or_else(|| CoreError::Corrupt("squeeze swap names no entry".into()))? += 1;
         }
     }
-    let pack = pack.filter(|_| uses.iter().any(|&n| n > 0));
+    let built = built.filter(|_| uses.iter().any(|&n| n > 0));
+
+    // 2. The growth rule. `unused` stays empty: the engine keeps what it knows
+    // about these chunks, so that what later units of the pass do doesn't
+    // depend on how far the applies have got (`Planner::left_alone`).
+    if let Some(bytes) = built
+        && blocks(bytes.stored.len() as u64) > gives_back(t, &live, start)?
+    {
+        applied.left_alone = live.len() as u64;
+        return Ok(Outcome::Unchanged(applied));
+    }
     applied.unused = entries
         .iter()
         .zip(&uses)
-        .filter(|(_, n)| pack.is_none() || **n == 0)
+        .filter(|(_, n)| built.is_none() || **n == 0)
         .map(|(e, _)| e.id)
         .collect();
     if live.is_empty() {
         return Ok(Outcome::Unchanged(applied));
     }
 
-    // 2. The pack id (I-ID).
-    let pack_id = match pack {
+    // 3. The pack id (I-ID), and 4. the pack and its parity.
+    let pack_id = match built {
         Some(_) => Some(take_pack_id(t)?),
         None => None,
     };
+    let pack = match built {
+        Some(bytes) => Some((write_pack(store, bytes, fresh)?, bytes)),
+        None => None,
+    };
 
-    // 3. New references first.
+    // 5. New references first.
     let mut live_bytes = 0u32;
     {
         let packed = packed_tables(t)?;
@@ -182,7 +301,7 @@ fn swap_rows(
         }
     }
 
-    // 4. Swap the rows, then release the replaced ones.
+    // 6. Swap the rows, then release the replaced ones.
     for s in &live {
         for (offset, _) in &s.expected {
             t.extmap.remove(extmap_key(s.ino, *offset).as_slice())?;
@@ -216,11 +335,11 @@ fn swap_rows(
         }
     }
 
-    // 5. The pack row.
-    if let (Some(id), Some((extent, bytes))) = (pack_id, pack) {
+    // 7. The pack row and its recovery row.
+    if let (Some(id), Some((written, bytes))) = (pack_id, pack) {
         let packed = packed_tables(t)?;
         let rec = PackRecord {
-            extent,
+            extent: written.extent,
             codec: bytes.codec,
             transform: bytes.transform,
             raw_len: bytes.raw_len,
@@ -229,10 +348,75 @@ fn swap_rows(
         packed
             .pack
             .insert(pack_key(id).as_slice(), rec.encode().as_slice())?;
+        applied.parity_bytes = insert_recovery(packed, id, written, bytes)?;
         applied.pack_used = true;
-        applied.stored_bytes = u64::from(extent.len);
+        applied.stored_bytes = u64::from(written.extent.len);
     }
     Ok(Outcome::Changed(applied))
+}
+
+/// What the swaps in `live` give back, in blocks of the image, on the rows of
+/// this transaction: the extents of their kind-1 rows, and for a chunk they
+/// take to no references, its share of its pack. The growth rule compares a new
+/// pack with this, so its sum is what bounds a pass.
+///
+/// Only what was there before the pass counts ([`PassStart`]): a block that
+/// wasn't in use when it began earns nothing, and neither does a chunk of a
+/// pack it wrote. Without that a pack written a moment ago pays for the next,
+/// whose blocks pay for the one after, and nothing comes back until the ring
+/// has turned: a chain of rows written in advance took an image 85 times its
+/// size in one pass. With it, what a pass's units write in packs is paid for by
+/// rows they found there, each once, and those share no block (`check_rows`): at
+/// most the blocks that were in use when it began.
+///
+/// A unit is read whole, so its pack holds more than its kind-1 rows do: the
+/// holes as zeros, and every kind-2 row as decoded bytes. Compared with those
+/// rows alone, a squeezed cell someone appended to would stay as it is for
+/// good, with the dead bytes of its old pack; the share is what lets it through,
+/// and a chunk that keeps a reference elsewhere earns nothing, as its pack stays.
+///
+/// The share is of the pack's raw bytes, a denominator that doesn't move, so a
+/// pack's shares add up to at most its blocks, however its chunks are spread
+/// over units (`drop_live_bytes` refuses more than the live bytes it has, and
+/// repack's rule, which divides by what is left, is what shows why that
+/// matters). A pack that keeps other chunks hasn't given anything back yet: its
+/// space comes back once repack has moved them. Rounded down, so that small
+/// chunks earn nothing by being many.
+///
+/// Parity isn't counted on either side. A raw row has none to give back, an
+/// incompressible file needs some, and `m ≤ k` bounds it.
+fn gives_back(t: &Tables<'_>, live: &[&Swap], start: &PassStart) -> Result<u64> {
+    let mut given = 0u64;
+    let mut named: HashMap<ChunkId, u64> = HashMap::new();
+    for (_, m) in live.iter().flat_map(|s| &s.expected) {
+        match m {
+            Mapping::Direct(d) if start.held(&d.extent) => {
+                given += blocks(u64::from(d.extent.len));
+            }
+            Mapping::Direct(_) => {}
+            Mapping::Chunk(c) => *named.entry(c.chunk).or_default() += 1,
+        }
+    }
+    let Some(packed) = t.packed.as_ref() else {
+        return Ok(given);
+    };
+    let mut dying: HashMap<u64, u64> = HashMap::new();
+    for (id, rows) in named {
+        let chunk = find_chunk(Some(&packed.chunk), &id)?
+            .ok_or_else(|| CoreError::Corrupt(format!("mapping names missing chunk {id:?}")))?;
+        if chunk.refcount == rows && chunk.pack < start.first_new_pack {
+            *dying.entry(chunk.pack).or_default() += u64::from(chunk.len);
+        }
+    }
+    for (id, bytes) in dying {
+        let pack = find_pack(Some(&packed.pack), id)?
+            .ok_or_else(|| CoreError::Corrupt(format!("a chunk names missing pack {id}")))?;
+        if start.held(&pack.extent) {
+            let raw_len = u64::from(pack.raw_len);
+            given += blocks(u64::from(pack.extent.len)) * bytes.min(raw_len) / raw_len.max(1);
+        }
+    }
+    Ok(given)
 }
 
 /// The id of the pack this transaction inserts: `next_pack`, which moves on
@@ -291,4 +475,117 @@ fn still_planned(t: &Tables<'_>, s: &Swap) -> Result<bool> {
         }),
         Target::ThisPass(id) => find_chunk(chunks, &id)?.is_some(),
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use chonkfs_codec::recovery::encode;
+    use chonkfs_format::{
+        CREATE_FEATURES, CodecId, FeatureSet, RO_COMPAT_RECOVERY, Settings, TransformId,
+    };
+    use chonkfs_vfs::Filesystem;
+
+    use super::*;
+    use crate::squeeze::SqueezeOptions;
+    use crate::testing::{Fixture, fixture_configured, write_extent};
+
+    fn fixture(ro_compat: u64) -> Fixture {
+        fixture_configured(
+            Settings::default(),
+            FeatureSet {
+                ro_compat,
+                ..CREATE_FEATURES
+            },
+        )
+    }
+
+    fn insert(f: &Fixture, id: u64) -> Result<u64> {
+        let s = &f.vol.shared;
+        let stored = vec![9u8; 5000];
+        let bytes = PackBytes {
+            codec: CodecId::RAW,
+            transform: TransformId::NONE,
+            raw_len: 5000,
+            recovery: Some(encode(&stored, 1).unwrap()),
+            stored,
+        };
+        let written = WrittenPack {
+            extent: write_extent(&f.vol, &bytes.stored),
+            parity: Some(write_extent(
+                &f.vol,
+                &bytes.recovery.as_ref().unwrap().parity,
+            )),
+        };
+        let txn = s.meta.begin_write().unwrap();
+        let r = {
+            let mut t = Tables::open(&txn, s.packed, s.recovery).unwrap();
+            insert_recovery(t.packed.as_mut().unwrap(), id, written, &bytes)
+        };
+        match r {
+            Ok(n) => {
+                txn.commit().unwrap();
+                Ok(n)
+            }
+            Err(e) => {
+                txn.abort().unwrap();
+                Err(e)
+            }
+        }
+    }
+
+    /// A file of one squeezed chunk, as a swap that takes the chunk to no
+    /// references.
+    fn swap_of_a_packed_file(f: &Fixture) -> Swap {
+        let bytes: Vec<u8> = (0..20_000u32).map(|i| (i * 31 / 7) as u8).collect();
+        let ino = crate::testing::crafted_file(&f.vol, "packed");
+        f.vol.write(chonkfs_vfs::Ino(ino), None, 0, &bytes).unwrap();
+        f.vol.commit_now().unwrap();
+        let r = f.vol.squeeze(&SqueezeOptions::default()).unwrap();
+        assert_eq!(r.packs, 1, "{r:?}");
+        Swap {
+            ino,
+            a: 0,
+            b: bytes.len() as u64,
+            expected: crate::testing::mappings(&f.vol, ino),
+            target: Target::Hole,
+        }
+    }
+
+    fn given(f: &Fixture, swap: &Swap, first_new_pack: u64) -> u64 {
+        let s = &f.vol.shared;
+        let start = PassStart::new(s.meta.store(), first_new_pack).unwrap();
+        let txn = s.meta.begin_write().unwrap();
+        let n = {
+            let t = Tables::open(&txn, s.packed, s.recovery).unwrap();
+            gives_back(&t, &[swap], &start).unwrap()
+        };
+        txn.abort().unwrap();
+        n
+    }
+
+    /// The pack's blocks were in use when this pass began, as a ring that
+    /// turned inside a pass can give it: only the id says the pass wrote them.
+    #[test]
+    fn a_chunk_of_a_pack_of_this_pass_gives_nothing_back() {
+        let f = fixture(RO_COMPAT_RECOVERY);
+        let swap = swap_of_a_packed_file(&f);
+        let (id, pack) = crate::testing::pack_rows(&f.vol)[0];
+        assert_eq!(given(&f, &swap, id + 1), blocks(u64::from(pack.extent.len)));
+        assert_eq!(given(&f, &swap, id), 0);
+    }
+
+    #[test]
+    fn parity_without_an_open_table_is_corrupt() {
+        let r = insert(&fixture(0), 1);
+        assert!(matches!(r, Err(CoreError::Corrupt(_))), "{r:?}");
+    }
+
+    #[test]
+    fn a_new_pack_id_that_already_has_a_row_is_corrupt() {
+        let f = fixture(RO_COMPAT_RECOVERY);
+        assert_eq!(insert(&f, 1).unwrap(), 4096);
+        let r = insert(&f, 1);
+        assert!(matches!(r, Err(CoreError::Corrupt(_))), "{r:?}");
+    }
 }

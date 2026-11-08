@@ -1,5 +1,5 @@
-//! `chonkfs`: create, check, upgrade, import into, squeeze, mount and eject
-//! chonkfs images.
+//! `chonkfs`: create, check, scrub, roll back, upgrade, import into, squeeze,
+//! mount and eject chonkfs images.
 
 mod backend;
 mod check;
@@ -10,6 +10,8 @@ mod mount;
 mod preflight;
 mod profile;
 mod registry;
+mod rollback;
+mod scrub;
 mod squeeze;
 mod status;
 mod ui;
@@ -69,11 +71,62 @@ enum Command {
         #[arg(long, hide = true)]
         supervised_child: bool,
     },
+    /// Find damaged copies and packs in an image and restore them in place.
+    ///
+    /// Restores a damaged copy of the metadata from its mirror copy, a damaged
+    /// pack from its recovery data, damaged recovery data from the pack, and
+    /// the header and tail copies from the current header. It writes only
+    /// bytes that equal their recorded checksum, over space the image already
+    /// uses; it makes no commit of its own, so names, contents and older
+    /// commits stay as they are. Damage with no right bytes left anywhere
+    /// (file data of an image without recovery data, a pack with more bad
+    /// blocks than its recovery data covers) is named with the files it
+    /// breaks and left as it is.
+    ///
+    /// The image must not be mounted. Exit status: 0 nothing `check` would
+    /// flag is left (none found, or all repaired and read back); 1 damage or
+    /// another problem is left; 2 couldn't scrub (image in use, not an image,
+    /// its metadata unreadable, or it changed while being scrubbed). With
+    /// `--dry-run` nothing is written: 0 clean, 1 damage found, 2 couldn't
+    /// scrub.
+    Scrub {
+        /// Image to scrub.
+        path: PathBuf,
+        /// Say what would be repaired and what is left; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Internal: the scrub itself, in the child `scrub` supervises.
+        #[arg(long, hide = true)]
+        supervised_child: bool,
+    },
+    /// List an image's older commits, or make one of them the newest.
+    ///
+    /// Without N it lists the commits the image keeps (the last 8, newest
+    /// first) and changes nothing. With N it drops the N newest commits, so
+    /// the one that was N back becomes the image as it is: everything written
+    /// since is gone, and the space those commits used is reused by the next
+    /// writes, so they can't be got back. Use it when the newest commits are
+    /// damaged beyond `chonkfs scrub`; to just look at an older state, mount
+    /// with `--rollback N` instead, which changes nothing.
+    ///
+    /// The image must not be mounted. Exit status: 0 done (or listed, or
+    /// nothing to do); 2 refused or couldn't (image in use, no such commit,
+    /// the older state's metadata is damaged or crashed the preflight).
+    Rollback {
+        /// Image to roll back.
+        image: PathBuf,
+        /// How many of the newest commits to drop (default: list the commits).
+        n: Option<usize>,
+        /// Say which commits would be dropped; write nothing.
+        #[arg(long, requires = "n")]
+        dry_run: bool,
+    },
     /// Enable the features of this chonkfs version on an existing image (only
     /// `create` and this command ever set feature bits; mounting never does).
     /// After it, older chonkfs can no longer open the image (it says which,
-    /// per feature: `packed` needs 0.2.0, `compressed-meta` 0.3.0). There is
-    /// no downgrade: keep a copy first. The image must not be mounted.
+    /// per feature: `packed` needs 0.2.0, `compressed-meta` 0.3.0), except
+    /// that `recovery` needs 0.4.0 to write: older builds can only read it.
+    /// There is no downgrade: keep a copy first. The image must not be mounted.
     Upgrade {
         /// Image to upgrade.
         path: PathBuf,
@@ -134,6 +187,11 @@ enum Command {
         /// Refuse all changes.
         #[arg(long)]
         readonly: bool,
+        /// Show the image as it was this many commits ago, read-only: nothing
+        /// is written, and `chonkfs rollback` can make it permanent (see
+        /// `chonkfs rollback IMAGE` for the commits there are).
+        #[arg(long, value_name = "N", default_value_t = 0, conflicts_with = "sync")]
+        rollback: usize,
         /// Serve in this process until unmounted (Ctrl-C unmounts), logging to
         /// stderr.
         #[arg(long)]
@@ -298,6 +356,17 @@ fn main() -> ExitCode {
             rollback,
             supervised_child: false,
         } => check::supervise(&path, rollback),
+        Command::Scrub {
+            path,
+            dry_run,
+            supervised_child: true,
+        } => scrub::run(&path, dry_run),
+        Command::Scrub {
+            path,
+            dry_run,
+            supervised_child: false,
+        } => scrub::supervise(&path, dry_run),
+        Command::Rollback { image, n, dry_run } => rollback::run(&image, n, dry_run),
         Command::Upgrade { path, dry_run } => upgrade::run(&path, dry_run),
         Command::Import {
             image,
@@ -313,6 +382,7 @@ fn main() -> ExitCode {
             image,
             mountpoint,
             readonly,
+            rollback,
             foreground,
             log_file,
             sync,
@@ -328,7 +398,9 @@ fn main() -> ExitCode {
         } => mount::run(&mount::Args {
             image,
             mountpoint,
-            read_only: readonly,
+            // An older root is only ever served read-only.
+            read_only: readonly || rollback > 0,
+            rollback,
             foreground,
             log_file,
             sync,

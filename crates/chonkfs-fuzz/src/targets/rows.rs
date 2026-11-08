@@ -2,8 +2,8 @@
 
 use chonkfs_format::{
     ChunkMapping, ChunkRecord, DirentRecord, ExtentMapping, InodeRecord, Mapping, PackRecord,
-    Result, XattrValue, decode_chunk_key, decode_dirent_key, decode_extmap_key, decode_inode_key,
-    decode_pack_key, decode_xattr_key, name_key, validate_name,
+    RecoveryRecord, Result, XattrValue, decode_chunk_key, decode_dirent_key, decode_extmap_key,
+    decode_inode_key, decode_pack_key, decode_xattr_key, name_key, validate_name,
 };
 
 /// An operation: its name and a run over the bytes that says whether they
@@ -60,6 +60,14 @@ const OPS: &[Op] = &[
     ("dirent key", |b| decode_dirent_key(b).is_ok()),
     ("xattr key", |b| decode_xattr_key(b).is_ok()),
     ("name", name),
+    ("recovery record", |b| {
+        round_trip(
+            "recovery record",
+            b,
+            RecoveryRecord::decode,
+            RecoveryRecord::encode,
+        )
+    }),
 ];
 
 /// Positions in [`OPS`], for the seeds.
@@ -79,6 +87,7 @@ pub(crate) mod sel {
     pub const DIRENT_KEY: u8 = 12;
     pub const XATTR_KEY: u8 = 13;
     pub const NAME: u8 = 14;
+    pub const RECOVERY_RECORD: u8 = 15;
 }
 
 /// `[selector][bytes]`: one row decoder or key decoder, or the name checks.
@@ -138,7 +147,7 @@ mod tests {
 
     #[test]
     fn selectors_name_their_positions() {
-        assert_eq!(OPS.len(), 15);
+        assert_eq!(OPS.len(), 16);
         for (sel, name) in [
             (sel::INODE_VALUE, "inode value"),
             (sel::DIRENT_VALUE, "dirent value"),
@@ -155,6 +164,7 @@ mod tests {
             (sel::DIRENT_KEY, "dirent key"),
             (sel::XATTR_KEY, "xattr key"),
             (sel::NAME, "name"),
+            (sel::RECOVERY_RECORD, "recovery record"),
         ] {
             assert_eq!(OPS.get(usize::from(sel)).map(|op| op.0), Some(name));
         }

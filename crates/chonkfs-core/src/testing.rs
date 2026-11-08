@@ -4,15 +4,15 @@ use std::sync::Arc;
 
 use chonkfs_codec::{CodecRegistry, detect};
 use chonkfs_format::{
-    CREATE_FEATURES, ChunkId, ChunkMapping, ChunkRecord, CodecId, ExtentRef, FIRST_PACK_ID,
-    FeatureSet, InodeRecord, Level, MAX_PACK_RAW_LEN, Mapping, NEXT_PACK_KEY, PackRecord, Settings,
-    TransformId, decode_chunk_key, decode_extmap_key, decode_pack_key, extmap_key, inode_key,
-    inode_range, pack_key,
+    CREATE_FEATURES, ChunkId, ChunkMapping, ChunkRecord, CodecId, ExtentMapping, ExtentRef,
+    FIRST_PACK_ID, FeatureSet, InodeRecord, Level, MAX_PACK_RAW_LEN, Mapping, NEXT_PACK_KEY,
+    PackRecord, RecoveryRecord, Settings, TransformId, decode_chunk_key, decode_extmap_key,
+    decode_pack_key, extmap_key, inode_key, inode_range, pack_key,
 };
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{CreateOptions, OpenOptions, Store};
-use chonkfs_vfs::{Ino, Timestamp};
+use chonkfs_vfs::{Ctx, Filesystem, Ino, OpenFlags, Timestamp};
 use redb::{ReadableDatabase, ReadableTable};
 
 pub use crate::cache::PackCacheStats;
@@ -23,8 +23,8 @@ use crate::fsck::{FsckReport, fsck};
 use crate::pipeline::Pipeline;
 use crate::release::release;
 use crate::schema::{
-    CHUNK, DIRENT, EXTMAP, INODE, ORPHAN, PACK, PackedTables, SUPER, SYMLINK, Tables, XATTR,
-    bounds, list_orphans,
+    CHUNK, DIRENT, EXTMAP, INODE, ORPHAN, PACK, PackedTables, RECOVERY, SUPER, SYMLINK, Tables,
+    XATTR, bounds, list_orphans, open_optional,
 };
 use crate::squeeze::{SqueezeOptions, SqueezeReport};
 use crate::volume::{Owner, Volume, VolumeOptions};
@@ -80,6 +80,16 @@ pub fn fixture_featured(case_sensitive: bool, features: FeatureSet) -> Fixture {
     build(case_sensitive, features, |_| {})
 }
 
+/// Like [`fixture`], with explicit `settings` and `features`: a volume with
+/// the recovery bit and a chosen parity percentage, say.
+///
+/// # Panics
+///
+/// On any setup failure; this is test scaffolding.
+pub fn fixture_configured(settings: Settings, features: FeatureSet) -> Fixture {
+    build_with(settings, features, |_| {})
+}
+
 /// Like [`fixture`], with `tune` applied to the volume options (commit
 /// timing, `sync`); the clock stays the fixture's.
 ///
@@ -90,9 +100,21 @@ pub fn fixture_with(case_sensitive: bool, tune: impl FnOnce(&mut VolumeOptions))
     build(case_sensitive, CREATE_FEATURES, tune)
 }
 
-#[allow(clippy::expect_used)]
 fn build(
     case_sensitive: bool,
+    features: FeatureSet,
+    tune: impl FnOnce(&mut VolumeOptions),
+) -> Fixture {
+    let settings = Settings {
+        case_sensitive,
+        ..Settings::default()
+    };
+    build_with(settings, features, tune)
+}
+
+#[allow(clippy::expect_used)]
+fn build_with(
+    settings: Settings,
     features: FeatureSet,
     tune: impl FnOnce(&mut VolumeOptions),
 ) -> Fixture {
@@ -101,10 +123,7 @@ fn build(
     let store = Store::create(
         disk.clone(),
         CreateOptions {
-            settings: Settings {
-                case_sensitive,
-                ..Settings::default()
-            },
+            settings,
             features,
             image_uuid: Some([7; 16]),
         },
@@ -490,7 +509,9 @@ pub fn tickets_taken(vol: &Volume) -> u64 {
 /// whatever its age or current form (already packed data is packed again,
 /// and a small file gets a pack of its own), so tests can build exact
 /// layouts; it bypasses the epoch lock, so call it on an idle volume, and
-/// commit afterwards (`force_commit`).
+/// commit afterwards (`force_commit`). On an image with recovery at a nonzero
+/// percentage each new pack gets its row and parity, as a squeezed one does,
+/// so a later squeeze has nothing to backfill.
 ///
 /// # Panics
 ///
@@ -523,13 +544,18 @@ pub fn pack_file_as(vol: &Volume, ino: u64, codec: Option<CodecId>) {
     let txn = vol.shared.meta.begin_write().expect("write txn");
     let mut freed = Vec::new();
     {
-        let mut t = Tables::open(&txn, true).expect("tables");
+        let mut t = Tables::open(&txn, true, vol.shared.recovery).expect("tables");
         let dropped = crate::data::drain_mappings(&mut t.extmap, ino, 0, size)
             .expect("drop the old mappings");
         for m in &dropped {
             release(&mut t, m, &mut freed).expect("release an old mapping");
         }
-        let PackedTables { chunk, pack } = t.packed.as_mut().expect("packed tables");
+        let PackedTables {
+            chunk,
+            pack,
+            recovery,
+        } = t.packed.as_mut().expect("packed tables");
+        let percent = vol.shared.recovery_percent;
         let (extmap, sup) = (&mut t.extmap, &mut t.sup);
         let mut next = sup
             .get(NEXT_PACK_KEY)
@@ -571,6 +597,14 @@ pub fn pack_file_as(vol: &Volume, ino: u64, codec: Option<CodecId>) {
                     };
                     pack.insert(pack_key(next).as_slice(), rec.encode().as_slice())
                         .expect("insert pack");
+                    if percent > 0 {
+                        let row = recovery_row_of(store, &rec.extent, &stored, percent);
+                        recovery
+                            .as_mut()
+                            .expect("recovery table")
+                            .insert(pack_key(next).as_slice(), row.encode().as_slice())
+                            .expect("insert recovery row");
+                    }
                     next += 1;
                     ChunkRecord {
                         pack: next - 1,
@@ -706,6 +740,21 @@ pub fn next_pack(vol: &Volume) -> Option<u64> {
     t.get(NEXT_PACK_KEY).expect("get").map(|v| v.value())
 }
 
+/// Queues `extent` for freeing with no check: the double free in the pending
+/// list an image can arrive with, which `Store::free` no longer makes.
+///
+/// # Panics
+///
+/// On a read-only or failed store.
+#[allow(clippy::expect_used)]
+pub fn free_unchecked(vol: &Volume, extent: &ExtentRef) {
+    vol.shared
+        .meta
+        .store()
+        .free_unchecked(extent)
+        .expect("queue free");
+}
+
 /// Writes `bytes` to a new extent of the store, as a crafted pack's body; it
 /// becomes durable with the next commit and counts as a leak until some row
 /// names it.
@@ -722,6 +771,277 @@ pub fn write_extent(vol: &Volume, bytes: &[u8]) -> ExtentRef {
         .expect("write extent")
 }
 
+/// A new empty file in the root; its inode.
+///
+/// # Panics
+///
+/// If the file can't be created.
+#[allow(clippy::expect_used)]
+pub fn crafted_file(vol: &Volume, name: &str) -> u64 {
+    let ctx = Ctx {
+        uid: OWNER.uid,
+        gid: OWNER.gid,
+        pid: 0,
+    };
+    let flags = OpenFlags {
+        read: true,
+        write: true,
+        ..OpenFlags::default()
+    };
+    let (entry, fh) = vol
+        .create(&ctx, Ino::ROOT, name.as_bytes(), 0o644, flags, true)
+        .expect("create");
+    vol.release(entry.attr.ino, fh);
+    vol.forget(entry.attr.ino, 1);
+    entry.attr.ino.0
+}
+
+/// `len` bytes that don't compress, the same for the same `seed`.
+fn incompressible(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed
+        .wrapping_mul(2)
+        .wrapping_add(1)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+/// S7's image: a chain of cells, each of which a pass can read only after it
+/// has stored the cell before. `check` lists these rows; a real writer never
+/// names a chunk that doesn't exist.
+///
+/// Cell `i` is a file of 1 MiB: 16 bytes of its own in a raw row, and rows
+/// naming chunks: one byte of the chunk cell `i - 1` becomes, and two chunks
+/// that stay. A chunk's id is the hash of bytes the image's author chose, so
+/// those rows can be written in advance; the first cell names a real 1 MiB
+/// pack. Between the cells sits a small file holding the bytes of one of the
+/// stable chunks, which the pass finds among the chunks queued units release:
+/// it applies everything queued first, so the cell before is there when the
+/// next is read.
+///
+/// # Panics
+///
+/// On any setup failure; this is test scaffolding.
+#[allow(clippy::expect_used)]
+pub fn credit_chain(cells: u64) -> Fixture {
+    const CELL: usize = MAX_PACK_RAW_LEN as usize;
+    let direct = |vol, bytes: &[u8]| {
+        Mapping::Direct(ExtentMapping {
+            codec: CodecId::RAW,
+            transform: TransformId::NONE,
+            logical_len: u32::try_from(bytes.len()).expect("a short row"),
+            extent: write_extent(vol, bytes),
+        })
+    };
+    let chunk = |chunk, len: usize| {
+        Mapping::Chunk(ChunkMapping {
+            chunk,
+            skip: 0,
+            logical_len: u32::try_from(len).expect("a short row"),
+        })
+    };
+    let f = fixture(false);
+    let v = &f.vol;
+    let (base, first, stable) = (
+        incompressible(5, CELL),
+        incompressible(6, CELL),
+        incompressible(7, 16),
+    );
+    for (name, bytes) in [("base", &base), ("first", &first), ("stable", &stable)] {
+        let ino = crafted_file(v, name);
+        for (i, part) in bytes.chunks(crate::MAX_IO).enumerate() {
+            let at = (i * crate::MAX_IO) as u64;
+            v.write(Ino(ino), None, at, part).expect("write");
+        }
+    }
+    v.commit_now().expect("commit");
+    v.squeeze(&SqueezeOptions {
+        level: Some(Level::None),
+        ..SqueezeOptions::default()
+    })
+    .expect("squeeze");
+    let (base_id, stable_id) = (ChunkId::of(&base), ChunkId::of(&stable));
+    for (id, rec) in chunk_rows(v) {
+        if id == base_id || id == stable_id {
+            let refcount = rec.refcount + cells + 1;
+            put_chunk_row(v, &id, &ChunkRecord { refcount, ..rec });
+        }
+    }
+    let (mut before, mut before_first) = (ChunkId::of(&first), first[0]);
+    let rest = CELL - 17 - stable.len();
+    for i in 1..=cells {
+        let own = incompressible(1000 + i, 16);
+        let ino = crafted_file(v, &format!("cell{i:07}"));
+        put_mapping_row(v, ino, 0, &direct(v, &own));
+        put_mapping_row(v, ino, 16, &chunk(before, 1));
+        put_mapping_row(v, ino, 17, &chunk(stable_id, stable.len()));
+        let at = 17 + stable.len() as u64;
+        put_mapping_row(v, ino, at, &chunk(base_id, rest));
+        edit_inode(v, ino, |r| r.size = CELL as u64);
+        let mut bytes = own;
+        bytes.push(before_first);
+        bytes.extend_from_slice(&stable);
+        bytes.extend_from_slice(&base[..rest]);
+        (before, before_first) = (ChunkId::of(&bytes), bytes[0]);
+
+        let settle = crafted_file(v, &format!("settle{i:07}"));
+        put_mapping_row(v, settle, 0, &direct(v, &stable));
+        edit_inode(v, settle, |r| r.size = stable.len() as u64);
+    }
+    force_commit(v);
+    f
+}
+
+/// How a link of [`reversed_chains`] names what it spends.
+#[derive(Clone, Copy, Debug)]
+pub enum ChainLink {
+    /// One byte of the chunk the link before becomes, as in [`credit_chain`].
+    /// The link before goes when this one moves.
+    Chunk,
+    /// S8: a chunk row planted in advance, whatever its id, one byte short of
+    /// the pack the link before will get. `next_pack` is in the image, so that
+    /// id is known. The row reads once that pack exists, its death credits all
+    /// but one block, and the byte left keeps the pack there for good.
+    Planted,
+}
+
+/// `chains` chains of `links` cells of 1 MiB, each cell a raw row of its own,
+/// one row spending the link before and rows of two chunks that stay. The files
+/// are laid out in reverse link order, so a pass scans a link before the one it
+/// needs, finds it damaged and remembers nothing, and the next pass reads it
+/// with the pack it needs older than the pass: one link per chain per pass.
+///
+/// # Panics
+///
+/// On any setup failure; this is test scaffolding.
+#[allow(clippy::expect_used)]
+pub fn reversed_chains(links: u64, chains: u64, link: ChainLink) -> Fixture {
+    const CELL: usize = MAX_PACK_RAW_LEN as usize;
+    let direct = |vol, bytes: &[u8]| {
+        Mapping::Direct(ExtentMapping {
+            codec: CodecId::RAW,
+            transform: TransformId::NONE,
+            logical_len: u32::try_from(bytes.len()).expect("a short row"),
+            extent: write_extent(vol, bytes),
+        })
+    };
+    let chunk = |chunk, len: usize| {
+        Mapping::Chunk(ChunkMapping {
+            chunk,
+            skip: 0,
+            logical_len: u32::try_from(len).expect("a short row"),
+        })
+    };
+    let f = fixture(false);
+    let v = &f.vol;
+    let (base, stable) = (incompressible(5, CELL), incompressible(7, 16));
+    let firsts: Vec<_> = (0..chains)
+        .map(|k| incompressible(6000 + k, CELL))
+        .collect();
+    let seeds = [&base, &stable].into_iter().chain(&firsts);
+    for (n, bytes) in seeds.enumerate() {
+        let ino = crafted_file(v, &format!("seed{n}"));
+        for (i, part) in bytes.chunks(crate::MAX_IO).enumerate() {
+            let at = (i * crate::MAX_IO) as u64;
+            v.write(Ino(ino), None, at, part).expect("write");
+        }
+    }
+    v.commit_now().expect("commit");
+    v.squeeze(&SqueezeOptions {
+        level: Some(Level::None),
+        ..SqueezeOptions::default()
+    })
+    .expect("squeeze");
+    let (base_id, stable_id) = (ChunkId::of(&base), ChunkId::of(&stable));
+    let rows = chunk_rows(v);
+    for (id, rec) in &rows {
+        if *id == base_id || *id == stable_id {
+            let refcount = rec.refcount + (links + 1) * chains;
+            put_chunk_row(v, id, &ChunkRecord { refcount, ..*rec });
+        }
+    }
+    let next = next_pack(v).expect("a pack");
+    let pack_of = |first: &[u8]| {
+        let id = ChunkId::of(first);
+        rows.iter()
+            .find(|r| r.0 == id)
+            .expect("a first cell")
+            .1
+            .pack
+    };
+    let rest = CELL - 17 - stable.len();
+    // Every link's rows first: the bytes of one decide the id the next names.
+    let mut cells = Vec::new();
+    for (k, first) in (0u64..).zip(&firsts) {
+        let (mut before, mut before_first) = (ChunkId::of(first), first[0]);
+        for i in 1..=links {
+            let own = incompressible(100_000 * (k + 1) + i, 16);
+            let spends = match link {
+                ChainLink::Chunk => before,
+                ChainLink::Planted => {
+                    let id = ChunkId::of(format!("planted {i} {k}").as_bytes());
+                    // Each pass writes one pack per chain, in chain order.
+                    let pack = match i {
+                        1 => pack_of(first),
+                        _ => next + (i - 2) * chains + k,
+                    };
+                    let len = u32::try_from(CELL - 1).expect("a cell");
+                    put_chunk_row(
+                        v,
+                        &id,
+                        &ChunkRecord {
+                            pack,
+                            skip: 0,
+                            len,
+                            refcount: 1,
+                        },
+                    );
+                    id
+                }
+            };
+            cells.push((i, k, own.clone(), spends));
+            let mut bytes = own;
+            bytes.push(before_first);
+            bytes.extend_from_slice(&stable);
+            bytes.extend_from_slice(&base[..rest]);
+            (before, before_first) = (ChunkId::of(&bytes), bytes[0]);
+        }
+    }
+    cells.sort_by_key(|&(i, k, ..)| (std::cmp::Reverse(i), k));
+    for (i, k, own, spends) in cells {
+        let ino = crafted_file(v, &format!("cell{i:07}-{k}"));
+        put_mapping_row(v, ino, 0, &direct(v, &own));
+        put_mapping_row(v, ino, 16, &chunk(spends, 1));
+        put_mapping_row(v, ino, 17, &chunk(stable_id, stable.len()));
+        let at = 17 + stable.len() as u64;
+        put_mapping_row(v, ino, at, &chunk(base_id, rest));
+        edit_inode(v, ino, |r| r.size = CELL as u64);
+    }
+    force_commit(v);
+    f
+}
+
+/// How many squeeze units and how many packs the volume remembers leaving
+/// alone.
+///
+/// # Panics
+///
+/// If a pass panicked while holding one of them.
+#[allow(clippy::expect_used)]
+pub fn left_alone_memos(vol: &Volume) -> (usize, usize) {
+    let s = &vol.shared;
+    let units = s.units_left_alone.lock().expect("units").len();
+    let packs = s.repack_left_alone.lock().expect("packs").len();
+    (units, packs)
+}
+
 /// Writes the raw `fs.pack` row `id` → `rec`, bypassing every check (to plant
 /// a pack that is out of range, say).
 ///
@@ -735,6 +1055,125 @@ pub fn put_pack_row(vol: &Volume, id: u64, rec: &PackRecord) {
         let mut t = txn.open_table(PACK).expect("pack table");
         t.insert(pack_key(id).as_slice(), rec.encode().as_slice())
             .expect("insert");
+    }
+    txn.commit().expect("commit");
+}
+
+/// Every `fs.recovery` row as `(pack id, record)`, in id order; none if the
+/// table doesn't exist.
+///
+/// # Panics
+///
+/// If the database can't be read or a row doesn't decode.
+#[allow(clippy::expect_used)]
+pub fn recovery_rows(vol: &Volume) -> Vec<(u64, RecoveryRecord)> {
+    let txn = vol.shared.read_txn().expect("read txn");
+    let Some(t) = open_optional(&txn, RECOVERY).expect("recovery table") else {
+        return Vec::new();
+    };
+    t.iter()
+        .expect("iter")
+        .map(|row| {
+            let (k, v) = row.expect("row");
+            (
+                decode_pack_key(k.value()).expect("key"),
+                RecoveryRecord::decode(v.value()).expect("recovery record"),
+            )
+        })
+        .collect()
+}
+
+/// Whether the image has an `fs.recovery` table at all.
+///
+/// # Panics
+///
+/// If the database can't be read.
+#[allow(clippy::expect_used)]
+pub fn has_recovery_table(vol: &Volume) -> bool {
+    let txn = vol.shared.read_txn().expect("read txn");
+    open_optional(&txn, RECOVERY)
+        .expect("recovery table")
+        .is_some()
+}
+
+/// Builds the recovery row a squeezed pack would have: reads pack `id`'s
+/// stored bytes, makes `m` parity shards, writes them as an extent and returns
+/// the row. Writes no row; pair it with [`put_recovery_row`].
+///
+/// # Panics
+///
+/// If the pack doesn't exist or can't be read, or `m` is out of range.
+#[allow(clippy::expect_used)]
+pub fn recovery_row_for(vol: &Volume, id: u64, m: u16) -> RecoveryRecord {
+    let pack = pack_rows(vol)
+        .into_iter()
+        .find(|(k, _)| *k == id)
+        .expect("the pack exists")
+        .1;
+    let store = vol.shared.meta.store();
+    let stored = store.read_extent(&pack.extent).expect("read the pack");
+    recovery_row_with(store, &pack.extent, &stored, m)
+}
+
+/// The row of a pack with `stored` bytes at `percent`, its parity written.
+fn recovery_row_of(store: &Store, pack: &ExtentRef, stored: &[u8], percent: u8) -> RecoveryRecord {
+    let m = chonkfs_format::parity_shards(chonkfs_format::data_shards(pack.len), percent);
+    recovery_row_with(store, pack, stored, m)
+}
+
+/// The row of a pack with `stored` bytes and `m` parity shards, its parity
+/// written.
+#[allow(clippy::expect_used)]
+fn recovery_row_with(store: &Store, pack: &ExtentRef, stored: &[u8], m: u16) -> RecoveryRecord {
+    let protection = chonkfs_codec::recovery::encode(stored, m).expect("encode");
+    RecoveryRecord {
+        data: chonkfs_format::data_shards(pack.len),
+        parity_shards: m,
+        pack_checksum: pack.checksum,
+        parity: store
+            .write_extent(&protection.parity)
+            .expect("write the parity"),
+        hashes: protection.hashes,
+    }
+}
+
+/// Writes the raw `fs.recovery` row `id` → `rec`, bypassing every check
+/// (creating the table if the image has none yet).
+///
+/// # Panics
+///
+/// If the database can't be written.
+pub fn put_recovery_row(vol: &Volume, id: u64, rec: &RecoveryRecord) {
+    put_recovery_bytes(vol, pack_key(id).as_slice(), &rec.encode());
+}
+
+/// Writes the raw `fs.recovery` row `key` → `value`, which need not be a
+/// valid key or row.
+///
+/// # Panics
+///
+/// If the database can't be written.
+#[allow(clippy::expect_used)]
+pub fn put_recovery_bytes(vol: &Volume, key: &[u8], value: &[u8]) {
+    let txn = vol.shared.meta.begin_write().expect("write txn");
+    {
+        let mut t = txn.open_table(RECOVERY).expect("recovery table");
+        t.insert(key, value).expect("insert");
+    }
+    txn.commit().expect("commit");
+}
+
+/// Deletes the `fs.recovery` row of pack `id`.
+///
+/// # Panics
+///
+/// If the database can't be written.
+#[allow(clippy::expect_used)]
+pub fn remove_recovery_row(vol: &Volume, id: u64) {
+    let txn = vol.shared.meta.begin_write().expect("write txn");
+    {
+        let mut t = txn.open_table(RECOVERY).expect("recovery table");
+        t.remove(pack_key(id).as_slice()).expect("remove");
     }
     txn.commit().expect("commit");
 }
@@ -824,7 +1263,7 @@ pub fn pack_cache_stats(vol: &Volume) -> PackCacheStats {
 pub struct ImageSpace {
     /// End of the extent area (the file is this plus the tail header).
     pub data_end: u64,
-    /// Blocks of live file data: kind-1 extents and pack extents.
+    /// Blocks of live file data: kind-1 extents, pack extents and parity.
     pub data: u64,
     /// Blocks of live metadata: both copies of every metadata block, of the
     /// page table and of the allocator state.
@@ -888,6 +1327,12 @@ pub fn image_space(image: Vec<u8>) -> ImageSpace {
         for row in t.iter().expect("iter") {
             let (_, v) = row.expect("row");
             data += blocks(PackRecord::decode(v.value()).expect("pack").extent.len);
+        }
+    }
+    if let Ok(t) = txn.open_table(RECOVERY) {
+        for row in t.iter().expect("iter") {
+            let (_, v) = row.expect("row");
+            data += blocks(RecoveryRecord::decode(v.value()).expect("row").parity.len);
         }
     }
     ImageSpace {

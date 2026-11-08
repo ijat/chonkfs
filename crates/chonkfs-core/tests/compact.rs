@@ -13,13 +13,15 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use chonkfs_core::testing::{
-    Fixture, committed_sequence, fixture_featured, fixture_with, force_commit, image_space,
-    is_bg_dirty, is_dirty, mappings, namespace_rows, pack_file_as, pack_rows, ref_problems, reopen,
-    set_race_hook, verify_image, while_squeezing,
+    Fixture, committed_sequence, fixture_configured, fixture_featured, fixture_with, force_commit,
+    image_space, is_bg_dirty, is_dirty, mappings, namespace_rows, pack_file_as, pack_rows,
+    put_mapping_row, recovery_rows, ref_problems, reopen, set_race_hook, verify_image,
+    while_squeezing,
 };
 use chonkfs_core::{CompactReport, CoreError, SqueezeOptions, Volume};
 use chonkfs_format::{
-    CREATE_FEATURES, CodecId, FeatureSet, INCOMPAT_PACKED, Level, Mapping, ROOT_RING_LEN,
+    CREATE_FEATURES, CodecId, FeatureSet, INCOMPAT_PACKED, Level, Mapping, RO_COMPAT_RECOVERY,
+    ROOT_RING_LEN, RecoveryRecord, Settings,
 };
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{OpenOptions, Store, StoreError};
@@ -117,7 +119,8 @@ fn relocation_moves_tail_extents_down_and_changes_nothing_visible() {
 
     let seq = committed_sequence(v);
     let r = v.relocate().unwrap();
-    assert_eq!(r.extents_moved, 7, "{r:?}");
+    // Five blocks of `high`, two packs and their two parity extents.
+    assert_eq!(r.extents_moved, 9, "{r:?}");
     assert_eq!(committed_sequence(v), seq + 1, "one commit for the pass");
     assert!(!is_dirty(v) && !is_bg_dirty(v));
     assert_eq!((r.skipped, r.no_room), (0, 0), "{r:?}");
@@ -262,13 +265,172 @@ fn a_row_the_user_changes_before_the_move_wins() {
             v.commit_now().unwrap();
         },
     );
-    assert_eq!(r.skipped, 2, "{r:?}");
-    assert_eq!(r.extents_moved, 5, "{r:?}");
+    // The rewritten block, `small-1`'s pack and its parity went from under the
+    // pass; four blocks, `small-0`'s pack and its parity moved.
+    assert_eq!(r.skipped, 3, "{r:?}");
+    assert_eq!(r.extents_moved, 6, "{r:?}");
     assert_eq!(read_all(v, l.high, 300_000), model);
     assert_eq!(read_all(v, l.small[0], 20_000), text(3, 20_000));
     assert!(find(v, ROOT, "small-1").is_err());
     assert_eq!(pack_rows(v).len(), 1);
     assert_consistent(&f, "after the race");
+}
+
+/// A volume with parity on every pack it squeezes.
+fn protected() -> Fixture {
+    fixture_configured(
+        Settings::default(),
+        FeatureSet {
+            ro_compat: RO_COMPAT_RECOVERY,
+            ..CREATE_FEATURES
+        },
+    )
+}
+
+/// Squeezed `high` and `small` with parity, above the freed space of `low`.
+fn protected_tail(f: &Fixture) {
+    let v = &f.vol;
+    file(v, ROOT, "low", &noise(1, 2 * MIB));
+    file(v, ROOT, "high", &noise(2, 300_000));
+    file(v, ROOT, "small", &text(3, 90_000));
+    v.commit_now().unwrap();
+    let r = v
+        .squeeze(&SqueezeOptions {
+            threads: 2,
+            level: Some(Level::Balanced),
+            ..SqueezeOptions::default()
+        })
+        .unwrap();
+    assert!(r.parity_bytes > 0, "{r:?}");
+    v.unlink(&CTX, ROOT, b"low").unwrap();
+    v.commit_now().unwrap();
+    turn_the_ring(v);
+}
+
+/// `row` with its parity extent taken from `moved`: what a move may change.
+fn with_parity_of(row: &RecoveryRecord, moved: &RecoveryRecord) -> RecoveryRecord {
+    RecoveryRecord {
+        parity: moved.parity,
+        ..row.clone()
+    }
+}
+
+#[test]
+fn relocation_moves_parity_down_and_changes_nothing_else_in_its_row() {
+    let f = protected();
+    let v = &f.vol;
+    protected_tail(&f);
+    let rows = recovery_rows(v);
+    assert!(rows.len() >= 2, "{rows:?}");
+    let (tree, packs) = (snapshot(v), pack_rows(v));
+
+    let r = v.relocate().unwrap();
+    assert!(r.extents_moved >= 2 * rows.len() as u64, "{r:?}");
+    assert_eq!((r.skipped, r.no_room), (0, 0), "{r:?}");
+
+    let now = recovery_rows(v);
+    assert_eq!(now.len(), rows.len());
+    for ((id, was), (id_now, is)) in rows.iter().zip(&now) {
+        assert_eq!(id, id_now);
+        assert!(is.parity.offset < was.parity.offset, "pack {id}");
+        assert_eq!(is, &with_parity_of(was, is), "pack {id}");
+        assert_eq!(
+            (is.parity.len, is.parity.checksum),
+            (was.parity.len, was.parity.checksum),
+            "pack {id}"
+        );
+    }
+    // A pack that moved keeps its row, and the row still binds.
+    for ((id, was), (_, is)) in packs.iter().zip(&pack_rows(v)) {
+        assert!(is.extent.offset < was.extent.offset, "pack {id}");
+    }
+    for ((_, pack), (_, row)) in pack_rows(v).iter().zip(&now) {
+        assert!(row.binds(&pack.extent));
+    }
+    assert_eq!(snapshot(v), tree);
+    // `check` recomputes the parity from the moved pack and compares.
+    assert_consistent(&f, "after relocation");
+}
+
+#[test]
+fn parity_whose_row_went_before_the_move_is_skipped_and_the_copy_returned() {
+    let f = protected();
+    let v = &f.vol;
+    protected_tail(&f);
+    let rows = recovery_rows(v).len();
+    let r = pausing(
+        v,
+        "relocate:before-apply",
+        |v| v.relocate().unwrap(),
+        |v, n| {
+            if n == 0 {
+                // The topmost extent is the last pack's parity.
+                v.unlink(&CTX, ROOT, b"small").unwrap();
+                v.commit_now().unwrap();
+            }
+        },
+    );
+    assert_eq!(r.skipped, 2, "the parity and its pack: {r:?}");
+    assert_eq!(recovery_rows(v).len(), rows - 1);
+    assert_eq!(
+        read_all(v, find(v, ROOT, "high").unwrap().ino, 300_000),
+        noise(2, 300_000)
+    );
+    // An unreturned copy would be a leak.
+    assert_consistent(&f, "after the race");
+}
+
+/// A move frees the old extent. Two rows naming one would each free it, from
+/// a background pass that no squeeze unit or repack candidate led to (the
+/// file isn't cold yet, say), and the ring would then lock the image.
+#[test]
+fn rows_sharing_a_block_end_a_relocation_pass_before_anything_moves() {
+    let f = quiet();
+    let v = &f.vol;
+    let l = tail_layout(&f);
+    let rows = mappings(v, l.high.0);
+    put_mapping_row(v, l.small[0].0, 1 << 20, &rows[0].1);
+    force_commit(v);
+    let (seq, blocks) = (committed_sequence(v), block_offsets(v, l.high));
+    let r = v.relocate();
+    assert!(matches!(r, Err(CoreError::Corrupt(_))), "{r:?}");
+    assert_eq!(committed_sequence(v), seq);
+    assert_eq!(block_offsets(v, l.high), blocks);
+    assert!(!is_bg_dirty(v));
+}
+
+#[test]
+fn compact_cuts_a_protected_image_as_far_as_one_without_parity() {
+    let f = protected();
+    squeezed_tree(&f);
+    force_commit(&f.vol);
+    let rows = recovery_rows(&f.vol);
+    assert!(!rows.is_empty());
+    let tree = snapshot(&f.vol);
+    let clock = f.clock.clone();
+
+    let (report, disk, checked) = compact_checked(f);
+    assert_eq!(checked, report.passes, "every pass was checked");
+    assert!(report.extents_moved > 0, "{report:?}");
+    let after = image_space(disk.image());
+    // `data` counts parity, so the slack is what a no-parity image may keep.
+    assert!(
+        after.slack() <= SLACK + METADATA_SLACK,
+        "{after:?}, {report:?}"
+    );
+    let check = verify_image(disk.image());
+    assert!(check.is_ok(), "{:?}", check.problems);
+    let (_, v) = reopen(disk.image(), &clock);
+    assert_eq!(snapshot(&v), tree);
+    let now = recovery_rows(&v);
+    assert_eq!(now.len(), rows.len());
+    let mut moved = 0;
+    for ((id, was), (id_now, is)) in rows.iter().zip(&now) {
+        assert_eq!(id, id_now);
+        assert_eq!(is, &with_parity_of(was, is), "pack {id}");
+        moved += u32::from(is.parity.offset != was.parity.offset);
+    }
+    assert!(moved > 0, "no parity moved: {report:?}");
 }
 
 #[test]
@@ -564,10 +726,9 @@ fn a_second_compact_finds_nothing_to_gain() {
     assert!(first.meta_len_after <= first.meta_len_before, "{first:?}");
     assert_meta_trimmed(&first, disk.image(), "populated");
     let (second, image) = compact_image(disk.image());
-    // Margin: since the close compacts redb a second time (review fix round 1), the second
-    // compact moves the file 49,152 B on this tree (1,269,760 -> 1,220,608; 24,576 B before),
-    // against the FIXED_POINT bound of 64 KiB. The cause: the close's last flush places the
-    // rewritten blocks' new copies first-fit while the old ones are still pinned.
+    // Margin: the second compact moves the file 24,576 B on this tree (1,372,160 -> 1,347,584,
+    // recovery on) against the FIXED_POINT bound of 64 KiB. What is left of it: the closing
+    // flush places the blocks it rewrites first-fit while their old copies are still pinned.
     assert_fixed_point(&first, &second, "populated");
     metadata_blocks(image.clone());
     let (_, v) = reopen(image, &f.clock);

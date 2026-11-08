@@ -26,10 +26,13 @@ use crate::error::db_err;
 pub use crate::error::{MetaError, Result};
 #[cfg(feature = "testing")]
 pub use crate::testing::{coded_blocks, decode_coded_block, logical_bytes, seal_logical};
-pub use crate::verify::VerifyReport;
+pub use crate::verify::{DamageSource, Damaged, RootMirrors, VerifyReport, root_mirrors};
 
 /// Version of the table layout inside redb. Bumped (with a feature bit and a
-/// migration) whenever tables or their encodings change.
+/// migration) only when a table every image has changes its encoding. A new
+/// table gated by a feature bit joins v1 without a bump: the bit says whether
+/// it exists, and a bump would make older builds refuse the image outright,
+/// even read-only (FORMAT.md → Metadata).
 pub const SCHEMA_VERSION: u64 = 1;
 
 const SCHEMA: TableDefinition<&str, u64> = TableDefinition::new("chonkfs.schema");
@@ -320,9 +323,8 @@ impl Meta {
         if !self.store.is_writable() {
             return Err(MetaError::Store(chonkfs_store::StoreError::ReadOnly));
         }
-        // The reopen below reads every page (in redb's debug build); after
-        // a failed flush some read as zeros, and nothing can be flushed
-        // anyway.
+        // The reopen below would read the table a failed flush left half
+        // rewritten, and nothing can be flushed anyway.
         if self.backend.pages()?.is_poisoned() {
             return Err(MetaError::Poisoned);
         }

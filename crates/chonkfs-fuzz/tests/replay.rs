@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chonkfs_core::testing::START;
-use chonkfs_core::{ManualClock, Volume, VolumeOptions};
+use chonkfs_core::{ManualClock, Volume, VolumeOptions, scan_recovery_rows};
 use chonkfs_format::{AllocState, HEADER_SIZE, Header, MetaPageTable, PackRecord};
 use chonkfs_fuzz::TARGETS;
 use chonkfs_fuzz::seeds::{golden_images, seeds};
-use chonkfs_fuzz::targets::{reseal_image_headers, rows_op, seal_volume_image};
+use chonkfs_fuzz::targets::{
+    RepairOutcome, recovery_op, repair_op, reseal_image_headers, rows_op, seal_volume_image,
+};
 use chonkfs_meta::{Meta, decode_coded_block};
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{OpenOptions, Store};
@@ -63,7 +65,8 @@ fn the_golden_images_are_found() {
             "0.1.0/basic.chonk",
             "0.1.0/fs-basic.chonk",
             "0.2.0/fs-packed.chonk",
-            "0.3.0/fs-meta.chonk"
+            "0.3.0/fs-meta.chonk",
+            "0.4.0/fs-recovery.chonk"
         ]
     );
 }
@@ -137,8 +140,8 @@ fn record_seeds_decode() {
 #[test]
 fn every_row_decoder_is_reached_by_a_seed() {
     let seeds = seeds("rows");
-    // One selector per operation, 0..=14 (see `targets::rows`).
-    for sel in 0..=14u8 {
+    // One selector per operation, 0..=15 (see `targets::rows`).
+    for sel in 0..=15u8 {
         assert!(
             seeds.iter().any(|s| s[0] == sel && rows_op(s[0], &s[1..])),
             "no seed decodes under selector {sel}"
@@ -195,6 +198,48 @@ fn each_golden_sealed_into_a_fresh_image_opens_read_only() {
 }
 
 #[test]
+fn every_recovery_seed_gets_a_pack_back() {
+    let seeds = seeds("recovery");
+    // Five per pack of the 0.4.0 golden that has a row: three round trips
+    // (even first byte) and two crafted inputs, each damaged by at most one
+    // block, so each one must reconstruct.
+    assert!(seeds.len() >= 5 * 11, "{} recovery seeds", seeds.len());
+    assert_eq!(
+        seeds.iter().filter(|s| s[0] & 1 == 0).count() * 5,
+        seeds.len() * 3
+    );
+    for (i, s) in seeds.iter().enumerate() {
+        assert!(
+            recovery_op(s),
+            "seed {i} ({} bytes) rebuilds nothing",
+            s.len()
+        );
+    }
+}
+
+#[test]
+fn a_volume_seed_with_the_recovery_bit_opens_a_volume_with_it() {
+    let with_bit: Vec<_> = seeds("volume")
+        .into_iter()
+        .filter(|s| s[1] & 0b100 != 0)
+        .collect();
+    assert!(!with_bit.is_empty(), "no volume seed carries bit 2");
+    for s in &with_bit {
+        let image = seal_volume_image(s[0], s[1], &s[2..]).unwrap();
+        let meta = open_ro(image).unwrap();
+        assert!(meta.store().features().unwrap().has_recovery());
+        let opts = VolumeOptions {
+            clock: Arc::new(ManualClock::new(START)),
+            ..VolumeOptions::default()
+        };
+        let vol = Volume::open(meta, opts).unwrap();
+        let scan = scan_recovery_rows(&vol);
+        assert!(scan.rows > 0, "the sealed seed has recovery rows: {scan:?}");
+        assert_eq!(scan.errors, 0);
+    }
+}
+
+#[test]
 fn image_seeds_open_after_the_reseal() {
     for s in &seeds("image") {
         assert_eq!(s[0], 0);
@@ -202,6 +247,34 @@ fn image_seeds_open_after_the_reseal() {
         reseal_image_headers(&mut image);
         assert!(open_ro(image).is_some());
     }
+}
+
+#[test]
+fn repair_seeds_reach_every_kind_of_repair_and_every_heal() {
+    let seeds = seeds("repair");
+    assert!(seeds.len() >= 2 * golden_images().len(), "{}", seeds.len());
+    let mut total = RepairOutcome::default();
+    for (i, s) in seeds.iter().enumerate() {
+        eprintln!("repair: seed {i} ({} bytes)", s.len());
+        let r = repair_op(s);
+        total.compared += r.compared;
+        total.healed += r.healed;
+        total.copies += r.copies;
+        total.packs += r.packs;
+        total.parity += r.parity;
+        total.headers += r.headers;
+        total.left += r.left;
+    }
+    eprintln!("repair: {} seeds, {total:?}", seeds.len());
+    // A seed that quietly reaches nothing would leave the campaign fuzzing
+    // from nothing.
+    assert!(total.compared > 0, "no read was compared: {total:?}");
+    assert!(total.healed > 0, "no pack read was healed: {total:?}");
+    assert!(total.copies > 0, "no metadata copy was restored: {total:?}");
+    assert!(total.packs > 0, "no pack was restored: {total:?}");
+    assert!(total.parity > 0, "no parity extent was restored: {total:?}");
+    assert!(total.headers > 0, "no header copy was rewritten: {total:?}");
+    assert!(total.left > 0, "no seed leaves damage behind: {total:?}");
 }
 
 #[test]

@@ -12,22 +12,27 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chonkfs_codec::{Class, Codec, CodecError, CodecRegistry};
 use chonkfs_core::testing::{
-    background_stats, chunk_rows, committed_sequence, extmap_row, fixture_v1, fixture_with,
-    force_commit, has_failed, is_bg_dirty, is_dirty, mappings, namespace_rows, next_pack,
-    pack_file_as, pack_rows, put_chunk_row, put_mapping_row, put_pack_row, ref_problems, reopen,
-    reopen_with, set_background_codecs, set_next_pack, set_race_hook, squeeze_with_codecs,
+    background_stats, chunk_rows, committed_sequence, extmap_row, fixture_configured,
+    fixture_featured, fixture_v1, fixture_with, force_commit, free_unchecked, has_failed,
+    is_bg_dirty, is_dirty, mappings, namespace_rows, next_pack, pack_file_as, pack_rows,
+    put_chunk_row, put_mapping_row, put_pack_row, recovery_rows, ref_problems, remove_pack_row,
+    reopen, reopen_with, set_background_codecs, set_next_pack, set_race_hook, squeeze_with_codecs,
     verify_image, while_squeezing, write_extent,
 };
 use chonkfs_core::{BackgroundSqueeze, CoreError, SqueezeOptions, SqueezeReport, Volume};
 use chonkfs_format::{
-    ChunkId, ChunkMapping, ChunkRecord, CodecId, Level, Mapping, PackRecord, TransformId,
+    CREATE_FEATURES, ChunkId, ChunkMapping, ChunkRecord, CodecId, Level, Mapping, PackRecord,
+    Settings, TransformId, create_features,
 };
+use chonkfs_store::testing::SimDisk;
+use chonkfs_store::{OpenOptions, Store};
 use chonkfs_vfs::{Filesystem, Ino, OpenFlags, SetAttr, VfsError};
 use common::*;
 
@@ -362,26 +367,48 @@ fn squeeze_refuses_old_images_read_only_volumes_and_a_second_pass() {
     );
 }
 
+/// I-ID at the apply: a pack row at `next_pack` that no chunk names passes
+/// `check_rows`, so only `take_pack_id` stops the pass from overwriting it. (A
+/// chunk row on that pack ends the pass earlier, in `check_chunks`.) No
+/// recovery row, so `insert_recovery` can't answer in its place.
 #[test]
-fn a_planted_next_pack_fails_the_apply_closed() {
+fn a_pack_row_at_next_pack_is_never_overwritten() {
     let f = fixture(false);
     let v = &f.vol;
     file(v, ROOT, "a", &text(1, 10_000));
     v.squeeze(&opts(Level::None)).unwrap();
-    assert_eq!(next_pack(v), Some(2));
+    let next = next_pack(v).unwrap();
+    assert_eq!(next, 2);
+    let bytes = vec![7u8; 4000];
+    let extent = write_extent(v, &bytes);
+    put_pack_row(
+        v,
+        next,
+        &PackRecord {
+            extent,
+            codec: CodecId::RAW,
+            transform: TransformId::NONE,
+            raw_len: 4000,
+            live_bytes: 4000,
+        },
+    );
     let b = file(v, ROOT, "b", &text(2, 10_000));
     v.commit_now().unwrap();
-    set_next_pack(v, Some(1));
     let (rows, packs, chunks) = (mappings(v, b.0), pack_rows(v), chunk_rows(v));
     let r = v.squeeze(&opts(Level::None));
     assert!(matches!(r, Err(CoreError::Corrupt(_))), "{r:?}");
     assert_eq!(mappings(v, b.0), rows);
-    assert_eq!(pack_rows(v), packs, "pack 1 was overwritten");
+    assert_eq!(
+        pack_rows(v),
+        packs,
+        "the pack row at next_pack was overwritten"
+    );
     assert_eq!(chunk_rows(v), chunks);
-    assert_eq!(next_pack(v), Some(1));
+    assert_eq!(next_pack(v), Some(next));
     assert!(!is_bg_dirty(v));
-    // The pack extent written for the failed apply was returned.
-    set_next_pack(v, Some(2));
+    // The planted row and its extent go, so the image can be checked.
+    remove_pack_row(v, next);
+    free_unchecked(v, &extent);
     assert_consistent(&f, "after the refused apply");
 }
 
@@ -494,7 +521,9 @@ fn squeeze_commits_only_at_its_boundaries_and_never_arms_the_committer() {
 
 #[test]
 fn the_image_does_not_depend_on_the_thread_count() {
-    let f = fixture(false);
+    // Built without the bit, which is added below as `chonkfs upgrade` does:
+    // packs then exist that have no row, so the run backfills as well.
+    let f = fixture_featured(false, create_features(0));
     let v = &f.vol;
     golden_tree(v);
     for i in 0..20 {
@@ -530,8 +559,23 @@ fn the_image_does_not_depend_on_the_thread_count() {
     .unwrap();
     put(v, x, 600_000, b"tail");
     file(v, ROOT, "y", &cell);
+    // Stays fully live, so the pack is still there, row-less, to backfill.
+    let kept = file(v, ROOT, "kept", &noise(4, 100_000));
+    pack_file_as(v, kept.0, Some(CodecId::RAW));
+    force_commit(v);
     v.commit_now().unwrap();
-    let image = f.disk.image();
+    let disk = SimDisk::from_image(f.disk.image());
+    let (store, _) = Store::open(
+        disk.clone(),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    store.enable_features(CREATE_FEATURES).unwrap();
+    store.close().unwrap();
+    let image = disk.image();
     let run = |threads| {
         let (disk, vol) = reopen(image.clone(), &f.clock);
         let report = vol
@@ -541,6 +585,9 @@ fn the_image_does_not_depend_on_the_thread_count() {
             })
             .unwrap();
         assert_eq!(report.skipped_changed, 0, "{report:?}");
+        assert_eq!(report.backfilled_packs, 1, "{report:?}");
+        assert!(report.packs > 0, "{report:?}");
+        assert_eq!(recovery_rows(&vol).len(), pack_rows(&vol).len());
         vol.close().unwrap();
         disk.image()
     };
@@ -562,7 +609,7 @@ fn squeeze_pausing(
 ) -> SqueezeReport {
     enum Msg {
         Paused,
-        Done(Result<SqueezeReport, CoreError>),
+        Done(Box<Result<SqueezeReport, CoreError>>),
     }
     let (tx, rx) = mpsc::channel::<Msg>();
     let (go_tx, go_rx) = mpsc::channel::<()>();
@@ -574,7 +621,7 @@ fn squeeze_pausing(
         }
     });
     let report = std::thread::scope(|s| {
-        s.spawn(|| tx.send(Msg::Done(v.squeeze(o))).unwrap());
+        s.spawn(|| tx.send(Msg::Done(Box::new(v.squeeze(o)))).unwrap());
         let mut n = 0;
         loop {
             match rx.recv().unwrap() {
@@ -1236,7 +1283,7 @@ fn a_failing_pass_stops_the_service_once_and_nothing_else_notices() {
     v.squeeze(&opts(Level::None)).unwrap();
     let b = file(v, ROOT, "b", &text(2, 10_000));
     v.commit_now().unwrap();
-    // Pack 1 exists: the apply for `b` must fail closed (I-ID).
+    // Pack 1 exists and a chunk row names it: `check_chunks` ends the pass, before any apply.
     set_next_pack(v, Some(1));
     force_commit(v);
     let seq = committed_sequence(v);
@@ -1261,4 +1308,279 @@ fn a_failing_pass_stops_the_service_once_and_nothing_else_notices() {
     v.destroy();
     set_next_pack(v, Some(2));
     assert_consistent(&f, "after the failed pass");
+}
+
+// ---- backfill under the service ----
+
+/// An image from before the recovery bit: three packs and no rows, upgraded
+/// the real way (`enable_features`).
+fn upgraded_image_with_three_packs(f: &Fixture) -> Vec<u8> {
+    let v = &f.vol;
+    for i in 0..3u64 {
+        let ino = file(v, ROOT, &format!("n{i}"), &noise(i, 100_000));
+        pack_file_as(v, ino.0, Some(CodecId::RAW));
+    }
+    force_commit(v);
+    v.commit_now().unwrap();
+    let disk = SimDisk::from_image(f.disk.image());
+    let (store, _) = Store::open(
+        disk.clone(),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    store
+        .enable_features(CREATE_FEATURES.difference(&store.features().unwrap()))
+        .unwrap();
+    store.close().unwrap();
+    disk.image()
+}
+
+/// The background service backfills what an upgrade left unprotected in one
+/// commit, then goes idle (I-IDLE).
+#[test]
+fn a_mounted_upgraded_image_is_protected_in_one_commit_and_then_left_alone() {
+    let f = fixture_featured(false, create_features(0));
+    let image = upgraded_image_with_three_packs(&f);
+    let (disk, vol) = reopen_with(image, &f.clock, |o| {
+        o.background_squeeze = Some(background(30))
+    });
+    assert!(recovery_rows(&vol).is_empty());
+    vol.init().unwrap();
+    wait_until("a pass that commits", || {
+        background_stats(&vol).commits == 1
+    });
+    assert_eq!(recovery_rows(&vol).len(), 3);
+    let seq = committed_sequence(&vol);
+    let done = background_stats(&vol).completed;
+    wait_until("three more passes", || {
+        background_stats(&vol).completed >= done + 3
+    });
+    let s = background_stats(&vol);
+    assert_eq!((s.commits, s.interrupted, s.failed), (1, 0, false), "{s:?}");
+    assert_eq!(committed_sequence(&vol), seq);
+    vol.destroy();
+    vol.close().unwrap();
+    let r = verify_image(disk.image());
+    assert!(r.is_ok(), "{:?}", r.problems);
+}
+
+/// Q4: a pack repack leaves alone keeps nobody busy. Text stored at `Balanced`
+/// on an image at level None, most of it deleted: the first pass decides, no
+/// pass commits, and the service reports it has caught up.
+#[test]
+fn a_pack_left_alone_costs_the_service_no_commit_and_no_repeated_work() {
+    let f = fixture_configured(
+        Settings {
+            level: Level::None,
+            ..Settings::default()
+        },
+        create_features(5),
+    );
+    let v = &f.vol;
+    for i in 0..6 {
+        file(v, ROOT, &format!("t{i}"), &text(i, 40_000));
+    }
+    v.commit_now().unwrap();
+    assert_eq!(v.squeeze(&opts(Level::Balanced)).unwrap().packs, 1);
+    for i in 0..4 {
+        v.unlink(&CTX, ROOT, format!("t{i}").as_bytes()).unwrap();
+    }
+    v.commit_now().unwrap();
+    force_commit(v);
+    let (_, vol) = reopen_with(f.disk.image(), &f.clock, |o| {
+        o.background_squeeze = Some(background(30))
+    });
+    let seq = committed_sequence(&vol);
+    vol.init().unwrap();
+    wait_until("three passes", || background_stats(&vol).completed >= 3);
+    let s = background_stats(&vol);
+    assert_eq!((s.commits, s.interrupted, s.failed), (0, 0, false), "{s:?}");
+    assert_eq!(committed_sequence(&vol), seq);
+    let status = vol.background_squeeze();
+    assert!(status.caught_up, "{status:?}");
+    assert_eq!(status.totals.repack_left_alone, 1, "{status:?}");
+    assert_eq!(status.totals.repacked_chunks, 0, "{status:?}");
+    vol.destroy();
+}
+
+/// A codec that doesn't shrink anything (so packs store raw) and holds every
+/// pack until `open` is set.
+struct Gated {
+    open: Arc<AtomicBool>,
+}
+
+impl Codec for Gated {
+    fn id(&self) -> CodecId {
+        CodecId::ZSTD
+    }
+    fn name(&self) -> &'static str {
+        "gated"
+    }
+    fn score(&self, _: Class, _: Level) -> Option<u8> {
+        Some(99)
+    }
+    fn compress(&self, raw: &[u8], _: Level, _: Class) -> Result<Vec<u8>, CodecError> {
+        wait_until("the gate", || self.open.load(Ordering::Acquire));
+        Ok(raw.to_vec())
+    }
+    fn decompress(&self, stored: &[u8], _: usize) -> Result<Vec<u8>, CodecError> {
+        Ok(stored.to_vec())
+    }
+}
+
+/// I-DETERMINISTIC at the one place the rule could break it. `c` has the bytes
+/// of `a`, whose pack is left alone. When that apply happens against `c`'s plan
+/// depends on the workers, so `c` must come to the same end either way: it
+/// names `a`'s pack whether it was planned before the apply or after it. One
+/// thread applies `a` before `c` is planned (two packs in flight are all it may
+/// have, so `g` waits for `a`), and a closed gate after.
+#[test]
+fn what_a_left_alone_unit_shares_does_not_depend_on_when_it_was_planned() {
+    let run = |threads, held: bool| {
+        let f = fixture_configured(Settings::default(), create_features(5));
+        let v = &f.vol;
+        let mut cell = noise(1, 4096);
+        cell.resize(MIB, 0);
+        let a = touch(v, ROOT, "a");
+        put(v, a, 0, &cell[..4096]);
+        v.setattr(
+            &CTX,
+            a,
+            None,
+            &SetAttr {
+                size: Some(MIB as u64),
+                ..SetAttr::default()
+            },
+        )
+        .unwrap();
+        file(v, ROOT, "e", &noise(2, MIB));
+        file(v, ROOT, "g", &noise(3, MIB));
+        file(v, ROOT, "c", &cell);
+        v.commit_now().unwrap();
+        let open = Arc::new(AtomicBool::new(!held));
+        let (gate, planned) = (open.clone(), Arc::new(AtomicUsize::new(0)));
+        set_race_hook(v, move |p| {
+            if p == "squeeze:planned" && planned.fetch_add(1, Ordering::AcqRel) == 3 {
+                gate.store(true, Ordering::Release);
+            }
+        });
+        let codecs = CodecRegistry::builtin().with(Arc::new(Gated { open }));
+        let o = SqueezeOptions {
+            threads,
+            ..opts(Level::Balanced)
+        };
+        let r = squeeze_with_codecs(v, &o, &codecs).unwrap();
+        assert_eq!((r.packs, r.left_alone), (2, 2), "{r:?}");
+        force_commit(v);
+        f.disk.image()
+    };
+    assert!(run(1, false) == run(4, true), "the images differ");
+}
+
+/// A file of `cells` 1 MiB cells, a block of noise at the start of each and a
+/// hole after it, on an image at level None. Packing any of them would take 256
+/// blocks for the one it gives back.
+fn sparse_at_level_none(cells: u64) -> Fixture {
+    let f = fixture_configured(
+        Settings {
+            level: Level::None,
+            ..Settings::default()
+        },
+        create_features(5),
+    );
+    let v = &f.vol;
+    let ino = touch(v, ROOT, "sparse");
+    for c in 0..cells {
+        put(v, ino, c * MIB as u64, &noise(c, 4096));
+    }
+    v.setattr(
+        &CTX,
+        ino,
+        None,
+        &SetAttr {
+            size: Some(cells * MIB as u64),
+            ..SetAttr::default()
+        },
+    )
+    .unwrap();
+    v.commit_now().unwrap();
+    force_commit(v);
+    f
+}
+
+/// F14: a unit the growth rule leaves alone keeps nobody busy. The first pass
+/// decides, no pass commits or decides again, and the service reports it has
+/// caught up (I-IDLE).
+#[test]
+fn a_unit_left_alone_costs_the_service_no_commit_and_no_repeated_work() {
+    let f = sparse_at_level_none(8);
+    let (disk, vol) = reopen_with(f.disk.image(), &f.clock, |o| {
+        o.background_squeeze = Some(background(30))
+    });
+    let (seq, image) = (committed_sequence(&vol), disk.image());
+    vol.init().unwrap();
+    wait_until("three passes", || background_stats(&vol).completed >= 3);
+    let s = background_stats(&vol);
+    assert_eq!((s.commits, s.interrupted, s.failed), (0, 0, false), "{s:?}");
+    assert_eq!(committed_sequence(&vol), seq);
+    let status = vol.background_squeeze();
+    assert!(status.caught_up, "{status:?}");
+    assert_eq!(status.totals.left_alone, 8, "{status:?}");
+    assert_eq!(status.totals.units, 0, "{status:?}");
+    assert!(disk.image() == image, "a pass wrote something");
+    vol.destroy();
+}
+
+/// A budget spreads the reading over passes, and units left alone don't use it
+/// up: what a pass read isn't read again, so the next one gets further.
+#[test]
+fn units_left_alone_do_not_starve_the_ones_after_them() {
+    let f = sparse_at_level_none(8);
+    let (_, vol) = reopen_with(f.disk.image(), &f.clock, |o| {
+        o.background_squeeze = Some(BackgroundSqueeze {
+            pass_budget: 2 << 20,
+            ..background(30)
+        });
+    });
+    vol.init().unwrap();
+    wait_until("every unit", || {
+        vol.background_squeeze().totals.left_alone == 8
+    });
+    let s = background_stats(&vol);
+    assert!(s.completed >= 4, "{s:?}");
+    assert_eq!((s.commits, s.failed), (0, false), "{s:?}");
+    vol.destroy();
+}
+
+/// A pack that fails its read every time costs no commit of its own (I-RING):
+/// the others get their rows in one, and later passes stay quiet.
+#[test]
+fn a_pack_that_does_not_read_is_skipped_by_the_service_without_a_second_commit() {
+    let f = fixture_featured(false, create_features(0));
+    let image = upgraded_image_with_three_packs(&f);
+    let (disk, vol) = reopen_with(image, &f.clock, |o| {
+        o.background_squeeze = Some(background(30))
+    });
+    let e = pack_rows(&vol)[0].1.extent;
+    disk.fail_reads(
+        e.offset..e.offset + u64::from(e.len),
+        std::io::ErrorKind::Other,
+    );
+    vol.init().unwrap();
+    wait_until("a pass that commits", || {
+        background_stats(&vol).commits == 1
+    });
+    assert_eq!(recovery_rows(&vol).len(), 2);
+    let seq = committed_sequence(&vol);
+    let done = background_stats(&vol).completed;
+    wait_until("three more passes", || {
+        background_stats(&vol).completed >= done + 3
+    });
+    let s = background_stats(&vol);
+    assert_eq!((s.commits, s.interrupted, s.failed), (1, 0, false), "{s:?}");
+    assert_eq!(committed_sequence(&vol), seq);
+    vol.destroy();
 }

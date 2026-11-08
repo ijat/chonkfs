@@ -9,6 +9,10 @@
 //!
 //! A power cut before step 5 completes leaves the previous header intact and
 //! everything it references untouched, so opening finds the last commit.
+//!
+//! The one exception to step 1 is repair: [`Store::restore_extents`] writes
+//! an extent's exact checksummed bytes back over itself, which every root
+//! referencing those blocks agrees on.
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -58,11 +62,33 @@ pub struct OpenReport {
     pub was_clean: bool,
 }
 
+/// What [`Store::read_extent_or_blocks`] found.
+#[derive(Debug)]
+pub enum ExtentRead {
+    /// The extent's bytes, checksum verified.
+    Verified(Vec<u8>),
+    /// The extent didn't verify. `blocks` is what
+    /// [`read_extent_blocks`](Store::read_extent_blocks) returns for it
+    /// (`⌈len/4096⌉` entries, the last zero-padded, `None` where a block
+    /// couldn't be read); `error` is exactly what
+    /// [`read_extent`](Store::read_extent) returns for it, so a caller that
+    /// can't rebuild the extent hands that back unchanged.
+    Damaged {
+        /// The extent's blocks, unverified.
+        blocks: Vec<Option<Vec<u8>>>,
+        /// Why the extent didn't verify.
+        error: StoreError,
+    },
+}
+
 /// An open image.
 #[derive(Debug)]
 pub struct Store {
     backing: Box<dyn Backing>,
     writable: bool,
+    /// The state the image had when this store opened it, for
+    /// [`close_keeping_state`](Self::close_keeping_state).
+    opened_state: VolumeState,
     inner: Mutex<Inner>,
 }
 
@@ -75,6 +101,15 @@ struct Inner {
     poisoned: bool,
     /// Mirrored reads that had to fall back to the second copy.
     degraded_reads: u64,
+}
+
+fn corrupt_extent(r: &ExtentRef, problem: &'static str) -> StoreError {
+    StoreError::CorruptExtent {
+        slice_id: r.slice_id,
+        offset: r.offset,
+        len: r.len,
+        problem,
+    }
 }
 
 fn slot_offset(slot: HeaderSlot) -> u64 {
@@ -114,6 +149,7 @@ impl Store {
         let store = Self {
             backing: Box::new(backing),
             writable: true,
+            opened_state: VolumeState::Open,
             inner: Mutex::new(Inner {
                 header,
                 alloc: Allocator::empty(),
@@ -224,9 +260,11 @@ impl Store {
             bad_slots,
             was_clean: header.state == VolumeState::Clean,
         };
+        let opened_state = header.state;
         let store = Self {
             backing: Box::new(backing),
             writable: opts.writable,
+            opened_state,
             inner: Mutex::new(Inner {
                 header,
                 alloc: Allocator::empty(),
@@ -242,7 +280,20 @@ impl Store {
         {
             let mut g = store.lock()?;
             let oldest = g.header.roots.last().map_or(root.seq, |r| r.seq);
-            alloc.release(oldest)?;
+            if store.writable {
+                alloc.release(oldest)?;
+            } else {
+                // Read-only allocates nothing, so a double free in the
+                // committed list (only a crafted image has one) isn't a
+                // reason to lock the user out of the image, at any root:
+                // `check` lists it, and what it stores can be copied out.
+                // Nothing changes on any other image: the same list comes out.
+                let mut ripe = alloc.clone();
+                match ripe.release(oldest) {
+                    Ok(()) => alloc = ripe,
+                    Err(e) => warn!(error = %e, "pending frees left unreleased"),
+                }
+            }
             g.alloc = alloc;
             if store.writable {
                 store.write_header_only(&mut g, VolumeState::Open)?;
@@ -259,6 +310,34 @@ impl Store {
             self.write_header_only(&mut g, VolumeState::Clean)?;
         }
         Ok(())
+    }
+
+    /// Like [`close`](Self::close), but the closing header-only commit
+    /// records the state the image had when this store opened it (open or
+    /// clean), not "closed cleanly". For repairs (`scrub`, `rollback`): they
+    /// aren't the writer whose crash the marker reports, and clearing it would
+    /// hide that crash from `check`, the one place that shows it. A read-only
+    /// store writes nothing.
+    pub fn close_keeping_state(self) -> Result<()> {
+        if self.writable {
+            let mut g = self.lock()?;
+            self.write_header_only(&mut g, self.opened_state)?;
+        }
+        Ok(())
+    }
+
+    /// Gives up the store and returns its backing, so another store can be
+    /// opened on it without letting go of the file: a [`FileBacking`]
+    /// keeps its lock for as long as it lives. A repair checks an image
+    /// read-only, then reopens the same backing writable, and nobody can
+    /// change the image in between.
+    ///
+    /// A read-only store has written nothing. A writable one is left as a
+    /// crash leaves it (marked open), so close it instead unless that is meant.
+    ///
+    /// [`FileBacking`]: crate::FileBacking
+    pub fn into_backing(self) -> Box<dyn Backing> {
+        self.backing
     }
 
     /// Whether writes are allowed.
@@ -334,42 +413,110 @@ impl Store {
             .collect())
     }
 
-    /// Reads and verifies one extent.
-    pub fn read_extent(&self, r: &ExtentRef) -> Result<Vec<u8>> {
-        let _span = tracing::trace_span!("store.read_extent").entered();
-        let corrupt = |problem| StoreError::CorruptExtent {
-            slice_id: r.slice_id,
-            offset: r.offset,
-            len: r.len,
-            problem,
-        };
+    /// Checks that `r` names a block-aligned range inside this image's data
+    /// area. An extent pointer is untrusted, so every reader runs this before
+    /// it allocates or reads.
+    fn check_extent(&self, r: &ExtentRef) -> Result<()> {
         if r.slice_id != SLICE_ID {
-            return Err(corrupt("unknown slice"));
+            return Err(corrupt_extent(r, "unknown slice"));
         }
         if r.offset < DATA_START || !r.offset.is_multiple_of(BLOCK_SIZE) {
-            return Err(corrupt("misaligned or inside the header area"));
+            return Err(corrupt_extent(r, "misaligned or inside the header area"));
         }
-        // Before allocating: an extent pointer is untrusted, and one claiming
-        // up to 4 GiB must not cost more than the image actually holds.
+        // Before allocating: one claiming up to 4 GiB must not cost more than
+        // the image actually holds.
         let image_end = self.backing.len()?;
         if r.offset
             .checked_add(u64::from(r.len))
             .is_none_or(|end| end > image_end)
         {
-            return Err(corrupt("beyond the end of the image"));
+            return Err(corrupt_extent(r, "beyond the end of the image"));
         }
+        Ok(())
+    }
+
+    /// Reads and verifies one extent.
+    pub fn read_extent(&self, r: &ExtentRef) -> Result<Vec<u8>> {
+        let _span = tracing::trace_span!("store.read_extent").entered();
+        self.check_extent(r)?;
+        let buf = self.read_unverified(r)?;
+        if Checksum::of(&buf) != r.checksum {
+            return Err(corrupt_extent(r, "checksum mismatch"));
+        }
+        Ok(buf)
+    }
+
+    /// Reads an extent once, for a reader that can repair it: verified
+    /// bytes, or the extent's blocks and the error [`read_extent`](Self::read_extent)
+    /// gives. Bounds failures are `Err`, as for `read_extent`.
+    ///
+    /// On a checksum mismatch the blocks are cut from the buffer already read,
+    /// so a damaged extent costs one read, not two (a self-healing reader's
+    /// bytes per extent stay bounded). Only after a read error are the blocks
+    /// read one by one, to get past the bad one.
+    pub fn read_extent_or_blocks(&self, r: &ExtentRef) -> Result<ExtentRead> {
+        let _span = tracing::trace_span!("store.read_extent_or_blocks").entered();
+        self.check_extent(r)?;
+        match self.read_unverified(r) {
+            Ok(buf) if Checksum::of(&buf) == r.checksum => Ok(ExtentRead::Verified(buf)),
+            Ok(buf) => {
+                let block = BLOCK_SIZE as usize;
+                let blocks = buf
+                    .chunks(block)
+                    .map(|c| {
+                        let mut b = c.to_vec();
+                        b.resize(block, 0);
+                        Some(b)
+                    })
+                    .collect();
+                Ok(ExtentRead::Damaged {
+                    blocks,
+                    error: corrupt_extent(r, "checksum mismatch"),
+                })
+            }
+            Err(error) => Ok(ExtentRead::Damaged {
+                blocks: self.read_extent_blocks(r)?,
+                error,
+            }),
+        }
+    }
+
+    /// The `len` bytes of an extent that passed [`check_extent`](Self::check_extent),
+    /// unverified.
+    fn read_unverified(&self, r: &ExtentRef) -> Result<Vec<u8>> {
         let mut buf = vec![0; r.len as usize];
         self.backing.read_at(r.offset, &mut buf).map_err(|e| {
             if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                corrupt("beyond the end of the image")
+                corrupt_extent(r, "beyond the end of the image")
             } else {
                 e.into()
             }
         })?;
-        if Checksum::of(&buf) != r.checksum {
-            return Err(corrupt("checksum mismatch"));
-        }
         Ok(buf)
+    }
+
+    /// Reads an extent block by block without verifying its checksum, for
+    /// recovery: a block that can't be read is `None` and the rest still come
+    /// back, so a caller can rebuild around the hole. `⌈len/4096⌉` entries; the
+    /// last is zero-padded in memory (only the bytes up to `len` are read, so
+    /// rot in the on-disk padding can't reach the caller). Corrupt blocks are
+    /// returned as they are. The bounds checks are `read_extent`'s.
+    pub fn read_extent_blocks(&self, r: &ExtentRef) -> Result<Vec<Option<Vec<u8>>>> {
+        let _span = tracing::trace_span!("store.read_extent_blocks").entered();
+        self.check_extent(r)?;
+        let block = BLOCK_SIZE as usize;
+        let len = r.len as usize;
+        Ok((0..len.div_ceil(block))
+            .map(|i| {
+                let start = i * block;
+                let take = (len - start).min(block);
+                let mut buf = vec![0; block];
+                self.backing
+                    .read_at(r.offset + start as u64, &mut buf[..take])
+                    .ok()
+                    .map(|()| buf)
+            })
+            .collect())
     }
 
     /// Reads a mirrored structure, falling back to the second copy.
@@ -474,10 +621,26 @@ impl Store {
 
     /// Releases an extent. Its space is reused only after every root that
     /// may still reference it has left the rollback ring.
+    ///
+    /// An extent over space that is free or waiting for the ring is refused
+    /// with [`StoreError::AllocatorCorrupt`], changing nothing: only a crafted
+    /// row asks for that. A caller may log it and go on, as the space is free
+    /// either way.
     pub fn free(&self, r: &ExtentRef) -> Result<()> {
         let mut g = self.lock_writable()?;
         let freed_in = g.header.sequence + 1;
         g.alloc.free(r.offset, u64::from(r.len), freed_in)
+    }
+
+    /// Like [`free`](Self::free) with no check: leaves the double free in the
+    /// pending list that an image from an older build or a crafted file can
+    /// arrive with, which `free` no longer produces.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn free_unchecked(&self, r: &ExtentRef) -> Result<()> {
+        let mut g = self.lock_writable()?;
+        let freed_in = g.header.sequence + 1;
+        g.alloc.free_unchecked(r.offset, u64::from(r.len), freed_in);
+        Ok(())
     }
 
     /// Releases both copies of a mirrored structure.
@@ -528,6 +691,130 @@ impl Store {
         // root includes, so no root left in the ring references it.
         g.alloc.release(newest.seq)?;
         Ok(dropped)
+    }
+
+    /// Writes the exact bytes of existing extents back in place: the one
+    /// overwrite in the format, for repairing a damaged copy from a good one
+    /// or from recovery data.
+    ///
+    /// Sound because a range is reused only once no root in the ring
+    /// references it any more (deferred frees, FORMAT.md → Commit): every root
+    /// that references a block references the same extent there, so writing
+    /// bytes that match that extent's checksum is right for all of them, and
+    /// a power cut mid-write leaves each block old or new, never anything a
+    /// root doesn't expect. The caller must have established that `r` is an
+    /// extent some root references and that no other live extent overlaps it;
+    /// the store can't see which extents are live.
+    ///
+    /// Before writing anything, every item is checked: the store is writable
+    /// and not poisoned, the ref passes the readers' bounds check, `data` has
+    /// the ref's length (at least 1) and checksum, the extent's whole blocks
+    /// lie below `data_end` and over no free range (pending ranges are
+    /// allowed: older roots' structures live there), and no two items' blocks
+    /// overlap. Any failure is [`StoreError::RestoreRefused`] (or `ReadOnly`
+    /// / `Poisoned`) and nothing is written. Then each item is written,
+    /// zero-padded to its block end as its writer wrote it, and one barrier
+    /// makes the batch durable. A failed write or barrier poisons the store;
+    /// the image is then as a power cut would leave it, which is safe for the
+    /// reason above. Callers bound a batch's size.
+    pub fn restore_extents(&self, items: &[(ExtentRef, Vec<u8>)]) -> Result<()> {
+        let _span = tracing::trace_span!("store.restore_extents").entered();
+        // Held to the end of the writes, so nothing allocates over a checked range.
+        let mut g = self.lock_writable()?;
+        let data_end = g.alloc.data_end();
+        let mut spans = Vec::with_capacity(items.len());
+        for (r, data) in items {
+            let refuse = |reason| StoreError::RestoreRefused {
+                offset: r.offset,
+                len: r.len,
+                reason,
+            };
+            self.check_extent(r).map_err(|e| match e {
+                StoreError::CorruptExtent { problem, .. } => refuse(problem),
+                other => other,
+            })?;
+            if r.len == 0 {
+                return Err(refuse("empty extent"));
+            }
+            if data.len() != r.len as usize {
+                return Err(refuse("data length differs from the extent's"));
+            }
+            if Checksum::of(data) != r.checksum {
+                return Err(refuse("data doesn't match the extent's checksum"));
+            }
+            let end = r
+                .offset
+                .checked_add(blocks_for(u64::from(r.len)))
+                .filter(|&end| end <= data_end)
+                .ok_or_else(|| refuse("extent reaches past the extent area"))?;
+            if g.alloc.overlaps_free(r.offset, end) {
+                return Err(refuse("extent lies over free space"));
+            }
+            spans.push((r.offset, end, r.len));
+        }
+        spans.sort_unstable();
+        if let Some(w) = spans.windows(2).find(|w| w[1].0 < w[0].1) {
+            return Err(StoreError::RestoreRefused {
+                offset: w[1].0,
+                len: w[1].2,
+                reason: "overlaps another extent of the batch",
+            });
+        }
+        if items.is_empty() {
+            return Ok(());
+        }
+        let res = items
+            .iter()
+            .try_for_each(|(r, data)| self.write_at_padded(r.offset, data).map(|_| ()))
+            .and_then(|()| Ok(self.backing.sync()?));
+        if res.is_err() {
+            g.poisoned = true;
+        } else {
+            debug!(items = items.len(), "restored extents in place");
+        }
+        res
+    }
+
+    /// Writes the current header as the tail copy at the newest root's
+    /// `data_end`, makes it durable, then trims the file to just past it.
+    ///
+    /// For repairs: the tail copy is the last resort when both start slots are
+    /// lost, so one that doesn't decode is rewritten, and after a writable
+    /// rollback the dropped commits' tail (and the space past the root) must
+    /// go, or losing A and B later would bring those roots back. With no root
+    /// there is nothing to describe and nothing is written. Refused while
+    /// uncommitted extents lie past the root's `data_end`: the tail would
+    /// overwrite them.
+    pub fn rewrite_tail(&self) -> Result<()> {
+        let mut g = self.lock_writable()?;
+        let Some(root) = g.header.current_root().copied() else {
+            return Ok(());
+        };
+        if g.alloc.data_end() != root.data_end {
+            return Err(StoreError::RestoreRefused {
+                offset: root.data_end,
+                len: HEADER_SIZE as u32,
+                reason: "uncommitted extents past the newest root",
+            });
+        }
+        let mut header = g.header.clone();
+        header.slot = HeaderSlot::Tail;
+        let bytes = header.encode()?;
+        let file_end = root.data_end + HEADER_SIZE as u64;
+        let res = (|| -> std::io::Result<()> {
+            self.backing.write_at(root.data_end, &bytes)?;
+            self.backing.sync()?;
+            // Only now: until the new tail is durable, the old one is the
+            // last resort.
+            if self.backing.len()? > file_end {
+                self.backing.set_len(file_end)?;
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            g.poisoned = true;
+        }
+        Ok(res?)
     }
 
     /// Makes everything written so far durable and `meta` the new metadata
@@ -867,6 +1154,103 @@ mod tests {
         );
     }
 
+    /// A second free of a range is refused where it is asked for, so the ring
+    /// turns over it: no commit fails, and every open works.
+    #[test]
+    fn a_refused_double_free_leaves_the_image_writable_through_the_ring() {
+        let (disk, store) = new_store();
+        let e = store.write_extent(&[1; 5000]).unwrap();
+        store.commit(None).unwrap();
+        store.free(&e).unwrap();
+        assert!(matches!(
+            store.free(&e),
+            Err(StoreError::AllocatorCorrupt(_))
+        ));
+        for _ in 0..=ROOT_RING_LEN {
+            store.commit(None).unwrap();
+        }
+        for writable in [false, true] {
+            let opts = OpenOptions {
+                writable,
+                rollback: 0,
+            };
+            Store::open(SimDisk::from_image(disk.image()), opts).unwrap();
+        }
+    }
+
+    /// An image that arrives with one range twice in its pending list, and a
+    /// commit for every slot of the ring until the second free ripens.
+    fn image_with_a_double_free() -> (Vec<u8>, ExtentRef) {
+        let (disk, store) = new_store();
+        let e = store.write_extent(&[1; 5000]).unwrap();
+        store.commit(None).unwrap();
+        store.free(&e).unwrap();
+        store.free_unchecked(&e).unwrap();
+        let mut commits = 0;
+        while store.commit(None).is_ok() {
+            commits += 1;
+            assert!(commits <= ROOT_RING_LEN, "the ring turned, nothing failed");
+        }
+        (disk.image(), e)
+    }
+
+    #[test]
+    fn a_double_free_leaves_every_root_open_read_only_and_refuses_writers() {
+        let (image, e) = image_with_a_double_free();
+        let open = |writable, rollback| {
+            Store::open(
+                SimDisk::from_image(image.clone()),
+                OpenOptions { writable, rollback },
+            )
+        };
+        let (newest, _) = open(false, 0).unwrap();
+        let roots = newest.header().unwrap().roots.len();
+        assert_eq!(roots, ROOT_RING_LEN, "every root holds the duplicate");
+        for rollback in 0..roots {
+            let (store, _) = open(false, rollback).unwrap();
+            assert_eq!(store.read_extent(&e).unwrap(), vec![1; 5000]);
+            let held = store.alloc_state().unwrap().pending;
+            assert!(
+                held.iter().filter(|p| p.range.offset == e.offset).count() >= 2,
+                "root {rollback} doesn't show the duplicate: {held:?}"
+            );
+        }
+        assert!(matches!(
+            open(true, 0).map(|_| ()),
+            Err(StoreError::AllocatorCorrupt(_))
+        ));
+    }
+
+    /// What a read-only open reports doesn't depend on the double-free
+    /// handling: ripe frees are free, as a writable open has them.
+    #[test]
+    fn read_only_opens_still_release_ripe_frees() {
+        let (disk, store) = new_store();
+        let e = store.write_extent(&[1; 5000]).unwrap();
+        store.write_extent(&[2; 10]).unwrap();
+        store.commit(None).unwrap();
+        store.free(&e).unwrap();
+        for _ in 0..=ROOT_RING_LEN {
+            store.commit(None).unwrap();
+        }
+        let free = store.free_bytes().unwrap();
+        assert!(free >= 8192, "{free}");
+        let image = disk.image();
+        let opened = |writable| {
+            let (s, _) = Store::open(
+                SimDisk::from_image(image.clone()),
+                OpenOptions {
+                    writable,
+                    rollback: 0,
+                },
+            )
+            .unwrap();
+            (s.free_bytes().unwrap(), s.alloc_state().unwrap())
+        };
+        assert_eq!(opened(false), opened(true));
+        assert_eq!(opened(false).0, free);
+    }
+
     fn packed() -> FeatureSet {
         chonkfs_format::CREATE_FEATURES
     }
@@ -914,7 +1298,7 @@ mod tests {
                 ..FeatureSet::default()
             },
             FeatureSet {
-                ro_compat: 1,
+                ro_compat: 1 << 1,
                 ..FeatureSet::default()
             },
         ] {
@@ -1364,5 +1748,509 @@ mod tests {
         // root now ends past the file.
         let err = Store::open(SimDisk::from_image(image), OpenOptions::default()).unwrap_err();
         assert!(matches!(err, StoreError::Truncated { .. }), "{err}");
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8 + 1).collect()
+    }
+
+    #[test]
+    fn blocks_cover_the_extent_and_pad_the_last() {
+        let (_, store) = new_store();
+        for len in [1usize, 4095, 4096, 4097, 8192, 10_000] {
+            let data = pattern(len);
+            let r = store.write_extent(&data).unwrap();
+            let blocks = store.read_extent_blocks(&r).unwrap();
+            assert_eq!(blocks.len(), len.div_ceil(4096), "len {len}");
+            let joined: Vec<u8> = blocks
+                .iter()
+                .flat_map(|b| {
+                    let b = b.as_ref().unwrap();
+                    assert_eq!(b.len(), 4096);
+                    b.iter().copied()
+                })
+                .collect();
+            assert_eq!(&joined[..len], &data[..], "len {len}");
+            assert!(joined[len..].iter().all(|&b| b == 0), "len {len}");
+        }
+    }
+
+    #[test]
+    fn the_last_block_is_zero_padded_over_nonzero_disk_bytes() {
+        let (disk, store) = new_store();
+        let r = store.write_extent(&pattern(4097)).unwrap();
+        disk.write_at(r.offset + 4097, &[0xEE; 100]).unwrap();
+        let blocks = store.read_extent_blocks(&r).unwrap();
+        let last = blocks[1].as_ref().unwrap();
+        assert_eq!(last[0], pattern(4097)[4096]);
+        assert!(last[1..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn an_io_error_blanks_only_its_block() {
+        let (disk, store) = new_store();
+        let r = store.write_extent(&pattern(3 * 4096 + 7)).unwrap();
+        let second = r.offset + 4096;
+        disk.fail_reads(second + 10..second + 11, ErrorKind::Other);
+        let blocks = store.read_extent_blocks(&r).unwrap();
+        let present: Vec<bool> = blocks.iter().map(Option::is_some).collect();
+        assert_eq!(present, [true, false, true, true]);
+        disk.clear_read_faults();
+        assert!(
+            store
+                .read_extent_blocks(&r)
+                .unwrap()
+                .iter()
+                .all(Option::is_some)
+        );
+    }
+
+    #[test]
+    fn a_short_read_blanks_its_block() {
+        let (disk, store) = new_store();
+        let r = store.write_extent(&pattern(2 * 4096)).unwrap();
+        disk.fail_reads(r.offset + 4096..u64::MAX, ErrorKind::UnexpectedEof);
+        let blocks = store.read_extent_blocks(&r).unwrap();
+        assert!(blocks[0].is_some() && blocks[1].is_none());
+    }
+
+    #[test]
+    fn a_corrupt_block_is_returned_as_it_is() {
+        let (disk, store) = new_store();
+        let data = pattern(2 * 4096);
+        let r = store.write_extent(&data).unwrap();
+        disk.write_at(r.offset + 5, &[0]).unwrap();
+        let blocks = store.read_extent_blocks(&r).unwrap();
+        assert_eq!(blocks[0].as_ref().unwrap()[5], 0);
+        assert_eq!(blocks[1].as_deref(), Some(&data[4096..]));
+        assert!(store.read_extent(&r).is_err());
+    }
+
+    #[test]
+    fn blocks_refuse_what_read_extent_refuses_with_the_same_message() {
+        let (_, store) = new_store();
+        let good = store.write_extent(&pattern(5000)).unwrap();
+        let image_end = store.backing.len().unwrap();
+        let bad = [
+            ExtentRef {
+                slice_id: 1,
+                ..good
+            },
+            ExtentRef { offset: 0, ..good },
+            ExtentRef {
+                offset: DATA_START - BLOCK_SIZE,
+                ..good
+            },
+            ExtentRef {
+                offset: good.offset + 1,
+                ..good
+            },
+            ExtentRef {
+                offset: image_end,
+                ..good
+            },
+            ExtentRef {
+                len: u32::MAX,
+                ..good
+            },
+            ExtentRef {
+                offset: u64::MAX - 4095,
+                ..good
+            },
+        ];
+        for r in bad {
+            let a = store.read_extent(&r).unwrap_err().to_string();
+            let b = store.read_extent_blocks(&r).unwrap_err().to_string();
+            assert_eq!(a, b, "{r:?}");
+            assert!(a.contains("extent"), "{a}");
+        }
+    }
+
+    mod repair {
+        use super::*;
+
+        /// Items for one `restore_extents` call.
+        type Batch = Vec<(ExtentRef, Vec<u8>)>;
+
+        fn payload(n: usize) -> Vec<u8> {
+            (0..n).map(|i| (i * 31 % 251) as u8).collect()
+        }
+
+        /// A closed image with a 5000-byte extent and a mirrored metadata
+        /// root, committed twice so the ring holds an older root.
+        fn image() -> (Vec<u8>, ExtentRef, MirrorRef) {
+            let (disk, store) = new_store();
+            let e = store.write_extent(&payload(5000)).unwrap();
+            let m = store.write_mirrored(&payload(300)).unwrap();
+            store.commit(Some(m)).unwrap();
+            store.commit(Some(m)).unwrap();
+            store.close().unwrap();
+            (disk.image(), e, m)
+        }
+
+        fn open(image: Vec<u8>, writable: bool, rollback: usize) -> (Arc<SimDisk>, Store) {
+            let disk = SimDisk::from_image(image);
+            let (store, _) = Store::open(disk.clone(), OpenOptions { writable, rollback }).unwrap();
+            (disk, store)
+        }
+
+        fn flipped(image: &[u8], at: u64) -> Vec<u8> {
+            let mut img = image.to_vec();
+            img[at as usize] ^= 0xff;
+            img
+        }
+
+        /// `restore_extents` fails with `RestoreRefused` naming `reason`, and
+        /// the disk sees no mutating call.
+        fn assert_refused(
+            disk: &SimDisk,
+            store: &Store,
+            items: &[(ExtentRef, Vec<u8>)],
+            reason: &str,
+        ) {
+            let (ops, bytes) = (disk.ops(), disk.image());
+            match store.restore_extents(items) {
+                Err(StoreError::RestoreRefused { reason: got, .. }) => {
+                    assert!(got.contains(reason), "{got:?} doesn't say {reason:?}")
+                }
+                other => panic!("expected a refusal ({reason}), got {other:?}"),
+            }
+            assert_eq!(disk.ops(), ops);
+            assert_eq!(disk.image(), bytes);
+        }
+
+        #[test]
+        fn a_restored_extent_is_byte_identical_whole_blocks_included() {
+            let (good, e, _) = image();
+            // One byte of data and one of the padding behind it.
+            let bad = flipped(&flipped(&good, e.offset + 1234), e.offset + 5000 + 10);
+            let (disk, store) = open(bad, true, 0);
+            assert!(store.read_extent(&e).is_err());
+            store.restore_extents(&[(e, payload(5000))]).unwrap();
+            assert_eq!(store.read_extent(&e).unwrap(), payload(5000));
+            // Only the header slots differ: the writable open's own commit.
+            assert_eq!(
+                disk.image()[DATA_START as usize..],
+                good[DATA_START as usize..]
+            );
+        }
+
+        #[test]
+        fn each_refusal_writes_nothing() {
+            let (good, e, m) = image();
+            let (disk, store) = open(good, true, 0);
+            let data = payload(5000);
+            let end = store.data_end().unwrap();
+            let mut wrong = data.clone();
+            wrong[7] ^= 1;
+            let cases: Vec<(Batch, &str)> = vec![
+                (
+                    vec![(
+                        ExtentRef {
+                            offset: e.offset + 1,
+                            ..e
+                        },
+                        data.clone(),
+                    )],
+                    "misaligned",
+                ),
+                (
+                    vec![(ExtentRef { offset: 0, ..e }, data.clone())],
+                    "header area",
+                ),
+                (
+                    vec![(
+                        ExtentRef {
+                            offset: u64::MAX - 4095,
+                            ..e
+                        },
+                        data.clone(),
+                    )],
+                    "beyond the end",
+                ),
+                (
+                    vec![(ExtentRef { slice_id: 1, ..e }, data.clone())],
+                    "unknown slice",
+                ),
+                (
+                    vec![(
+                        ExtentRef {
+                            len: 0,
+                            checksum: Checksum::of(&[]),
+                            ..e
+                        },
+                        Vec::new(),
+                    )],
+                    "empty",
+                ),
+                (vec![(e, data[..4999].to_vec())], "length"),
+                (vec![(e, wrong)], "checksum"),
+                (
+                    // Inside the file (the tail copy), but past the extent area.
+                    vec![(
+                        ExtentRef {
+                            offset: end,
+                            len: 100,
+                            checksum: Checksum::of(&data[..100]),
+                            ..e
+                        },
+                        data[..100].to_vec(),
+                    )],
+                    "past the extent area",
+                ),
+                (
+                    vec![(e, data.clone()), (e, data.clone())],
+                    "overlaps another",
+                ),
+                (
+                    // A good item first: the whole batch is refused.
+                    vec![(e, data.clone()), (m.copies[0], payload(299))],
+                    "length",
+                ),
+            ];
+            for (items, reason) in &cases {
+                assert_refused(&disk, &store, items, reason);
+            }
+        }
+
+        #[test]
+        fn read_only_and_poisoned_stores_refuse() {
+            let (good, e, _) = image();
+            let (disk, store) = open(good.clone(), false, 0);
+            assert!(matches!(
+                store.restore_extents(&[(e, payload(5000))]),
+                Err(StoreError::ReadOnly)
+            ));
+            assert!(matches!(store.rewrite_tail(), Err(StoreError::ReadOnly)));
+            assert_eq!(disk.ops(), 0);
+
+            let (disk, store) = open(good, true, 0);
+            disk.fail_write(0, ErrorKind::Other);
+            store.commit(None).unwrap_err();
+            let ops = disk.ops();
+            assert!(matches!(
+                store.restore_extents(&[(e, payload(5000))]),
+                Err(StoreError::Poisoned)
+            ));
+            assert_eq!(disk.ops(), ops);
+        }
+
+        #[test]
+        fn a_failed_restore_write_poisons_the_store() {
+            let (good, e, _) = image();
+            let (disk, store) = open(good, true, 0);
+            disk.fail_write(0, ErrorKind::Other);
+            store.restore_extents(&[(e, payload(5000))]).unwrap_err();
+            assert!(matches!(store.commit(None), Err(StoreError::Poisoned)));
+        }
+
+        /// An older root's allocator copy lies in pending space: restoring it
+        /// is what keeps rollback roots repairable.
+        #[test]
+        fn a_pending_range_restores() {
+            let (good, _, _) = image();
+            let (_, newest) = open(good.clone(), false, 0);
+            let older = newest.header().unwrap().roots[1].alloc;
+            let [a, b] = older.copies;
+            let bad = flipped(&good, a.offset + 3);
+            let (disk, store) = open(bad, true, 0);
+            let pending = store.alloc_state().unwrap().pending;
+            assert!(
+                pending.iter().any(|p| p.range.offset == a.offset),
+                "{pending:?}"
+            );
+            let data = store.read_extent(&b).unwrap();
+            store.restore_extents(&[(a, data)]).unwrap();
+            store.close().unwrap();
+            let (_, old) = open(disk.image(), false, 1);
+            assert_eq!(old.read_extent(&a).unwrap(), old.read_extent(&b).unwrap());
+        }
+
+        #[test]
+        fn a_free_range_is_refused() {
+            let (disk, store) = new_store();
+            let hole = store.write_extent(&payload(50_000)).unwrap();
+            store.write_extent(&[2; 100]).unwrap();
+            store.commit(None).unwrap();
+            store.free(&hole).unwrap();
+            for _ in 0..=ROOT_RING_LEN {
+                store.commit(None).unwrap();
+            }
+            store.close().unwrap();
+            let (disk2, store) = open(disk.image(), true, 0);
+            let gap = store.alloc_state().unwrap().free[0];
+            // A ref that would pass every other check, over the gap's last block.
+            let data = payload(100);
+            let r = ExtentRef {
+                slice_id: SLICE_ID,
+                offset: gap.offset + gap.len - BLOCK_SIZE,
+                len: 100,
+                checksum: Checksum::of(&data),
+            };
+            assert_refused(&disk2, &store, &[(r, data)], "free space");
+        }
+
+        #[test]
+        fn read_extent_or_blocks_reads_a_damaged_extent_once() {
+            let (good, e, _) = image();
+            let (disk, store) = open(good.clone(), false, 0);
+            assert!(matches!(
+                store.read_extent_or_blocks(&e).unwrap(),
+                ExtentRead::Verified(d) if d == payload(5000)
+            ));
+
+            let bad = flipped(&good, e.offset + 4100);
+            let (disk2, store2) = open(bad.clone(), false, 0);
+            let before = disk2.read_bytes();
+            let ExtentRead::Damaged { blocks, error } = store2.read_extent_or_blocks(&e).unwrap()
+            else {
+                panic!("damage not seen")
+            };
+            assert_eq!(disk2.read_bytes() - before, u64::from(e.len), "one read");
+            let at = e.offset as usize;
+            let mut second = bad[at + 4096..at + 5000].to_vec();
+            second.resize(4096, 0);
+            assert_eq!(
+                blocks,
+                vec![Some(bad[at..at + 4096].to_vec()), Some(second)]
+            );
+            assert_eq!(
+                error.to_string(),
+                store2.read_extent(&e).unwrap_err().to_string()
+            );
+            assert!(matches!(error, StoreError::CorruptExtent { .. }));
+
+            // A bad sector: the blocks are read one by one around it.
+            disk.fail_reads(e.offset + 4096..e.offset + 4097, ErrorKind::Other);
+            let ExtentRead::Damaged { blocks, error } = store.read_extent_or_blocks(&e).unwrap()
+            else {
+                panic!("read error not seen")
+            };
+            assert_eq!(blocks.len(), 2);
+            assert_eq!(blocks[0].as_deref(), Some(&good[at..at + 4096]));
+            assert_eq!(blocks[1], None);
+            assert!(matches!(error, StoreError::Io(_)));
+            assert_eq!(
+                error.to_string(),
+                store.read_extent(&e).unwrap_err().to_string()
+            );
+
+            // Bounds failures stay errors.
+            let past = ExtentRef {
+                offset: u64::MAX - 4095,
+                ..e
+            };
+            assert!(store.read_extent_or_blocks(&past).is_err());
+        }
+
+        #[test]
+        fn rewrite_tail_after_a_writable_rollback_drops_the_newer_tail() {
+            let (disk, store) = new_store();
+            store.commit(None).unwrap();
+            for i in 0..3u8 {
+                store.write_extent(&[i; 50_000]).unwrap();
+                store.commit(None).unwrap();
+            }
+            store.close().unwrap();
+            let long = disk.image().len() as u64;
+            let (disk, store) = open(disk.image(), true, 2);
+            let end = store.data_end().unwrap();
+            assert!(end + (HEADER_SIZE as u64) < long, "{end} {long}");
+            store.rewrite_tail().unwrap();
+            let seq = store.header().unwrap().sequence;
+            let copies = store.header_copies().unwrap();
+            assert_eq!(copies[2], (HeaderSlot::Tail, Ok(seq)), "{copies:?}");
+            assert_eq!(disk.image().len() as u64, end + HEADER_SIZE as u64);
+            store.close_keeping_state().unwrap();
+            let (_, reopened) = open(disk.image(), false, 0);
+            assert_eq!(reopened.data_end().unwrap(), end);
+        }
+
+        #[test]
+        fn rewrite_tail_refuses_over_uncommitted_extents() {
+            let (good, _, _) = image();
+            let (disk, store) = open(good, true, 0);
+            store.write_extent(&[1; 10]).unwrap();
+            let ops = disk.ops();
+            assert!(matches!(
+                store.rewrite_tail(),
+                Err(StoreError::RestoreRefused { .. })
+            ));
+            assert_eq!(disk.ops(), ops);
+        }
+
+        #[test]
+        fn close_keeping_state_keeps_open_and_clean() {
+            // Open: a writer that never closed.
+            let (disk, store) = new_store();
+            store.commit(None).unwrap();
+            drop(store);
+            let (crashed, report) = open_report(disk.image(), true);
+            assert!(!report.was_clean);
+            let crashed_disk = crashed.0;
+            crashed.1.close_keeping_state().unwrap();
+            assert!(!open_report(crashed_disk.image(), false).1.was_clean);
+
+            let (good, _, _) = image();
+            let ((disk, store), report) = open_report(good.clone(), true);
+            assert!(report.was_clean);
+            store.close_keeping_state().unwrap();
+            assert!(open_report(disk.image(), false).1.was_clean);
+
+            let (disk, store) = open(good, false, 0);
+            store.close_keeping_state().unwrap();
+            assert_eq!(disk.ops(), 0);
+        }
+
+        fn open_report(image: Vec<u8>, writable: bool) -> ((Arc<SimDisk>, Store), OpenReport) {
+            let disk = SimDisk::from_image(image);
+            let (store, report) = Store::open(
+                disk.clone(),
+                OpenOptions {
+                    writable,
+                    rollback: 0,
+                },
+            )
+            .unwrap();
+            ((disk, store), report)
+        }
+
+        /// The repair hand-over: the exclusive lock of the first open is held
+        /// through a read-only pass and the writable reopen, and the read-only
+        /// pass writes nothing.
+        #[test]
+        fn a_handed_over_backing_keeps_the_lock_and_the_bytes() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.chonk");
+            let store = Store::create(
+                FileBacking::create(&path).unwrap(),
+                CreateOptions::default(),
+            )
+            .unwrap();
+            store.write_extent(&payload(9000)).unwrap();
+            store.commit(None).unwrap();
+            store.close().unwrap();
+            let before = std::fs::read(&path).unwrap();
+            let locked = || matches!(FileBacking::open(&path, false), Err(StoreError::Locked));
+
+            let backing = FileBacking::open(&path, true).unwrap();
+            let (ro, _) = Store::open(backing, OpenOptions::default()).unwrap();
+            ro.header_copies().unwrap();
+            assert!(locked());
+            let backing = ro.into_backing();
+            assert_eq!(std::fs::read(&path).unwrap(), before, "read-only wrote");
+            assert!(locked());
+            let (rw, _) = Store::open(
+                backing,
+                OpenOptions {
+                    writable: true,
+                    rollback: 0,
+                },
+            )
+            .unwrap();
+            assert!(locked());
+            rw.close_keeping_state().unwrap();
+            assert!(!locked());
+        }
     }
 }

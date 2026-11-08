@@ -5,8 +5,8 @@
 //! cold ones into chunks of solid, compressed packs (kind-2 mappings), shares
 //! identical chunks, and turns all-zero ranges into holes. It changes no
 //! inode, directory entry, extended attribute or symlink row and no file's
-//! content (I-COHERENT); only `fs.extmap`, `fs.chunk`, `fs.pack` and
-//! `next_pack` change.
+//! content (I-COHERENT); only `fs.extmap`, `fs.chunk`, `fs.pack`,
+//! `fs.recovery` and `next_pack` change.
 //!
 //! One coordinator (the caller's thread) does everything but compression:
 //! - `scan`: regular, linked, cold files in inode order, and their *units*: the
@@ -15,35 +15,61 @@
 //! - `plan`: per unit, its bytes and rows from one snapshot, then a hole, a
 //!   reference to an existing (verified) chunk, to a chunk of this pass, or new
 //!   bytes for a pack (small files share a solid pack per detected class);
-//! - `worker`: N threads compress each pack and prove it decodes back;
+//! - `worker`: N threads compress each pack, prove it decodes back, and
+//!   compute its parity;
 //! - `apply`: results apply strictly in submission order (so the image doesn't
 //!   depend on the thread count, I-DETERMINISTIC), each in one short epoch
 //!   section that re-checks every row it replaces (C-CAS).
 //!
 //! Concurrency with live operations (lock order in `locks.rs`): nothing is
 //! held while reading, hashing or compressing. An apply takes the epoch read
-//! lock, writes its pack, takes the stripe locks of its files in ascending
-//! order (the stripes writers and truncates hold from planning to commit, so
-//! no writer sees its rows change under it), then runs one transaction that
-//! compares every row and the file's inode with the plan and skips any file
-//! that differs: the user's change always wins, and the unit is retried by a
-//! later pass. Changes set `bg_dirty`, never arm the committer; the engine
-//! commits every `commit_every` input bytes and once at the end, and only if
-//! it changed something (I-RING, I-IDLE).
+//! lock and the stripe locks of its files in ascending order (the stripes
+//! writers and truncates hold from planning to commit, so no writer sees its
+//! rows change under it), then runs one transaction that compares every row
+//! and the file's inode with the plan and skips any file that differs: the
+//! user's change always wins, and the unit is retried by a later pass. Only
+//! then does it write its pack and parity, inside the transaction. Changes set
+//! `bg_dirty`, never arm the committer; the engine commits every `commit_every`
+//! input bytes and once at the end, and only if it changed something (I-RING,
+//! I-IDLE).
+//!
+//! A pack is written only if it takes no more blocks than the rows it replaces
+//! give back (the growth rule, `apply::gives_back`). A unit is read whole, so its
+//! pack holds its holes as zeros and its kind-2 rows as decoded bytes, while only
+//! its raw rows and the chunks it takes to no references go: left to run, a
+//! sparse file at level None grew 172 times, and a raw block beside a row naming
+//! a shared chunk wrote 1 MiB per 4 KiB of image, on images `check` calls clean.
+//! The rule compares blocks, parity aside, on the rows of the apply's own
+//! transaction, and only blocks in use when the pass began count: a pack written
+//! a moment ago must not pay for the next (`claimed::PassStart`). A unit it
+//! leaves alone writes nothing and commits nothing, and isn't read again until
+//! its rows change or the volume reopens (`plan`, `memo`). Bytes appended to a
+//! cell whose chunk another file shares stay raw until that file lets go of it.
+//! Measured, with what stays open: DECISIONS.md, "M5 M2".
 //!
 //! After the files, `repack` moves the live chunks of packs that are at most
 //! half live into new packs, through the same workers and in-order applies.
+//! Then `backfill` gives parity to the packs that have none or whose row no
+//! longer binds; a pass with nothing to backfill changes nothing.
+//!
+//! A pass claims every extent it could count as freed before it writes
+//! anything, and rows that share a block end it with `Corrupt` (`claimed`).
 //!
 //! `service` runs passes in the background of a mounted volume when it is
 //! idle (`BackgroundSqueeze`).
 
 mod apply;
+mod backfill;
+mod claimed;
+mod memo;
 mod plan;
 mod repack;
 mod scan;
 mod service;
 mod worker;
 
+pub(crate) use self::claimed::check_rows;
+pub(crate) use self::memo::Memo;
 pub(crate) use self::service::{Activity, Squeezer};
 pub use self::service::{BackgroundSqueeze, BackgroundState, BackgroundStatus};
 
@@ -62,6 +88,7 @@ use crate::error::{CoreError, Result, vfs};
 use crate::progress::{Progress, Unit};
 use crate::volume::{Shared, Volume};
 
+use self::claimed::PassStart;
 use self::plan::Planner;
 use self::worker::{Built, Job};
 
@@ -92,9 +119,13 @@ pub struct SqueezeOptions {
     /// slot of the rollback ring.
     pub commit_every: u64,
     /// Where to publish live progress (phases `"squeezing"`, counting input
-    /// bytes read against an estimate of the raw bytes, and `"repacking"`),
-    /// with the running report.
+    /// bytes read against an estimate of the raw bytes, `"repacking"`, and
+    /// `"protecting"` if there are packs to backfill), with the running
+    /// report.
     pub progress: Option<Arc<Progress>>,
+    /// Give parity to packs without a usable recovery row, at the end of the
+    /// pass (images with the `recovery` feature at a nonzero percentage).
+    pub backfill: bool,
 }
 
 impl Default for SqueezeOptions {
@@ -107,6 +138,7 @@ impl Default for SqueezeOptions {
             input_budget: None,
             commit_every: u64::MAX,
             progress: None,
+            backfill: true,
         }
     }
 }
@@ -124,6 +156,9 @@ pub struct SqueezeReport {
     pub bytes_in: u64,
     /// Stored bytes of the packs written.
     pub bytes_stored: u64,
+    /// Parity bytes this pass wrote and kept (the images with the `recovery`
+    /// feature), backfill included.
+    pub parity_bytes: u64,
     /// Packs written.
     pub packs: u64,
     /// Units that reference a chunk stored once already.
@@ -134,6 +169,11 @@ pub struct SqueezeReport {
     pub zero_units: u64,
     /// Units left alone because the file changed between plan and apply.
     pub skipped_changed: u64,
+    /// Units left alone because their pack would have taken more blocks of the
+    /// image than they give back (`apply`, the growth rule). Nothing is written
+    /// for them, and they aren't read again until their rows change, for as
+    /// long as the volume stays open.
+    pub left_alone: u64,
     /// Files (or units) left alone because a mapping crosses a unit boundary.
     pub skipped_layout: u64,
     /// Units left alone because their data couldn't be read.
@@ -152,6 +192,15 @@ pub struct SqueezeReport {
     pub repack_stored_bytes: u64,
     /// Old packs that repack emptied (their space is given back).
     pub repack_packs_freed: u64,
+    /// New packs repack didn't write, because they and their parity would
+    /// have taken more of the image than the move gives back, and old packs it
+    /// didn't take because a chunk can't move, so they could never go. The old
+    /// packs stay, and aren't tried again until their live bytes change.
+    pub repack_left_alone: u64,
+    /// Older packs given parity, or a new row in place of a stale one.
+    pub backfilled_packs: u64,
+    /// Packs left without parity because they couldn't be read.
+    pub backfill_skipped: u64,
     /// Commits the pass made.
     pub commits: u64,
 }
@@ -222,6 +271,7 @@ impl Shared {
         };
         let threads = opts.threads.max(1);
         let transforms = self.pipeline.transforms();
+        let percent = self.recovery_percent;
         let (job_tx, job_rx) = std::sync::mpsc::channel::<Job>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<(u64, Built)>();
         let job_rx = Mutex::new(job_rx);
@@ -231,12 +281,12 @@ impl Shared {
                 std::thread::Builder::new()
                     .name(format!("chonkfs-squeeze-{i}"))
                     .spawn_scoped(scope, move || {
-                        worker::run(jobs, &done, codecs, transforms, level, stop);
+                        worker::run(jobs, &done, codecs, transforms, level, percent, stop);
                     })
                     .map_err(CoreError::Thread)?;
             }
             drop(done_tx);
-            let engine = Engine::new(self, opts, threads, stop, job_tx, done_rx)?;
+            let engine = Engine::new(self, opts, level, stop, job_tx, done_rx)?;
             // Returning drops the job sender: idle workers stop, busy ones
             // finish their job and then stop; the scope joins them.
             engine.run()
@@ -244,10 +294,12 @@ impl Shared {
     }
 }
 
-/// What one apply does: swap file rows (squeeze) or move chunks (repack).
+/// What one apply does: swap file rows (squeeze), move chunks (repack), or
+/// add a recovery row (backfill).
 enum Work {
     Squeeze(plan::Unit),
     Repack(repack::RepackUnit),
+    Backfill(backfill::BackfillUnit),
 }
 
 impl Work {
@@ -257,6 +309,7 @@ impl Work {
         match self {
             Self::Squeeze(u) => u.pack.as_mut(),
             Self::Repack(u) => Some(&mut u.pack),
+            Self::Backfill(_) => None,
         }
     }
 }
@@ -287,16 +340,18 @@ struct Engine<'a> {
     report: SqueezeReport,
     squeezed: HashSet<u64>,
     since_commit: u64,
-    /// Packs with lower ids existed before this pass (repack takes only
-    /// those).
-    first_new_pack: u64,
+    /// What the image held before this pass wrote anything: repack takes only
+    /// packs older than the pass, and only this counts as given back.
+    start: PassStart,
+    /// Whether this pass has checked that no two rows share a block.
+    rows_checked: bool,
 }
 
 impl<'a> Engine<'a> {
     fn new(
         shared: &'a Shared,
         opts: &'a SqueezeOptions,
-        threads: usize,
+        level: Level,
         stop: Stop<'a>,
         jobs: Sender<Job>,
         done: Receiver<(u64, Built)>,
@@ -306,10 +361,10 @@ impl<'a> Engine<'a> {
             shared,
             opts,
             stop,
-            planner: Planner::new(shared, cutoff),
+            planner: Planner::new(shared, cutoff, level),
             jobs,
             done,
-            max_in_flight: threads.saturating_mul(2),
+            max_in_flight: opts.threads.max(1).saturating_mul(2),
             in_flight: 0,
             pending: BTreeMap::new(),
             next_seq: 0,
@@ -317,11 +372,13 @@ impl<'a> Engine<'a> {
             report: SqueezeReport::default(),
             squeezed: HashSet::new(),
             since_commit: 0,
-            first_new_pack: repack::first_new_pack(shared)?,
+            start: PassStart::new(shared.meta.store(), repack::first_new_pack(shared)?)?,
+            rows_checked: false,
         })
     }
 
     fn run(mut self) -> Result<SqueezeReport> {
+        memo::prune(self.shared)?;
         if let Some(p) = &self.opts.progress {
             p.phase(
                 "squeezing",
@@ -345,6 +402,7 @@ impl<'a> Engine<'a> {
                 let Some(data) = self.planner.read(file.ino, a, &mut self.report) else {
                     continue;
                 };
+                self.check_rows()?;
                 planned += data.len();
                 if let Some(p) = &self.opts.progress {
                     p.set_done(planned);
@@ -364,8 +422,22 @@ impl<'a> Engine<'a> {
         }
         self.drain()?;
         self.repack(&mut planned)?;
+        self.backfill(&mut planned)?;
         self.report.files_squeezed = self.squeezed.len() as u64;
         Ok(self.report)
+    }
+
+    /// Once per pass, at its first unit, so before it writes and never on an
+    /// idle pass: a unit's apply frees the raw extents it replaces, and through
+    /// a kind-2 row can empty a pack and free its parity, and those rows are
+    /// gone before repack's scan.
+    fn check_rows(&mut self) -> Result<()> {
+        if !self.rows_checked {
+            let txn = self.shared.read_txn()?;
+            check_rows(&txn, self.shared.recovery)?;
+            self.rows_checked = true;
+        }
+        Ok(())
     }
 
     /// Repacks the packs older than this pass that are at most half live,
@@ -376,12 +448,12 @@ impl<'a> Engine<'a> {
             p.phase("repacking", None, Unit::Bytes);
         }
         let mut repacker = repack::Repacker::new(self.shared);
-        for (pack, chunks) in repack::candidates(self.shared, self.first_new_pack)? {
+        for (pack, chunks) in repack::candidates(self.shared, self.start.first_new_pack)? {
             if self.opts.input_budget.is_some_and(|b| *planned >= b) {
                 break;
             }
             self.check_stop()?;
-            let (units, read) = repacker.add_pack(pack, &chunks, &mut self.report)?;
+            let (units, read) = repacker.add_pack(pack, &chunks, &self.start, &mut self.report)?;
             *planned += read;
             if let Some(p) = &self.opts.progress {
                 p.add_done(read);
@@ -393,6 +465,42 @@ impl<'a> Engine<'a> {
         }
         for unit in repacker.finish() {
             self.submit(Work::Repack(unit))?;
+        }
+        self.drain()
+    }
+
+    /// Gives parity to the packs the scan finds, one unit each, after
+    /// everything else of the pass has applied (so this pass's packs are
+    /// already protected). Counts toward the input budget; a pack that can't
+    /// be read is counted and causes no commit.
+    fn backfill(&mut self, planned: &mut u64) -> Result<()> {
+        let percent = self.shared.recovery_percent;
+        if !self.opts.backfill || percent == 0 {
+            return Ok(());
+        }
+        let candidates = backfill::candidates(self.shared)?;
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        if let Some(p) = &self.opts.progress {
+            let total = candidates.iter().map(backfill::Candidate::stored_len).sum();
+            p.phase("protecting", Some(total), Unit::Bytes);
+        }
+        for candidate in candidates {
+            if self.opts.input_budget.is_some_and(|b| *planned >= b) {
+                break;
+            }
+            self.check_stop()?;
+            let read = candidate.stored_len();
+            let unit = candidate.prepare(self.shared, percent);
+            *planned += read;
+            if let Some(p) = &self.opts.progress {
+                p.add_done(read);
+            }
+            match unit {
+                Some(unit) => self.submit(Work::Backfill(unit))?,
+                None => self.report.backfill_skipped += 1,
+            }
         }
         self.drain()
     }
@@ -512,16 +620,35 @@ impl<'a> Engine<'a> {
                     self.report.repacked_bytes += done.bytes;
                     self.report.skipped_changed += done.skipped;
                     self.report.repack_packs_freed += done.packs_freed;
+                    self.report.repack_left_alone += u64::from(done.left_alone);
                     if done.pack_used {
                         self.report.repack_packs += 1;
                         self.report.repack_stored_bytes += done.stored_bytes;
+                        self.report.parity_bytes += done.parity_bytes;
                     }
                     self.after_apply(done.bytes)?;
                     continue;
                 }
+                Work::Backfill(unit) => {
+                    if backfill::apply(self.shared, &unit)? {
+                        self.report.backfilled_packs += 1;
+                        self.report.parity_bytes += unit.parity_bytes();
+                        self.after_apply(unit.stored_len())?;
+                    }
+                    continue;
+                }
             };
-            let applied = apply::apply(self.shared, &unit, built)?;
+            if self.planner.names_left_alone(&unit) {
+                self.planner.remember(&unit);
+                self.report.left_alone += unit.swaps.len() as u64;
+                continue;
+            }
+            let applied = apply::apply(self.shared, &unit, built, &self.start)?;
             self.planner.forget(applied.unused.iter().copied());
+            if applied.left_alone > 0 {
+                self.planner.left_alone(&unit);
+            }
+            self.report.left_alone += applied.left_alone;
             self.report.units += applied.units;
             self.report.bytes_in += applied.bytes_in;
             self.report.zero_units += applied.zero_units;
@@ -531,6 +658,7 @@ impl<'a> Engine<'a> {
             if applied.pack_used {
                 self.report.packs += 1;
                 self.report.bytes_stored += applied.stored_bytes;
+                self.report.parity_bytes += applied.parity_bytes;
             }
             self.squeezed.extend(applied.inos.iter().copied());
             self.after_apply(applied.bytes_in)?;

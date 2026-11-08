@@ -161,11 +161,13 @@ fn add_report(t: &mut SqueezeReport, r: &SqueezeReport) {
     t.units += r.units;
     t.bytes_in += r.bytes_in;
     t.bytes_stored += r.bytes_stored;
+    t.parity_bytes += r.parity_bytes;
     t.packs += r.packs;
     t.dedup_hits += r.dedup_hits;
     t.dedup_bytes += r.dedup_bytes;
     t.zero_units += r.zero_units;
     t.skipped_changed += r.skipped_changed;
+    t.left_alone += r.left_alone;
     t.skipped_layout += r.skipped_layout;
     t.skipped_damaged += r.skipped_damaged;
     t.poisoned_chunks += r.poisoned_chunks;
@@ -175,6 +177,9 @@ fn add_report(t: &mut SqueezeReport, r: &SqueezeReport) {
     t.repack_packs += r.repack_packs;
     t.repack_stored_bytes += r.repack_stored_bytes;
     t.repack_packs_freed += r.repack_packs_freed;
+    t.repack_left_alone += r.repack_left_alone;
+    t.backfilled_packs += r.backfilled_packs;
+    t.backfill_skipped += r.backfill_skipped;
     t.commits += r.commits;
 }
 
@@ -500,6 +505,7 @@ impl Service<'_> {
             // One commit per pass, at its end (I-RING).
             commit_every: u64::MAX,
             progress: Some(self.progress.clone()),
+            backfill: true,
         };
         self.progress.reset();
         let squeezed = shared.squeeze_pass(&opts, self.codecs, stop);
@@ -526,7 +532,11 @@ impl Service<'_> {
             shared.commit_now()?;
             self.stats.commits.fetch_add(1, Ordering::AcqRel);
         }
-        let did = squeezed.units + squeezed.zero_units + squeezed.repacked_chunks + moved;
+        let did = squeezed.units
+            + squeezed.zero_units
+            + squeezed.repacked_chunks
+            + squeezed.backfilled_packs
+            + moved;
         if did == 0 && !changed {
             tracing::debug!(
                 files = squeezed.files_seen,

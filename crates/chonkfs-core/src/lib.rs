@@ -30,6 +30,7 @@ mod progress;
 mod refs;
 mod release;
 mod schema;
+mod scrub;
 mod squeeze;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -41,11 +42,18 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use compact::{CompactReport, RelocateReport};
 pub use data::{FILE_BLOCK, MAX_FILE_SIZE, MAX_IO};
 pub use error::{CoreError, Result};
-pub use fsck::{FsStats, FsckReport, fsck, fsck_with};
+pub use fsck::{
+    AffectedFiles, FsDamage, FsStats, FsckReport, MAX_LISTED_FILES, MAX_PATH_BYTES, files_of, fsck,
+    fsck_with,
+};
 pub use inherit::InheritedXattrs;
 pub use progress::{Progress, ProgressState, Unit};
+pub use scrub::{
+    MAX_ITEMS_WITH_FILES, Refused, Repair, RepairSource, ScrubItem, ScrubOptions, ScrubReport,
+    Unrepairable, scrub,
+};
 pub use squeeze::{
     BackgroundSqueeze, BackgroundState, BackgroundStatus, SqueezeOptions, SqueezeReport,
 };
 pub use volume::{Owner, Volume, VolumeOptions};
-pub use walk::{WalkReport, bounded_walk};
+pub use walk::{MAX_RECOVERY_ROWS, RecoveryScan, WalkReport, bounded_walk, scan_recovery_rows};

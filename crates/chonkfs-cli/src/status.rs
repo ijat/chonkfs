@@ -80,11 +80,28 @@ impl StatusWriter {
     }
 }
 
+/// Reads the volume has served from recovery data or a mirror copy because the
+/// stored bytes were damaged. Either being nonzero means the image needs
+/// `chonkfs scrub`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct DamageCounters {
+    /// Packs a read rebuilt from their recovery data.
+    healed: u64,
+    /// Metadata reads served from the second copy.
+    degraded: u64,
+}
+
 /// Writes one status snapshot atomically (temp file + rename).
 fn write_status(path: &Path, volume: &Volume, since: u64) -> std::io::Result<()> {
     let text = encode(
         &volume.background_squeeze(),
         volume.image_position().ok(),
+        DamageCounters {
+            healed: volume.healed_reads(),
+            // The store can't be reached only after a failure that already
+            // ended the volume; a status line isn't worth an error.
+            degraded: volume.degraded_reads().unwrap_or(0),
+        },
         since,
     );
     let tmp = path.with_extension("status.tmp");
@@ -95,7 +112,12 @@ fn write_status(path: &Path, volume: &Volume, since: u64) -> std::io::Result<()>
     fs::rename(&tmp, path)
 }
 
-fn encode(b: &BackgroundStatus, position: Option<(u64, u64)>, since: u64) -> String {
+fn encode(
+    b: &BackgroundStatus,
+    position: Option<(u64, u64)>,
+    damage: DamageCounters,
+    since: u64,
+) -> String {
     let mut kv: Vec<(&str, String)> = vec![
         ("since", since.to_string()),
         ("updated", unix(SystemTime::now()).to_string()),
@@ -104,6 +126,8 @@ fn encode(b: &BackgroundStatus, position: Option<(u64, u64)>, since: u64) -> Str
         kv.push(("commit", commit.to_string()));
         kv.push(("data_end", end.to_string()));
     }
+    kv.push(("healed", damage.healed.to_string()));
+    kv.push(("degraded", damage.degraded.to_string()));
     let (state, detail) = match &b.state {
         BackgroundState::Off(why) => ("off", (*why).to_owned()),
         BackgroundState::Waiting { ready_in } => ("waiting", ms(*ready_in).to_string()),
@@ -149,6 +173,25 @@ fn encode(b: &BackgroundStatus, position: Option<(u64, u64)>, since: u64) -> Str
         }
     }
     kv.into_iter().map(|(k, v)| format!("{k}={v}\n")).collect()
+}
+
+/// What the damage counters say happened, for the status line.
+fn damage_text(healed: u64, degraded: u64) -> String {
+    let plural = |n: u64| if n == 1 { "" } else { "s" };
+    let mut parts = Vec::new();
+    if healed > 0 {
+        parts.push(format!(
+            "{healed} read{} rebuilt a damaged pack from its recovery data",
+            plural(healed)
+        ));
+    }
+    if degraded > 0 {
+        parts.push(format!(
+            "{degraded} metadata read{} fell back to the second copy",
+            plural(degraded)
+        ));
+    }
+    parts.join(", ")
 }
 
 /// `squeezes files unchanged for 5 minutes`, or `squeezes every file`.
@@ -213,11 +256,15 @@ pub(crate) fn run(target: Option<&Path>) -> Result<u8> {
 }
 
 fn show(entry: &Entry) {
+    let mode = match (entry.rollback, entry.read_only) {
+        (0, true) => ", read-only".to_owned(),
+        (0, false) => String::new(),
+        (n, _) => format!(", read-only, rolled back {n}"),
+    };
     crate::out!(
-        "{}  ({}{}, pid {})",
+        "{}  ({}{mode}, pid {})",
         entry.mountpoint.display(),
         entry.image.display(),
-        if entry.read_only { ", read-only" } else { "" },
         entry.pid
     );
     let text = entry
@@ -257,6 +304,14 @@ fn render(kv: &HashMap<&str, &str>, now: u64) -> Vec<String> {
     }
     if let (Some(end), Some(commit)) = (num("data_end"), num("commit")) {
         lines.push(format!("image     {}, commit {commit}", ui::bytes(end)));
+    }
+    // Absent keys (an older chonkfs wrote the file) read as 0.
+    let (healed, degraded) = (num("healed").unwrap_or(0), num("degraded").unwrap_or(0));
+    if healed > 0 || degraded > 0 {
+        lines.push(format!(
+            "damage    {}; the image is damaged: eject it and run `chonkfs scrub` on it",
+            damage_text(healed, degraded)
+        ));
     }
     let detail = kv.get("detail").copied().unwrap_or_default();
     let squeeze = match kv.get("squeeze").copied() {
@@ -374,7 +429,7 @@ mod tests {
     }
 
     fn lines(b: &BackgroundStatus) -> Vec<String> {
-        let text = encode(b, Some((42, 97 << 20)), 1_000);
+        let text = encode(b, Some((42, 97 << 20)), DamageCounters::default(), 1_000);
         let now: u64 = parse(&text)["updated"].parse().unwrap();
         render(&parse(&text), now)
     }
@@ -405,7 +460,12 @@ mod tests {
             failed.contains("stopped after an error: bad pack (see the mount's log)"),
             "{failed}"
         );
-        let text = encode(&status(BackgroundState::Running), None, 1_000);
+        let text = encode(
+            &status(BackgroundState::Running),
+            None,
+            DamageCounters::default(),
+            1_000,
+        );
         let updated: u64 = parse(&text)["updated"].parse().unwrap();
         let stale = render(&parse(&text), updated + 60).join("\n");
         assert!(
@@ -413,5 +473,47 @@ mod tests {
             "{stale}"
         );
         assert!(stale.contains("running: starting 0 B"), "{stale}");
+    }
+
+    fn damage_lines(damage: DamageCounters) -> Vec<String> {
+        let b = status(BackgroundState::Running);
+        let text = encode(&b, None, damage, 1_000);
+        let now: u64 = parse(&text)["updated"].parse().unwrap();
+        render(&parse(&text), now)
+    }
+
+    #[test]
+    fn a_damage_line_appears_only_when_a_counter_is_nonzero() {
+        let clean = damage_lines(DamageCounters::default()).join("\n");
+        assert!(!clean.contains("damage"), "{clean}");
+
+        let healed = damage_lines(DamageCounters {
+            healed: 2,
+            degraded: 0,
+        })
+        .join("\n");
+        assert!(
+            healed.contains("damage    2 reads rebuilt a damaged pack from its recovery data;")
+                && healed.contains("`chonkfs scrub`")
+                && healed.contains("eject"),
+            "{healed}"
+        );
+
+        let both = damage_lines(DamageCounters {
+            healed: 1,
+            degraded: 1,
+        })
+        .join("\n");
+        assert!(
+            both.contains("1 read rebuilt a damaged pack from its recovery data, 1 metadata read"),
+            "{both}"
+        );
+    }
+
+    #[test]
+    fn a_status_file_without_the_damage_keys_reads_as_undamaged() {
+        let text = "since=1\nupdated=5\nsqueeze=off\ndetail=x\n";
+        let all = render(&parse(text), 5).join("\n");
+        assert!(!all.contains("damage"), "{all}");
     }
 }

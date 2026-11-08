@@ -85,6 +85,18 @@ pub enum StoreError {
         /// Roots in the ring.
         available: usize,
     },
+    /// An in-place restore ([`Store::restore_extents`](crate::Store::restore_extents))
+    /// was refused before anything was written: one item doesn't meet the
+    /// conditions under which overwriting it is sound.
+    #[error("restore of extent {offset}+{len} refused: {reason}")]
+    RestoreRefused {
+        /// Offset of the refused item.
+        offset: u64,
+        /// Length of the refused item.
+        len: u32,
+        /// Which condition failed.
+        reason: &'static str,
+    },
     /// An earlier write failed mid-commit; the in-memory state can't be
     /// trusted any more, but the image on disk is still at its last commit.
     #[error("store is unusable after an earlier write failure; reopen the image")]

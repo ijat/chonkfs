@@ -9,10 +9,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chonkfs_core::testing::{
-    chunk_rows, committed_sequence, edit_inode, extmap_row, fixture_with, force_commit, has_failed,
-    mappings, pack_cache_stats, pack_file, pack_file_as, pack_rows, put_chunk_row, put_mapping_row,
-    put_pack_row, ref_problems, remove_chunk_row, remove_pack_row, reopen, set_extmap_row,
-    set_next_pack, verify_image, write_extent,
+    chunk_rows, committed_sequence, edit_inode, extmap_row, fixture_featured, fixture_with,
+    force_commit, has_failed, mappings, pack_cache_stats, pack_file, pack_file_as, pack_rows,
+    put_chunk_row, put_mapping_row, put_pack_row, ref_problems, remove_chunk_row, remove_pack_row,
+    reopen, set_extmap_row, set_next_pack, verify_image, write_extent,
 };
 use chonkfs_core::{Clock, FILE_BLOCK, MAX_FILE_SIZE, MAX_IO, Volume};
 use chonkfs_format::{
@@ -902,7 +902,8 @@ fn read_all_of(f: &Fixture, ino: Ino, len: usize) -> Vec<u8> {
 /// id reused for other bytes after the old ones are gone reads the new bytes.
 #[test]
 fn a_reused_pack_id_never_serves_stale_bytes() {
-    let f = fixture(false);
+    // No recovery: the swap below is done by hand, and a row would go stale.
+    let f = fixture_featured(false, chonkfs_format::create_features(0));
     let (ino, fh) = create_file(&f.vol, ROOT, "f");
     f.vol.release(ino, fh);
     write(&f, ino, 0, &pattern(1, 3000));

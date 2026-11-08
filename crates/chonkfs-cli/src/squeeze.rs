@@ -124,6 +124,12 @@ fn print(path: &Path, r: &SqueezeReport) {
             r.repack_packs_freed
         );
     }
+    if let Some(line) = recovery_line(r) {
+        crate::out!("{line}");
+    }
+    if let Some(line) = left_alone_line(r) {
+        crate::out!("{line}");
+    }
     let skipped = r.skipped_changed + r.skipped_layout + r.skipped_damaged;
     if skipped + r.poisoned_chunks + r.failed_packs > 0 {
         crate::out!(
@@ -136,4 +142,72 @@ fn print(path: &Path, r: &SqueezeReport) {
         );
     }
     crate::out!("commits   {}", r.commits);
+}
+
+/// Why units with raw data stay raw, if any do: a user who sees them unpacked
+/// should know it isn't an error.
+fn left_alone_line(r: &SqueezeReport) -> Option<String> {
+    (r.left_alone > 0).then(|| {
+        format!(
+            "left      {} units as they are: packing them would take more room than it gives back",
+            r.left_alone
+        )
+    })
+}
+
+/// What the pass did for recovery, if there is anything to say.
+fn recovery_line(r: &SqueezeReport) -> Option<String> {
+    (r.parity_bytes > 0 || r.backfill_skipped > 0).then(|| {
+        format!(
+            "recovery  {} of parity written; {} older packs protected, {} unreadable packs skipped",
+            ui::bytes(r.parity_bytes),
+            r.backfilled_packs,
+            r.backfill_skipped
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_left_alone_line_shows_only_when_a_unit_was() {
+        assert_eq!(left_alone_line(&SqueezeReport::default()), None);
+        let left = SqueezeReport {
+            left_alone: 3,
+            ..SqueezeReport::default()
+        };
+        assert!(
+            left_alone_line(&left).is_some_and(|l| l.contains("3 units")),
+            "{:?}",
+            left_alone_line(&left)
+        );
+    }
+
+    #[test]
+    fn the_recovery_line_shows_only_when_there_is_something_to_say() {
+        assert_eq!(recovery_line(&SqueezeReport::default()), None);
+        let skipped = SqueezeReport {
+            backfill_skipped: 2,
+            ..SqueezeReport::default()
+        };
+        assert!(
+            recovery_line(&skipped).is_some_and(|l| l.contains("2 unreadable packs skipped")),
+            "{:?}",
+            recovery_line(&skipped)
+        );
+        let wrote = SqueezeReport {
+            parity_bytes: 8192,
+            backfilled_packs: 1,
+            ..SqueezeReport::default()
+        };
+        assert!(
+            recovery_line(&wrote).is_some_and(
+                |l| l.starts_with("recovery  ") && l.contains("1 older packs protected")
+            ),
+            "{:?}",
+            recovery_line(&wrote)
+        );
+    }
 }

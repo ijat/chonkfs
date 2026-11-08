@@ -47,10 +47,12 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use chonkfs_format::{
     ChunkMapping, ExtentMapping, ExtentRef, FileKind, MAX_MAPPING_LEN, MIN_CHUNK_MAPPING_SPACING,
-    MIN_MAPPING_SPACING, Mapping, Timestamp, decode_extmap_key, extmap_key, inode_range,
+    MIN_MAPPING_SPACING, Mapping, PackRecord, Timestamp, decode_extmap_key, extmap_key,
+    inode_range,
 };
 use chonkfs_store::{Store, StoreError};
 use chonkfs_vfs::{Attr, Fh, Ino, VfsError};
@@ -62,7 +64,8 @@ use crate::inode::{Working, attr_of};
 use crate::pipeline;
 use crate::release::release;
 use crate::schema::{
-    CHUNK, EXTMAP, INODE, PACK, Rows, Tables, find_chunk, find_pack, get_inode, open_optional,
+    CHUNK, EXTMAP, INODE, PACK, RECOVERY, Rows, Tables, find_chunk, find_pack, find_recovery,
+    get_inode, open_optional,
 };
 use crate::volume::{Outcome, Shared};
 
@@ -300,13 +303,34 @@ impl Drop for Fresh<'_> {
 pub(crate) struct PackedView {
     pub chunk: Option<ReadOnlyTable<&'static [u8], &'static [u8]>>,
     pub pack: Option<ReadOnlyTable<&'static [u8], &'static [u8]>>,
+    /// `fs.recovery`, which heals a damaged pack on read. Opened only by
+    /// [`for_reads`](Self::for_reads) on an image with the `recovery` feature
+    /// and `packed` (as `Tables`): an image without the bit is never asked
+    /// for it, whatever its tables hold.
+    pub recovery: Option<ReadOnlyTable<&'static [u8], &'static [u8]>>,
 }
 
 impl PackedView {
+    /// The chunk and pack tables only: a view that never heals (squeeze's
+    /// lookups, which treat a damaged pack as "no such chunk").
     pub(crate) fn open(txn: &ReadTransaction) -> Result<Self> {
         Ok(Self {
             chunk: open_optional(txn, CHUNK)?,
             pack: open_optional(txn, PACK)?,
+            recovery: None,
+        })
+    }
+
+    /// The view a file read uses: with `fs.recovery` when `recovery` (the
+    /// volume's flag: the bit and `packed`), so damaged packs heal.
+    pub(crate) fn for_reads(txn: &ReadTransaction, recovery: bool) -> Result<Self> {
+        Ok(Self {
+            recovery: if recovery {
+                open_optional(txn, RECOVERY)?
+            } else {
+                None
+            },
+            ..Self::open(txn)?
         })
     }
 }
@@ -383,11 +407,16 @@ impl Shared {
     /// loads one extent per mapping, one at a time. Kind-1 extents are at most
     /// `MAX_MAPPED_EXTENT_LEN` stored bytes, packs at most
     /// `MAX_PACK_STORED_LEN` and decode to at most `MAX_PACK_RAW_LEN`. So a
-    /// read loads at most `N × 69,632 + N₂ × 1,052,672` bytes (≈ 2.2 MB for a
-    /// 4 KiB read, ≈ 23.2 MB for 1 MiB), decodes at most `N₂ × 1 MiB`, and
-    /// holds the output plus one pack in memory (plus what the cache keeps);
-    /// the stale-extent retry in `read` doubles the work at most. Images
-    /// within the limits always read, so `check` and the reader agree.
+    /// read loads at most `N × 69,632 + N₂ × 1,052,672` bytes (2,244,608 for
+    /// a 4 KiB read, 23,158,784 for 1 MiB), decodes at most `N₂ × 1 MiB`, and
+    /// holds the output plus one pack in memory (plus what the cache keeps).
+    /// Degraded (damaged packs healed from their recovery data): each kind-2
+    /// mapping loads its pack once and at most its parity on top, also at
+    /// most 1,052,672 bytes, so `N × 69,632 + N₂ × 2 × 1,052,672` (4,349,952
+    /// for 4 KiB, 28,422,144 for 1 MiB), plus Reed-Solomon work bounded by
+    /// k, m ≤ 257; decoded bytes don't change. The stale-extent retry in
+    /// `read` doubles either at most. Images within the limits always read,
+    /// so `check` and the reader agree.
     pub(crate) fn read_in(
         &self,
         txn: &ReadTransaction,
@@ -429,7 +458,7 @@ impl Shared {
                 }
                 Mapping::Chunk(c) => {
                     if packed.is_none() {
-                        packed = Some(PackedView::open(txn)?);
+                        packed = Some(PackedView::for_reads(txn, self.recovery)?);
                     }
                     let Some(view) = packed.as_ref() else {
                         return Err(CoreError::Corrupt("packed tables unavailable".into()));
@@ -501,9 +530,9 @@ impl Shared {
             )));
         }
         self.pipeline.check_pack_ids(&pack)?;
-        let raw = self.cache.get_or_decode(&pack, || {
-            self.pipeline.decode_pack(self.meta.store(), &pack)
-        })?;
+        let raw = self
+            .cache
+            .get_or_decode(&pack, || self.decode_or_heal(view, chunk.pack, &pack))?;
         if raw.len() != pack.raw_len as usize {
             return Err(CoreError::Corrupt(format!(
                 "pack {} decoded to {} bytes, expected {}",
@@ -514,6 +543,32 @@ impl Shared {
         }
         let at = (chunk.skip as usize) + (c.skip as usize);
         Ok((raw, at))
+    }
+
+    /// The decoded bytes of pack `id`, rebuilt from the view's recovery row
+    /// if its extent is damaged (self-heal). A heal is counted and logged
+    /// once per decode, and writes nothing: `chonkfs scrub` is what repairs
+    /// the image. A pack that can't be healed fails exactly as it would
+    /// without recovery data (see `Pipeline::decode_pack_healing`).
+    fn decode_or_heal(&self, view: &PackedView, id: u64, pack: &PackRecord) -> Result<Vec<u8>> {
+        let decoded = self
+            .pipeline
+            .decode_pack_healing(self.meta.store(), pack, || {
+                find_recovery(view.recovery.as_ref(), id)
+                    .inspect_err(|e| {
+                        tracing::debug!(pack = id, error = %e, "recovery row unreadable");
+                    })
+                    .ok()
+                    .flatten()
+            })?;
+        if decoded.healed {
+            self.healed.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                pack = id,
+                "pack {id} is damaged; served from its recovery data, run chonkfs scrub"
+            );
+        }
+        Ok(decoded.raw)
     }
 
     /// Writes `data` at `offset` (at the end of the file for an append handle)
@@ -874,5 +929,93 @@ mod tests {
             .read_retrying(stale_too, ino, 0, FILE_BLOCK)
             .unwrap();
         assert_eq!(got, vec![2u8; block]);
+    }
+
+    /// Incompressible bytes, distinct per seed (xorshift).
+    fn noise(seed: u64, len: usize) -> Vec<u8> {
+        let mut x = (seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// H4 on a protected image (D8): the snapshot's pack and parity were
+    /// both moved by relocation and their old space reused, so the stale
+    /// snapshot's row binds its pack but can't rebuild it. No heal, the read
+    /// fails with `CorruptExtent` as before, and the retry on a fresh
+    /// snapshot serves the bytes from the moved pack.
+    #[test]
+    fn a_stale_row_does_not_heal_and_the_fresh_snapshot_serves_the_bytes() {
+        use chonkfs_format::{CREATE_FEATURES, Level, ROOT_RING_LEN, Settings};
+
+        use crate::SqueezeOptions;
+        use crate::testing::{fixture_configured, force_commit, pack_rows, recovery_rows};
+
+        let f = fixture_configured(Settings::default(), CREATE_FEATURES);
+        let v = &f.vol;
+        assert!(v.shared.recovery);
+        let (low, high) = (file(v, b"low"), file(v, b"high"));
+        let data = noise(2, 300_000);
+        let put = |ino: Ino, bytes: &[u8]| {
+            for (i, part) in bytes.chunks(1 << 20).enumerate() {
+                v.write(ino, None, (i << 20) as u64, part).unwrap();
+            }
+        };
+        put(low, &noise(1, 2 << 20));
+        put(high, &data);
+        v.commit_now().unwrap();
+        let r = v
+            .squeeze(&SqueezeOptions {
+                threads: 2,
+                level: Some(Level::Balanced),
+                ..SqueezeOptions::default()
+            })
+            .unwrap();
+        assert!(r.parity_bytes > 0, "{r:?}");
+        v.unlink(&CTX, Ino::ROOT, b"low").unwrap();
+        v.commit_now().unwrap();
+        for _ in 0..=ROOT_RING_LEN {
+            force_commit(v);
+        }
+        let (stale, stale_too) = (v.shared.read_txn().unwrap(), v.shared.read_txn().unwrap());
+        let (packs, rows) = (pack_rows(v), recovery_rows(v));
+
+        // Move the pack and its parity down, then push their old space
+        // through the ring and refill it with other bytes.
+        let moved = v.relocate().unwrap();
+        assert!(moved.extents_moved >= 2, "{moved:?}");
+        for ((_, was), (_, is)) in packs.iter().zip(&pack_rows(v)) {
+            assert!(is.extent.offset < was.extent.offset);
+        }
+        for ((_, was), (_, is)) in rows.iter().zip(&recovery_rows(v)) {
+            assert!(is.parity.offset < was.parity.offset);
+        }
+        for _ in 0..=ROOT_RING_LEN {
+            force_commit(v);
+        }
+        let filler = file(v, b"filler");
+        put(filler, &noise(3, 4 << 20));
+        v.commit_now().unwrap();
+
+        let control = v.shared.read_in(&stale, high, 0, FILE_BLOCK);
+        assert!(
+            matches!(
+                control,
+                Err(CoreError::Store(StoreError::CorruptExtent { .. }))
+            ),
+            "the stale snapshot should map a reused pack: {control:?}"
+        );
+        assert_eq!(v.healed_reads(), 0, "a stale row heals nothing");
+        let got = v
+            .shared
+            .read_retrying(stale_too, high, 0, FILE_BLOCK)
+            .unwrap();
+        assert!(got == data[..FILE_BLOCK as usize], "other bytes");
+        assert_eq!(v.healed_reads(), 0);
     }
 }

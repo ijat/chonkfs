@@ -3,10 +3,15 @@
 //! check.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use chonkfs_format::{BLOCK_SIZE as EXTENT_BLOCK, DATA_START, ExtentRef, MetaBlock, MirrorRef};
+use chonkfs_format::{
+    BLOCK_SIZE as EXTENT_BLOCK, DATA_START, ExtentRef, MetaBlock, MirrorRef, RootSet,
+};
+use chonkfs_store::Store;
 
 use crate::Meta;
+use crate::backend::Pages;
 use crate::coding::Coding;
 use crate::error::{MetaError, Result, db_err};
 
@@ -32,6 +37,42 @@ pub struct VerifyReport {
     pub copies_checked: usize,
     /// One line per problem found.
     pub problems: Vec<String>,
+    /// The extent copies behind the lines of `problems` that name one, with
+    /// where a repair can take the right bytes from. Built where each line
+    /// is pushed, so `check` and `scrub` walk the same image the same way.
+    pub damage: Vec<Damaged>,
+    /// Whether any extent overlaps another, a free range, or the end of the
+    /// extent area, or two references claim the same space. A repair that
+    /// writes into an overlapped extent could overwrite live bytes of
+    /// another, so it must refuse (FORMAT.md → Repair).
+    pub overlap: bool,
+}
+
+/// One extent copy `verify` could not use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Damaged {
+    /// What the extent belongs to, as the problem line names it.
+    pub what: &'static str,
+    /// The copy that failed (its checksum, or its decode).
+    pub extent: ExtentRef,
+    /// Where the right bytes can come from.
+    pub source: DamageSource,
+    /// The copy passed its checksum but does not decode. Its sibling holds
+    /// the same bytes, so a restore from the sibling would change nothing.
+    pub undecodable: bool,
+}
+
+/// Where the right bytes of a [`Damaged`] extent live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DamageSource {
+    /// The other copy of a mirrored structure, if it verifies.
+    Mirror {
+        /// The sibling copy.
+        other: ExtentRef,
+    },
+    /// An `extra` extent passed to `verify_with` (index into that slice):
+    /// the caller knows its owner and where else its bytes live.
+    Extra(usize),
 }
 
 impl VerifyReport {
@@ -89,8 +130,15 @@ impl Meta {
     ) -> Result<VerifyReport> {
         let mut report = VerifyReport::default();
         let mut live: Vec<(&'static str, ExtentRef)> = Vec::new();
+        // Parallel to `live`: where each entry's right bytes would come from.
+        let mut sources: Vec<DamageSource> = Vec::new();
         let mut mirror = |what: &'static str, m: &MirrorRef| {
-            live.extend(m.copies.iter().map(|c| (what, *c)));
+            for (i, c) in m.copies.iter().enumerate() {
+                live.push((what, *c));
+                sources.push(DamageSource::Mirror {
+                    other: m.copies[1 - i],
+                });
+            }
         };
         let coding = Coding::builtin();
         let mut coded: Vec<(u64, MetaBlock)> = Vec::new();
@@ -132,13 +180,20 @@ impl Meta {
             mirror("allocator state", &root.alloc);
         }
         live.extend_from_slice(extra);
+        sources.extend((0..extra.len()).map(DamageSource::Extra));
 
         let total: u64 = live.iter().map(|(_, e)| u64::from(e.len)).sum();
         let mut done = 0u64;
-        for (what, e) in &live {
+        for ((what, e), source) in live.iter().zip(&sources) {
             report.copies_checked += 1;
             if let Err(err) = self.store.read_extent(e) {
                 report.problems.push(format!("{what}: {err}"));
+                report.damage.push(Damaged {
+                    what,
+                    extent: *e,
+                    source: *source,
+                    undecodable: false,
+                });
             }
             done += u64::from(e.len);
             read(done, total);
@@ -149,12 +204,20 @@ impl Meta {
         // reported above already.
         let mut undecodable = false;
         for (idx, b) in &coded {
-            for c in &b.mirror.copies {
+            for (i, c) in b.mirror.copies.iter().enumerate() {
                 let Ok(stored) = self.store.read_extent(c) else {
                     continue;
                 };
                 if let Err(e) = coding.decode(*idx, b, &stored) {
                     report.problems.push(format!("copy at {}: {e}", c.offset));
+                    report.damage.push(Damaged {
+                        what: "metadata block",
+                        extent: *c,
+                        source: DamageSource::Mirror {
+                            other: b.mirror.copies[1 - i],
+                        },
+                        undecodable: true,
+                    });
                     undecodable = true;
                 }
             }
@@ -164,6 +227,7 @@ impl Meta {
         let mut spans: BTreeMap<u64, (u64, String)> = BTreeMap::new();
         let mut add = |start: u64, len: u64, what: String, report: &mut VerifyReport| {
             if let Some((other_end, other)) = spans.insert(start, (start + len, what.clone())) {
+                report.overlap = true;
                 report.problems.push(format!(
                     "{what} and {other} both start at {start} (ends {other_end})"
                 ));
@@ -199,6 +263,7 @@ impl Meta {
             if let Some((prev_end, prev_what)) = prev
                 && *start < prev_end
             {
+                report.overlap = true;
                 report.problems.push(format!("{what} overlaps {prev_what}"));
             }
             prev = Some((*end, what));
@@ -207,6 +272,7 @@ impl Meta {
         if let Some((end, what)) = prev
             && end > data_end
         {
+            report.overlap = true;
             report
                 .problems
                 .push(format!("{what} extends past the extent area ({data_end})"));
@@ -265,9 +331,45 @@ fn check_space(
             holes.join(", ")
         ));
     } else if allocated < referenced {
+        report.overlap = true;
         report.problems.push(format!(
             "{} bytes more are referenced than allocated",
             referenced - allocated
         ));
     }
+}
+
+/// The mirrored structures one ring root keeps alive, apart from file data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootMirrors {
+    /// The root's allocator state.
+    pub alloc: MirrorRef,
+    /// The root's page table, if the metadata layer had committed.
+    pub page_table: Option<MirrorRef>,
+    /// The metadata blocks that page table names, in block order (holes
+    /// left out).
+    pub blocks: Vec<MirrorRef>,
+}
+
+/// Lists what `root` keeps in mirrored structures, without opening redb: a
+/// scrub verifies and restores the structures of every ring root this way,
+/// because a rollback is only as good as the root it lands on.
+///
+/// The page table passes the limits an open applies (I-META-BOUND), so a
+/// crafted table is refused here exactly as it is on open; the caller
+/// reports that and goes on to the next root.
+pub fn root_mirrors(store: &Arc<Store>, root: &RootSet) -> Result<RootMirrors> {
+    let Some(table) = root.meta else {
+        return Ok(RootMirrors {
+            alloc: root.alloc,
+            page_table: None,
+            blocks: Vec::new(),
+        });
+    };
+    let pages = Pages::load(store.clone(), table)?;
+    Ok(RootMirrors {
+        alloc: root.alloc,
+        page_table: Some(table),
+        blocks: pages.blocks().iter().flatten().map(|b| b.mirror).collect(),
+    })
 }

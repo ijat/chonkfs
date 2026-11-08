@@ -1,6 +1,6 @@
 # chonkfs on-disk format
 
-Spec for format **v1** (chonkfs 0.1.0, milestones 2–3: container, metadata store and the file system on top of it) plus the feature bits `packed` (chonkfs 0.2.0, milestone 4) and `compressed-meta` (chonkfs 0.3.0, [below](#feature-compressed-meta-chonkfs-030)). Nothing has been released, so v1 grew in place: the file-system tables below are part of v1, with no feature bit and no schema bump. Everything `packed` adds is in [Feature `packed`](#feature-packed-chonkfs-020); an image without the bit never has any of it. The code in `crates/chonkfs-format` is the reference; any change to either updates both in the same commit, adds a feature bit (DECISIONS.md → Versioning & upgrades) and a golden fixture under `tests/fixtures/images/<version>/`.
+Spec for format **v1** (chonkfs 0.1.0, milestones 2–3: container, metadata store and the file system on top of it) plus the feature bits `packed` (chonkfs 0.2.0, milestone 4), `compressed-meta` (chonkfs 0.3.0, [below](#feature-compressed-meta-chonkfs-030)) and `recovery` (chonkfs 0.4.0, [below](#feature-recovery-chonkfs-040)). Nothing has been released, so v1 grew in place: the file-system tables below are part of v1, with no feature bit and no schema bump. Everything `packed` adds is in [Feature `packed`](#feature-packed-chonkfs-020); an image without the bit never has any of it. The code in `crates/chonkfs-format` is the reference; any change to either updates both in the same commit, adds a feature bit (DECISIONS.md → Versioning & upgrades) and a golden fixture under `tests/fixtures/images/<version>/`.
 
 ## Conventions
 - All integers little-endian. Offsets and lengths in bytes.
@@ -54,8 +54,9 @@ A reader refuses an image with unknown `incompat` bits, opens it read-only only 
 |---|---|---|---|
 | `incompat` | 0 (`1 << 0`) | `packed` | The image may hold kind-2 extent mappings, the `fs.chunk` and `fs.pack` tables, `next_pack`, and compressed packs (see [Feature `packed`](#feature-packed-chonkfs-020)). An older build can't read that data, can't keep its reference counts, and must refuse the image. |
 | `incompat` | 1 (`1 << 1`) | `compressed-meta` | Metadata blocks may be stored compressed or transformed, and the metadata page table is record kind 3 (see [Feature `compressed-meta`](#feature-compressed-meta-chonkfs-030)). An older build would hand the stored bytes to redb as pages, so it must refuse the image. |
+| `ro_compat` | 0 (`1 << 0`) | `recovery` | Packs may have an `fs.recovery` row and a parity extent (see [Feature `recovery`](#feature-recovery-chonkfs-040)). An older build can read everything else in the image, but would free and move packs without their rows, so it may open the image read-only only. Requires `packed`. |
 
-`compat` and `ro_compat` have no bits yet. Bits are assigned once and never reused. chonkfs 0.2.0 sets `packed` on every image it creates; a 0.1.0 image has no bits.
+`compat` has no bits yet. Bits are assigned once and never reused. chonkfs 0.2.0 sets `packed` on every image it creates; a 0.1.0 image has no bits.
 
 ## Structural records (inside extents)
 Envelope (8 bytes): `kind u16`, `flags u16` (reserved, zero), `len u32` = payload length; then the payload; anything after it in the extent is padding.
@@ -191,12 +192,12 @@ A record outside any limit here is invalid (decoders refuse it); trailing bytes 
 Pack codecs are 0 raw, 1 zstd, 2 xz (ids above). A decoder must produce **exactly `raw_len` bytes and consume the whole stored input**; anything shorter, longer or followed by trailing bytes is corruption. Decoders never allocate more than `raw_len` plus codec state: zstd decodes into a buffer of `raw_len` bytes and errors if the output would be larger; xz decodes with a memory limit of 4 MiB (`MAX_XZ_DECODER_MEMORY`), so writers cap the xz dictionary at 1 MiB. Kind-1 mappings stay raw-only. The extent's checksum is verified before any decoder sees its bytes.
 
 ### Limits that bound a read
-All mapping kinds: consecutive starts at least 4096 apart. Kind 2 additionally: consecutive kind-2 starts at least 262,144 apart (`MIN_CHUNK_MAPPING_SPACING`). A read of `L` bytes therefore meets at most `N = 1 + ⌈(L − 1) / 4096⌉` mappings, at most `N₂ = 1 + ⌈(L − 1) / 262,144⌉` of them kind 2. Stored bytes loaded are at most `N × 69,632 + N₂ × 1,052,672`; bytes decoded are at most `N₂ × 1,048,576`.
+All mapping kinds: consecutive starts at least 4096 apart. Kind 2 additionally: consecutive kind-2 starts at least 262,144 apart (`MIN_CHUNK_MAPPING_SPACING`). A read of `L` bytes therefore meets at most `N = 1 + ⌈(L − 1) / 4096⌉` mappings, at most `N₂ = 1 + ⌈(L − 1) / 262,144⌉` of them kind 2. Stored bytes loaded are at most `N × 69,632 + N₂ × 1,052,672`; bytes decoded are at most `N₂ × 1,048,576`. A reader that heals damaged packs from their recovery data (feature `recovery`) loads, per kind-2 mapping, the pack once (after a read error, block by block once more) and at most its parity extent on top (at most `257 × 4096 = 1,052,672` bytes by the row's limits): degraded, stored bytes loaded are at most `N × 69,632 + N₂ × 2 × 1,052,672`, plus Reed-Solomon work bounded by k, m ≤ 257; bytes decoded don't change.
 
-| Read `L` | N | N₂ | Stored bytes loaded | Bytes decoded |
-|---|---|---|---|---|
-| 4 KiB | 2 | 2 | 2 × 69,632 + 2 × 1,052,672 = 2,244,608 (≈ 2.2 MB) | 2 MiB |
-| 1 MiB | 257 | 5 | 257 × 69,632 + 5 × 1,052,672 = 23,158,784 (≈ 23.2 MB) | 5 MiB |
+| Read `L` | N | N₂ | Stored bytes loaded | Degraded (packs healed) | Bytes decoded |
+|---|---|---|---|---|---|
+| 4 KiB | 2 | 2 | 2 × 69,632 + 2 × 1,052,672 = 2,244,608 (≈ 2.2 MB) | 2 × 69,632 + 2 × 2 × 1,052,672 = 4,349,952 (≈ 4.3 MB) | 2 MiB |
+| 1 MiB | 257 | 5 | 257 × 69,632 + 5 × 1,052,672 = 23,158,784 (≈ 23.2 MB) | 257 × 69,632 + 5 × 2 × 1,052,672 = 28,422,144 (≈ 28.4 MB) | 5 MiB |
 
 (The bound counts the mapping that begins before the read and reaches into it, which is why a 4 KiB read can meet two.)
 
@@ -221,7 +222,7 @@ The format allows more than the writer uses; a reader must accept the former. Re
 - **Placement.** Kind-2 mappings start at multiples of 1,048,576 only (a file of at most 64 KiB: offset 0) and cover one cell each, the last cell possibly shorter. A cell of all zeros gets no mapping: it is a hole.
 - **Packs.** Files of at most 64 KiB share *solid* packs (one open pack per detected content class; a pack closes at 256 KiB of raw bytes or 1,024 files); a larger file's cell is one chunk in a pack of its own. A chunk whose compressed form isn't smaller is stored with codec 0. Identical chunks (same BLAKE3) are stored once, whichever file they came from.
 - **Writes.** Foreground writes are always kind-1 raw blocks. A write that touches a kind-2 mapping rewrites its whole range (≤ 1 MiB) as raw blocks; a truncate through a kind-2 mapping keeps the chunk reference and shortens `logical_len`.
-- **Reclaim.** Dropping a kind-2 mapping decrements its chunk; at 0 the chunk row goes and its `len` leaves the pack's `live_bytes`; at 0 the pack row goes and its extent is freed after the commit. Squeeze rewrites packs with at most half their bytes live (repack). `chonkfs squeeze --compact` (offline) also relocates extents and metadata blocks downwards and truncates the file; it ends with a header-only commit that keeps one root in the ring, so the older roots, and the space only they referenced, are gone.
+- **Reclaim.** Dropping a kind-2 mapping decrements its chunk; at 0 the chunk row goes and its `len` leaves the pack's `live_bytes`; at 0 the pack row goes and its extent is freed after the commit. Squeeze rewrites packs with at most half their bytes live (repack), unless the new pack and its parity would take more blocks than the old ones give back. `chonkfs squeeze --compact` (offline) also relocates extents and metadata blocks downwards and truncates the file; it ends with a header-only commit that keeps one root in the ring, so the older roots, and the space only they referenced, are gone.
 
 ## Feature `compressed-meta` (chonkfs 0.3.0)
 Incompat bit 1. Metadata blocks may be stored compressed (and, later, transformed), and the page table is record kind 3, which names each block's codec and transform. A reader accepts a kind-2 page table on an image with the bit (an upgraded image keeps one until its metadata next changes) and treats a kind-3 table on an image without the bit as corruption.
@@ -257,6 +258,80 @@ Reference image: `tests/fixtures/images/0.3.0/fs-meta.chonk` (the 0.2.0 recipe o
 - **Relocation** (`squeeze --compact`) moves a block by copying its stored bytes, as they are, to two new extents that both end below the point it is moving blocks from; a block for which the free space there has no room for both copies stays where it is. So the copies of one image can be any mix of lengths.
 - **Recompression.** `squeeze --compact` on an image with the bit, at a level other than `none`, rewrites compressed every block stored raw whose compressed form would save a 4 KiB extent block (an upgraded image's blocks, or blocks written at level `none`).
 
+## Feature `recovery` (chonkfs 0.4.0)
+`ro_compat` bit 0. Only images with the bit may contain anything in this section. It requires `packed`: an image with `recovery` but not `packed` holding any `fs.recovery` row is corrupt. A pack's stored bytes are the data shards of an erasure code; the parity shards sit in an extent of their own, and one row binds the two. A pack survives up to `m` damaged or unreadable 4096-byte blocks anywhere in pack and parity together. Protection covers packs only: kind-1 data has checksums but no redundancy until squeeze packs it, and metadata stays mirrored.
+
+### Tables and rows
+| Table | Key | Value |
+|---|---|---|
+| `fs.recovery` | pack id (8, big-endian), as in `fs.pack` | recovery record (88 bytes plus 8 per block) |
+
+**Recovery record:**
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 2 | `scheme u16` = 1 |
+| 2 | 2 | `data u16` (k) |
+| 4 | 2 | `parity u16` (m) |
+| 6 | 2 | reserved: written 0, ignored on read |
+| 8 | 32 | `pack_checksum`: the checksum of the pack extent this parity was computed from |
+| 40 | 48 | `parity ExtentRef`: the parity shards back to back; its checksum is the BLAKE3-256 of those `m × 4096` bytes |
+| 88 | 8 × (k + m) | block hashes: k data blocks (zero-padded), then m parity blocks. Each is the first 8 bytes of the BLAKE3 of the 4096-byte block |
+
+**Limits.** 1 ≤ k ≤ 257, 1 ≤ m ≤ k, `parity.len` = m × 4096, and the row holds all k + m hashes. A decoder reads k and m before it allocates, so a row costs at most 514 hashes. A row outside any limit is invalid; trailing bytes after the hashes are ignored. m does not have to match the volume's `recovery_percent`: a row keeps the m it was written with.
+
+**Unknown schemes.** A row whose `scheme` isn't 1 is invalid. Unlike a pack's codec id, it can't be refused at use: the row's length depends on the scheme, so nothing past the fixed fields is readable. A new scheme therefore needs its own feature bit, because a writer must not free or relocate rows it can't read.
+
+**Binding.** A row is current for a pack when k = ⌈`pack.extent.len` / 4096⌉ and `pack_checksum` = `pack.extent.checksum`. The pack's offset plays no part: a pack can move and keep its row. A row that doesn't bind is stale: it is never used for repair, and `check` reports it.
+
+### Scheme 1
+Reed-Solomon over GF(2^16) (the Leopard construction), exactly as the `reed-solomon-simd` crate 3.1.0 computes it, with `original_count` = k, `recovery_count` = m and 4096-byte shards. The k data shards are the pack's stored bytes zero-padded to whole blocks; shard `i` of the parity is bytes `[i·4096, (i+1)·4096)` of the parity extent. Parity is a pure function of k, m and the stored bytes. The crate is pinned exactly: a build whose parity differs is a different scheme.
+
+**Golden vectors.** The input is `(k − 1) × 4096 + 1000` bytes from a 64-bit linear congruential generator: `s₀ = 1`, `sᵢ₊₁ = sᵢ × 6364136223846793005 + 1442695040888963407 mod 2⁶⁴`, and byte `i` is the top byte of `sᵢ₊₁`. Each row gives the BLAKE3-256 of the `m × 4096` parity bytes, taken from the crate's portable `NoSimd` engine; every engine must produce the same bytes (`crates/chonkfs-codec/src/recovery.rs` tests this). `(4, 3)` takes the crate's low-rate path, the others its high-rate one.
+
+| k | m | BLAKE3-256 of the parity bytes |
+|---|---|---|
+| 4 | 3 | `98ce94293fb916c8e49fa4223e3005741d6522c486aab099ea7971144545c75a` |
+| 20 | 2 | `5282b93fc7266f8b0344ce48368a4c15837be8226c770e6f9c7ae7dd089220bb` |
+| 257 | 13 | `d3e0e81b1a9abdca0dc79db636e2c0e4f4dc859c805804c5d25ec0d50535147a` |
+| 257 | 129 | `b12e0375c6e79ee3a0cb51e7870e190c05a99a1f4012006d4bcf9deffbc81cf8` |
+
+### Repair contract
+No format change: this section only says what the readers and `chonkfs scrub` may do with the rows 0.4.0 already writes. No bit, record or id was added, and every 0.4.0 image is read, healed and scrubbed unchanged.
+
+Two places apply the contract:
+- **Reads heal in memory.** A pack whose checksum fails is rebuilt from its row and parity if the row binds, and the result is served and cached. Nothing is written to the image, even by a writable volume. A failed rebuild (no row, a stale row, an undecodable row, more than `m` bad blocks) leaves the read failing with the error the damaged pack gives without recovery data.
+- **`chonkfs scrub` restores in place.** It rewrites a damaged pack from the rebuilt bytes, and a damaged parity extent from the parity that scheme 1 computes from the pack, only when the parity's BLAKE3-256 equals the row's `parity.checksum`. See the commit protocol's exception below.
+
+Neither uses a row that doesn't bind. A pack without a row, and kind-1 data, have no second copy to repair from: scrub names them and leaves them.
+
+A block counts as present only if its hash matches, parity blocks included: a corrupted parity block otherwise decodes without error into wrong bytes. With at least k blocks present, the missing data blocks are rebuilt, the result is cut to `pack.extent.len` bytes, and it is used **only if its BLAKE3-256 equals `pack.extent.checksum`**, whatever the block hashes said. Short hashes can therefore lose a repair but never pass wrong bytes. The work is bounded by k, m ≤ 257 shards of 4096 bytes.
+
+### Consistency rules
+In addition to those above, an image with `recovery` satisfies (`chonkfs check` verifies them):
+- **Feature bit.** `fs.recovery` holds rows only when the bit is set.
+- **Pack exists.** Every row's key names a row of `fs.pack`.
+- **Binding.** Every row binds its pack, as defined above, so k and the pack's length agree.
+- **Shape.** Every row satisfies the limits above.
+- **Parity extent.** It lies in the extent area, in allocated space, is referenced by exactly one row, and overlaps nothing else live.
+- **Hashes.** Each hash is the hash of its block as stored.
+- **Parity.** The parity extent's bytes equal scheme 1's parity of the pack's stored bytes.
+
+A pack without a row is valid: it is unprotected, not inconsistent.
+
+### Upgrade
+`chonkfs create` (0.4.0 and later) sets `recovery`, with `packed | compressed-meta`, unless `--recovery 0` asks for no recovery data: such an image holds none either way, and without the bit it stays writable by older builds. `chonkfs upgrade IMAGE` adds the bit, and `packed` and `compressed-meta` if either is missing, with one header-only commit, and says that chonkfs older than 0.4.0 can then open the image read-only only; it leaves an image whose `recovery_percent` is 0 without the bit and says why. Mounting or opening never sets it: an image without the bit gets no table, no rows and no parity extents. There is no downgrade.
+
+### What older builds do
+Observed with chonkfs 0.3.0 (commit `e932b30`, built from a throwaway `git archive`) on copies of the 0.4.0 reference image (2026-11-04): `check` opens it read-only, lists `ro_compat 0x1` among the features, checksum-reads every extent, reports exactly the parity as leaked space (`PROBLEM   94208 bytes are allocated but referenced by nothing (leak)`, the image's parity bytes) and exits 1; `squeeze` and `squeeze --compact` stop with `image can only be opened read-only by this chonkfs (unknown ro_compat features 0x1)` and exit 2; none of the commands changed a byte of the file. Not probed: serving files through a mount (the throwaway build had no mount support), so "serves every file" rests on `check` reading every extent and on the rule for `ro_compat` bits. The same holds for any build that knows the image's `incompat` bits and not `recovery`.
+
+### What chonkfs 0.4.0 writes (informative, not part of the contract)
+Reference image: `tests/fixtures/images/0.4.0/fs-recovery.chonk` (an image made without the bit, upgraded with `Store::enable_features` as `chonkfs upgrade` does, then the 0.3.0 recipe squeezed with backfill off, so 11 of its 12 packs have a row and one is unprotected; read by `crates/chonkfs-core/tests/golden.rs` and `crates/chonkfs-core/tests/recovery.rs`).
+- **New packs.** Squeeze and repack give every pack a row in the transaction that inserts its pack row, with m = max(1, ⌈k × `recovery_percent` / 100⌉), at most k. At 0 % they write no rows.
+- **Backfill.** Squeeze adds a row to any pack that lacks one or whose row is stale, after verifying the pack against its checksum; a stale row's parity is freed. A damaged pack is skipped.
+- **Release.** Freeing a pack frees its parity and removes its row in the same transaction.
+- **Compaction.** `squeeze --compact` moves parity extents like pack extents and rewrites only the row's `parity` field.
+
 ## Commit protocol
 1. New extents go to free gaps or `data_end`; nothing referenced by any root in the ring is overwritten.
 2. The old allocator state is freed; the new one is placed (gaps first) and written.
@@ -268,6 +343,15 @@ Reference image: `tests/fixtures/images/0.3.0/fs-meta.chonk` (the 0.2.0 recipe o
 
 **Header-only commits** (marking the image open/clean, writable rollback) write steps 5–6 only, with the same or a truncated root ring.
 
+**The one exception to step 1: a restore.** `chonkfs scrub` writes bytes over an extent that already exists, in place, with no commit, no new root and no ring slot. Each restore must satisfy all of these, and the store refuses the whole batch before writing anything if one item fails:
+- the bytes equal the extent's checksum and length (so they are exactly what every writer of that extent wrote, zero padding of the last block included);
+- the extent's blocks lie inside the extent area, below the newest root's `data_end`, over **allocated** space: live or pending, never free;
+- no two items of one batch overlap, and the caller has shown that no other live extent overlaps the target (`check` reports overlaps; scrub restores nothing on an image where it finds one).
+
+Why that is sound for every root in the ring: rule 1 says nothing a ring root references is overwritten, and the deferred frees below keep a range out of reuse until every ring root is newer than the commit that freed it. So all roots that reference a range reference the same extent there, and bytes matching that extent's checksum are right for all of them; pending space is allowed because an older root's own structures live there. One barrier follows the batch. A power cut mid-write leaves an extent with old bytes, new bytes or a mix; a mix fails its checksum like the damage it was repairing, and a rerun finishes it. No header changes, so the image opens at every root as it did before (tested by cutting power at every write of a scrub). Scrub never frees, allocates or relocates anything.
+
+**Tail copy and file length.** `chonkfs scrub` rewrites a tail copy that does not decode with the current header, at the newest root's `data_end` (it refuses when uncommitted extents lie there). `chonkfs rollback IMAGE N` is a writable open at ring entry N followed by a header-only commit, a tail copy written at that root's `data_end` and a trim of the file to `data_end + 4096`, so the dropped commits' tail cannot bring their roots back if both start slots are lost later. The space of the dropped commits is reused by later writes. The newest commit's header is not recovered if its start slot is lost: that looks exactly like a torn commit, and every open already uses the older slot. Scrub rewrites a bad start slot with the current header (its open and close are header-only commits).
+
 **Deferred frees:** a range freed while building commit `S` is recorded as pending with `freed_in = S` and becomes reusable only once every root in the on-disk ring has `seq ≥ S`, so every root kept for rollback stays intact.
 
 ## Opening
@@ -275,4 +359,4 @@ Reference image: `tests/fixtures/images/0.3.0/fs-meta.chonk` (the 0.2.0 recipe o
 2. Check feature bits (above).
 3. Pick ring entry `rollback` (default 0). The newest root's `data_end` must not exceed the file length (else: truncated image). An older root's may: commits trim the file's tail, and no retained root references what the trim cut off (space reaches the free list only once every root in the ring is newer than the commit that freed it), so its `data_end` is a stale upper bound. Such a root opens if its allocator state and metadata root (both copies of each) lie inside the file, else it is refused as truncated; its allocator then ends at the extent area's real end (free and pending ranges past it are dropped) and its recorded `data_end` is lowered to match.
 4. Read the allocator state (first copy, else the mirror) and release pending frees allowed by the ring.
-5. A writable open performs a header-only commit with state = open; a clean close performs one with state = closed.
+5. A writable open performs a header-only commit with state = open; a clean close performs one with state = closed. `chonkfs scrub` and `chonkfs rollback` close with the state the image was opened with, so a crash marker stays: the state is display-only and only `check` shows it.

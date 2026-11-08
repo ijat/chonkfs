@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chonkfs_core::{Owner, SystemClock, Volume};
-use chonkfs_format::{CREATE_FEATURES, Settings};
+use chonkfs_format::{Settings, create_features};
 use chonkfs_meta::Meta;
 use chonkfs_store::{CreateOptions, FileBacking, Store};
 
@@ -33,7 +33,7 @@ pub(crate) fn run(path: &Path, settings: Settings) -> Result<()> {
         } else {
             "case-insensitive"
         },
-        CREATE_FEATURES.describe()
+        create_features(settings.recovery_percent).describe()
     );
     crate::step!(
         "writes are stored as they come; data is compressed later, in the background of a \
@@ -47,7 +47,7 @@ fn init(backing: FileBacking, settings: Settings) -> Result<()> {
         backing,
         CreateOptions {
             settings,
-            features: CREATE_FEATURES,
+            features: create_features(settings.recovery_percent),
             image_uuid: None,
         },
     )?;

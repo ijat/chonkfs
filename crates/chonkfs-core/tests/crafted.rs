@@ -14,9 +14,9 @@ use std::io::Read;
 use std::sync::Arc;
 
 use chonkfs_core::testing::{
-    Fixture, START, edit_inode, fixture, fixture_with, force_commit, pack_cache_stats,
-    put_chunk_row, put_mapping_row, put_pack_row, reopen, set_next_pack, verify_image,
-    write_extent,
+    Fixture, START, edit_inode, fixture, fixture_with, force_commit, pack_cache_stats, pack_rows,
+    put_chunk_row, put_mapping_row, put_pack_row, put_recovery_row, recovery_row_for, reopen,
+    reopen_with, set_next_pack, verify_image, write_extent,
 };
 use chonkfs_core::{ManualClock, Volume};
 use chonkfs_format::{
@@ -607,6 +607,108 @@ fn the_densest_check_clean_kind_2_layout_reads_within_the_bound() {
     assert!(n >= 5 * MIB, "loads every pack whole: {n}");
     assert!(n <= stored_bound, "a 1 MiB read read {n} bytes");
     assert_eq!(decoded, decode_bound, "five packs, and no more");
+}
+
+/// The degraded bound (FORMAT.md → Limits that bound a read): a read that
+/// heals every pack it meets loads at most each pack's parity on top, so
+/// `N × 69,632 + N₂ × 2 × 1,052,672` stored bytes.
+fn degraded_read_bound(len: u64) -> u64 {
+    let n = 1 + (len - 1).div_ceil(MIN_MAPPING_SPACING);
+    let n2 = 1 + (len - 1).div_ceil(MIN_CHUNK_MAPPING_SPACING);
+    n * u64::from(MAX_MAPPED_EXTENT_LEN) + n2 * 2 * u64::from(MAX_PACK_STORED_LEN)
+}
+
+/// `image` with one byte flipped in each of the first `blocks` blocks of `e`.
+fn flip_blocks(mut image: Vec<u8>, e: &ExtentRef, blocks: u64) -> Vec<u8> {
+    for i in 0..blocks {
+        image[(e.offset + i * 4096 + 5) as usize] ^= 0x10;
+    }
+    image
+}
+
+/// Reopens `image` writable with the pack cache off.
+fn open_uncached(image: Vec<u8>) -> (Arc<SimDisk>, Volume) {
+    reopen_with(image, &Arc::new(ManualClock::new(START)), |o| {
+        o.pack_cache_bytes = 0
+    })
+}
+
+/// (1′) Degraded: the densest check-clean kind-2 layout, every pack
+/// protected with as much parity as a row can name (m = k) and every data
+/// block of every pack damaged. The 1 MiB read heals all five packs from
+/// parity alone, reads the right bytes, and stays within the doubled bound.
+#[test]
+fn the_densest_kind_2_layout_with_every_pack_damaged_heals_within_the_doubled_bound() {
+    let f = uncached();
+    let ino = empty_file(&f.vol, b"dense");
+    let step = MIN_CHUNK_MAPPING_SPACING;
+    let mut want = Vec::new();
+    for i in 0..5u64 {
+        let raw = noise(10 + i, MIB as usize);
+        let chunk = plant_raw_pack(&f.vol, i + 1, &raw, 1);
+        put_recovery_row(&f.vol, i + 1, &recovery_row_for(&f.vol, i + 1, 256));
+        let skip = (i % 4) * step;
+        put_mapping_row(
+            &f.vol,
+            ino,
+            i * step,
+            &chunk_mapping(chunk, skip as u32, step as u32),
+        );
+        want.extend_from_slice(&raw[skip as usize..(skip + step) as usize]);
+    }
+    set_next_pack(&f.vol, Some(6));
+    edit_inode(&f.vol, ino, |r| r.size = 5 * step);
+    force_commit(&f.vol);
+    let report = verify_image(f.disk.image());
+    assert!(report.is_ok(), "{:#?}", report.problems);
+
+    let mut image = f.disk.image();
+    for (_, p) in pack_rows(&f.vol) {
+        image = flip_blocks(image, &p.extent, 256);
+    }
+    let (disk, vol) = open_uncached(image);
+    let (r, n) = read_during(&disk, || vol.read(Ino(ino), None, 1, MIB as u32));
+    assert!(r.unwrap() == want[1..=MIB as usize], "content differs");
+    assert_eq!(vol.healed_reads(), 5);
+    assert!(n >= 10 * MIB, "every pack and its parity whole: {n}");
+    let bound = degraded_read_bound(MIB);
+    assert_eq!(bound, 28_422_144);
+    assert!(n <= bound, "a 1 MiB read read {n} bytes");
+    assert_eq!(degraded_read_bound(4 * KIB), 4_349_952);
+}
+
+/// A crafted row whose parity extent lies past the image end: the parity is
+/// refused before any of it is read, so the damaged pack costs what it costs
+/// without a row, and fails the same way.
+#[test]
+fn a_row_whose_parity_lies_past_the_image_end_costs_no_parity_read() {
+    let raw = noise(6, 200_000);
+    let mut costs = Vec::new();
+    for plant in [false, true] {
+        let (f, ino) = one_packed_file(&raw, 200_000);
+        let (_, pack) = pack_rows(&f.vol)[0];
+        let mut parity_len = 0;
+        if plant {
+            let mut row = recovery_row_for(&f.vol, 1, 49);
+            row.parity.offset = f.disk.image().len() as u64 + 64 * MIB;
+            parity_len = u64::from(row.parity.len);
+            put_recovery_row(&f.vol, 1, &row);
+            force_commit(&f.vol);
+        }
+        let (disk, vol) = open_uncached(flip_blocks(f.disk.image(), &pack.extent, 1));
+        let (r, n) = read_during(&disk, || vol.read(Ino(ino), None, 0, 4096));
+        assert!(is_io(&r), "{r:?}");
+        assert_eq!(vol.healed_reads(), 0);
+        costs.push((r, n, parity_len));
+    }
+    let (r0, n0, _) = &costs[0];
+    let (r1, n1, parity_len) = &costs[1];
+    assert_eq!(r1, r0, "the read's own error");
+    assert_eq!(*parity_len, 49 * 4096);
+    // The retry reads the pack twice either way; the row lookup costs at
+    // most a few metadata pages, never the parity.
+    assert!(*n0 >= 2 * 200_000, "{n0}");
+    assert!(n1.abs_diff(*n0) < 64 * KIB, "{n0} vs {n1}");
 }
 
 /// (2) Kind-2 mappings 4096 apart: the layout `check` refuses (so the reader

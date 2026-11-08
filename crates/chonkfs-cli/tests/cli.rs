@@ -4,9 +4,10 @@
 
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::thread::ThreadId;
 
-use chonkfs_store::{FileBacking, OpenOptions, Store};
+use chonkfs_store::{Backing, FileBacking, HostSpace, OpenOptions, Store};
 
 /// `chonkfs create` on `img`, which must succeed.
 fn created(img: &Path) {
@@ -14,23 +15,98 @@ fn created(img: &Path) {
     assert!(o.status.success(), "{}", both(&o));
 }
 
-/// Held while a child process is being spawned and while an image is opened
-/// (locked) in this process. Tests run in parallel threads, and a spawned
-/// child briefly holds copies of every descriptor open at that moment, flock
-/// included, until it execs: a sibling test that closed its image and reopens
-/// it in that window gets `Locked`, and so does a child that starts in it.
-/// Serialising the two removes the window (measured with a scratch program:
-/// 712 of 20,000 reopen attempts failed with six spawning threads, 0 without).
-static SPAWN: Mutex<()> = Mutex::new(());
+/// Keeps every image this process opens apart from every child it spawns.
+/// Tests run in parallel threads, and a spawned child holds copies of every
+/// descriptor open at that moment, flock included, until it execs: a sibling
+/// test that closes its image and reopens it then gets `Locked`. Holding a
+/// lock only around the spawn and the open is not enough on Linux, where the
+/// child's copies can outlive `spawn()`'s return (the vfork parent resumes
+/// before close-on-exec runs, as `chonkfs-core/tests/process_crash.rs` notes;
+/// its children print a first line to wait for, these may print nothing).
+/// A scratch probe (six spawning threads, an image held 300 µs between opens)
+/// saw 2 of 30,000 reopens under that lock fail on Linux, 0 of 20,000 on
+/// macOS. So a thread holds [`EXCL`]
+/// for as long as an image it opened stays open, and every spawn takes it
+/// too: no child of another thread ever inherits an open image. The lock is
+/// reentrant per thread, as the in-use tests spawn while holding an image.
+static EXCL: Excl = Excl {
+    owner: Mutex::new((None, 0)),
+    free: Condvar::new(),
+};
 
-fn spawn_guard() -> MutexGuard<'static, ()> {
-    SPAWN.lock().unwrap_or_else(PoisonError::into_inner)
+/// A lock one thread may take many times (its owner and depth), which another
+/// thread waits for until the owner's depth is back to 0.
+struct Excl {
+    owner: Mutex<(Option<ThreadId>, usize)>,
+    free: Condvar,
+}
+
+/// One level of [`EXCL`], released on drop (on whichever thread drops it: a
+/// store may drop its backing anywhere).
+struct Hold;
+
+impl Excl {
+    fn hold(&'static self) -> Hold {
+        let me = std::thread::current().id();
+        let mut st = self.owner.lock().unwrap_or_else(PoisonError::into_inner);
+        while st.0.is_some_and(|t| t != me) {
+            st = self.free.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+        *st = (Some(me), st.1 + 1);
+        Hold
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut st = EXCL.owner.lock().unwrap_or_else(PoisonError::into_inner);
+        st.1 -= 1;
+        if st.1 == 0 {
+            st.0 = None;
+            EXCL.free.notify_all();
+        }
+    }
+}
+
+/// A [`FileBacking`] that keeps its thread's [`EXCL`] level while it lives.
+/// Field order matters: the file (and its lock) closes before the level goes.
+#[derive(Debug)]
+struct Guarded {
+    file: FileBacking,
+    _hold: Hold,
+}
+
+impl std::fmt::Debug for Hold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hold")
+    }
+}
+
+impl Backing for Guarded {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.file.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.file.write_at(offset, data)
+    }
+    fn len(&self) -> std::io::Result<u64> {
+        self.file.len()
+    }
+    fn set_len(&self, len: u64) -> std::io::Result<()> {
+        self.file.set_len(len)
+    }
+    fn sync(&self) -> std::io::Result<()> {
+        self.file.sync()
+    }
+    fn host_space(&self) -> std::io::Result<Option<HostSpace>> {
+        self.file.host_space()
+    }
 }
 
 /// Runs `cmd` to completion, capturing its output.
 fn run(cmd: &mut Command) -> Output {
     let child = {
-        let _guard = spawn_guard();
+        let _hold = EXCL.hold();
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -40,14 +116,20 @@ fn run(cmd: &mut Command) -> Output {
     child.wait_with_output().unwrap()
 }
 
-fn open_backing(path: &Path, writable: bool) -> FileBacking {
-    let _guard = spawn_guard();
-    FileBacking::open(path, writable).unwrap()
+fn open_backing(path: &Path, writable: bool) -> Guarded {
+    let hold = EXCL.hold();
+    Guarded {
+        file: FileBacking::open(path, writable).unwrap(),
+        _hold: hold,
+    }
 }
 
-fn create_backing(path: &Path) -> FileBacking {
-    let _guard = spawn_guard();
-    FileBacking::create(path).unwrap()
+fn create_backing(path: &Path) -> Guarded {
+    let hold = EXCL.hold();
+    Guarded {
+        file: FileBacking::create(path).unwrap(),
+        _hold: hold,
+    }
 }
 
 fn chonkfs(args: &[&str], path: &Path) -> Output {
@@ -431,13 +513,45 @@ fn make_v1_image(img: &Path) {
     Arc::into_inner(store).unwrap().close().unwrap();
 }
 
+#[test]
+fn check_prints_the_recovery_line_only_with_the_bit() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain.chonk");
+    let o = chonkfs(&["create", "--recovery", "0"], &plain);
+    assert!(o.status.success(), "{}", both(&o));
+    write_a_file(&plain);
+    pack_the_file(&plain, false);
+    let o = chonkfs(&["check"], &plain);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(!stdout(&o).contains("\nrecovery  "), "{}", both(&o));
+
+    let img = dir.path().join("rec.chonk");
+    created(&img);
+    write_a_file(&img);
+    pack_the_file(&img, true);
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let out = stdout(&o);
+    // The packed file is 20000 raw bytes (5 blocks), one parity block, and the
+    // row holds 5 + 1 hashes: 88 + 48 = 136 bytes, twice.
+    assert!(
+        out.contains(
+            "\nrecovery  1 of 1 packs protected, 4096 bytes parity (20.5% of stored pack bytes), \
+             272 bytes of rows (both copies)\n"
+        ),
+        "{}",
+        both(&o)
+    );
+    assert!(out.ends_with("OK\n"), "{}", both(&o));
+}
+
 fn features_of(img: &Path) -> chonkfs_format::FeatureSet {
     let (store, _) = Store::open(open_backing(img, false), OpenOptions::default()).unwrap();
     store.features().unwrap()
 }
 
 #[test]
-fn create_sets_the_packed_and_compressed_meta_features_and_check_says_so() {
+fn create_sets_every_feature_and_check_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let img = dir.path().join("a.chonk");
     created(&img);
@@ -445,7 +559,12 @@ fn create_sets_the_packed_and_compressed_meta_features_and_check_says_so() {
     let o = chonkfs(&["check"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
     assert!(
-        stdout(&o).contains("\nfeatures  packed, compressed-meta\n"),
+        stdout(&o).contains("\nfeatures  packed, compressed-meta, recovery\n"),
+        "{}",
+        both(&o)
+    );
+    assert!(
+        stdout(&o).contains("\nrecovery  0 of 0 packs protected, "),
         "{}",
         both(&o)
     );
@@ -472,13 +591,14 @@ fn upgrade_dry_run_writes_nothing() {
     let o = chonkfs(&["upgrade", "--dry-run"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
     assert!(
-        stdout(&o).contains("would enable packed, compressed-meta"),
+        stdout(&o).contains("would enable packed, compressed-meta, recovery"),
         "{}",
         both(&o)
     );
     for line in [
         "packed: chonkfs older than 0.2.0 will no longer open this image",
         "compressed-meta: chonkfs older than 0.3.0 will no longer open this image",
+        "recovery: chonkfs older than 0.4.0 can then open this image read-only only",
     ] {
         assert!(stdout(&o).contains(line), "{}", both(&o));
     }
@@ -494,13 +614,15 @@ fn upgrade_sets_the_bit_once() {
     let o = chonkfs(&["upgrade"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
     assert!(
-        stdout(&o).contains("enabled packed, compressed-meta"),
+        stdout(&o).contains("enabled packed, compressed-meta, recovery"),
         "{}",
         both(&o)
     );
     assert!(
         stdout(&o).contains("older than 0.2.0 will no longer open")
-            && stdout(&o).contains("older than 0.3.0 will no longer open"),
+            && stdout(&o).contains("older than 0.3.0 will no longer open")
+            && stdout(&o).contains("older than 0.4.0 can then open this image read-only only")
+            && stdout(&o).contains("the next `chonkfs squeeze` adds the recovery data"),
         "{}",
         both(&o)
     );
@@ -508,7 +630,7 @@ fn upgrade_sets_the_bit_once() {
     let o = chonkfs(&["check"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
     assert!(
-        stdout(&o).contains("\nfeatures  packed, compressed-meta\n"),
+        stdout(&o).contains("\nfeatures  packed, compressed-meta, recovery\n"),
         "{}",
         both(&o)
     );
@@ -521,6 +643,155 @@ fn upgrade_sets_the_bit_once() {
         assert!(stdout(&o).contains("nothing to do"), "{}", both(&o));
     }
     assert!(std::fs::read(&img).unwrap() == before, "the file changed");
+}
+
+const RECOVERY_STAYS_OFF: &str = "recovery stays off: this image was created with \
+                                  `--recovery 0`, so it has nothing to protect, and it stays \
+                                  writable by older chonkfs";
+
+/// An image as chonkfs 0.1.0 made it with `--recovery 0`.
+fn make_v1_image_without_recovery(img: &Path) {
+    use std::sync::Arc;
+
+    use chonkfs_core::{Owner, SystemClock, Volume};
+    use chonkfs_format::Settings;
+    use chonkfs_meta::Meta;
+    use chonkfs_store::CreateOptions;
+
+    let options = CreateOptions {
+        settings: Settings {
+            recovery_percent: 0,
+            ..Settings::default()
+        },
+        ..CreateOptions::default()
+    };
+    let store = Store::create(create_backing(img), options).unwrap();
+    let meta = Meta::create(Arc::new(store)).unwrap();
+    Volume::format(&meta, Owner { uid: 501, gid: 20 }, &SystemClock).unwrap();
+    let store = meta.close().unwrap();
+    Arc::into_inner(store).unwrap().close().unwrap();
+}
+
+#[test]
+fn upgrade_leaves_recovery_off_at_zero_percent_and_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("v1.chonk");
+    make_v1_image_without_recovery(&img);
+
+    let before = std::fs::read(&img).unwrap();
+    let o = chonkfs(&["upgrade", "--dry-run"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains(&format!("{RECOVERY_STAYS_OFF}\n")),
+        "{}",
+        both(&o)
+    );
+    assert!(
+        out.contains("would enable packed, compressed-meta on"),
+        "{}",
+        both(&o)
+    );
+    assert!(!out.contains("recovery:"), "{}", both(&o));
+    assert!(std::fs::read(&img).unwrap() == before, "the file changed");
+
+    let o = chonkfs(&["upgrade"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains("enabled packed, compressed-meta on"),
+        "{}",
+        both(&o)
+    );
+    assert!(
+        out.contains(&format!("{RECOVERY_STAYS_OFF}\n")),
+        "{}",
+        both(&o)
+    );
+    assert_eq!(features_of(&img), chonkfs_format::create_features(0));
+
+    // Nothing else left to do: it still says so, and writes nothing.
+    let before = std::fs::read(&img).unwrap();
+    for args in [&["upgrade"][..], &["upgrade", "--dry-run"]] {
+        let o = chonkfs(args, &img);
+        assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+        assert!(stdout(&o).contains("nothing to do"), "{}", both(&o));
+        assert!(stdout(&o).contains(RECOVERY_STAYS_OFF), "{}", both(&o));
+    }
+    assert!(std::fs::read(&img).unwrap() == before, "the file changed");
+}
+
+#[test]
+fn create_with_no_recovery_has_no_bit_and_squeeze_writes_no_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    let o = chonkfs(&["create", "--recovery", "0"], &img);
+    assert!(o.status.success(), "{}", both(&o));
+    assert!(
+        stdout(&o).contains("features packed, compressed-meta\n"),
+        "{}",
+        both(&o)
+    );
+    assert_eq!(features_of(&img), chonkfs_format::create_features(0));
+    write_a_file(&img);
+    let o = chonkfs(&["squeeze"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(stdout(&o).contains("commits   1"), "{}", both(&o));
+    assert!(!stdout(&o).contains("\nrecovery  "), "{}", both(&o));
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(stdout(&o).contains("\npacked    1 packs ("), "{}", both(&o));
+    assert!(!stdout(&o).contains("\nrecovery  "), "{}", both(&o));
+}
+
+/// `(protected, packs)` from `check`'s recovery line.
+fn protection_of(check: &str) -> (u64, u64) {
+    let line = check
+        .lines()
+        .find_map(|l| l.strip_prefix("recovery  "))
+        .unwrap_or_else(|| panic!("no recovery line:\n{check}"));
+    let words: Vec<&str> = line.split(' ').collect();
+    assert_eq!(words[1], "of", "{line}");
+    (words[0].parse().unwrap(), words[2].parse().unwrap())
+}
+
+/// Older goldens: `upgrade`, then `squeeze`, and every pack has its parity.
+#[test]
+fn an_upgraded_older_golden_is_fully_protected_after_one_squeeze() {
+    let dir = tempfile::tempdir().unwrap();
+    for rel in OLDER_GOLDENS {
+        let img = golden_copy(dir.path(), rel);
+        let before = std::fs::read(&img).unwrap();
+        let o = chonkfs(&["upgrade", "--dry-run"], &img);
+        assert_eq!(o.status.code(), Some(0), "{rel}: {}", both(&o));
+        assert!(
+            std::fs::read(&img).unwrap() == before,
+            "{rel}: dry run wrote"
+        );
+
+        let o = chonkfs(&["upgrade"], &img);
+        assert_eq!(o.status.code(), Some(0), "{rel}: {}", both(&o));
+        for line in [
+            "recovery: chonkfs older than 0.4.0 can then open this image read-only only",
+            "the next `chonkfs squeeze` adds the recovery data",
+        ] {
+            assert!(stdout(&o).contains(line), "{rel}: {}", both(&o));
+        }
+        assert_eq!(features_of(&img), chonkfs_format::CREATE_FEATURES, "{rel}");
+
+        let o = chonkfs(&["squeeze"], &img);
+        assert_eq!(o.status.code(), Some(0), "{rel}: {}", both(&o));
+        assert!(stdout(&o).contains("\nrecovery  "), "{rel}: {}", both(&o));
+        let o = chonkfs(&["check"], &img);
+        assert_eq!(o.status.code(), Some(0), "{rel}: {}", both(&o));
+        let (protected, packs) = protection_of(&stdout(&o));
+        assert!(packs > 0 && protected == packs, "{rel}: {}", both(&o));
+
+        let o = chonkfs(&["upgrade"], &img);
+        assert_eq!(o.status.code(), Some(0), "{rel}: {}", both(&o));
+        assert!(stdout(&o).contains("nothing to do"), "{rel}: {}", both(&o));
+        assert!(!stdout(&o).contains("recovery"), "{rel}: {}", both(&o));
+    }
 }
 
 #[test]
@@ -583,14 +854,25 @@ fn squeeze_packs_the_data_and_the_image_stays_clean() {
         both(&o)
     );
     assert!(out.contains("commits   1"), "{}", both(&o));
+    // One pack of a few blocks: one parity block, written with the pack.
+    assert!(
+        out.contains(
+            "\nrecovery  4.00 KiB of parity written; 0 older packs protected, \
+             0 unreadable packs skipped\n"
+        ),
+        "{}",
+        both(&o)
+    );
     let o = chonkfs(&["check"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
     assert!(stdout(&o).contains("\npacked    1 packs ("), "{}", both(&o));
+    assert_eq!(protection_of(&stdout(&o)), (1, 1), "{}", both(&o));
 
     // Nothing left to squeeze: no commit.
     let o = chonkfs(&["squeeze"], &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
     assert!(stdout(&o).contains("commits   0"), "{}", both(&o));
+    assert!(!stdout(&o).contains("\nrecovery  "), "{}", both(&o));
     assert_eq!(read_the_file(&img), bytes);
 }
 
@@ -965,11 +1247,20 @@ fn import_copies_a_folder_and_refuses_a_taken_name_without_writing() {
     assert!(stdout(&o).contains("OK"), "{}", both(&o));
 }
 
-/// The golden images that hold a file system, under `tests/fixtures/images`.
-const FS_GOLDENS: [&str; 3] = [
+/// The golden images older than `recovery` that hold a file system, under
+/// `tests/fixtures/images`.
+const OLDER_GOLDENS: [&str; 3] = [
     "0.1.0/fs-basic.chonk",
     "0.2.0/fs-packed.chonk",
     "0.3.0/fs-meta.chonk",
+];
+
+/// Every golden image that holds a file system.
+const FS_GOLDENS: [&str; 4] = [
+    OLDER_GOLDENS[0],
+    OLDER_GOLDENS[1],
+    OLDER_GOLDENS[2],
+    "0.4.0/fs-recovery.chonk",
 ];
 
 /// A copy of golden image `rel` in `dir`.
@@ -1058,4 +1349,481 @@ fn a_bad_preflight_timeout_is_refused_by_name() {
         .arg("check")
         .arg(&img));
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+}
+
+// ---- scrub ----
+
+/// A packed, raw, protected `/data.bin` (5 blocks of data, 1 block of parity,
+/// so one bad block per pack is repairable and two are not), then `damage`
+/// applied to the image's bytes. The marker run sits at the end of the pack:
+/// `at` is the offset of its last copy.
+fn damaged_pack_image(dir: &Path, damage: impl FnOnce(&mut [u8], usize)) -> std::path::PathBuf {
+    let img = dir.join("a.chonk");
+    created(&img);
+    write_a_file(&img);
+    pack_the_file(&img, true);
+    let mut bytes = std::fs::read(&img).unwrap();
+    let marker = b"CHONKFS-GOLDEN-MARKER.";
+    let at = bytes
+        .windows(marker.len())
+        .rposition(|w| w == marker)
+        .unwrap_or_else(|| panic!("a raw pack holds the bytes as they are"));
+    damage(&mut bytes, at);
+    std::fs::write(&img, bytes).unwrap();
+    img
+}
+
+#[test]
+fn scrub_leaves_a_clean_image_byte_identical_and_says_ok() {
+    let dir = tempfile::tempdir().unwrap();
+    for rel in FS_GOLDENS {
+        let img = golden_copy(dir.path(), rel);
+        let before = std::fs::read(&img).unwrap();
+        for args in [&["scrub"][..], &["scrub", "--dry-run"]] {
+            let o = chonkfs(args, &img);
+            assert_eq!(o.status.code(), Some(0), "{rel} {args:?}: {}", both(&o));
+            assert!(stdout(&o).ends_with("OK\n"), "{rel}: {}", both(&o));
+            assert!(
+                std::fs::read(&img).unwrap() == before,
+                "{rel} {args:?}: the image changed"
+            );
+        }
+    }
+}
+
+#[test]
+fn scrub_repairs_a_pack_within_what_its_recovery_data_covers() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = damaged_pack_image(dir.path(), |b, at| b[at + 3] ^= 0x01);
+    assert_eq!(chonkfs(&["check"], &img).status.code(), Some(1));
+    let o = chonkfs(&["scrub"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains("repaired  pack 1 at ") && out.contains("from the recovery data"),
+        "{}",
+        both(&o)
+    );
+    assert!(
+        out.contains("summary   1 repaired, 0 damaged"),
+        "{}",
+        both(&o)
+    );
+    assert!(out.ends_with("OK\n"), "{}", both(&o));
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let o = chonkfs(&["scrub"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(stdout(&o).contains("summary   0 repaired"), "{}", both(&o));
+}
+
+#[test]
+fn scrub_names_the_file_when_a_pack_is_past_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = damaged_pack_image(dir.path(), |b, at| {
+        b[at + 3] ^= 0x01;
+        b[at - 8192] ^= 0x01;
+    });
+    let before = std::fs::read(&img).unwrap();
+    let o = chonkfs(&["scrub"], &img);
+    assert_eq!(o.status.code(), Some(1), "{}", both(&o));
+    let out = stdout(&o);
+    assert!(out.contains("DAMAGE    pack 1 at "), "{}", both(&o));
+    assert!(out.contains("file /data.bin"), "{}", both(&o));
+    assert!(out.contains("note      damage is left"), "{}", both(&o));
+    assert!(!out.contains("OK"), "{}", both(&o));
+    assert!(
+        std::fs::read(&img).unwrap() == before,
+        "an unrepairable pack must leave the image as it was"
+    );
+    assert_eq!(chonkfs(&["check"], &img).status.code(), Some(1));
+}
+
+#[test]
+fn scrub_dry_run_reports_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = damaged_pack_image(dir.path(), |b, at| b[at + 3] ^= 0x01);
+    let before = std::fs::read(&img).unwrap();
+    let o = chonkfs(&["scrub", "--dry-run"], &img);
+    assert_eq!(o.status.code(), Some(1), "{}", both(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains("would repair pack 1 at ") && out.contains("nothing written"),
+        "{}",
+        both(&o)
+    );
+    assert!(
+        std::fs::read(&img).unwrap() == before,
+        "a dry run changed the image"
+    );
+    // The same image, repaired for real afterwards.
+    assert_eq!(chonkfs(&["scrub"], &img).status.code(), Some(0));
+}
+
+#[test]
+fn scrub_keeps_the_not_closed_cleanly_marker_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    created(&img);
+    write_a_file(&img);
+    let crashed = crashed_copy(&img);
+    let o = chonkfs(&["scrub"], &crashed);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(
+        stdout(&o).contains("note      the image was not closed cleanly"),
+        "{}",
+        both(&o)
+    );
+    assert!(!was_clean(&crashed), "scrub cleared the marker");
+}
+
+#[test]
+fn scrub_refuses_an_image_in_use_and_things_that_are_not_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    created(&img);
+    let (writer, _) = Store::open(
+        open_backing(&img, true),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let before = std::fs::read(&img).unwrap();
+    for args in [&["scrub"][..], &["scrub", "--dry-run"]] {
+        let o = chonkfs(args, &img);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", both(&o));
+        assert!(
+            stderr(&o).contains("in use by another process"),
+            "{args:?}: {}",
+            both(&o)
+        );
+    }
+    assert!(
+        std::fs::read(&img).unwrap() == before,
+        "a refused scrub changed the image"
+    );
+    writer.close().unwrap();
+
+    let o = chonkfs(&["scrub"], &dir.path().join("missing"));
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    let text = dir.path().join("text.chonk");
+    std::fs::write(&text, b"not an image").unwrap();
+    let o = chonkfs(&["scrub"], &text);
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    assert!(std::fs::read(&text).unwrap() == b"not an image");
+}
+
+#[test]
+fn scrub_quiet_still_prints_damage() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = damaged_pack_image(dir.path(), |b, at| {
+        b[at + 3] ^= 0x01;
+        b[at - 8192] ^= 0x01;
+    });
+    let o = chonkfs(&["-q", "scrub"], &img);
+    assert_eq!(o.status.code(), Some(1), "{}", both(&o));
+    assert!(stdout(&o).contains("DAMAGE    pack 1"), "{}", both(&o));
+    assert!(!stdout(&o).contains("image     "), "{}", both(&o));
+}
+
+// ---- rollback ----
+
+/// Creates `names` as empty files in the root of `img`, one writable volume
+/// session (open, create, close) per name, so each leaves its own commit.
+fn add_files_one_session_each(img: &Path, names: &[&str]) {
+    use std::sync::Arc;
+
+    use chonkfs_core::Volume;
+    use chonkfs_meta::Meta;
+    use chonkfs_vfs::{Ctx, Filesystem, Ino, OpenFlags};
+
+    for name in names {
+        let (store, _) = Store::open(
+            open_backing(img, true),
+            OpenOptions {
+                writable: true,
+                rollback: 0,
+            },
+        )
+        .unwrap();
+        let volume =
+            Volume::open(Meta::open(Arc::new(store)).unwrap(), Default::default()).unwrap();
+        let ctx = Ctx {
+            uid: 0,
+            gid: 0,
+            pid: 0,
+        };
+        let flags = OpenFlags {
+            read: true,
+            write: true,
+            ..OpenFlags::default()
+        };
+        let (e, fh) = volume
+            .create(&ctx, Ino::ROOT, name.as_bytes(), 0o644, flags, true)
+            .unwrap();
+        volume.release(e.attr.ino, fh);
+        volume.close().unwrap();
+    }
+}
+
+/// Which of `names` exist in the root folder of `img` at the root `rollback`
+/// commits back, read through a read-only volume.
+fn present_at(img: &Path, rollback: usize, names: &[&str]) -> Vec<bool> {
+    use std::sync::Arc;
+
+    use chonkfs_core::Volume;
+    use chonkfs_meta::Meta;
+    use chonkfs_vfs::{Filesystem, Ino};
+
+    let (store, _) = Store::open(
+        open_backing(img, false),
+        OpenOptions {
+            writable: false,
+            rollback,
+        },
+    )
+    .unwrap();
+    let volume = Volume::open(Meta::open(Arc::new(store)).unwrap(), Default::default()).unwrap();
+    assert!(volume.properties().read_only);
+    names
+        .iter()
+        .map(|n| volume.lookup(Ino::ROOT, n.as_bytes()).is_ok())
+        .collect()
+}
+
+/// The commit numbers of `img`'s root ring, newest first, and the newest
+/// root's `data_end`.
+fn ring_of(img: &Path) -> (Vec<u64>, u64) {
+    let (store, _) = Store::open(open_backing(img, false), OpenOptions::default()).unwrap();
+    let roots = store.header().unwrap().roots;
+    (roots.iter().map(|r| r.seq).collect(), roots[0].data_end)
+}
+
+/// An image with three files, each added by its own session, so the ring's
+/// root `n` is the image without the `n` newest of `f1`, `f2`, `f3`.
+fn three_commit_image(dir: &Path) -> std::path::PathBuf {
+    let img = dir.join("a.chonk");
+    created(&img);
+    add_files_one_session_each(&img, &["f1", "f2", "f3"]);
+    assert_eq!(present_at(&img, 0, &["f1", "f2", "f3"]), [true; 3]);
+    assert_eq!(
+        present_at(&img, 1, &["f1", "f2", "f3"]),
+        [true, true, false]
+    );
+    img
+}
+
+#[test]
+fn rollback_without_a_number_lists_the_ring_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = three_commit_image(dir.path());
+    let before = std::fs::read(&img).unwrap();
+    let (seqs, _) = ring_of(&img);
+    let o = chonkfs(&["rollback"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains(&format!("roots     {} kept, newest first", seqs.len())),
+        "{}",
+        both(&o)
+    );
+    // Newest first: each commit's line follows the previous one's.
+    let mut at = 0;
+    for (i, seq) in seqs.iter().enumerate() {
+        let line = format!("  {i:>2}  commit {seq}  image ");
+        let found = out[at..]
+            .find(&line)
+            .unwrap_or_else(|| panic!("{line:?} missing or out of order: {}", both(&o)));
+        at += found + line.len();
+    }
+    assert!(std::fs::read(&img).unwrap() == before, "listing wrote");
+}
+
+#[test]
+fn rollback_dry_run_names_the_commits_and_leaves_the_bytes_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = three_commit_image(dir.path());
+    let before = std::fs::read(&img).unwrap();
+    let (seqs, _) = ring_of(&img);
+    let o = chonkfs(&["rollback", "--dry-run"], &img);
+    assert_eq!(o.status.code(), Some(2), "a dry run needs N: {}", both(&o));
+    let o = run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
+        .args(["rollback"])
+        .arg(&img)
+        .args(["2", "--dry-run"]));
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(
+        stdout(&o).contains(&format!(
+            "would roll back 2 commits: drops commit {}, commit {}; commit {} becomes the newest",
+            seqs[0], seqs[1], seqs[2]
+        )),
+        "{}",
+        both(&o)
+    );
+    assert!(std::fs::read(&img).unwrap() == before, "a dry run wrote");
+}
+
+/// `chonkfs rollback <img> <args…>`.
+fn rollback(img: &Path, args: &[&str]) -> Output {
+    run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
+        .arg("rollback")
+        .arg(img)
+        .args(args))
+}
+
+#[test]
+fn rollback_zero_and_too_far_write_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = three_commit_image(dir.path());
+    let before = std::fs::read(&img).unwrap();
+    let (seqs, _) = ring_of(&img);
+
+    let o = rollback(&img, &["0"]);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(stdout(&o).contains("nothing to do"), "{}", both(&o));
+    let o = rollback(&img, &["0", "--dry-run"]);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+
+    for n in [&seqs.len().to_string()[..], "99"] {
+        let o = rollback(&img, &[n]);
+        assert_eq!(o.status.code(), Some(2), "{n}: {}", both(&o));
+        assert!(
+            stderr(&o).contains(&format!(
+                "keeps {} roots (0 to {})",
+                seqs.len(),
+                seqs.len() - 1
+            )),
+            "{}",
+            both(&o)
+        );
+    }
+    assert!(std::fs::read(&img).unwrap() == before, "a no-op wrote");
+}
+
+#[test]
+fn rollback_makes_the_older_root_the_newest_and_check_is_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = three_commit_image(dir.path());
+    let (before, _) = ring_of(&img);
+
+    let o = rollback(&img, &["2"]);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains(&format!(
+            "rolled back 2 commits: dropped commit {}, commit {}; commit {} is the newest",
+            before[0], before[1], before[2]
+        )),
+        "{}",
+        both(&o)
+    );
+    assert!(out.contains("can't be got back"), "{}", both(&o));
+
+    // The ring is the old ring from root 2 on, and the file ends with the
+    // tail copy of the new newest root, not the dropped commits' data.
+    let (after, data_end) = ring_of(&img);
+    assert_eq!(after, before[2..], "{before:?} -> {after:?}");
+    assert_eq!(std::fs::metadata(&img).unwrap().len(), data_end + 4096);
+    // Older content, seen through a read-only volume.
+    assert_eq!(
+        present_at(&img, 0, &["f1", "f2", "f3"]),
+        [true, false, false]
+    );
+
+    let o = chonkfs(&["check"], &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let out = stdout(&o);
+    assert!(!out.contains("PROBLEM"), "{}", both(&o));
+    assert!(out.contains("header    Tail: commit "), "{}", both(&o));
+    assert!(out.contains("state     closed cleanly"), "{}", both(&o));
+    assert!(
+        out.contains(&format!("roots     {} kept", after.len())),
+        "{}",
+        both(&o)
+    );
+}
+
+#[test]
+fn rollback_keeps_the_not_closed_cleanly_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = three_commit_image(dir.path());
+    let crashed = crashed_copy(&img);
+    let o = rollback(&crashed, &["1"]);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(!was_clean(&crashed), "rollback hid a crash from `check`");
+    let o = chonkfs(&["check"], &crashed);
+    assert!(stdout(&o).contains("not closed cleanly"), "{}", both(&o));
+}
+
+#[test]
+fn rollback_refuses_before_writing_when_it_cannot_screen_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = three_commit_image(dir.path());
+    let before = std::fs::read(&img).unwrap();
+    let o = run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
+        .env("CHONKFS_PREFLIGHT_TIMEOUT", "abc")
+        .arg("rollback")
+        .arg(&img)
+        .arg("1"));
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    assert!(
+        stderr(&o).contains("CHONKFS_PREFLIGHT_TIMEOUT"),
+        "{}",
+        both(&o)
+    );
+    assert!(std::fs::read(&img).unwrap() == before, "a refusal wrote");
+}
+
+#[test]
+fn rollback_refuses_an_image_in_use_and_things_that_are_not_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = three_commit_image(dir.path());
+    let (writer, _) = Store::open(
+        open_backing(&img, true),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    for args in [&[][..], &["1"], &["1", "--dry-run"]] {
+        let o = rollback(&img, args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", both(&o));
+        assert!(
+            stderr(&o).contains("in use by another process"),
+            "{args:?}: {}",
+            both(&o)
+        );
+    }
+    writer.close().unwrap();
+    let o = rollback(&dir.path().join("missing.chonk"), &["1"]);
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    let junk = dir.path().join("junk.chonk");
+    std::fs::write(&junk, vec![7u8; 64 * 1024]).unwrap();
+    let o = rollback(&junk, &["1"]);
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+}
+
+#[test]
+fn mount_rollback_refuses_sync_at_parse_time_and_mounts_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = three_commit_image(dir.path());
+    let before = std::fs::read(&img).unwrap();
+    let mp = dir.path().join("mp");
+    std::fs::create_dir(&mp).unwrap();
+    let o = run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
+        .env("HOME", dir.path())
+        .arg("mount")
+        .arg(&img)
+        .arg(&mp)
+        .args(["--rollback", "1", "--sync"]));
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    assert!(stderr(&o).contains("cannot be used with"), "{}", both(&o));
+    assert!(std::fs::read(&img).unwrap() == before);
+    assert!(
+        !dir.path().join("Library").exists(),
+        "no registry or log: nothing started"
+    );
 }

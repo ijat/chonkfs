@@ -43,12 +43,23 @@ input, put it in a directory and run the driver binary on the directory.
 ## Targets
 
 `header` (the A/B headers), `records` (allocator state and metadata page
-table), `rows` (every row decoder of the file system tables), `pack` (the
-decoded bytes of a pack), `meta_block` (a coded metadata block), `volume`
-(redb bytes sealed into a valid image on a `SimDisk`, then `Meta`/`Volume`
-open read-only and writable, a bounded walk, truncate, squeeze and fsck) and
-`image` (a whole image through `Store::open` with resealed headers, rollback
-0-8). Volumes and stores live in memory; no target does host I/O.
+table), `rows` (every row decoder of the file system tables, the recovery
+row included), `pack` (the decoded bytes of a pack), `recovery` (Reed-Solomon
+reconstruction: a round trip with seeded damage, and crafted blocks, parity
+and hashes; it aborts if `reconstruct` returns bytes that aren't the pack or
+loses a pack with at most m damaged blocks), `meta_block` (a coded metadata
+block), `volume` (redb bytes sealed into a valid image on a `SimDisk`, with
+the `recovery` bit when the features byte has bit 2, then `Meta`/`Volume`
+open read-only and writable, a bounded walk, a bounded scan of `fs.recovery`,
+truncate, squeeze, compaction and fsck), `image` (a whole image through
+`Store::open` with resealed headers, rollback 0-8) and `repair` (a whole image, or redb bytes sealed as in `volume`, plus up
+to 32 selectors that flip or make unreadable blocks of it; a read-only walk
+that self-heals, a dry-run scrub and a repairing scrub on `SimDisk` copies. It
+aborts if a read of the damaged or scrubbed image returns other bytes than the
+undamaged image's, if the walk or the dry run writes, if the scrub changes a
+byte outside the header slots, the tail copy and the extents it reports, or if
+an extent it reports restored doesn't read back verified). Volumes and stores
+live in memory; no target does host I/O.
 
 ## Adding a target
 
@@ -69,7 +80,7 @@ open read-only and writable, a bounded walk, truncate, squeeze and fsck) and
   every finding that was fixed in chonkfs. Replayed by `cargo test` on every
   run. Commit it with the fix, named after what it triggered.
 - **`crates/chonkfs-fuzz/parked/<target>/`**: repros of faults inside redb
-  (62 files, all `volume`; its README has the table). No in-process test
+  (65 files, all `volume`; its README has the table). No in-process test
   reads them, because one may hang, abort or exhaust memory. They are replayed
   only through the real binary by `crates/chonkfs-cli/tests/preflight.rs`,
   where the preflight child takes the crash and its deadline bounds a hang.

@@ -59,7 +59,11 @@ const WARN_PREFIX: &str = "WARN: ";
 pub(crate) struct Args {
     pub image: PathBuf,
     pub mountpoint: Option<PathBuf>,
+    /// Always set when `rollback` is nonzero.
     pub read_only: bool,
+    /// Serve the root this many commits back (`--rollback N`), read-only; 0 =
+    /// the newest root.
+    pub rollback: usize,
     pub foreground: bool,
     pub log_file: Option<PathBuf>,
     pub sync: bool,
@@ -203,7 +207,7 @@ fn resolve(args: &Args) -> Result<Target> {
 /// Starts the serving child and waits for its verdict.
 fn background(args: &Args) -> Result<u8> {
     let target = resolve(args)?;
-    // The child screens the image before it mounts (`open_volume`): its
+    // The child screens the image before it mounts (`serve`): its
     // preflight must be able to time out and report that before this wait
     // gives up on the child, or the refusal would be lost.
     let ready_within = READY_TIMEOUT + preflight::longest_wait(preflight::timeout()?);
@@ -237,6 +241,9 @@ fn background(args: &Args) -> Result<u8> {
         .arg(format!("--backend={}", args.backend));
     if args.read_only {
         cmd.arg("--readonly");
+    }
+    if args.rollback > 0 {
+        cmd.arg(format!("--rollback={}", args.rollback));
     }
     if args.sync {
         cmd.arg("--sync");
@@ -396,7 +403,15 @@ fn serve(backend: &'static dyn ServingBackend, args: &Args, detached: bool) -> R
 
     let parent_dev = check_mountpoint(&target.mountpoint)?;
     let inherited = inherited_xattrs(&target.image)?;
-    if let Some(warning) = preflight::screen(&target.image, !args.read_only)?
+    // An older root is screened as itself: the newest root passing says
+    // nothing about it. Either way a failed integrity check still allows a
+    // read-only mount, with the warning (R1-D4).
+    let screened = if args.rollback > 0 {
+        preflight::screen_root(&target.image, args.rollback, false)?
+    } else {
+        preflight::screen(&target.image, !args.read_only)?
+    };
+    if let Some(warning) = screened
         && detached
     {
         report_child_warning(&warning);
@@ -408,6 +423,7 @@ fn serve(backend: &'static dyn ServingBackend, args: &Args, detached: bool) -> R
         target.mountpoint.clone(),
         uuid,
         args.read_only,
+        args.rollback,
     );
     let status = StatusWriter::start(volume.clone(), &entry);
     let phase = Arc::new(Mutex::new(Phase::Mounting));
@@ -589,7 +605,7 @@ fn open_volume(image: &Path, args: &Args) -> Result<(Volume, String)> {
         backing,
         OpenOptions {
             writable,
-            rollback: 0,
+            rollback: args.rollback,
         },
     )
     .with_context(|| format!("can't open {}", image.display()))?;
@@ -722,7 +738,15 @@ fn description(args: &Args, mountpoint: &Path, log: Option<&Path>) -> Vec<String
     } else {
         "about 1 s after activity stops, at least every 5 s while busy, and on eject".to_owned()
     };
-    lines.push(format!("commits   {commits}"));
+    if args.rollback > 0 {
+        lines.push(format!(
+            "rollback  read-only view of the root {} commit{} back; the image is not changed",
+            args.rollback,
+            if args.rollback == 1 { "" } else { "s" }
+        ));
+    } else {
+        lines.push(format!("commits   {commits}"));
+    }
     let squeeze = if args.read_only {
         "off (read-only)".to_owned()
     } else {

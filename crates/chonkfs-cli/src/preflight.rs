@@ -4,13 +4,13 @@
 //!
 //! **Crash screen.** redb can panic or abort on crafted or damaged metadata
 //! (the M1 fuzz campaign found both; an abort kills a serving mount). So
-//! `mount`, `squeeze`, `import` and `check` first run `chonkfs __preflight`
+//! `mount`, `squeeze`, `import`, `check` and `scrub` first run `chonkfs __preflight`
 //! ([`child`]) under [`supervise`]: it opens the image, runs redb's integrity
-//! check and a bounded walk, and (for commands that write) rehearses a
-//! writable open, one write and a commit in memory. A crash or timeout there
-//! refuses the image before this process has touched it. The child is
-//! spawned before this process opens the image, so it never finds the image
-//! locked by its own parent.
+//! check, a bounded walk and a bounded scan of `fs.recovery`, and (for
+//! commands that write) rehearses a writable open, one write and a commit in
+//! memory. A crash or timeout there refuses the image before this process has
+//! touched it. The child is spawned before this process opens the image, so
+//! it never finds the image locked by its own parent.
 //!
 //! **Read-only probe.** A writable `Store::open` commits (it marks the image
 //! open), and closing it again marks it clean: an image a command then
@@ -170,8 +170,11 @@ pub(crate) fn preflight(image: &Path, rehearse: bool) -> Result<Verdict> {
 }
 
 /// Runs the preflight child on the root of `image` that is `rollback` commits
-/// back, read-only, so `check --rollback` screens the root it will read. It
-/// never rehearses writes: nothing opens an older root for writing.
+/// back, read-only, so `check --rollback`, `mount --rollback` and `rollback`
+/// screen the root they will read or make the newest. It never rehearses
+/// writes: `chonkfs rollback` opens the older root for writing, but through
+/// the store alone (no redb, no volume), and `Store::open` is what refuses
+/// there.
 pub(crate) fn preflight_root(image: &Path, rollback: usize) -> Result<Verdict> {
     run_child(image, Some(format!("--rollback={rollback}")))
 }
@@ -205,14 +208,38 @@ pub(crate) fn own_command() -> Result<Command> {
 /// and the caller must also get it to the user, which the log alone doesn't
 /// do for a background mount.
 pub(crate) fn screen(image: &Path, rehearse: bool) -> Result<Option<String>> {
-    match preflight(image, rehearse)? {
+    let outcome = judge(preflight(image, rehearse)?, rehearse)?;
+    if let Some(warning) = &outcome {
+        tracing::warn!(image = %image.display(), "{warning}");
+    }
+    Ok(outcome)
+}
+
+/// Screens the root of `image` that is `rollback` commits back, like
+/// [`screen`] does the newest. With `refuse_damaged`, a failed integrity check
+/// refuses (a command that makes the root the newest); without it, it is the
+/// `Ok(Some(warning))` of a read-only mount. Call it before this process
+/// opens the image.
+pub(crate) fn screen_root(
+    image: &Path,
+    rollback: usize,
+    refuse_damaged: bool,
+) -> Result<Option<String>> {
+    let outcome = judge(preflight_root(image, rollback)?, refuse_damaged)?;
+    if let Some(warning) = &outcome {
+        tracing::warn!(image = %image.display(), rollback, "{warning}");
+    }
+    Ok(outcome)
+}
+
+/// What a command that `rehearse`s (or not) does with `verdict`: `Err` is the
+/// refusal, `Ok(Some(warning))` goes ahead with a warning, `Ok(None)` goes
+/// ahead. Pure, so every arm is unit-tested; [`screen`] adds the logging.
+fn judge(verdict: Verdict, rehearse: bool) -> Result<Option<String>> {
+    match verdict {
         Verdict::Passed => Ok(None),
         Verdict::Damaged(line) if rehearse => Err(anyhow!(line)),
-        Verdict::Damaged(line) => {
-            let warning = format!("{line}; mounting read-only anyway");
-            tracing::warn!(image = %image.display(), "{warning}");
-            Ok(Some(warning))
-        }
+        Verdict::Damaged(line) => Ok(Some(format!("{line}; mounting read-only anyway"))),
         Verdict::Refused(line) => Err(anyhow!(line)),
         Verdict::Crashed(kind) => {
             bail!("image damaged or crafted: its metadata crashed redb ({kind}); not opened")
@@ -249,6 +276,64 @@ mod tests {
         ] {
             let e = parse_timeout(bad).unwrap_err().to_string();
             assert!(e.contains(TIMEOUT_VAR), "{bad:?}: {e}");
+        }
+    }
+
+    fn refusal(verdict: Verdict, rehearse: bool) -> String {
+        judge(verdict, rehearse).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_passed_check_goes_ahead_without_a_warning() {
+        for rehearse in [true, false] {
+            assert_eq!(judge(Verdict::Passed, rehearse).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn a_damaged_image_refuses_a_command_that_writes() {
+        assert_eq!(
+            refusal(Verdict::Damaged("integrity check failed".into()), true),
+            "integrity check failed"
+        );
+    }
+
+    #[test]
+    fn a_damaged_image_mounts_read_only_with_a_warning() {
+        assert_eq!(
+            judge(Verdict::Damaged("integrity check failed".into()), false).unwrap(),
+            Some("integrity check failed; mounting read-only anyway".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_ordinary_refusal_is_the_childs_line_whatever_rehearse_says() {
+        for rehearse in [true, false] {
+            assert_eq!(
+                refusal(Verdict::Refused("image is in use".into()), rehearse),
+                "image is in use"
+            );
+        }
+    }
+
+    #[test]
+    fn a_crash_refuses_and_names_how_it_ended() {
+        for rehearse in [true, false] {
+            assert_eq!(
+                refusal(Verdict::Crashed("exit code 101".into()), rehearse),
+                "image damaged or crafted: its metadata crashed redb (exit code 101); not opened"
+            );
+        }
+    }
+
+    #[test]
+    fn a_timeout_refuses_and_names_the_seconds_and_the_variable() {
+        for rehearse in [true, false] {
+            assert_eq!(
+                refusal(Verdict::TimedOut(Duration::from_secs(30)), rehearse),
+                "image damaged or crafted: the preflight check took longer than 30 s \
+                 (set CHONKFS_PREFLIGHT_TIMEOUT to allow more); not opened"
+            );
         }
     }
 }

@@ -16,6 +16,12 @@
 //! spacing rules, that every pack decodes to exactly its `raw_len`, and that
 //! every chunk's bytes hash to its key. Anything the reader refuses is a
 //! problem here (FORMAT.md → Limits that bound a read).
+//!
+//! With the `recovery` feature it checks `fs.recovery` too: each row names an
+//! existing pack and still binds to it, its parity extent is part of the space
+//! accounting, and parity and block hashes equal what Reed-Solomon makes of the
+//! pack today. A pack with no row is not a problem; it is counted as
+//! unprotected.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
@@ -24,11 +30,11 @@ use std::sync::Arc;
 use chonkfs_format::{
     BLOCK_SIZE, ChunkId, ChunkMapping, ChunkRecord, DATA_START, DirentRecord, ExtentMapping,
     ExtentRef, FIRST_PACK_ID, FileKind, InodeRecord, MAX_NAME_LEN, MIN_CHUNK_MAPPING_SPACING,
-    MIN_MAPPING_SPACING, Mapping, NEXT_INO_KEY, NEXT_PACK_KEY, PackRecord, ROOT_INO, XattrValue,
-    decode_chunk_key, decode_dirent_key, decode_extmap_key, decode_inode_key, decode_pack_key,
-    decode_xattr_key, dirent_key, name_key,
+    MIN_MAPPING_SPACING, Mapping, NEXT_INO_KEY, NEXT_PACK_KEY, PackRecord, ROOT_INO,
+    RecoveryRecord, XattrValue, decode_chunk_key, decode_dirent_key, decode_extmap_key,
+    decode_inode_key, decode_pack_key, decode_xattr_key, dirent_key, name_key,
 };
-use chonkfs_meta::{Meta, VerifyReport};
+use chonkfs_meta::{DamageSource, Meta, VerifyReport};
 use chonkfs_store::Store;
 use redb::{
     ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, TableError,
@@ -39,7 +45,7 @@ use crate::error::{CoreError, Result};
 use crate::pipeline::{Pipeline, check_ids};
 use crate::progress::{Progress, Unit};
 use crate::schema::{
-    CHUNK, DIRENT, EXTMAP, INODE, ORPHAN, PACK, SUPER, SYMLINK, XATTR, open_optional,
+    CHUNK, DIRENT, EXTMAP, INODE, ORPHAN, PACK, RECOVERY, SUPER, SYMLINK, XATTR, open_optional,
 };
 
 /// The only extent slice a single-file image has (the store's `SLICE_ID`).
@@ -92,6 +98,17 @@ pub struct FsStats {
     /// Bytes chunks shared by several mappings save: the sum over chunks of
     /// `(mappings naming it - 1) × len`.
     pub dedup_saved_bytes: u64,
+    /// Rows of `fs.recovery` that decoded. The four recovery counts are
+    /// meaningful only on an image with the `recovery` feature (0 otherwise).
+    pub recovery_rows: u64,
+    /// Packs without a recovery row that binds to them: stale rows protect
+    /// nothing.
+    pub packs_unprotected: u64,
+    /// Sum over rows of the parity extents' lengths, `m × 4096`.
+    pub recovery_parity_bytes: u64,
+    /// What the rows themselves take up in `fs.recovery`, both copies of the
+    /// metadata counted: the sum over rows of `2 × encoded_len`.
+    pub recovery_row_bytes: u64,
 }
 
 /// What [`fsck`] found. Problems are listed, not returned as errors, so one
@@ -105,6 +122,95 @@ pub struct FsckReport {
     pub metadata: VerifyReport,
     /// One line per problem, the first [`MAX_LISTED_PROBLEMS`] in full.
     pub problems: Vec<String>,
+    /// How many problems no [`FsDamage`] stands behind (namespace errors,
+    /// leaks, a failed redb check, a pack that reads but doesn't decode, ...),
+    /// counted past the cap of `problems`. A repair of damaged extents leaves
+    /// them as they are.
+    pub uncovered_problems: usize,
+    /// The damaged extents and recovery rows behind the problem lines, each
+    /// with its owner and where a repair can take the right bytes from. Built
+    /// where the lines are pushed, so `check` and `scrub` read the same walk;
+    /// bounded by what the image holds, not capped like `problems`.
+    pub damage: Vec<FsDamage>,
+    /// Some extent overlaps another, a free range or the end of the extent
+    /// area, or two references claim the same space (from
+    /// [`VerifyReport::overlap`]). A repair writes into extents, so it must
+    /// refuse while this is set (FORMAT.md → Repair).
+    pub overlap: bool,
+}
+
+/// One damaged extent (or recovery row) of a checked image.
+///
+/// An extent appears here only when its checksum read failed (or, for a
+/// metadata copy, its decode); a pack that reads but doesn't decode stays a
+/// problem line. Whether the right bytes exist is the repairer's to judge: a
+/// `MetaCopy`'s `good` sibling may be damaged too (it is then listed itself),
+/// and a `row` here is as decoded, so it may not [`bind`](RecoveryRecord::binds)
+/// to the pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FsDamage {
+    /// A copy of a mirrored metadata structure failed its checksum.
+    MetaCopy {
+        /// The structure, as the problem line names it.
+        what: &'static str,
+        /// The copy that failed.
+        bad: ExtentRef,
+        /// The other copy: the bytes to restore from, if it verifies.
+        good: ExtentRef,
+    },
+    /// A metadata copy that passes its checksum but doesn't decode: its
+    /// sibling holds the same bytes, so nothing can restore it.
+    MetaLost {
+        /// The structure, as the problem line names it.
+        what: &'static str,
+        /// The copy that doesn't decode.
+        bad: ExtentRef,
+    },
+    /// A kind-1 data extent failed its checksum. Nothing else holds its
+    /// bytes.
+    Kind1 {
+        /// The inode whose mapping names the extent.
+        ino: u64,
+        /// The mapping's file offset.
+        offset: u64,
+        /// The extent.
+        extent: ExtentRef,
+    },
+    /// A pack extent failed its checksum.
+    Pack {
+        /// The pack's id.
+        id: u64,
+        /// The pack's extent.
+        extent: ExtentRef,
+        /// Its recovery row as decoded; `None` if the pack has none or it
+        /// doesn't decode.
+        row: Option<RecoveryRecord>,
+    },
+    /// A parity extent failed its checksum, and the pack it protects has a
+    /// row that binds to it: the parity can be recomputed from the pack.
+    Parity {
+        /// The protected pack's id.
+        pack: u64,
+        /// The pack's extent (the source of the recomputation).
+        pack_extent: ExtentRef,
+        /// The row that names the parity extent.
+        row: RecoveryRecord,
+    },
+    /// A pack's row says other hashes or parity than the pack makes today,
+    /// though both extents read.
+    RowMismatch {
+        /// The pack's id.
+        pack: u64,
+    },
+    /// A damaged extent no repair can reach: a parity extent whose row
+    /// doesn't bind to a pack that exists, or one the owner list doesn't
+    /// know.
+    Unowned {
+        /// What the extent is, as the problem line names it.
+        what: &'static str,
+        /// The extent.
+        extent: ExtentRef,
+    },
 }
 
 impl FsckReport {
@@ -135,7 +241,14 @@ pub fn fsck_with(meta: &mut Meta, progress: Option<&Progress>) -> Result<FsckRep
     let case_sensitive = meta.store().header()?.settings.case_sensitive;
     let data_end = meta.store().data_end()?;
     let packed = meta.store().features()?.is_packed();
-    let mut scan = Scan::new(case_sensitive, data_end, packed, meta.store().clone());
+    let recovery = meta.store().features()?.has_recovery();
+    let mut scan = Scan::new(
+        case_sensitive,
+        data_end,
+        packed,
+        recovery,
+        meta.store().clone(),
+    );
     {
         let txn = meta.db()?.begin_read()?;
         scan.run(&txn);
@@ -144,6 +257,11 @@ pub fn fsck_with(meta: &mut Meta, progress: Option<&Progress>) -> Result<FsckRep
         mut problems,
         stats,
         extents,
+        owners,
+        row_mismatches,
+        packs,
+        recovery_rows,
+        read_failures,
         ..
     } = scan;
     if let Some(p) = progress {
@@ -157,11 +275,69 @@ pub fn fsck_with(meta: &mut Meta, progress: Option<&Progress>) -> Result<FsckRep
     for p in std::mem::take(&mut metadata.problems) {
         problems.add(p);
     }
+    let mut damage: Vec<FsDamage> = metadata
+        .damage
+        .iter()
+        .map(|d| match d.source {
+            DamageSource::Mirror { .. } if d.undecodable => FsDamage::MetaLost {
+                what: d.what,
+                bad: d.extent,
+            },
+            DamageSource::Mirror { other } => FsDamage::MetaCopy {
+                what: d.what,
+                bad: d.extent,
+                good: other,
+            },
+            DamageSource::Extra(i) => {
+                owned_damage(d.what, d.extent, owners.get(i), &packs, &recovery_rows)
+            }
+        })
+        .collect();
+    damage.extend(row_mismatches);
+    // Each damaged extent has a line from `verify` and every damaged pack a
+    // second one from the scan's decode of it (`read_failures`).
+    let uncovered_problems = problems
+        .count()
+        .saturating_sub(damage.len() + read_failures);
     Ok(FsckReport {
         stats,
+        overlap: metadata.overlap,
         metadata,
+        uncovered_problems,
         problems: problems.finish(),
+        damage,
     })
+}
+
+/// The damage entry for a failed `extra` extent, by who owns it.
+fn owned_damage(
+    what: &'static str,
+    extent: ExtentRef,
+    owner: Option<&Owner>,
+    packs: &BTreeMap<u64, PackInfo>,
+    rows: &BTreeMap<u64, RecoveryInfo>,
+) -> FsDamage {
+    match owner {
+        Some(&Owner::Kind1 { ino, offset }) => FsDamage::Kind1 {
+            ino,
+            offset,
+            extent,
+        },
+        Some(&Owner::Pack(id)) => FsDamage::Pack {
+            id,
+            extent,
+            row: rows.get(&id).map(|r| r.rec.clone()),
+        },
+        Some(&Owner::Parity(pack)) => match (rows.get(&pack), packs.get(&pack)) {
+            (Some(row), Some(p)) if row.bound => FsDamage::Parity {
+                pack,
+                pack_extent: p.rec.extent,
+                row: row.rec.clone(),
+            },
+            _ => FsDamage::Unowned { what, extent },
+        },
+        None => FsDamage::Unowned { what, extent },
+    }
 }
 
 /// The problem list with its cap.
@@ -178,6 +354,10 @@ impl Problems {
         } else {
             self.suppressed += 1;
         }
+    }
+
+    fn count(&self) -> usize {
+        self.listed.len() + self.suppressed
     }
 
     fn finish(mut self) -> Vec<String> {
@@ -210,22 +390,51 @@ struct PackInfo {
     readable: bool,
 }
 
+/// A recovery row that decoded.
+struct RecoveryInfo {
+    rec: RecoveryRecord,
+    /// It binds to the pack it names (which exists).
+    bound: bool,
+    /// Its parity extent passed the bounds checks, so it may be read.
+    parity_readable: bool,
+}
+
 /// A chunk row that decoded, and how many kind-2 mappings name it.
 struct ChunkInfo {
     rec: ChunkRecord,
     refs: u64,
 }
 
+/// Who an extent handed to the space accounting belongs to.
+#[derive(Clone, Copy)]
+enum Owner {
+    /// The data extent of the mapping at this file offset.
+    Kind1 { ino: u64, offset: u64 },
+    /// The pack with this id.
+    Pack(u64),
+    /// The parity extent of the pack with this id.
+    Parity(u64),
+}
+
 struct Scan {
     case_sensitive: bool,
     data_end: u64,
     packed: bool,
+    /// The image has the `recovery` bit (whether or not it has `packed`).
+    recovery: bool,
     store: Arc<Store>,
     pipeline: Pipeline,
     problems: Problems,
     stats: FsStats,
     /// Data extents that passed the bounds checks, for the space accounting.
     extents: Vec<(&'static str, ExtentRef)>,
+    /// Parallel to `extents`: who owns each, for the damage list.
+    owners: Vec<Owner>,
+    /// Rows whose parity or hashes differ from what their pack makes.
+    row_mismatches: Vec<FsDamage>,
+    /// Packs whose decode failed in the store read: the damage `verify`
+    /// lists for them is the same event, with a second problem line.
+    read_failures: usize,
     inodes: BTreeMap<u64, InodeRecord>,
     /// Inodes whose row exists but doesn't decode: reported once, then
     /// excluded from cross-checks so one bad row isn't reported a dozen times.
@@ -245,19 +454,31 @@ struct Scan {
     /// Chunk rows that exist but don't decode (reported once).
     broken_chunks: BTreeSet<ChunkId>,
     chunks_by_pack: BTreeMap<u64, Vec<ChunkId>>,
+    /// Recovery rows that decoded, by pack id.
+    recovery_rows: BTreeMap<u64, RecoveryInfo>,
 }
 
 impl Scan {
-    fn new(case_sensitive: bool, data_end: u64, packed: bool, store: Arc<Store>) -> Self {
+    fn new(
+        case_sensitive: bool,
+        data_end: u64,
+        packed: bool,
+        recovery: bool,
+        store: Arc<Store>,
+    ) -> Self {
         Self {
             case_sensitive,
             data_end,
             packed,
+            recovery,
             store,
             pipeline: Pipeline::builtin(),
             problems: Problems::default(),
             stats: FsStats::default(),
             extents: Vec::new(),
+            owners: Vec::new(),
+            row_mismatches: Vec::new(),
+            read_failures: 0,
             inodes: BTreeMap::new(),
             broken: BTreeSet::new(),
             orphans: BTreeSet::new(),
@@ -272,6 +493,7 @@ impl Scan {
             chunks: BTreeMap::new(),
             broken_chunks: BTreeSet::new(),
             chunks_by_pack: BTreeMap::new(),
+            recovery_rows: BTreeMap::new(),
         }
     }
 
@@ -292,6 +514,7 @@ impl Scan {
         };
         self.read_super(txn);
         self.scan_packed_tables(txn);
+        self.scan_recovery(txn);
         self.scan_inodes(&tables.inode);
         self.scan_orphans(&tables.orphan);
         self.scan_dirents(&tables.dirent);
@@ -301,6 +524,7 @@ impl Scan {
         self.check_inodes();
         self.check_reachable();
         self.check_packed();
+        self.check_recovery();
     }
 
     fn read_super(&mut self, txn: &ReadTransaction) {
@@ -360,6 +584,134 @@ impl Scan {
         }
     }
 
+    /// `fs.recovery`: on an image without the bit its existence is a problem
+    /// and it isn't scanned; with the bit, every row must decode, name a pack
+    /// that exists and still bind to it, and its parity extent joins the
+    /// space accounting whether or not the row is good, so a bad row doesn't
+    /// also report its parity as leaked.
+    fn scan_recovery(&mut self, txn: &ReadTransaction) {
+        let table = match open_optional(txn, RECOVERY) {
+            Ok(table) => table,
+            Err(e) => return self.problems.add(format!("fs.recovery: {e}")),
+        };
+        if !self.recovery {
+            if table.is_some() {
+                self.problems
+                    .add("fs.recovery exists but the image lacks the recovery feature");
+            }
+            return;
+        }
+        if let Some(table) = table {
+            if self.packed {
+                self.read_recovery_rows(&table);
+            } else {
+                let mut rows = 0u64;
+                self.each_row(&table, "fs.recovery", |_, _, _| rows += 1);
+                if rows > 0 {
+                    self.problems.add(format!(
+                        "fs.recovery has {rows} rows but the image lacks the packed feature"
+                    ));
+                }
+            }
+        }
+        let bound = self.recovery_rows.values().filter(|r| r.bound).count() as u64;
+        self.stats.packs_unprotected = self.stats.packs.saturating_sub(bound);
+    }
+
+    fn read_recovery_rows(&mut self, table: &Rows) {
+        let mut rows: Vec<(u64, std::result::Result<RecoveryRecord, String>)> = Vec::new();
+        self.each_row(table, "fs.recovery", |s, k, v| match decode_pack_key(k) {
+            Ok(id) => rows.push((id, RecoveryRecord::decode(v).map_err(|e| e.to_string()))),
+            Err(e) => s.problems.add(format!("fs.recovery: bad key: {e}")),
+        });
+        for (id, rec) in rows {
+            let rec = match rec {
+                Ok(rec) => rec,
+                Err(e) => {
+                    self.problems.add(format!("recovery row of pack {id}: {e}"));
+                    continue;
+                }
+            };
+            let s = &mut self.stats;
+            s.recovery_rows += 1;
+            s.recovery_parity_bytes = s
+                .recovery_parity_bytes
+                .saturating_add(u64::from(rec.parity.len));
+            s.recovery_row_bytes = s
+                .recovery_row_bytes
+                .saturating_add(2 * rec.encoded_len() as u64);
+            let bound = match self.packs.get(&id) {
+                Some(p) if rec.binds(&p.rec.extent) => true,
+                Some(p) => {
+                    self.problems.add(format!(
+                        "recovery row of pack {id} is stale: it was made for another version of \
+                         the pack ({} data blocks; the pack is {} bytes)",
+                        rec.data, p.rec.extent.len
+                    ));
+                    false
+                }
+                None if self.broken_packs.contains(&id) => false,
+                None => {
+                    self.problems
+                        .add(format!("recovery row of pack {id}: the pack doesn't exist"));
+                    false
+                }
+            };
+            let parity_readable =
+                self.extent_in_bounds(&format!("recovery row of pack {id}: parity"), &rec.parity);
+            if parity_readable {
+                self.account("parity", rec.parity, Owner::Parity(id));
+            }
+            self.recovery_rows.insert(
+                id,
+                RecoveryInfo {
+                    rec,
+                    bound,
+                    parity_readable,
+                },
+            );
+        }
+    }
+
+    /// Recomputes the parity and block hashes of every bound row whose pack
+    /// and parity both read, and compares. A read that fails is skipped: the
+    /// space accounting reports that extent.
+    fn check_recovery(&mut self) {
+        let rows = std::mem::take(&mut self.recovery_rows);
+        for (id, info) in &rows {
+            if !info.bound || !info.parity_readable {
+                continue;
+            }
+            let Some(pack) = self.packs.get(id).filter(|p| p.readable) else {
+                continue;
+            };
+            let (Ok(stored), Ok(parity)) = (
+                self.store.read_extent(&pack.rec.extent),
+                self.store.read_extent(&info.rec.parity),
+            ) else {
+                continue;
+            };
+            match chonkfs_codec::recovery::encode(&stored, info.rec.parity_shards) {
+                Ok(p) if p.hashes == info.rec.hashes && p.parity == parity => {}
+                Ok(_) => {
+                    self.problems.add(format!(
+                        "recovery row of pack {id}: its parity or block hashes differ from what the pack makes"
+                    ));
+                    self.row_mismatches
+                        .push(FsDamage::RowMismatch { pack: *id });
+                }
+                Err(e) => {
+                    self.problems.add(format!(
+                        "recovery row of pack {id}: parity can't be recomputed: {e}"
+                    ));
+                    self.row_mismatches
+                        .push(FsDamage::RowMismatch { pack: *id });
+                }
+            }
+        }
+        self.recovery_rows = rows;
+    }
+
     fn scan_packs(&mut self, table: &Rows) {
         let mut rows: Vec<(u64, std::result::Result<PackRecord, String>)> = Vec::new();
         self.each_row(table, "fs.pack", |s, k, v| match decode_pack_key(k) {
@@ -388,7 +740,7 @@ impl Scan {
             s.pack_live_bytes = s.pack_live_bytes.saturating_add(u64::from(rec.live_bytes));
             let readable = self.extent_in_bounds(&format!("pack {id}"), &rec.extent);
             if readable {
-                self.extents.push(("pack", rec.extent));
+                self.account("pack", rec.extent, Owner::Pack(id));
             }
             self.packs.insert(id, PackInfo { rec, readable });
         }
@@ -658,7 +1010,7 @@ impl Scan {
             _ => {}
         }
         match m {
-            Mapping::Direct(d) => self.check_direct(&what, d),
+            Mapping::Direct(d) => self.check_direct(&what, ino, offset, d),
             Mapping::Chunk(c) => self.check_chunk_mapping(&what, offset, c, before_chunk),
         }
         let end = offset.checked_add(u64::from(m.logical_len()));
@@ -686,7 +1038,7 @@ impl Scan {
         end
     }
 
-    fn check_direct(&mut self, what: &str, m: &ExtentMapping) {
+    fn check_direct(&mut self, what: &str, ino: u64, offset: u64, m: &ExtentMapping) {
         if let Err(e) = check_ids(m) {
             self.problems.add(format!("{what}: {e}"));
         } else if u64::from(m.logical_len) > u64::from(m.extent.len) {
@@ -701,7 +1053,7 @@ impl Scan {
             .stored_bytes
             .saturating_add(u64::from(m.extent.len));
         if self.extent_in_bounds(what, &m.extent) {
-            self.extents.push(("file data", m.extent));
+            self.account("file data", m.extent, Owner::Kind1 { ino, offset });
         }
     }
 
@@ -744,6 +1096,13 @@ impl Scan {
             )),
             None => {}
         }
+    }
+
+    /// Hands an extent that passed the bounds checks to the space accounting,
+    /// remembering its owner for the damage list.
+    fn account(&mut self, what: &'static str, extent: ExtentRef, owner: Owner) {
+        self.extents.push((what, extent));
+        self.owners.push(owner);
     }
 
     /// Whether `e` can safely be handed to the checksum reader: a garbage
@@ -950,7 +1309,13 @@ impl Scan {
     ) {
         let raw = match self.pipeline.decode_pack(&self.store, rec) {
             Ok(raw) => raw,
-            Err(e) => return self.problems.add(format!("pack {id}: {e}")),
+            Err(e) => {
+                // A failed read is the damage `verify` lists for this extent.
+                if matches!(e, CoreError::Store(_)) {
+                    self.read_failures += 1;
+                }
+                return self.problems.add(format!("pack {id}: {e}"));
+            }
         };
         for key in self.chunks_by_pack.get(&id).map_or(&[][..], Vec::as_slice) {
             let Some(info) = chunks.get(key) else {
@@ -976,20 +1341,192 @@ impl Scan {
     /// [`Checked`]), ends the scan with a problem. `f` gets the scan back so
     /// it can record problems and state.
     fn each_row(&mut self, table: &Rows, name: &str, mut f: impl FnMut(&mut Self, &[u8], &[u8])) {
-        let rows = match table.iter() {
-            Ok(rows) => rows,
-            Err(e) => return self.problems.add(format!("{name}: {e}")),
-        };
-        let order = KeyOrder::new(name, (Bound::Unbounded, Bound::Unbounded));
-        for row in Checked::new(rows, order) {
-            match row {
-                Ok((k, v)) => f(self, k.value(), v.value()),
-                // A refusal already names the table.
-                Err(CoreError::Corrupt(message)) => return self.problems.add(message),
-                Err(e) => return self.problems.add(format!("{name}: {e}")),
-            }
+        if let Err(message) = walk_rows(table, name, |k, v| f(self, k, v)) {
+            self.problems.add(message);
         }
     }
+}
+
+/// Calls `f` for every row of `table`, in key order. A read error, or a row
+/// that must not be trusted (outside the table, repeated or out of order, see
+/// [`Checked`]), ends the walk with the message that names the table.
+fn walk_rows(
+    table: &Rows,
+    name: &str,
+    mut f: impl FnMut(&[u8], &[u8]),
+) -> std::result::Result<(), String> {
+    let rows = table.iter().map_err(|e| format!("{name}: {e}"))?;
+    let order = KeyOrder::new(name, (Bound::Unbounded, Bound::Unbounded));
+    for row in Checked::new(rows, order) {
+        match row {
+            Ok((k, v)) => f(k.value(), v.value()),
+            // A refusal already names the table.
+            Err(CoreError::Corrupt(message)) => return Err(message),
+            Err(e) => return Err(format!("{name}: {e}")),
+        }
+    }
+    Ok(())
+}
+
+/// Files [`files_of`] names in full; the rest are only counted.
+pub const MAX_LISTED_FILES: usize = 20;
+
+/// The files damaged data belongs to, as [`files_of`] found them.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AffectedFiles {
+    /// The first [`MAX_LISTED_FILES`] inodes in inode order, each with one
+    /// path from the root, or `None` for an inode no directory entry reaches
+    /// (an orphan, or a file in an unreachable directory).
+    pub listed: Vec<(u64, Option<String>)>,
+    /// How many more inodes are affected than are listed.
+    pub more: u64,
+}
+
+/// Names the files that damaged data would break: the inodes whose mappings
+/// name a damaged kind-1 extent, or a chunk of a damaged pack.
+///
+/// Only `Kind1` and `Pack` entries of `damage` matter here; metadata, parity
+/// and row damage break no file's bytes. Run it on the same quiescent `meta`
+/// the damage came from, after a check that found the tables sound: rows it
+/// can't trust end its scans with an error, and a damaged image gets a
+/// partial answer only through that error, never a guess. Control characters
+/// in names are shown as `?`; a path longer than [`MAX_PATH_BYTES`] − 4
+/// (room for the `…/` it may need) keeps its last components behind `…/`.
+///
+/// # Errors
+///
+/// A table can't be read, or a scan met a row it must not trust.
+pub fn files_of(meta: &Meta, damage: &[FsDamage]) -> Result<AffectedFiles> {
+    let mut kind1: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut packs: BTreeSet<u64> = BTreeSet::new();
+    for d in damage {
+        match d {
+            FsDamage::Kind1 { ino, offset, .. } => {
+                kind1.insert((*ino, *offset));
+            }
+            FsDamage::Pack { id, .. } => {
+                packs.insert(*id);
+            }
+            _ => {}
+        }
+    }
+    if kind1.is_empty() && packs.is_empty() {
+        return Ok(AffectedFiles::default());
+    }
+    let txn = meta.db()?.begin_read()?;
+    let mut chunks: BTreeSet<ChunkId> = BTreeSet::new();
+    if !packs.is_empty()
+        && let Some(table) = open_optional(&txn, CHUNK)?
+    {
+        walk_rows(&table, "fs.chunk", |k, v| {
+            if let (Ok(id), Ok(rec)) = (decode_chunk_key(k), ChunkRecord::decode(v))
+                && packs.contains(&rec.pack)
+            {
+                chunks.insert(id);
+            }
+        })
+        .map_err(CoreError::Corrupt)?;
+    }
+    let mut found = AffectedFiles::default();
+    // Rows come in key order, by inode first, so one inode's hits are
+    // adjacent and counting distinct inodes needs no set.
+    let mut last: Option<u64> = None;
+    let extmap = txn.open_table(EXTMAP)?;
+    walk_rows(&extmap, "fs.extmap", |k, v| {
+        let (Ok((ino, offset)), Ok(mapping)) = (decode_extmap_key(k), Mapping::decode(v)) else {
+            return;
+        };
+        let hit = match mapping {
+            Mapping::Direct(_) => kind1.contains(&(ino, offset)),
+            Mapping::Chunk(c) => chunks.contains(&c.chunk),
+        };
+        if hit && last != Some(ino) {
+            last = Some(ino);
+            if found.listed.len() < MAX_LISTED_FILES {
+                found.listed.push((ino, None));
+            } else {
+                found.more += 1;
+            }
+        }
+    })
+    .map_err(CoreError::Corrupt)?;
+    if found.listed.is_empty() {
+        return Ok(found);
+    }
+
+    // One pass over the entries keeps every directory's name and the first
+    // entry naming each listed inode: memory is the directories, not the files.
+    let wanted: BTreeSet<u64> = found.listed.iter().map(|(ino, _)| *ino).collect();
+    let mut names: BTreeMap<u64, (u64, String)> = BTreeMap::new();
+    let dirent = txn.open_table(DIRENT)?;
+    walk_rows(&dirent, "fs.dirent", |k, v| {
+        let (Ok((parent, _)), Ok(rec)) = (decode_dirent_key(k), DirentRecord::decode(v)) else {
+            return;
+        };
+        if (rec.kind == FileKind::Dir || wanted.contains(&rec.ino)) && !names.contains_key(&rec.ino)
+        {
+            names.insert(rec.ino, (parent, rec.name));
+        }
+    })
+    .map_err(CoreError::Corrupt)?;
+    for (ino, path) in &mut found.listed {
+        *path = path_of(*ino, &names);
+    }
+    Ok(found)
+}
+
+/// The longest path [`files_of`] returns, in bytes, prefix included. A
+/// directory chain is bounded only by the metadata it takes (about 500 bytes
+/// a level), and up to `MAX_LISTED_FILES` files for each damaged item are
+/// named, so an uncapped path would multiply a deep tree into the report.
+pub const MAX_PATH_BYTES: usize = 1024;
+
+/// Marks a path whose leading directories were dropped to fit
+/// [`MAX_PATH_BYTES`].
+const PATH_CUT: &str = "\u{2026}/";
+
+/// The path from the root to `ino` through the first entry that names each
+/// step, or `None` if the chain breaks or loops before the root. A path
+/// longer than [`MAX_PATH_BYTES`] − 4 (room for the `…/` prefix, so every
+/// path stays under the cap) keeps its last components (the ones that name
+/// the file) behind a leading `…/`; the walk still checks that the chain
+/// reaches the root, but holds only what it keeps.
+fn path_of(ino: u64, names: &BTreeMap<u64, (u64, String)>) -> Option<String> {
+    let budget = MAX_PATH_BYTES - PATH_CUT.len();
+    // Nearest the file first, as the walk meets them.
+    let mut parts: Vec<String> = Vec::new();
+    let mut used = 0;
+    let mut cut = false;
+    let mut at = ino;
+    // A chain longer than the entries we kept loops.
+    for _ in 0..=names.len() {
+        if at == ROOT_INO {
+            parts.reverse();
+            let path: String = parts.iter().flat_map(|p| ["/", p.as_str()]).collect();
+            return Some(match (cut, path.is_empty()) {
+                (true, _) => format!("{PATH_CUT}{}", path.trim_start_matches('/')),
+                (false, true) => "/".into(),
+                (false, false) => path,
+            });
+        }
+        let (parent, name) = names.get(&at)?;
+        if !cut {
+            let part: String = name
+                .chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect();
+            // A name is at most 255 bytes (the row decoder refuses longer
+            // ones), far under the budget, so the nearest always fits.
+            if used + 1 + part.len() <= budget {
+                used += 1 + part.len();
+                parts.push(part);
+            } else {
+                cut = true;
+            }
+        }
+        at = *parent;
+    }
+    None
 }
 
 /// The byte-keyed tables of one read snapshot.

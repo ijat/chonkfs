@@ -1,13 +1,13 @@
 //! The volume: ownership of the metadata store, the epoch lock every mutation
 //! runs under, and format/open/init/destroy/close. Commits are in `commit.rs`.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use chonkfs_format::{
-    FIRST_INO, FileKind, InodeRecord, MAX_NAME_LEN, NEXT_INO_KEY, ROOT_INO, SUPER_TABLE, Timestamp,
-    inode_key,
+    Checksum, FIRST_INO, FileKind, InodeRecord, MAX_NAME_LEN, NEXT_INO_KEY, ROOT_INO, SUPER_TABLE,
+    Timestamp, inode_key,
 };
 use chonkfs_meta::Meta;
 use chonkfs_vfs::{StatFs, VfsError};
@@ -23,7 +23,7 @@ use crate::locks::InodeLocks;
 use crate::pipeline::Pipeline;
 use crate::refs::Refs;
 use crate::schema::{SUPER, Tables, View};
-use crate::squeeze::{Activity, BackgroundSqueeze, BackgroundStatus, Squeezer};
+use crate::squeeze::{Activity, BackgroundSqueeze, BackgroundStatus, Memo, Squeezer};
 
 /// Who owns the root directory of a new volume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,10 +90,29 @@ pub(crate) struct Shared {
     /// The image has the `packed` feature (read from the header at open; only
     /// `chonkfs upgrade` changes it, on an unmounted image).
     pub packed: bool,
+    /// The image has the `recovery` feature and `packed` (the rows describe
+    /// packs): `fs.recovery` is opened and kept. Set at open, like `packed`.
+    pub recovery: bool,
+    /// How much parity each pack gets, as a percentage of its blocks: the
+    /// header's value when `recovery`, else 0. Settings never change after
+    /// `create`.
+    pub recovery_percent: u8,
+    /// Packs repack left alone because moving them would make them bigger,
+    /// and their live bytes then: the next passes skip them until those
+    /// change. For this open only; the format doesn't record it.
+    pub repack_left_alone: Mutex<Memo<u64, u32>>,
+    /// Squeeze units left alone because their pack would have grown the image,
+    /// by file and offset, with what they were known by then: the next passes
+    /// skip them until that changes. For this open only; the format doesn't
+    /// record it. Only the squeeze engine touches it, one pass at a time.
+    pub units_left_alone: Mutex<Memo<(u64, u64), Checksum>>,
     /// Codecs and transforms for decoding packs.
     pub pipeline: Pipeline,
     /// Decoded packs, so small reads inside one pack decode it once.
     pub cache: PackCache,
+    /// Damaged packs a read rebuilt from their recovery data since open (one
+    /// per decode; a healed pack stays cached and isn't counted again).
+    pub healed: AtomicU64,
     /// Read side: held by every mutation for its whole body. Write side: held
     /// by commits, so a commit never captures half an operation.
     pub epoch: RwLock<()>,
@@ -202,7 +221,7 @@ impl Shared {
         let _span = tracing::trace_span!("core.write_txn").entered();
         let txn = tracing::trace_span!("redb.begin_write").in_scope(|| self.meta.begin_write())?;
         let outcome = {
-            let mut tables = Tables::open(&txn, self.packed)?;
+            let mut tables = Tables::open(&txn, self.packed, self.recovery)?;
             op(&mut tables)
         };
         match outcome {
@@ -294,7 +313,8 @@ impl Volume {
             return Err(CoreError::AlreadyFormatted);
         }
         {
-            let mut t = Tables::open(&txn, meta.store().features()?.is_packed())?;
+            let features = meta.store().features()?;
+            let mut t = Tables::open(&txn, features.is_packed(), features.has_recovery())?;
             let root = InodeRecord {
                 kind: FileKind::Dir,
                 perm: 0o755,
@@ -333,15 +353,27 @@ impl Volume {
         }
         let case_sensitive = meta.store().header()?.settings.case_sensitive;
         let read_only = !meta.store().is_writable();
-        let packed = meta.store().features()?.is_packed();
+        let features = meta.store().features()?;
+        let packed = features.is_packed();
+        let recovery = packed && features.has_recovery();
+        let recovery_percent = if recovery {
+            meta.store().header()?.settings.recovery_percent
+        } else {
+            0
+        };
         let shared = Arc::new(Shared {
             meta,
             clock: opts.clock,
             case_sensitive,
             read_only,
             packed,
+            recovery,
+            recovery_percent,
+            repack_left_alone: Mutex::default(),
+            units_left_alone: Mutex::default(),
             pipeline: Pipeline::builtin(),
             cache: PackCache::new(opts.pack_cache_bytes),
+            healed: AtomicU64::new(0),
             epoch: RwLock::new(()),
             dirty: AtomicBool::new(false),
             bg_dirty: AtomicBool::new(false),
@@ -392,6 +424,24 @@ impl Volume {
     /// What the background squeeze service is doing, for a status display.
     pub fn background_squeeze(&self) -> BackgroundStatus {
         self.squeezer.status(&self.shared.activity)
+    }
+
+    /// How many times a read served a damaged pack from its recovery data
+    /// since this volume opened, for a status display: anything above 0
+    /// means the image needs `chonkfs scrub`.
+    pub fn healed_reads(&self) -> u64 {
+        self.shared.healed.load(Ordering::Relaxed)
+    }
+
+    /// How many metadata reads the store served from a mirror's second copy
+    /// since this volume opened, for a status display: anything above 0 means
+    /// the image needs `chonkfs scrub`.
+    ///
+    /// # Errors
+    ///
+    /// If the store is poisoned.
+    pub fn degraded_reads(&self) -> Result<u64> {
+        Ok(self.shared.meta.store().degraded_reads()?)
     }
 
     /// The image's latest commit number and where its data ends (the file

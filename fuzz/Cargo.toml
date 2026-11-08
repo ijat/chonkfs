@@ -52,6 +52,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "recovery"
+path = "fuzz_targets/recovery.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "meta_block"
 path = "fuzz_targets/meta_block.rs"
 test = false
@@ -66,6 +72,12 @@ doc = false
 [[bin]]
 name = "image"
 path = "fuzz_targets/image.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "repair"
+path = "fuzz_targets/repair.rs"
 test = false
 doc = false
 

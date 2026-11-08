@@ -68,6 +68,29 @@ impl<B: Backing + ?Sized> Backing for Arc<B> {
     }
 }
 
+/// Lets a store hand its backing (and the lock a [`FileBacking`] holds) to
+/// the next store opened on it; see [`Store::into_backing`](crate::Store::into_backing).
+impl<B: Backing + ?Sized> Backing for Box<B> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        (**self).read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        (**self).write_at(offset, data)
+    }
+    fn len(&self) -> io::Result<u64> {
+        (**self).len()
+    }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        (**self).set_len(len)
+    }
+    fn sync(&self) -> io::Result<()> {
+        (**self).sync()
+    }
+    fn host_space(&self) -> io::Result<Option<HostSpace>> {
+        (**self).host_space()
+    }
+}
+
 /// An image in a regular file, held under an advisory lock (`flock`) for as
 /// long as this value lives: exclusive when writable, shared when read-only.
 #[derive(Debug)]

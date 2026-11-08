@@ -4,8 +4,10 @@
 //! file at every commit, but a live extent near the end pins everything
 //! below it. **Relocation** copies live extents from the top of the image
 //! into free gaps lower down and repoints their one referrer: a kind-1
-//! mapping row (under its file's stripe lock, as writes take it) or a pack
-//! row (packs are named by id, so their chunks and mappings don't change).
+//! mapping row (under its file's stripe lock, as writes take it), a pack row
+//! (packs are named by id, so their chunks and mappings don't change, and a
+//! recovery row still binds: it doesn't record where the pack is), or a
+//! recovery row's parity extent.
 //! Each move compares the row with the scan inside its own transaction and
 //! leaves an extent whose row changed (C-CAS: the user's change wins); the
 //! old copy is freed after the commit, like any replaced extent (I-DEFER).
@@ -37,7 +39,9 @@ use crate::data::Fresh;
 use crate::error::{CoreError, Result, vfs};
 use crate::progress::{Progress, Unit};
 use crate::release::release;
-use crate::schema::{EXTMAP, PACK, Tables, find_pack, open_optional};
+use crate::schema::{
+    EXTMAP, PACK, RECOVERY, Tables, decode_recovery, find_pack, find_recovery, open_optional,
+};
 use crate::squeeze::Squeezer;
 use crate::volume::{Outcome, Shared, Volume};
 
@@ -94,13 +98,15 @@ enum Item {
     },
     /// Pack `id`, stored in `extent`.
     Pack { id: u64, extent: ExtentRef },
+    /// The parity of pack `pack`, stored in `extent`.
+    Parity { pack: u64, extent: ExtentRef },
 }
 
 impl Item {
     fn extent(&self) -> ExtentRef {
         match self {
             Self::Block { row, .. } => row.extent,
-            Self::Pack { extent, .. } => *extent,
+            Self::Pack { extent, .. } | Self::Parity { extent, .. } => *extent,
         }
     }
 }
@@ -255,10 +261,14 @@ impl Shared {
         Ok(report)
     }
 
-    /// Every live extent that ends above `line`: kind-1 mappings and packs.
-    /// One snapshot, closed before anything moves.
+    /// Every live extent that ends above `line`: kind-1 mappings, packs and
+    /// parity. One snapshot, closed before anything moves. A move frees the old
+    /// extent, so with anything to move, rows sharing a block end the pass with
+    /// `Corrupt` (the background service gets here with no squeeze unit, and
+    /// so with nothing else having looked at those rows).
     fn relocation_items(&self, line: u64) -> Result<Vec<Item>> {
-        let high = |e: &ExtentRef| e.offset + u64::from(e.len) > line;
+        // Saturating: the rows come from the image.
+        let high = |e: &ExtentRef| e.offset.saturating_add(u64::from(e.len)) > line;
         let txn = self.read_txn()?;
         let whole = |scan| KeyOrder::new(scan, (Bound::Unbounded, Bound::Unbounded));
         let mut items = Vec::new();
@@ -286,6 +296,21 @@ impl Shared {
                 }
             }
         }
+        if self.recovery
+            && let Some(rows) = open_optional(&txn, RECOVERY)?
+        {
+            for row in Checked::new(rows.iter()?, whole("fs.recovery relocation scan")) {
+                let (k, v) = row?;
+                let pack = decode_pack_key(k.value())?;
+                let extent = decode_recovery(pack, v.value())?.parity;
+                if high(&extent) {
+                    items.push(Item::Parity { pack, extent });
+                }
+            }
+        }
+        if !items.is_empty() {
+            crate::squeeze::check_rows(&txn, self.recovery)?;
+        }
         Ok(items)
     }
 
@@ -298,7 +323,7 @@ impl Shared {
         self.epoch_section(|| {
             let _stripe = match item {
                 Item::Block { ino, .. } => Some(self.locks.lock(ino)),
-                Item::Pack { .. } => None,
+                Item::Pack { .. } | Item::Parity { .. } => None,
             };
             let store = self.meta.store();
             let old = item.extent();
@@ -432,6 +457,16 @@ impl Shared {
         // commit trims it off the end...
         self.meta.store().drop_history()?;
         let trimmed = tracing::debug_span!("redb.compact").in_scope(|| self.meta.compact());
+        if trimmed.is_ok() {
+            // That compaction rewrote blocks. Move them down now: placed by
+            // the closing flush alone, their new copies would land above the
+            // old ones, and a second compact would still have 82 KB to gain
+            // on a tree of 3,000 files with parity (25 KB this way).
+            self.commit_compacting(None)?;
+            self.meta.store().drop_history()?;
+            self.commit_compacting(metadata_threshold(&self.meta)?)?;
+            self.meta.store().drop_history()?;
+        }
         let (store, meta_len) = self.meta.close_with_len()?;
         // ...and the closing commit's own predecessor goes too.
         store.drop_history()?;
@@ -483,6 +518,24 @@ fn repoint(
                 .pack
                 .insert(pack_key(id).as_slice(), rec.encode().as_slice())?;
             // The pack's old copy: no row names it any more.
+            freed.push(extent);
+        }
+        Item::Parity { pack, extent } => {
+            let rows = t
+                .packed
+                .as_mut()
+                .and_then(|p| p.recovery.as_mut())
+                .ok_or_else(|| {
+                    CoreError::Corrupt("parity on an image without fs.recovery".into())
+                })?;
+            let Some(mut row) = find_recovery(Some(&*rows), pack)? else {
+                return Ok(Outcome::Unchanged(false));
+            };
+            if row.parity != extent {
+                return Ok(Outcome::Unchanged(false));
+            }
+            row.parity = new;
+            rows.insert(pack_key(pack).as_slice(), row.encode().as_slice())?;
             freed.push(extent);
         }
     }
@@ -577,6 +630,89 @@ mod tests {
     use chonkfs_format::Checksum;
 
     use super::*;
+
+    /// `repoint` of the parity of pack 1, whose row names `row_parity`, for a
+    /// scan that saw `seen`; whether it moved, what it queued, and the row
+    /// then.
+    fn repoint_parity(
+        row_parity: Option<ExtentRef>,
+        seen: ExtentRef,
+        new: ExtentRef,
+    ) -> (bool, Vec<ExtentRef>, Option<chonkfs_format::RecoveryRecord>) {
+        let f = crate::testing::fixture_configured(
+            chonkfs_format::Settings::default(),
+            chonkfs_format::FeatureSet {
+                ro_compat: chonkfs_format::RO_COMPAT_RECOVERY,
+                ..chonkfs_format::CREATE_FEATURES
+            },
+        );
+        if let Some(parity) = row_parity {
+            let row = chonkfs_format::RecoveryRecord {
+                data: 1,
+                parity_shards: 1,
+                pack_checksum: Checksum::of(b"pack"),
+                parity,
+                hashes: vec![[1; 8], [2; 8]],
+            };
+            crate::testing::put_recovery_row(&f.vol, 1, &row);
+        }
+        let s = &f.vol.shared;
+        let txn = s.meta.begin_write().unwrap();
+        let mut freed = Vec::new();
+        let moved = {
+            let mut t = Tables::open(&txn, s.packed, s.recovery).unwrap();
+            let item = Item::Parity {
+                pack: 1,
+                extent: seen,
+            };
+            match repoint(&mut t, &item, new, &mut freed).unwrap() {
+                Outcome::Changed(m) => {
+                    assert!(m);
+                    true
+                }
+                Outcome::Unchanged(m) => {
+                    assert!(!m);
+                    false
+                }
+            }
+        };
+        txn.commit().unwrap();
+        let row = crate::testing::recovery_rows(&f.vol)
+            .into_iter()
+            .next()
+            .map(|(_, r)| r);
+        (moved, freed, row)
+    }
+
+    fn parity_at(offset: u64) -> ExtentRef {
+        ExtentRef {
+            slice_id: 0,
+            len: 4096,
+            offset,
+            checksum: Checksum::of(b"parity"),
+        }
+    }
+
+    #[test]
+    fn repoint_moves_only_the_parity_it_scanned() {
+        let (at, new) = (parity_at(DATA_START + 8192), parity_at(DATA_START));
+        // The row is as scanned: only `parity` changes, the old copy is queued.
+        let (moved, freed, row) = repoint_parity(Some(at), at, new);
+        assert!(moved);
+        assert_eq!(freed, vec![at]);
+        let row = row.unwrap();
+        assert_eq!(row.parity, new);
+        assert_eq!(row.hashes, vec![[1; 8], [2; 8]]);
+        assert_eq!(row.pack_checksum, Checksum::of(b"pack"));
+
+        // The row moved on or went: nothing changes, nothing is queued.
+        let elsewhere = parity_at(DATA_START + 4096);
+        let (moved, freed, row) = repoint_parity(Some(elsewhere), at, new);
+        assert!(!moved && freed.is_empty());
+        assert_eq!(row.unwrap().parity, elsewhere);
+        let (moved, freed, row) = repoint_parity(None, at, new);
+        assert!(!moved && freed.is_empty() && row.is_none());
+    }
 
     const SLOT: u64 = 16 * 1024;
 

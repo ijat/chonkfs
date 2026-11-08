@@ -1,8 +1,9 @@
 //! Power loss at every write and sync of every M4 operation: squeeze (two
-//! threads, one commit or several), a pass that repacks, a relocation pass,
-//! `drop_history`, `compact` (also of an image upgraded to compressed
-//! metadata, which rewrites its raw blocks compressed), and writes,
-//! truncates and unlinks into packed files. Images get `compressed-meta`
+//! threads, one commit or several), a pass that repacks, a pass that backfills
+//! parity, a relocation pass, `drop_history`, `compact` (also of an image
+//! upgraded to compressed metadata, which rewrites its raw blocks compressed,
+//! and of one whose parity moves), and writes, truncates and unlinks into
+//! packed files. Images get `compressed-meta`
 //! as `create` makes them, so every flush stores compressed blocks.
 //!
 //! Each scenario starts from a closed base image, opens it writable on a
@@ -37,12 +38,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chonkfs_core::testing::{
-    Fixture, drop_history, fixture, fixture_featured, force_commit, mappings, orphans,
-    pack_file_as, ref_problems, reopen, set_race_hook, try_force_commit, verify_image,
+    Fixture, drop_history, fixture, fixture_configured, fixture_featured, force_commit, mappings,
+    orphans, pack_file_as, pack_rows, recovery_rows, ref_problems, reopen, set_race_hook,
+    try_force_commit, verify_image,
 };
 use chonkfs_core::{ManualClock, SqueezeOptions, Volume, fsck};
 use chonkfs_format::{
-    CREATE_FEATURES, CodecId, FeatureSet, INCOMPAT_PACKED, Level, Mapping, ROOT_RING_LEN,
+    CREATE_FEATURES, CodecId, FeatureSet, INCOMPAT_PACKED, Level, Mapping, RO_COMPAT_RECOVERY,
+    ROOT_RING_LEN, Settings,
 };
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
@@ -430,6 +433,8 @@ fn squeeze_op(threads: usize, commit_every: u64) -> impl Fn(Volume, &mut Ctx<'_>
             let r = r.unwrap();
             assert!(r.units >= 4 && r.packs >= 2 && r.dedup_hits >= 2, "{r:?}");
             assert!(commit_every == u64::MAX || r.commits > 1, "{r:?}");
+            assert_eq!(recovery_rows(&vol).len(), pack_rows(&vol).len(), "{r:?}");
+            assert!(r.parity_bytes > 0, "{r:?}");
         }
         0
     }
@@ -477,6 +482,79 @@ fn a_pass_that_repacks_survives_power_loss_at_every_write() {
         0
     };
     let sc = Scenario::new("repack", false, setup, &op);
+    assert_survives(&sc, &op);
+}
+
+/// The growth rule in one pass: sparse cells of noise stay as they are, and a
+/// squeezed cell that was cut short and appended to replaces its pack, whose
+/// write now sits inside the transaction.
+#[test]
+fn a_pass_that_leaves_units_alone_survives_power_loss_at_every_write() {
+    let setup = |v: &Volume, known: &mut Vec<Tree>| {
+        let sparse = touch(v, ROOT, "sparse");
+        for c in 0..3u64 {
+            put(v, sparse, c << 20, &noise(c, 4096));
+        }
+        truncate(v, sparse, 3 << 20).unwrap();
+        let cell = file_with(v, ROOT, "cell", &noise(9, 300_000));
+        commit(v, known);
+        let r = v.squeeze(&squeeze_opts(2, u64::MAX)).unwrap();
+        assert_eq!((r.packs, r.left_alone), (1, 3), "{r:?}");
+        commit(v, known);
+        truncate(v, cell, 196_608).unwrap();
+        put(v, cell, 196_608, &noise(10, 100));
+        commit(v, known);
+    };
+    let op = |vol: Volume, ctx: &mut Ctx<'_>| {
+        let r = vol.squeeze(&squeeze_opts(2, u64::MAX));
+        if !ctx.disk.crashed() {
+            let r = r.unwrap();
+            assert_eq!((r.packs, r.left_alone), (1, 3), "{r:?}");
+        }
+        0
+    };
+    let sc = Scenario::new("left alone", false, setup, &op);
+    assert_survives(&sc, &op);
+}
+
+/// `CREATE_FEATURES` with the recovery bit, or without it, whatever it holds.
+fn recovery_bit(on: bool) -> FeatureSet {
+    FeatureSet {
+        ro_compat: if on { RO_COMPAT_RECOVERY } else { 0 },
+        ..CREATE_FEATURES
+    }
+}
+
+#[test]
+fn a_pass_that_backfills_survives_power_loss_at_every_write() {
+    let setup = |v: &Volume, known: &mut Vec<Tree>| {
+        for i in 0..6u64 {
+            file_with(v, ROOT, &format!("n{i}"), &noise(i, 100_000));
+        }
+        commit(v, known);
+        let r = v.squeeze(&squeeze_opts(2, u64::MAX)).unwrap();
+        assert_eq!(r.packs, 6, "{r:?}");
+        commit(v, known);
+        assert!(recovery_rows(v).is_empty());
+    };
+    let op = |vol: Volume, ctx: &mut Ctx<'_>| {
+        let r = vol.squeeze(&squeeze_opts(2, 150_000));
+        if !ctx.disk.crashed() {
+            let r = r.unwrap();
+            assert_eq!(r.backfilled_packs, 6, "{r:?}");
+            assert!(r.commits > 1, "{r:?}");
+            assert_eq!(recovery_rows(&vol).len(), pack_rows(&vol).len());
+        }
+        0
+    };
+    let sc = Scenario::on(
+        "backfill",
+        false,
+        fixture_configured(Settings::default(), recovery_bit(false)),
+        |image| enable(image, recovery_bit(true)),
+        setup,
+        &op,
+    );
     assert_survives(&sc, &op);
 }
 
@@ -650,9 +728,45 @@ fn compact_survives_power_loss_at_every_write_including_between_its_commits() {
     );
 }
 
+#[test]
+fn a_compact_that_relocates_parity_survives_power_loss_at_every_write() {
+    let op = |vol: Volume, ctx: &mut Ctx<'_>| {
+        let _ = try_force_commit(&vol);
+        let before = recovery_rows(&vol);
+        let r = vol.compact();
+        if !ctx.disk.crashed() {
+            let r = r.unwrap();
+            assert!(r.extents_moved > 0, "{r:?}");
+            let now = recovery_rows(&open_read_only(ctx.disk.image()));
+            assert_eq!(now.len(), before.len());
+            assert!(
+                now.iter()
+                    .zip(&before)
+                    .any(|((_, a), (_, b))| a.parity.offset < b.parity.offset),
+                "no parity moved: {r:?}"
+            );
+        }
+        0
+    };
+    let sc = Scenario::on(
+        "compact-parity",
+        false,
+        fixture_configured(Settings::default(), recovery_bit(true)),
+        |image| image,
+        compactable,
+        &op,
+    );
+    assert_survives(&sc, &op);
+}
+
 /// Sets the bits a new image gets on a committed image (what `chonkfs
 /// upgrade` does).
 fn upgrade(image: Vec<u8>) -> Vec<u8> {
+    enable(image, CREATE_FEATURES)
+}
+
+/// Sets `features` on a committed image.
+fn enable(image: Vec<u8>, features: FeatureSet) -> Vec<u8> {
     let disk = SimDisk::from_image(image);
     let (store, _) = Store::open(
         disk.clone(),
@@ -663,7 +777,7 @@ fn upgrade(image: Vec<u8>) -> Vec<u8> {
     )
     .unwrap();
     store
-        .enable_features(CREATE_FEATURES.difference(&store.features().unwrap()))
+        .enable_features(features.difference(&store.features().unwrap()))
         .unwrap();
     store.close().unwrap();
     disk.image()

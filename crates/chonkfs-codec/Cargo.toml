@@ -11,6 +11,7 @@ repository.workspace = true
 chonkfs-format.workspace = true
 infer.workspace = true
 liblzma.workspace = true
+reed-solomon-simd.workspace = true
 thiserror.workspace = true
 zstd.workspace = true
 

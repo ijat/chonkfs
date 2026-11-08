@@ -22,6 +22,21 @@ pub enum CodecError {
     /// Freshly compressed bytes didn't decode back to the input; they were not used.
     #[error("compressed bytes failed the round-trip check")]
     VerifyFailed,
+    /// Recovery input has the wrong shape: counts or block lengths that don't
+    /// fit the pack, so nothing was decoded.
+    #[error("recovery data has the wrong shape: {0}")]
+    RecoveryShape(String),
+    /// Fewer blocks than a pack has data shards passed their hash check.
+    #[error("too damaged to rebuild: {found} usable blocks, {needed} needed")]
+    RecoveryTooDamaged {
+        /// Data and parity blocks whose hash matched.
+        found: usize,
+        /// Data shards of the pack (k).
+        needed: usize,
+    },
+    /// The rebuilt bytes don't match the pack's checksum; they were discarded.
+    #[error("rebuilt bytes failed the pack's checksum")]
+    RecoveryChecksum,
 }
 
 /// Result alias for this crate.
