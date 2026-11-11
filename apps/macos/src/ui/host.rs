@@ -279,6 +279,7 @@ impl App {
         let scale = popover.window().scale_factor();
         let status = StatusItem::new(menubar::glyph_form(&self.snapshot), scale, &self.tooltip())
             .map_err(|e| format!("status item: {e}"))?;
+        tracing::info!("tray placed");
         Ok(Running {
             main: None,
             popover,
@@ -313,6 +314,7 @@ impl App {
         // Images the App doesn't know get the mount sheet, in the window.
         if let Some(main) = self.running.as_mut().and_then(|r| r.main.as_mut()) {
             for image in sheet {
+                tracing::info!(image = %image.display(), "sheet shown");
                 main.state.queue_sheet(image);
             }
             main.redraw();
@@ -335,6 +337,7 @@ impl App {
         appkit::set_regular(true);
         if let Some(main) = &mut r.main {
             main.show();
+            tracing::info!("window shown");
         }
         let flow = self.surfaces_flow();
         self.set_flow(event_loop, flow);
@@ -482,7 +485,7 @@ impl ApplicationHandler<AppEvent> for App {
         let click = match event {
             AppEvent::Tray(click) => click,
             AppEvent::Open(paths) => {
-                tracing::info!(files = paths.len(), "open documents");
+                tracing::info!(files = paths.len(), ?paths, "open documents");
                 if self.asked_mount_at_start {
                     self.route(event_loop, Trigger::Documents(&paths));
                 } else {
