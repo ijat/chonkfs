@@ -28,6 +28,39 @@ anyhow.workspace = true
 lune-ui = { git = "https://github.com/lune-rs/luneui-rs", rev = "b767f51f0619d9905bba20f246d160b3fe6368ef", features = ["accesskit"] }
 # The AppKit stack is pinned exactly: these are the versions every App probe ran on (D43).
 winit = "=0.30.13"
+# The AppKit glue (`src/appkit.rs`): Apple Events, the activation policy, open
+# panels and the bundle path. Only the features it uses.
+objc2 = "=0.6.5"
+block2 = "=0.6.2"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "NSAppleEventDescriptor",
+    "NSAppleEventManager",
+    "NSArray",
+    "NSBundle",
+    "NSNotification",
+    "NSOperation",
+    "NSString",
+    "NSURL",
+] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-uniform-type-identifiers",
+    "NSApplication",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSSavePanel",
+    "NSWindow",
+] }
+# The open panel's `.chonk` filter: a type from the filename extension (D41).
+objc2-uniform-type-identifiers = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "UTType",
+] }
 wgpu = "30"
 pollster = "0.4"
 # Encodes the offscreen frame as PNG; already in the lock through lune-ui.

@@ -4,3 +4,24 @@
 pub mod fonts;
 pub mod host;
 pub mod render;
+
+use std::path::PathBuf;
+
+use lune_ui::tray::TrayEvent;
+
+use crate::appkit::Choice;
+
+/// What the event loop is woken with from outside its own handler: the status
+/// item and the AppKit glue post these through the loop's proxy, so neither
+/// ever re-enters the handler.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AppEvent {
+    /// The status item was clicked.
+    Tray(TrayEvent),
+    /// Finder asked the App to open these files, in order.
+    Open(Vec<PathBuf>),
+    /// The running App was opened again (the Dock icon, Finder).
+    Reopen,
+    /// An open panel closed: what it was for and the path picked, `None` when cancelled.
+    Picked(Choice, Option<PathBuf>),
+}

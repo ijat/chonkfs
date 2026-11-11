@@ -41,17 +41,11 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 use winit::window::{Window, WindowId};
 
-use super::fonts;
 use super::render::{BLUR_SATURATION, BLUR_SIGMA};
+use super::{AppEvent, fonts};
+use crate::appkit;
 use crate::config::Launch;
 use crate::glyph::{self, GlyphForm, Ink};
-
-/// What the event loop is woken with from another thread.
-#[derive(Debug, Clone, Copy)]
-enum AppEvent {
-    /// The status item was clicked.
-    Tray(TrayEvent),
-}
 
 /// Why the host stopped with an error.
 #[derive(Debug, thiserror::Error)]
@@ -96,6 +90,8 @@ pub fn run(launch: &Launch) -> Result<(), HostError> {
     let event_loop = builder
         .build()
         .map_err(|e| HostError::EventLoop(e.to_string()))?;
+    // Before `run_app`: the launch's open-documents event comes during it.
+    appkit::install(event_loop.create_proxy());
     // Only the first call takes effect, and it must come before the first `Tray::new`.
     let proxy = event_loop.create_proxy();
     set_event_handler(move |event| {
@@ -186,7 +182,11 @@ impl ApplicationHandler<AppEvent> for App {
         }
         match self.setup(event_loop) {
             Ok(running) => {
-                tracing::info!(login = self.login, "running");
+                // The launch's open-documents event, if any, came before this
+                // first `resumed`; its user event comes after.
+                let documents = appkit::launch_documents_seen();
+                appkit::launch_finished();
+                tracing::info!(login = self.login, documents, "running");
                 self.running = Some(running);
                 self.set_flow(event_loop, ControlFlow::Wait);
             }
@@ -195,7 +195,22 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
-        let AppEvent::Tray(click) = event;
+        let click = match event {
+            AppEvent::Tray(click) => click,
+            // The controller (step 8) and the window (step 11) act on these.
+            AppEvent::Open(paths) => {
+                tracing::info!(files = paths.len(), "open documents");
+                return;
+            }
+            AppEvent::Reopen => {
+                tracing::info!("reopen");
+                return;
+            }
+            AppEvent::Picked(kind, path) => {
+                tracing::info!(?kind, picked = path.is_some(), "panel closed");
+                return;
+            }
+        };
         let now = self.start.elapsed();
         let Some(r) = &mut self.running else { return };
         // A click that opens the surface only asks for a redraw; the frame comes with it.
