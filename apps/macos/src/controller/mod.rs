@@ -1522,7 +1522,10 @@ exit 1
         let image = entry::normalize(&h.image("ok-busy")).expect("normalize");
         let _lock = register(&h.home, &image, "updated=1\n");
         h.wait("live", |s| {
-            matches!(row(s, "ok-busy"), Some(RowState::Mounted { eject: None, .. }))
+            matches!(
+                row(s, "ok-busy"),
+                Some(RowState::Mounted { eject: None, .. })
+            )
         });
         fs::write(h.path("eject_fails"), b"").expect("flag");
         h.ctl().send(Command::Eject {
