@@ -33,8 +33,10 @@ use crate::model::{RowState, Snapshot};
 const PAD: f32 = 12.0;
 /// The room between the three columns.
 const COL_GAP: f32 = 16.0;
-/// The Mount at start column's width.
-const TOGGLE_COL: f32 = 112.0;
+/// The toggle's width: the toggle column is at least this wide.
+const TOGGLE: f32 = 40.0;
+/// The gap above the "Check setup…" button, which sits under the state line.
+const CHECK_GAP: f32 = 4.0;
 /// The column header's height.
 const HEAD: f32 = 28.0;
 /// The name's line and the lines of state and location.
@@ -114,7 +116,7 @@ pub struct Item {
     /// The state in words, in its tone if it has one.
     pub state: Line,
     /// Where it is or will be mounted, in words (home shown as `~`).
-    pub location: String,
+    pub location: Place,
     /// The same with the full path, for the tooltip.
     pub location_full: String,
     /// Mount at start is on.
@@ -125,6 +127,26 @@ pub struct Item {
     pub menu: Vec<MenuAction>,
     /// The mount point of a live mount, for Open and Eject.
     pub mounted_at: Option<PathBuf>,
+}
+
+/// The location line: words around a path, so the path can be cut in the
+/// middle while the words stay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    /// The words before the path ("Mounts at ").
+    pub prefix: String,
+    /// The path as shown (home as `~`); empty when the line has none.
+    pub path: String,
+    /// The words after it (" (default)").
+    pub suffix: String,
+}
+
+impl Place {
+    /// The whole line.
+    #[must_use]
+    pub fn words(&self) -> String {
+        format!("{}{}{}", self.prefix, self.path, self.suffix)
+    }
 }
 
 /// Everything the Images section says for one snapshot.
@@ -206,14 +228,19 @@ pub fn actions(state: &RowState, known: bool) -> (Vec<Button>, Vec<MenuAction>) 
     }
 }
 
-fn location_words(row: &crate::model::Row, show: &dyn Fn(&Path) -> String) -> String {
+fn location_words(row: &crate::model::Row, show: &dyn Fn(&Path) -> String) -> Place {
+    let place = |prefix: &str, path: String, suffix: &str| Place {
+        prefix: prefix.to_owned(),
+        path,
+        suffix: suffix.to_owned(),
+    };
     if let RowState::Mounted { at, .. } = &row.state {
-        return format!("Mounted at {}", show(at));
+        return place("Mounted at ", show(at), "");
     }
     match (&row.location, &row.default_target) {
-        (Some(location), _) => format!("Mounts at {}", show(location)),
-        (None, Some(target)) => format!("Mounts at {} (default)", show(target)),
-        (None, None) => "Mounts under /Volumes (default)".to_owned(),
+        (Some(location), _) => place("Mounts at ", show(location), ""),
+        (None, Some(target)) => place("Mounts at ", show(target), " (default)"),
+        (None, None) => place("Mounts under /Volumes (default)", String::new(), ""),
     }
 }
 
@@ -231,7 +258,7 @@ pub fn view(snapshot: &Snapshot, home: &Path) -> View {
                 path: row.image.display().to_string(),
                 state: words::row_state(&row.state),
                 location: location_words(row, &|p| tilde(p, home)),
-                location_full: location_words(row, &|p| p.display().to_string()),
+                location_full: location_words(row, &|p| p.display().to_string()).words(),
                 mount_at_start: row.mount_at_start,
                 buttons,
                 menu,
@@ -252,15 +279,6 @@ pub fn view(snapshot: &Snapshot, home: &Path) -> View {
 
 // ---- layout ------------------------------------------------------------------------------------
 
-/// The button sets of the table in [`actions`], as (labels, has More): the
-/// actions column is as wide as the widest.
-const SETS: [(&[Btn], bool); 4] = [
-    (&[Btn::Open, Btn::Eject], false),
-    (&[Btn::Mount], true),
-    (&[Btn::Mount, Btn::CheckSetup], true),
-    (&[Btn::Mount], false),
-];
-
 const BUTTON: ButtonOptions<'static> = ButtonOptions {
     kind: ButtonKind::Secondary,
     small: true,
@@ -278,26 +296,55 @@ fn button_options(first: bool) -> ButtonOptions<'static> {
     }
 }
 
-/// The width of a set of buttons and the "More" button, 8 apart.
-fn set_width<H: Copy + PartialEq>(p: &mut Painter<'_, H>, buttons: &[Btn], more: bool) -> f32 {
-    let mut w: f32 = buttons
+/// The small ghost button under the state line of a row that failed to mount.
+const CHECK_SETUP: ButtonOptions<'static> = ButtonOptions {
+    kind: ButtonKind::Ghost,
+    small: true,
+    icon: None,
+};
+
+/// The width of a set of buttons, 8 apart.
+fn set_width<H: Copy + PartialEq>(p: &mut Painter<'_, H>, buttons: &[Btn]) -> f32 {
+    let sum: f32 = buttons
         .iter()
         .enumerate()
         .map(|(i, b)| button_width_with(p, b.label(), &button_options(i == 0)))
         .sum();
-    let n = buttons.len() + usize::from(more);
-    w += BUTTON_GAP * n.saturating_sub(1) as f32;
-    if more {
-        w += MORE;
-    }
-    w
+    sum + BUTTON_GAP * buttons.len().saturating_sub(1) as f32
 }
 
-/// The actions column's width: the widest set any state can have.
+/// The buttons of a row that stand in the actions column: all but "Check setup…".
+fn column_buttons(item: &Item) -> Vec<Btn> {
+    item.buttons
+        .iter()
+        .map(|b| b.which)
+        .filter(|b| *b != Btn::CheckSetup)
+        .collect()
+}
+
+/// The room for the buttons: the wider of Open and Eject, or Mount.
+fn buttons_zone<H: Copy + PartialEq>(p: &mut Painter<'_, H>) -> f32 {
+    set_width(p, &[Btn::Open, Btn::Eject]).max(set_width(p, &[Btn::Mount]))
+}
+
+/// The actions column's width: the buttons' room, a gap, and the slot of the
+/// "More" button, which every row keeps so that the last button ends at the
+/// same place on every row.
 pub fn actions_width<H: Copy + PartialEq>(p: &mut Painter<'_, H>) -> f32 {
-    SETS.iter()
-        .map(|(buttons, more)| set_width(p, buttons, *more))
-        .fold(0.0, f32::max)
+    buttons_zone(p) + BUTTON_GAP + MORE
+}
+
+/// The style of the column header's labels.
+fn head_style(t: &lune_ui::theme::Theme) -> lune_ui::text::Style {
+    style(t.font_s, LINE, t.fg_tertiary).medium()
+}
+
+/// The toggle column's width: its header label, and at least the toggle.
+pub fn toggle_width<H: Copy + PartialEq>(p: &mut Painter<'_, H>) -> f32 {
+    let t = p.theme;
+    p.measure(&Spec::plain("Mount at start", head_style(&t)))
+        .0
+        .max(TOGGLE)
 }
 
 /// Where the three columns of a row `row_w` wide start, relative to the row.
@@ -309,31 +356,105 @@ pub struct Cols {
     pub text_w: f32,
     /// The toggle column's left edge.
     pub toggle_x: f32,
+    /// The toggle column's width.
+    pub toggle_w: f32,
     /// The actions column's left edge.
     pub actions_x: f32,
     /// The actions column's width.
     pub actions_w: f32,
+    /// Where the last button ends, the same on every row.
+    pub buttons_right: f32,
 }
 
-/// The columns of a row `row_w` wide whose actions column is `actions_w`.
+/// The columns of a row `row_w` wide whose toggle column is `toggle_w` and
+/// actions column `actions_w`.
 #[must_use]
-pub fn cols(row_w: f32, actions_w: f32) -> Cols {
+pub fn cols(row_w: f32, toggle_w: f32, actions_w: f32) -> Cols {
     let text_x = PAD;
     let actions_x = row_w - PAD - actions_w;
-    let toggle_x = actions_x - COL_GAP - TOGGLE_COL;
+    let toggle_x = actions_x - COL_GAP - toggle_w;
     Cols {
         text_x,
         text_w: (toggle_x - COL_GAP - text_x).max(0.0),
         toggle_x,
+        toggle_w,
         actions_x,
         actions_w,
+        buttons_right: actions_x + actions_w - MORE - BUTTON_GAP,
     }
 }
 
-/// A row's height: padding, the name, `state_lines` of state, the location.
+/// The x of each column button of `item` (relative to the row) and its width,
+/// flush right against [`Cols::buttons_right`].
+fn button_xs<H: Copy + PartialEq>(
+    p: &mut Painter<'_, H>,
+    item: &Item,
+    c: &Cols,
+) -> Vec<(Btn, f32, f32)> {
+    let kinds = column_buttons(item);
+    let mut x = c.buttons_right - set_width(p, &kinds);
+    kinds
+        .into_iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let w = button_width_with(p, b.label(), &button_options(i == 0));
+            let at = x;
+            x += w + BUTTON_GAP;
+            (b, at, w)
+        })
+        .collect()
+}
+
+/// A row's height: padding, the name, `state_lines` of state, the "Check
+/// setup…" button when the row has one, the location.
 #[must_use]
-pub fn row_height(state_lines: usize) -> f32 {
-    2.0 * PAD + NAME_LINE + LINE_GAP + state_lines as f32 * LINE + LINE_GAP + LINE
+pub fn row_height(state_lines: usize, check_setup: bool) -> f32 {
+    let check = if check_setup {
+        CHECK_GAP + SMALL_HEIGHT
+    } else {
+        0.0
+    };
+    2.0 * PAD + NAME_LINE + LINE_GAP + state_lines as f32 * LINE + check + LINE_GAP + LINE
+}
+
+/// Whether the row has the "Check setup…" button.
+fn has_check_setup(item: &Item) -> bool {
+    item.buttons.iter().any(|b| b.which == Btn::CheckSetup)
+}
+
+/// The location line cut to `width`: the path loses its middle, never its last
+/// component ("~/Documents/…/Old laptop backup"). When even the last component
+/// doesn't fit, the whole line is returned for the caller to cut at its end.
+pub fn fit_place<H: Copy + PartialEq>(
+    p: &mut Painter<'_, H>,
+    st: lune_ui::text::Style,
+    place: &Place,
+    width: f32,
+) -> String {
+    let wide = |p: &mut Painter<'_, H>, text: &str| p.measure(&Spec::plain(text, st)).0;
+    if wide(p, &place.words()) <= width || place.path.is_empty() {
+        return place.words();
+    }
+    let parts: Vec<&str> = place.path.split('/').collect();
+    let Some((last, head)) = parts.split_last() else {
+        return place.words();
+    };
+    // The most leading components that still fit with "…/" and the last one.
+    for keep in (0..head.len()).rev() {
+        let lead = head[..keep].join("/");
+        let path = if keep == 0 && place.path.starts_with('/') {
+            format!("/\u{2026}/{last}")
+        } else if keep == 0 {
+            format!("\u{2026}/{last}")
+        } else {
+            format!("{lead}/\u{2026}/{last}")
+        };
+        let line = format!("{}{path}{}", place.prefix, place.suffix);
+        if wide(p, &line) <= width {
+            return line;
+        }
+    }
+    place.words()
 }
 
 /// The state line cut to its lines: what is drawn, and whether text was left out.
@@ -435,10 +556,11 @@ pub fn draw(
     }
     let t = *ui.theme();
     let actions_w = actions_width(ui.painter());
-    let c = cols(inner.w, actions_w);
+    let toggle_w = toggle_width(ui.painter());
+    let c = cols(inner.w, toggle_w, actions_w);
 
     // The column header, with its hairline.
-    let head = style(t.font_s, LINE, t.fg_tertiary).medium();
+    let head = head_style(&t);
     text(
         ui,
         "head-image",
@@ -451,7 +573,7 @@ pub fn draw(
         ui,
         "head-start",
         (inner.x + c.toggle_x, y + (HEAD - LINE) / 2.0),
-        TOGGLE_COL,
+        c.toggle_w,
         "Mount at start",
         head,
     );
@@ -465,7 +587,7 @@ pub fn draw(
     let last = view.items.len() - 1;
     for (i, item) in view.items.iter().enumerate() {
         let lines = state_lines(ui.painter(), item, c.text_w);
-        let h = row_height(lines.lines.len());
+        let h = row_height(lines.lines.len(), has_check_setup(item));
         let at = Rect::new(inner.x, y, inner.w, h);
         ui.scope(&item.image, |ui| {
             item_row(ui, at, item, &lines, &c, state, out)
@@ -552,15 +674,23 @@ fn item_row(
             );
         }
 
-        let loc_y = state_y + state_h + LINE_GAP;
-        text(
-            ui,
-            "location",
-            (tx, loc_y),
-            c.text_w,
-            &item.location,
-            style(t.font_s, LINE, t.fg_tertiary),
-        );
+        let mut below = state_y + state_h;
+        if has_check_setup(item) {
+            let label = Btn::CheckSetup.label();
+            let w = button_width_with(ui.painter(), label, &CHECK_SETUP);
+            let r = Rect::new(tx - 12.0, below + CHECK_GAP, w, SMALL_HEIGHT);
+            if ui
+                .button_with("check-setup", r, label, &CHECK_SETUP)
+                .clicked
+            {
+                out.push(Action::ShowSetup);
+            }
+            below += CHECK_GAP + SMALL_HEIGHT;
+        }
+        let loc_y = below + LINE_GAP;
+        let loc_style = style(t.font_s, LINE, t.fg_tertiary);
+        let words = fit_place(ui.painter(), loc_style, &item.location, c.text_w);
+        text(ui, "location", (tx, loc_y), c.text_w, &words, loc_style);
         tip(
             ui,
             "location-tip",
@@ -605,7 +735,8 @@ fn toggle(
     }
 }
 
-/// The buttons and the "More" button, flush right in the actions column.
+/// The buttons, flush right against [`Cols::buttons_right`], and the "More"
+/// button in the slot at the column's far right.
 fn buttons(
     ui: &mut Ui<'_>,
     at: Rect,
@@ -614,34 +745,35 @@ fn buttons(
     state: &mut State,
     out: &mut Vec<Action>,
 ) {
-    let kinds: Vec<Btn> = item.buttons.iter().map(|b| b.which).collect();
-    let more = !item.menu.is_empty();
-    let total = set_width(ui.painter(), &kinds, more);
-    let mut x = at.x + c.actions_x + c.actions_w - total;
     let by = at.y + (at.h - SMALL_HEIGHT) / 2.0;
-    for (i, b) in item.buttons.iter().enumerate() {
-        let w = button_width_with(ui.painter(), b.which.label(), &button_options(i == 0));
+    let placed = button_xs(ui.painter(), item, c);
+    for (i, (which, x, w)) in placed.into_iter().enumerate() {
+        let enabled = item
+            .buttons
+            .iter()
+            .find(|b| b.which == which)
+            .is_some_and(|b| b.enabled);
         let opts = button_options(i == 0);
-        let resp = ui.with_enabled(b.enabled, |ui| {
+        let resp = ui.with_enabled(enabled, |ui| {
             ui.button_with(
-                b.which.label(),
-                Rect::new(x, by, w, SMALL_HEIGHT),
-                b.which.label(),
+                which.label(),
+                Rect::new(at.x + x, by, w, SMALL_HEIGHT),
+                which.label(),
                 &opts,
             )
         });
         if resp.clicked {
             let mount_point = item.mounted_at.clone();
-            match b.which {
+            match which {
                 Btn::Mount => out.push(Action::Mount(item.image.clone())),
                 Btn::Open => out.extend(mount_point.map(Action::Open)),
                 Btn::Eject => out.extend(mount_point.map(Action::Eject)),
                 Btn::CheckSetup => out.push(Action::ShowSetup),
             }
         }
-        x += w + BUTTON_GAP;
     }
-    if more {
+    if !item.menu.is_empty() {
+        let x = at.x + c.actions_x + c.actions_w - MORE;
         let resp = ui.icon_button(
             "more",
             Rect::new(x, by, MORE, MORE),
@@ -808,7 +940,7 @@ mod tests {
             photos.state.text,
             "Mounted \u{b7} 3.2\u{d7} smaller \u{b7} squeezing 42 %"
         );
-        assert_eq!(photos.location, "Mounted at ~/chonk/Photos 2024");
+        assert_eq!(photos.location.words(), "Mounted at ~/chonk/Photos 2024");
         assert_eq!(
             photos.location_full,
             "Mounted at /Users/me/chonk/Photos 2024"
@@ -818,9 +950,12 @@ mod tests {
             backup.state.text,
             "Not mounted \u{b7} 3.1\u{d7} smaller when last mounted"
         );
-        assert_eq!(backup.location, "Mounts at ~/Mounts/backup");
+        assert_eq!(backup.location.words(), "Mounts at ~/Mounts/backup");
         assert_eq!(datasets.state.text, "Not mounted");
-        assert_eq!(datasets.location, "Mounts at ~/chonk/Datasets (default)");
+        assert_eq!(
+            datasets.location.words(),
+            "Mounts at ~/chonk/Datasets (default)"
+        );
         assert_eq!(datasets.path, "/Users/me/images/Datasets.chonk");
     }
 
@@ -844,7 +979,10 @@ mod tests {
             },
             Path::new(HOME),
         );
-        assert_eq!(none.items[2].location, "Mounts under /Volumes (default)");
+        assert_eq!(
+            none.items[2].location.words(),
+            "Mounts under /Volumes (default)"
+        );
     }
 
     #[test]
@@ -890,9 +1028,11 @@ mod tests {
 
     #[test]
     fn heights_grow_by_a_line_per_wrapped_line() {
-        assert_eq!(row_height(1), 80.0);
-        assert_eq!(row_height(2), 96.0);
-        assert_eq!(row_height(MAX_STATE_LINES), 112.0);
+        assert_eq!(row_height(1, false), 80.0);
+        assert_eq!(row_height(2, false), 96.0);
+        assert_eq!(row_height(MAX_STATE_LINES, false), 112.0);
+        // "Check setup…" adds its 24 px and the 4 above it.
+        assert_eq!(row_height(1, true), 108.0);
     }
 
     fn painter(text: &mut lune_ui::text::TextCache) -> Painter<'_, ()> {
@@ -914,26 +1054,31 @@ mod tests {
         assert_eq!((cut.lines.len(), cut.cut), (MAX_STATE_LINES, true));
     }
 
+    /// The columns of a row in a window of fixture `f`: the page body's inner
+    /// width is the window less the sidebar, the page margins and its padding.
+    fn columns_of(p: &mut Painter<'_, ()>, f: WindowFixture) -> Cols {
+        let row_w = f.size().0 - 208.0 - 16.0 - 32.0;
+        cols(row_w, toggle_width(p), actions_width(p))
+    }
+
     #[test]
-    fn no_other_state_line_is_cut_and_the_actions_column_is_one_width() {
+    fn the_text_column_keeps_its_room_and_no_other_state_line_wraps_or_is_cut() {
         let mut text = crate::ui::fonts::text_cache();
         let mut p = painter(&mut text);
-        let actions_w = actions_width(&mut p);
         for f in WindowFixture::ALL {
+            let c = columns_of(&mut p, f);
             let (w, _) = f.size();
-            // The page body's inner width: the window less sidebar, page margins and padding.
-            let row_w = w - 208.0 - 16.0 - 32.0;
-            let c = cols(row_w, actions_w);
+            // The room the redo asked for: 360 px at 900 wide, 220 at the least size of 760.
+            let least = if w >= 900.0 { 360.0 } else { 220.0 };
+            assert!(
+                c.text_w >= least,
+                "{}: text column {} px",
+                f.name(),
+                c.text_w
+            );
             let snapshot = f.snapshot();
             for (row, item) in snapshot.rows.iter().zip(view_of(f).items) {
-                // Every row's own set fits the one column.
-                let kinds: Vec<Btn> = item.buttons.iter().map(|b| b.which).collect();
-                assert!(
-                    set_width(&mut p, &kinds, !item.menu.is_empty()) <= actions_w + 0.01,
-                    "{}",
-                    item.name
-                );
-                // Only the lines that quote the CLI may run past three lines.
+                // Only the lines that quote the CLI may run past one line.
                 if matches!(
                     row.state,
                     RowState::Failed { .. }
@@ -947,13 +1092,16 @@ mod tests {
                     continue;
                 }
                 let lines = state_lines(&mut p, &item, c.text_w);
+                // At the least size a line may take a second line; it is never cut.
+                let most = if w >= 900.0 { 1 } else { 2 };
                 assert!(
-                    !lines.cut,
-                    "{}: {:?} is cut in {} px at {}",
+                    !lines.cut && lines.lines.len() <= most,
+                    "{}: {:?} takes {} lines (cut {}) in {} px",
                     f.name(),
                     item.state.text,
+                    lines.lines.len(),
+                    lines.cut,
                     c.text_w,
-                    w
                 );
             }
         }
@@ -964,12 +1112,105 @@ mod tests {
     }
 
     #[test]
+    fn the_last_button_ends_in_the_same_place_on_every_row() {
+        let mut text = crate::ui::fonts::text_cache();
+        let mut p = painter(&mut text);
+        for f in WindowFixture::ALL {
+            let c = columns_of(&mut p, f);
+            for item in view_of(f).items {
+                let placed = button_xs(&mut p, &item, &c);
+                let (_, x, w) = *placed.last().expect("every state has a button");
+                assert!(
+                    (x + w - c.buttons_right).abs() < 0.01,
+                    "{}: {} ends at {}",
+                    f.name(),
+                    item.name,
+                    x + w
+                );
+                // Buttons stay in the room, left of the "More" slot.
+                assert!(placed[0].1 >= c.actions_x - 0.01, "{}", item.name);
+                assert!(c.buttons_right + BUTTON_GAP + MORE <= c.actions_x + c.actions_w + 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn check_setup_stands_under_the_state_line_not_in_the_actions_column() {
+        for f in [WindowFixture::StartFailed, WindowFixture::States] {
+            for item in view_of(f).items {
+                let column = column_buttons(&item);
+                assert!(!column.contains(&Btn::CheckSetup));
+            }
+        }
+        let item = view_of(WindowFixture::StartFailed).items.remove(1);
+        assert!(has_check_setup(&item));
+        assert_eq!(column_buttons(&item), [Btn::Mount]);
+    }
+
+    #[test]
+    fn a_long_location_loses_its_middle_and_keeps_its_last_folder() {
+        let mut text = crate::ui::fonts::text_cache();
+        let mut p = painter(&mut text);
+        let t = THEME;
+        let st = style(t.font_s, LINE, t.fg_tertiary);
+        let c = columns_of(&mut p, WindowFixture::LongPaths);
+        let mut cut_seen = false;
+        for item in view_of(WindowFixture::LongPaths).items {
+            let line = fit_place(&mut p, st, &item.location, c.text_w);
+            let last = item.location.path.rsplit('/').next().expect("a component");
+            assert!(line.ends_with(last), "{line:?} must end with {last:?}");
+            let width = p.measure(&Spec::plain(&line, st)).0;
+            if width > c.text_w {
+                // Only when even "…/<last folder>" doesn't fit: the whole line, cut at its end.
+                assert_eq!(line, item.location.words());
+                let alone = format!("\u{2026}/{last}");
+                assert!(
+                    p.measure(&Spec::plain(&alone, st)).0
+                        + p.measure(&Spec::plain(&item.location.prefix, st)).0
+                        > c.text_w
+                );
+            }
+            cut_seen |= line.contains('\u{2026}');
+        }
+        assert!(cut_seen, "the fixture has a path that needs cutting");
+        // The shape of a cut, and a path that fits is left alone.
+        let place = Place {
+            prefix: "Mounts at ".into(),
+            path: "~/Documents/Projects/Clients/Old laptop backup".into(),
+            suffix: String::new(),
+        };
+        assert_eq!(fit_place(&mut p, st, &place, 4000.0), place.words());
+        let room = p
+            .measure(&Spec::plain(
+                "Mounts at ~/Documents/\u{2026}/Old laptop backup",
+                st,
+            ))
+            .0;
+        assert_eq!(
+            fit_place(&mut p, st, &place, room + 1.0),
+            "Mounts at ~/Documents/\u{2026}/Old laptop backup"
+        );
+        // Too narrow even for the last folder: the whole line, for an end cut.
+        assert_eq!(fit_place(&mut p, st, &place, 10.0), place.words());
+        // A default's suffix stays.
+        let default = Place {
+            prefix: "Mounts at ".into(),
+            path: "/Users/me/Documents/Projects/Datasets".into(),
+            suffix: " (default)".into(),
+        };
+        let line = fit_place(&mut p, st, &default, 190.0);
+        assert!(line.ends_with("Datasets (default)"), "{line}");
+    }
+
+    #[test]
     fn the_columns_line_up_across_rows() {
-        let c = cols(600.0, 200.0);
+        let c = cols(600.0, 80.0, 150.0);
         assert_eq!(c.text_x, 12.0);
-        assert_eq!(c.actions_x, 600.0 - 12.0 - 200.0);
-        assert_eq!(c.toggle_x, c.actions_x - 16.0 - 112.0);
+        assert_eq!(c.actions_x, 600.0 - 12.0 - 150.0);
+        assert_eq!(c.toggle_x, c.actions_x - 16.0 - 80.0);
         assert_eq!(c.text_w, c.toggle_x - 16.0 - 12.0);
-        assert_eq!(cols(10.0, 200.0).text_w, 0.0);
+        // The More slot is the column's last 24 px, 8 after the buttons.
+        assert_eq!(c.buttons_right, c.actions_x + 150.0 - 24.0 - 8.0);
+        assert_eq!(cols(10.0, 80.0, 200.0).text_w, 0.0);
     }
 }
