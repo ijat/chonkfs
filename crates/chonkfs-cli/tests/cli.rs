@@ -1855,3 +1855,229 @@ fn mount_refuses_a_path_with_a_line_break_before_starting_anything() {
         );
     }
 }
+
+/// `chonkfs <args>` with HOME set to `home`, so no registry or log of the
+/// user's is read or written.
+fn chonkfs_in(home: &Path, args: &[&std::ffi::OsStr]) -> Output {
+    run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
+        .env("HOME", home)
+        .args(args))
+}
+
+fn info(home: &Path, image: &Path) -> Output {
+    chonkfs_in(home, &["info".as_ref(), "--".as_ref(), image.as_os_str()])
+}
+
+#[test]
+fn info_of_a_fresh_image_counts_no_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    created(&img);
+    let o = info(dir.path(), &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let out = stdout(&o);
+    assert!(out.contains("image     "), "{}", both(&o));
+    assert!(out.contains("uuid      "), "{}", both(&o));
+    assert!(out.contains("features  packed"), "{}", both(&o));
+    assert!(out.contains("created by 0.4.0"), "{}", both(&o));
+    assert!(
+        out.contains("contents  0 B in 0 files, image "),
+        "{}",
+        both(&o)
+    );
+    assert!(
+        !out.contains("counted"),
+        "no age without a daemon: {}",
+        both(&o)
+    );
+    assert!(
+        !dir.path().join("Library").exists(),
+        "info registers nothing"
+    );
+}
+
+#[test]
+fn info_after_an_import_gives_the_exact_count_and_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    created(&img);
+    let src = dir.path().join("tree");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::write(src.join("one"), vec![1u8; 1024]).unwrap();
+    std::fs::write(src.join("two"), vec![2u8; 2048]).unwrap();
+    std::fs::write(src.join("sub/three"), vec![3u8; 1024]).unwrap();
+    std::fs::hard_link(src.join("one"), src.join("sub/one-again")).unwrap();
+    let o = chonkfs_in(
+        dir.path(),
+        &[
+            "import".as_ref(),
+            "--".as_ref(),
+            img.as_os_str(),
+            src.as_os_str(),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let o = info(dir.path(), &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    // 1024 + 2048 + 1024 bytes in three files: the hard link counts once.
+    assert!(
+        stdout(&o).contains("contents  4.00 KiB in 3 files, image "),
+        "{}",
+        both(&o)
+    );
+}
+
+/// P-DASHDASH: `--` makes a dash-led image name a path, for `info` and `mount`.
+#[test]
+fn a_dash_led_name_after_double_dash_is_a_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("-x.chonk");
+    created(&img);
+    let o = info(dir.path(), &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(
+        stdout(&o).contains("contents  0 B in 0 files"),
+        "{}",
+        both(&o)
+    );
+    // A missing mount point named `-mp` is refused by name, not by clap.
+    let o = chonkfs_in(
+        dir.path(),
+        &[
+            "mount".as_ref(),
+            "--".as_ref(),
+            img.as_os_str(),
+            dir.path().join("-mp").as_os_str(),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    let err = stderr(&o);
+    assert!(err.contains("-mp"), "{}", both(&o));
+    assert!(!err.contains("unexpected argument"), "{}", both(&o));
+}
+
+#[test]
+fn info_of_something_that_is_not_an_image_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let o = info(dir.path(), &dir.path().join("missing.chonk"));
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    let junk = dir.path().join("junk.chonk");
+    std::fs::write(&junk, vec![7u8; 64 * 1024]).unwrap();
+    let o = info(dir.path(), &junk);
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    assert!(
+        stderr(&o).contains("no valid chonkfs header"),
+        "{}",
+        both(&o)
+    );
+}
+
+#[test]
+fn info_refuses_an_image_open_for_writing_and_reads_it_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    created(&img);
+    let (writer, _) = Store::open(
+        open_backing(&img, true),
+        OpenOptions {
+            writable: true,
+            rollback: 0,
+        },
+    )
+    .unwrap();
+    let o = info(dir.path(), &img);
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    assert!(
+        stderr(&o).contains("in use by another process"),
+        "{}",
+        both(&o)
+    );
+    writer.close().unwrap();
+    let o = info(dir.path(), &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+}
+
+/// Writes the registry entry of a mount of `image` at `mp` into `home`'s
+/// registry (the text the daemon writes) and returns where its status file
+/// belongs. A file nobody holds locked is a daemon that is gone.
+fn entry_file(home: &Path, id: &str, image: &Path, mp: &str) -> std::path::PathBuf {
+    let dir = chonkfs_registry::entry::dir_in(home);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pid = std::process::id().to_string();
+    let text = chonkfs_registry::kv::encode(&[
+        ("pid", &pid),
+        ("image", image.to_str().unwrap()),
+        ("mountpoint", mp),
+        ("uuid", "00"),
+        ("readonly", "0"),
+        ("rollback", "0"),
+    ])
+    .unwrap();
+    std::fs::write(dir.join(format!("{id}.mount")), text).unwrap();
+    dir.join(format!("{id}.status"))
+}
+
+#[test]
+fn info_of_a_mounted_image_reads_the_status_file_and_never_the_image() {
+    let dir = tempfile::tempdir().unwrap();
+    // The image doesn't exist: a mounted image is never opened.
+    let img = dir.path().canonicalize().unwrap().join("gone.chonk");
+    let status = entry_file(dir.path(), "1-1", &img, "/Volumes/gone");
+    let entry = status.with_extension("mount");
+    // The daemon holds the entry locked while it lives.
+    let lock = std::fs::File::open(&entry).unwrap();
+    lock.try_lock().unwrap();
+
+    let o = info(dir.path(), &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(
+        stdout(&o).contains("mounted at /Volumes/gone (pid "),
+        "{}",
+        both(&o)
+    );
+    assert!(
+        stdout(&o).contains("contents  size not counted yet"),
+        "no status file yet: {}",
+        both(&o)
+    );
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .to_string();
+    let text = chonkfs_registry::kv::encode(&[
+        ("updated", &now),
+        ("logical_bytes", "3072"),
+        ("logical_files", "2"),
+        ("image_bytes", "1024"),
+        ("totals_at", &now),
+    ])
+    .unwrap();
+    std::fs::write(&status, text).unwrap();
+    let o = info(dir.path(), &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(
+        stdout(&o).contains("contents  3.00 KiB in 2 files, image 1.00 KiB (3.0x), counted "),
+        "{}",
+        both(&o)
+    );
+    drop(lock);
+}
+
+#[test]
+fn info_of_an_image_whose_daemon_is_gone_reads_the_image_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().canonicalize().unwrap().join("a.chonk");
+    created(&img);
+    entry_file(dir.path(), "2-2", &img, "/Volumes/a");
+    let o = info(dir.path(), &img);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains("the last mount at /Volumes/a ended abnormally"),
+        "{}",
+        both(&o)
+    );
+    assert!(out.contains("contents  0 B in 0 files"), "{}", both(&o));
+}

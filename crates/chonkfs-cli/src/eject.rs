@@ -25,6 +25,10 @@ use anyhow::{Context, Result, bail};
 use chonkfs_registry::EJECT_EXIT_BUSY;
 use chonkfs_registry::entry::{self as registry, Entry, Liveness, Release};
 
+/// Seconds `--timeout` waits for the image to close, unless given. With
+/// [`UMOUNT_TIMEOUT`] it makes the longest an eject takes, which
+/// `chonkfs_registry::CLI_EJECT_LONGEST` tells the apps (a test pins it).
+pub(crate) const DEFAULT_WAIT_SECS: u64 = 60;
 /// Longest wait for `umount` to return (T3).
 const UMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(50);
@@ -163,5 +167,20 @@ fn umount(mp: &Path, force: bool) -> Result<Umount> {
         } else {
             why
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chonkfs_registry::CLI_EJECT_LONGEST;
+
+    #[test]
+    fn the_longest_eject_fits_the_bound_the_apps_wait_for() {
+        let longest = UMOUNT_TIMEOUT + Duration::from_secs(DEFAULT_WAIT_SECS);
+        assert!(
+            longest <= CLI_EJECT_LONGEST,
+            "an eject can take {longest:?}, more than CLI_EJECT_LONGEST {CLI_EJECT_LONGEST:?}"
+        );
     }
 }

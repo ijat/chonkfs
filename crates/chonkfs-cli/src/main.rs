@@ -6,6 +6,7 @@ mod check;
 mod create;
 mod eject;
 mod import;
+mod info;
 mod mount;
 mod preflight;
 mod profile;
@@ -178,6 +179,10 @@ enum Command {
     /// Files unchanged for 5 minutes are squeezed (compressed, packed,
     /// deduplicated) in the background once the volume has been idle for
     /// 30 s; each such pass is one commit.
+    ///
+    /// Exit status: 0 mounted; 2 refused or failed; 3 not confirmed: the
+    /// mount may still be starting or stuck, so don't retry it (see the log
+    /// file the message names).
     Mount {
         /// Image to mount.
         image: PathBuf,
@@ -235,6 +240,23 @@ enum Command {
         #[arg(long, hide = true, requires = "foreground")]
         detached_child: bool,
     },
+    /// Show what an image is: its identity, features and versions, and how
+    /// much it holds against how big it is.
+    ///
+    /// An unmounted image is opened read-only in a child process (the check's
+    /// crash screen first), so a damaged or crafted one can't take this
+    /// process down; if it does crash the child, a PROBLEM line says so and
+    /// the exit status is 1. A mounted image is never opened and its mount
+    /// point never touched: the figures come from the serving process's
+    /// status file. Exit status: 0 shown; 1 the image crashed the preflight;
+    /// 2 couldn't (not an image, in use, no such file).
+    Info {
+        /// Image to describe.
+        image: PathBuf,
+        /// Internal: the read-only open itself, in the child `info` supervises.
+        #[arg(long, hide = true)]
+        supervised_child: bool,
+    },
     /// Show the mounted chonkfs volumes: where, since when, how big, and
     /// what background squeeze is doing.
     Status {
@@ -250,7 +272,7 @@ enum Command {
         #[arg(long)]
         force: bool,
         /// Seconds to wait for the image to be closed after unmounting.
-        #[arg(long, default_value_t = 60)]
+        #[arg(long, default_value_t = eject::DEFAULT_WAIT_SECS)]
         timeout: u64,
     },
     /// Internal: the preflight child (see `preflight`). Exit status 0
@@ -415,6 +437,14 @@ fn main() -> ExitCode {
             detached_child,
             backend,
         }),
+        Command::Info {
+            image,
+            supervised_child: true,
+        } => info::run_child(&image),
+        Command::Info {
+            image,
+            supervised_child: false,
+        } => info::run(&image),
         Command::Status { target } => status::run(target.as_deref()),
         Command::Eject {
             target,
@@ -431,7 +461,34 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("chonkfs: {e:#}");
-            ExitCode::from(2)
+            ExitCode::from(failure_code(&e))
         }
+    }
+}
+
+/// The exit status of a command that failed: 2, or 3 for a background mount
+/// whose outcome couldn't be confirmed ([`mount::Unconfirmed`]).
+fn failure_code(e: &anyhow::Error) -> u8 {
+    if e.downcast_ref::<mount::Unconfirmed>().is_some() {
+        chonkfs_registry::MOUNT_EXIT_UNCONFIRMED
+    } else {
+        2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::{Context, anyhow};
+
+    #[test]
+    fn only_an_unconfirmed_mount_exits_3() {
+        assert_eq!(failure_code(&anyhow!("can't open x")), 2);
+        let unconfirmed = anyhow::Error::from(mount::Unconfirmed("not confirmed".into()));
+        assert_eq!(failure_code(&unconfirmed), 3);
+        // Context added on the way up doesn't change the code.
+        assert_eq!(failure_code(&unconfirmed.context("while mounting")), 3);
+        let refused = Err::<(), _>(anyhow!("refused")).context("while mounting");
+        assert_eq!(failure_code(&refused.unwrap_err()), 2);
     }
 }

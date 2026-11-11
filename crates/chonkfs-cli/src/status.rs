@@ -357,7 +357,7 @@ fn ms(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn unix(t: SystemTime) -> u64 {
+pub(crate) fn unix(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
@@ -432,13 +432,25 @@ fn show(entry: &Entry) {
 /// `contents  1.20 GiB in 36067 files, image 410.00 MiB (2.9x), counted 2 minutes ago`:
 /// what the volume holds against what its image takes. `None` until the
 /// daemon has finished its first count, and for a file an older chonkfs wrote.
-/// An image of no size has no ratio.
-fn totals_line(status: &Status, now: u64) -> Option<String> {
-    let (logical, files, image) = (
+pub(crate) fn totals_line(status: &Status, now: u64) -> Option<String> {
+    Some(contents_line(
         status.logical_bytes()?,
         status.logical_files()?,
         status.image_bytes()?,
-    );
+        status.totals_at().map(|at| now.saturating_sub(at)),
+    ))
+}
+
+/// The `contents` line shared by `status` and `info`: `logical` bytes in
+/// `files` files, the image's size and the ratio between them with one
+/// decimal (none for an image of no size), and, when the figures were counted
+/// by a running daemon, how many seconds ago.
+pub(crate) fn contents_line(
+    logical: u64,
+    files: u64,
+    image: u64,
+    counted_ago: Option<u64>,
+) -> String {
     let mut line = format!(
         "contents  {} in {files} file{}, image {}",
         ui::bytes(logical),
@@ -448,11 +460,11 @@ fn totals_line(status: &Status, now: u64) -> Option<String> {
     if let Some(ratio) = figures::ratio(logical, image) {
         line.push_str(&format!(" ({ratio:.1}x)"));
     }
-    if let Some(at) = status.totals_at() {
-        let ago = ui::duration(Duration::from_secs(now.saturating_sub(at)));
+    if let Some(ago) = counted_ago {
+        let ago = ui::duration(Duration::from_secs(ago));
         line.push_str(&format!(", counted {ago} ago"));
     }
-    Some(line)
+    line
 }
 
 /// The status lines of one mount, from its decoded status file, at `now`

@@ -8,7 +8,10 @@
 //! and before either any number of `WARN: <what>` lines (a read-only mount of
 //! an image that failed the preflight's integrity check). The parent turns
 //! that into `mounted …` (exit 0) or the error (exit 2), and prints each
-//! warning, since the child's own stderr goes to the log file.
+//! warning, since the child's own stderr goes to the log file. When it can't
+//! tell how the mount ended (no verdict in time, the child gone without one,
+//! or a child that reported an error and kept running) the exit is 3
+//! ([`Unconfirmed`]): the mount may exist or still be starting.
 //!
 //! The serving process exits only after the kernel unmounted the volume
 //! (I-EXIT): the backend handles SIGINT/SIGTERM/SIGHUP by unmounting, so this
@@ -54,6 +57,15 @@ const ERROR_PREFIX: &str = "ERROR: ";
 /// Prefix of a child's warning line: the mount goes ahead, but the user
 /// should hear about it. A parent that doesn't know it ignores the line.
 const WARN_PREFIX: &str = "WARN: ";
+
+/// A background mount whose outcome the parent can't confirm: the mount may
+/// exist, or the serving process may still be starting or stuck. `main` maps
+/// it to [`chonkfs_registry::MOUNT_EXIT_UNCONFIRMED`] (exit 3), which a caller
+/// must not retry; a refusal or clean failure stays a plain error (exit 2).
+/// Displays as its message alone, so stderr reads as it always did.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct Unconfirmed(pub(crate) String);
 
 /// Parsed `chonkfs mount` arguments.
 #[derive(Debug, Clone)]
@@ -319,8 +331,13 @@ fn background(args: &Args) -> Result<u8> {
             }
             Ok(Ok(line)) => {
                 if let Some(msg) = line.strip_prefix(ERROR_PREFIX) {
-                    reap(&mut child);
-                    bail!("{msg}");
+                    // A child that reported an error but is still running may
+                    // yet be mounted or mounting: that is not a clean failure.
+                    return Err(if reap(&mut child) {
+                        anyhow!("{msg}")
+                    } else {
+                        Unconfirmed(msg.to_owned()).into()
+                    });
                 }
                 if let Some(msg) = line.strip_prefix(WARN_PREFIX) {
                     crate::ui::ui().warning(format_args!("{msg}"));
@@ -331,28 +348,32 @@ fn background(args: &Args) -> Result<u8> {
             }
             Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
                 reap(&mut child);
-                bail!("mount failed, see {}", log.display());
+                return Err(Unconfirmed(format!("mount failed, see {}", log.display())).into());
             }
             Err(RecvTimeoutError::Timeout) => {
                 let note = terminate(&mut child);
-                bail!(
+                return Err(Unconfirmed(format!(
                     "the volume wasn't ready within {} s{note}; see {}",
                     ready_within.as_secs(),
                     log.display()
-                );
+                ))
+                .into());
             }
         }
     }
 }
 
-/// Waits (bounded) for a child that reported failure to exit.
-fn reap(child: &mut Child) {
-    if !wait_exit(child, EXIT_TIMEOUT) {
+/// Waits (bounded) for a child that reported failure to exit; `false` if it
+/// is still running.
+fn reap(child: &mut Child) -> bool {
+    let exited = wait_exit(child, EXIT_TIMEOUT);
+    if !exited {
         warn!(
             pid = child.id(),
             "mount process still running after an error"
         );
     }
+    exited
 }
 
 /// SIGTERM, never SIGKILL (plan D11 rev1, T1): if the child mounted in the
@@ -831,6 +852,7 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chonkfs_registry::CLI_MOUNT_LONGEST;
 
     #[test]
     fn a_warning_is_one_prefixed_line_the_parent_can_read_back() {
@@ -841,5 +863,21 @@ mod tests {
             Some("metadata damaged; mounting read-only anyway")
         );
         assert!(!line.starts_with(ERROR_PREFIX) && line != READY);
+    }
+
+    #[test]
+    fn the_longest_mount_fits_the_bound_the_apps_wait_for() {
+        let longest =
+            READY_TIMEOUT + preflight::longest_wait(preflight::DEFAULT_TIMEOUT) + EXIT_TIMEOUT;
+        assert!(
+            longest <= CLI_MOUNT_LONGEST,
+            "a background mount can take {longest:?}, more than CLI_MOUNT_LONGEST {CLI_MOUNT_LONGEST:?}"
+        );
+    }
+
+    #[test]
+    fn an_unconfirmed_mount_reads_as_its_message_alone() {
+        let e = anyhow::Error::from(Unconfirmed("mount failed, see x.log".into()));
+        assert_eq!(format!("{e:#}"), "mount failed, see x.log");
     }
 }

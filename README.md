@@ -72,6 +72,7 @@ chonkfs create work.chonk      # new empty image
 chonkfs import work.chonk ~/src/app   # unmounted: copy a folder in as /app, without going through a mount (optional DEST folder)
 chonkfs mount work.chonk       # mounts at /Volumes/work; or: chonkfs mount work.chonk ~/some/empty/dir
 chonkfs status                 # what each mounted volume is doing: size, background squeeze, totals
+chonkfs info work.chonk        # what an image is: uuid, features, versions, and its contents against its size (never mounts it)
 chonkfs eject /Volumes/work    # unmount and wait until the image is closed
 chonkfs check work.chonk       # verify headers, every metadata copy, allocator, database, file system
 chonkfs squeeze work.chonk     # unmounted: compress, pack and deduplicate everything now (--threads N)
@@ -82,7 +83,7 @@ chonkfs rollback work.chonk    # list the older commits the image keeps; `rollba
 chonkfs mount work.chonk --rollback 2   # look at the image as it was 2 commits ago, read-only, changing nothing
 ```
 
-`chonkfs mount` runs in the background and prints `mounted …` once the volume is live; `--foreground` serves in the terminal (Ctrl-C unmounts), `--readonly` refuses all changes, `--sync` makes every change durable before it returns (much slower), `--no-squeeze` turns off background squeeze. Logs go to `~/Library/Logs/chonkfs/`.
+`chonkfs mount` runs in the background and prints `mounted …` once the volume is live; `--foreground` serves in the terminal (Ctrl-C unmounts), `--readonly` refuses all changes, `--sync` makes every change durable before it returns (much slower), `--no-squeeze` turns off background squeeze. Logs go to `~/Library/Logs/chonkfs/`. Its exit status is 0 when mounted, 2 when it was refused or failed, and 3 when it couldn't confirm the outcome (the volume wasn't ready in time, or the serving process vanished or reported an error and kept running): the mount may still be starting or stuck, so don't retry it; the message names the log. `chonkfs info IMAGE` shows an unmounted image's uuid, features, the versions that created and last wrote it, the number of files and their total size against the image's size; it opens the image read-only in a child process after the same crash screen as `check` (exit 1 with a PROBLEM line if the metadata crashes it). For a mounted image it reads the daemon's status file instead and never touches the image or the mount point.
 
 `chonkfs import IMAGE SOURCE [DEST]` copies a file or folder into an unmounted image as `DEST/<name>` (default `/`), like `cp -R` into the mounted volume would, but straight into the image instead of one FSKit round trip at a time: contents (zero blocks stay holes), permissions, owner, times, user flags, extended attributes, symlinks, hard links, fifos and device nodes. The name must be free; a refusal leaves the image untouched. Items it can't copy (unreadable, sockets, a name the image can't hold) are skipped with a warning and exit status 1. It commits every few seconds while it runs, so if it stops on an error, what it copied so far stays. The data lands unsqueezed; run `chonkfs squeeze` afterwards to compress it now.
 

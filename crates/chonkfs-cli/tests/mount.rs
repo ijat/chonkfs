@@ -1120,3 +1120,49 @@ fn an_untouched_mount_goes_idle_enough_for_background_squeeze() {
         "A1: squeeze never started on an untouched mount; requests: {ops:#?}"
     );
 }
+
+/// `chonkfs info` of a mounted image reads the daemon's status file: it says
+/// where the image is mounted and, once the daemon has counted, shows the
+/// contents line with its age. It never opens the image or the mount point.
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn info_of_a_mounted_image_says_where_and_shows_the_counted_size() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.image("info");
+    create_files_with(&img, &[("a.txt", b"abc"), ("b.txt", b"defgh")]);
+    let mp = env.mountpoint();
+    env.mount_bg(&img, &mp, &["--readonly"]);
+
+    let mut shown = String::new();
+    let mut counted = false;
+    for _ in 0..20 {
+        let o = env.chonkfs(&[Path::new("info"), Path::new("--"), &img]);
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        shown = text(&o.stdout);
+        assert!(shown.contains("state     mounted at "), "{shown}");
+        counted = shown.contains("contents  8 B in 2 files, image ") && shown.contains(" ago");
+        if counted {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    assert!(counted, "no counted size line within 10 s:\n{shown}");
+    assert!(
+        !shown.contains("uuid"),
+        "a mounted image isn't opened: {shown}"
+    );
+
+    assert_eq!(env.eject(&mp).status.code(), Some(0));
+    // Unmounted again: read from the image.
+    let o = env.chonkfs(&[Path::new("info"), Path::new("--"), &img]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let after = text(&o.stdout);
+    assert!(after.contains("uuid      "), "{after}");
+    assert!(
+        after.contains("contents  8 B in 2 files, image "),
+        "{after}"
+    );
+}

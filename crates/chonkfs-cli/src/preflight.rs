@@ -58,7 +58,7 @@ pub(crate) fn open_read_only(path: &Path) -> Result<(Volume, FeatureSet)> {
 /// The read-only store of `path` at the root `rollback` commits back (0 = the
 /// newest), with the shared lock; its errors read as every command's "can't
 /// open".
-fn open_store_read_only(path: &Path, rollback: usize) -> Result<Store> {
+pub(crate) fn open_store_read_only(path: &Path, rollback: usize) -> Result<Store> {
     let backing =
         FileBacking::open(path, false).with_context(|| format!("can't open {}", path.display()))?;
     let (store, _) = Store::open(
@@ -104,7 +104,7 @@ pub(crate) fn open_writable(path: &Path, opts: VolumeOptions) -> Result<Volume> 
 /// Preflight deadline without [`PREFLIGHT_TIMEOUT_VAR`]. A preflight
 /// normally takes well under a second; the margin is for big images on slow
 /// disks.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Largest deadline [`PREFLIGHT_TIMEOUT_VAR`] may ask for, in seconds.
 const MAX_TIMEOUT_SECS: u64 = 3600;
@@ -276,6 +276,13 @@ mod tests {
             let e = parse_timeout(bad).unwrap_err().to_string();
             assert!(e.contains(PREFLIGHT_TIMEOUT_VAR), "{bad:?}: {e}");
         }
+    }
+
+    #[test]
+    fn the_timeout_variable_is_the_one_the_registry_names() {
+        assert_eq!(PREFLIGHT_TIMEOUT_VAR, "CHONKFS_PREFLIGHT_TIMEOUT");
+        let e = parse_timeout(Some("0")).unwrap_err().to_string();
+        assert!(e.starts_with("CHONKFS_PREFLIGHT_TIMEOUT must be"), "{e}");
     }
 
     fn refusal(verdict: Verdict, rehearse: bool) -> String {
