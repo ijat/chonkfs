@@ -46,7 +46,7 @@ use super::theme::{MATERIAL, THEME};
 use super::{AppEvent, fonts};
 use crate::appkit;
 use crate::config::{Launch, Paths};
-use crate::controller::{self, Config, Controller, Limits};
+use crate::controller::{self, Command, Config, Controller, Limits};
 use crate::glyph::{self, GlyphForm, Ink};
 use crate::login;
 use crate::model::{Menu, Setup, Snapshot};
@@ -109,6 +109,7 @@ pub fn run(launch: &Launch) -> Result<(), HostError> {
     let mut app = App {
         running: None,
         login: launch.login,
+        asked_mount_at_start: false,
         start: Instant::now(),
         failure: None,
         controller,
@@ -179,8 +180,12 @@ struct Running {
 
 struct App {
     running: Option<Running>,
-    /// Started by the login item; read by Mount at start (step 9).
+    /// Started by the login item: the controller's Mount at start retries
+    /// once (its [`Config::login`]); the main window never opens by itself
+    /// (D20).
     login: bool,
+    /// Mount at start has been asked for (once, after the first snapshot).
+    asked_mount_at_start: bool,
     /// The app's time origin: frames get the time since it.
     start: Instant,
     /// Why the loop was stopped from inside, when it was.
@@ -291,6 +296,12 @@ impl ApplicationHandler<AppEvent> for App {
                 );
                 self.view = menubar::view(&snapshot);
                 self.snapshot = snapshot;
+                // The controller has read the App's files: Mount at start can
+                // run (it waits for the registry's first reading itself).
+                if !self.asked_mount_at_start {
+                    self.asked_mount_at_start = true;
+                    self.controller.send(Command::MountAtStart);
+                }
                 let tooltip = self.tooltip();
                 if let Some(r) = &mut self.running {
                     r.status.set_tooltip(&tooltip);

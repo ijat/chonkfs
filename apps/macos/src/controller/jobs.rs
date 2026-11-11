@@ -58,10 +58,6 @@ impl Queue {
     }
 
     /// Queues a Mount-at-start job, behind everything already queued.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Mount at start (plan step 9) queues these")
-    )]
     pub(crate) fn push_auto(&mut self, work: Work) {
         self.auto.push_back(work);
     }
@@ -80,6 +76,19 @@ impl Queue {
                 Work::Mount(job) if job.image == image => Some(job),
                 _ => None,
             })
+    }
+
+    /// Whether a mount job of `image` waits.
+    pub(crate) fn contains(&self, image: &Path) -> bool {
+        self.user
+            .iter()
+            .chain(self.auto.iter())
+            .any(|w| matches!(w, Work::Mount(job) if job.image == image))
+    }
+
+    /// Whether a Mount-at-start job waits.
+    pub(crate) fn has_auto(&self) -> bool {
+        !self.auto.is_empty()
     }
 
     /// Whether a trial mount waits.
@@ -252,13 +261,13 @@ mod tests {
         q.push_user(job("/u1"));
         q.push_user(Work::Trial);
         q.push_user(job("/u2"));
-        assert!(q.has_trial());
+        assert!(q.has_trial() && q.has_auto());
         let order: Vec<Work> = std::iter::from_fn(|| q.pop()).collect();
         assert_eq!(
             order,
             [job("/u1"), Work::Trial, job("/u2"), job("/a1"), job("/a2")]
         );
-        assert!(!q.has_trial());
+        assert!(!q.has_trial() && !q.has_auto());
     }
 
     #[test]
@@ -266,6 +275,7 @@ mod tests {
         let mut q = Queue::default();
         q.push_auto(job("/a"));
         q.job_mut(Path::new("/a")).expect("queued").open_after = true;
+        assert!(q.contains(Path::new("/a")) && !q.contains(Path::new("/b")));
         assert!(q.job_mut(Path::new("/b")).is_none());
         assert_eq!(
             q.pop(),

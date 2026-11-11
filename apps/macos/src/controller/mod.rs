@@ -13,6 +13,7 @@
 //! child that doesn't answer is abandoned, never killed, and reaped when it
 //! ends. The controller thread itself never waits on a child, a pipe or a path.
 
+mod autostart;
 mod child;
 mod jobs;
 mod poller;
@@ -32,6 +33,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chonkfs_registry::status::Status;
 use chonkfs_registry::{CLI_EJECT_LONGEST, CLI_MOUNT_LONGEST, entry};
 
+use self::autostart::{AutoStart, Due};
 use self::child::Exit;
 use self::jobs::{EjectOutcome, MountJob, MountOutcome, Queue, Work};
 use self::poller::Polled;
@@ -98,7 +100,8 @@ pub struct Config {
     /// The home directory: the App's files, the CLI's registry and every
     /// child's `HOME`.
     pub home: PathBuf,
-    /// Started by the login item (`--login`); read by Mount at start.
+    /// Started by the login item (`--login`): Mount at start's first pass
+    /// gets one retry (D23).
     pub login: bool,
     /// The running bundle, when the App runs from one (for Start at login).
     pub bundle: Option<PathBuf>,
@@ -194,6 +197,11 @@ pub enum Command {
     CheckSetup,
     /// Open a page in the browser or System Settings.
     OpenUrl(Url),
+    /// Mount the images with Mount at start on (D23), with the login retry
+    /// when [`Config::login`] is set. The host sends it once, after the first
+    /// snapshot; the controller queues them once the registry has been read,
+    /// and ignores every later one.
+    MountAtStart,
 }
 
 /// Where snapshots go: called on the controller thread, so it must only hand
@@ -331,6 +339,10 @@ struct State {
     /// Images whose attempt didn't answer: no more attempts this session (D49).
     blocked: HashSet<PathBuf>,
     queue: Queue,
+    /// Mount at start's schedule.
+    autostart: AutoStart,
+    /// The registry has been read at least once.
+    registry_read: bool,
     /// The op holding the mount slot.
     slot: Option<OpId>,
     ops: HashMap<OpId, Op>,
@@ -362,6 +374,7 @@ impl State {
         let now = unix_now();
         let images = Images::load(&state::images_path(&cfg.home), now);
         let settings = Settings::load(&state::settings_path(&cfg.home), now);
+        let autostart = AutoStart::new(cfg.login);
         let login = match login::check_may_write(&cfg.home, cfg.bundle.as_deref()) {
             Err(why) => login::State::Unavailable(why.to_string()),
             Ok(()) => login::State::Off,
@@ -380,6 +393,8 @@ impl State {
             outcomes: HashMap::new(),
             blocked: HashSet::new(),
             queue: Queue::default(),
+            autostart,
+            registry_read: false,
             slot: None,
             ops: HashMap::new(),
             next_op: 0,
@@ -409,6 +424,7 @@ impl State {
             }
             child::reap(&mut self.abandoned);
             self.expire();
+            self.mount_at_start();
             self.pump();
             self.publish();
         }
@@ -682,6 +698,7 @@ impl State {
                 }
             }
             Command::OpenUrl(url) => self.open(OsStr::new(url.as_str())),
+            Command::MountAtStart => self.autostart.ask(),
         }
     }
 
@@ -849,6 +866,59 @@ impl State {
         });
     }
 
+    // ---- Mount at start ------------------------------------------------------------------
+
+    /// Queues Mount at start's first pass or its login retry when one is due.
+    fn mount_at_start(&mut self) {
+        let due = self.autostart.due(
+            Instant::now(),
+            self.registry_read,
+            self.at_start_running(),
+            self.cfg.limits.login_retry,
+        );
+        let images = match due {
+            Due::Nothing => return,
+            Due::FirstPass => {
+                let pass = autostart::first_pass(&self.images, |p| self.skip_at_start(p));
+                self.autostart.first_pass_queued(&pass);
+                pass
+            }
+            Due::Retry => autostart::retry(
+                self.autostart.queued(),
+                &self.images,
+                |p| matches!(self.outcomes.get(p), Some(MountOutcome::Refused(_))),
+                |p| self.skip_at_start(p),
+            ),
+        };
+        tracing::info!(?due, images = images.len(), "mount at start");
+        for image in images {
+            self.activity.insert(image.clone(), Activity::Waiting);
+            self.queue.push_auto(Work::Mount(MountJob {
+                image,
+                open_after: false,
+                at_start: true,
+            }));
+        }
+    }
+
+    /// Whether a Mount-at-start job waits or holds the slot.
+    fn at_start_running(&self) -> bool {
+        self.queue.has_auto()
+            || self.ops.values().any(|op| match &op.kind {
+                OpKind::Mkdir { job, .. } | OpKind::Mount { job } => job.at_start,
+                _ => false,
+            })
+    }
+
+    /// An image Mount at start leaves alone: live, blocked (D49), or already
+    /// queued or being mounted.
+    fn skip_at_start(&self, image: &Path) -> bool {
+        self.live_mountpoint(image).is_some()
+            || self.blocked.contains(image)
+            || self.queue.contains(image)
+            || self.in_flight(image)
+    }
+
     // ---- the mount slot ------------------------------------------------------------------
 
     /// Starts the next queued work when the slot is free.
@@ -866,6 +936,18 @@ impl State {
         if self.live_mountpoint(&job.image).is_some() {
             // Mounted elsewhere while it waited.
             self.activity.remove(&job.image);
+            return;
+        }
+        // Turned off or forgotten while it waited.
+        if job.at_start
+            && !self
+                .images
+                .get(&job.image)
+                .is_some_and(|r| r.mount_at_start)
+        {
+            if self.activity.get(&job.image) == Some(&Activity::Waiting) {
+                self.activity.remove(&job.image);
+            }
             return;
         }
         self.activity.insert(job.image.clone(), Activity::Mounting);
@@ -964,6 +1046,7 @@ impl State {
         let live = match polled.live {
             Ok(live) => {
                 self.poll_error = None;
+                self.registry_read = true;
                 live
             }
             Err(why) => {
@@ -1152,6 +1235,8 @@ exit 1
         /// The newest snapshot taken off `rx`.
         seen: std::cell::RefCell<Option<Arc<Snapshot>>>,
         ctl: Option<Controller>,
+        /// Locks of registry entries this test holds live.
+        _live: Vec<File>,
     }
 
     impl Harness {
@@ -1160,6 +1245,12 @@ exit 1
         }
 
         fn with_script(limits: Limits, script: &str) -> Harness {
+            let (dir, cli) = Self::prepare(script);
+            Self::start(dir, cli, limits, false)
+        }
+
+        /// A temp dir with the fake CLI in it, nothing started.
+        fn prepare(script: &str) -> (tempfile::TempDir, PathBuf) {
             let dir = tempfile::tempdir().expect("tempdir");
             let d = dir.path();
             for sub in ["home", "images", "running", "flags", "trial", "cli"] {
@@ -1168,16 +1259,49 @@ exit 1
             let cli = d.join("cli/chonkfs");
             fs::write(&cli, script.replace("@DIR@", &d.display().to_string())).expect("script");
             fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).expect("chmod");
-            Self::start(dir, cli, limits)
+            (dir, cli)
         }
 
-        fn start(dir: tempfile::TempDir, cli: PathBuf, limits: Limits) -> Harness {
+        /// Starts a controller on an images file holding `records` (name,
+        /// last used, Mount at start), then asks for Mount at start as the
+        /// host does after the first snapshot.
+        /// `live` is registered as mounted before the start; every `hang…`
+        /// image gets its flag first.
+        fn at_start(
+            limits: Limits,
+            login: bool,
+            records: &[(&str, u64, bool)],
+            live: Option<&str>,
+        ) -> Harness {
+            let (dir, cli) = Self::prepare(FAKE);
+            let home = dir.path().join("home");
+            let lock =
+                live.map(|name| register(&home, &image_path(dir.path(), name), "updated=1\n"));
+            let mut images = Images::new();
+            for (name, used, on) in records {
+                if name.starts_with("hang") {
+                    fs::write(dir.path().join(format!("flags/{name}")), b"").expect("flag");
+                }
+                let mut r = ImageRecord::new(image_path(dir.path(), name), *used);
+                r.mount_at_start = *on;
+                images.put(r).expect("put");
+            }
+            fs::create_dir_all(state::state_dir(&home)).expect("state dir");
+            images.save(&state::images_path(&home)).expect("save");
+            let mut h = Self::start(dir, cli, limits, login);
+            h._live.extend(lock);
+            h.wait("first snapshot", |_| true);
+            h.ctl().send(Command::MountAtStart);
+            h
+        }
+
+        fn start(dir: tempfile::TempDir, cli: PathBuf, limits: Limits, login: bool) -> Harness {
             let home = dir.path().join("home");
             let (tx, rx) = mpsc::channel();
             let cfg = Config {
                 cli,
                 home: home.clone(),
-                login: false,
+                login,
                 bundle: None,
                 trial_root: dir.path().join("trial"),
                 limits,
@@ -1194,6 +1318,7 @@ exit 1
                 rx,
                 seen: std::cell::RefCell::new(None),
                 ctl: Some(ctl),
+                _live: Vec::new(),
             }
         }
 
@@ -1210,6 +1335,15 @@ exit 1
             let p = self.path(&format!("images/{name}.chonk"));
             fs::write(&p, b"").expect("image");
             p
+        }
+
+        /// How many mount children `name` had.
+        fn mounts_of(&self, name: &str) -> usize {
+            let file = format!("/{name}.chonk");
+            self.mount_calls()
+                .iter()
+                .filter(|c| c.split(' ').any(|w| w.ends_with(&file)))
+                .count()
         }
 
         fn mount(&self, name: &str) {
@@ -1267,6 +1401,16 @@ exit 1
             }
         }
 
+        /// Waits until the fake mount of `name` runs.
+        fn wait_running(&self, name: &str) {
+            let marker = self.path(&format!("running/{name}"));
+            let deadline = Instant::now() + WAIT;
+            while !marker.exists() {
+                assert!(Instant::now() < deadline, "{name} never ran");
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
         fn wait_calls(&self, what: &str, pred: impl Fn(&[String]) -> bool) {
             let deadline = Instant::now() + WAIT;
             while Instant::now() < deadline {
@@ -1299,6 +1443,14 @@ exit 1
                 ctl.shutdown();
             }
         }
+    }
+
+    /// The registry's spelling of image `name` under `dir` (as a record
+    /// written by an earlier session holds it).
+    fn image_path(dir: &Path, name: &str) -> PathBuf {
+        dir.canonicalize()
+            .expect("canonical")
+            .join(format!("images/{name}.chonk"))
     }
 
     fn row<'a>(s: &'a Snapshot, name: &str) -> Option<&'a RowState> {
@@ -1336,9 +1488,14 @@ exit 1
         );
         let ok = s.rows.iter().find(|r| r.name == "ok-a").expect("row");
         assert!(ok.image.is_absolute());
+        // Each Mount is normalized on its own worker: the order isn't fixed.
+        let call = h
+            .mount_calls()
+            .into_iter()
+            .find(|c| c.ends_with("/ok-a.chonk"));
         assert_eq!(
-            h.mount_calls()[0],
-            format!("mount -- {}", ok.image.display()),
+            call,
+            Some(format!("mount -- {}", ok.image.display())),
             "no location, no default folder: the CLI's own default"
         );
         assert!(h.calls().iter().any(|c| c == "--version"));
@@ -1349,14 +1506,13 @@ exit 1
         let h = Harness::new(test_limits());
         h.flag("hang-a");
         h.mount("hang-a");
-        h.wait("a mounts", |s| {
-            row(s, "hang-a") == Some(&RowState::Mounting)
-        });
+        h.wait_running("hang-a");
+        // One at a time: each Mount is normalized on its own worker, so two
+        // sent together could queue in either order.
         h.mount("ok-b");
+        h.wait("b waits", |s| row(s, "ok-b") == Some(&RowState::Waiting));
         h.mount("ok-c");
-        h.wait("b and c wait", |s| {
-            row(s, "ok-b") == Some(&RowState::Waiting) && row(s, "ok-c") == Some(&RowState::Waiting)
-        });
+        h.wait("c waits", |s| row(s, "ok-c") == Some(&RowState::Waiting));
         thread::sleep(Duration::from_millis(300));
         assert_eq!(h.mount_calls().len(), 1, "{:?}", h.calls());
         fs::remove_file(h.path("flags/hang-a")).expect("release");
@@ -1379,10 +1535,9 @@ exit 1
         h.wait("a didn't answer", |s| {
             row(s, "hang-a") == Some(&RowState::NoAnswer { at_start: false })
         });
-        assert!(
-            h.path("running/hang-a").exists(),
-            "still running, not killed"
-        );
+        // Abandoned, not killed: it runs (on a busy machine it may only now
+        // get going) until its flag goes.
+        h.wait_running("hang-a");
         // D34: the next mount starts beside the stuck child.
         h.mount("ok-b");
         h.wait("b mounted", |s| not_mounted(s, "ok-b"));
@@ -1584,6 +1739,94 @@ exit 1
         );
     }
 
+    #[test]
+    fn mount_at_start_mounts_its_images_newest_first_once_and_without_login_never_retries() {
+        let mut limits = test_limits();
+        limits.login_retry = Duration::from_millis(200);
+        let h = Harness::at_start(
+            limits,
+            false,
+            &[
+                ("ok-a", 10, true),
+                ("ok-off", 99, false),
+                ("refuse-c", 15, true),
+                ("ok-b", 20, true),
+            ],
+            None,
+        );
+        let s = h.wait("the pass ended", |s| {
+            not_mounted(s, "ok-a")
+                && not_mounted(s, "ok-b")
+                && matches!(row(s, "refuse-c"), Some(RowState::Failed { .. }))
+        });
+        assert_eq!(
+            row(&s, "refuse-c"),
+            Some(&RowState::Failed {
+                line: "refused refuse-c".into(),
+                at_start: true
+            })
+        );
+        assert!(
+            s.attention
+                .contains(&crate::model::Attention::StartFailures { count: 1 }),
+            "{:?}",
+            s.attention
+        );
+        let order: Vec<String> = h
+            .mount_calls()
+            .iter()
+            .filter_map(|c| c.rsplit('/').next().map(str::to_owned))
+            .collect();
+        assert_eq!(order, ["ok-b.chonk", "refuse-c.chonk", "ok-a.chonk"]);
+        // A second ask is ignored, and without --login nothing is retried.
+        h.ctl().send(Command::MountAtStart);
+        thread::sleep(Duration::from_millis(800));
+        assert_eq!(h.mount_calls().len(), 3, "{:?}", h.calls());
+        assert_eq!(h.mounts_of("ok-off"), 0);
+    }
+
+    #[test]
+    fn at_login_only_a_refused_image_is_tried_once_more_after_the_first_pass() {
+        let mut limits = test_limits();
+        // Long enough that only hang-h runs into it, even on a busy machine.
+        limits.mount = Duration::from_secs(2);
+        limits.login_retry = Duration::from_millis(300);
+        let records = [
+            ("live-l", 50, true),
+            ("refuse-r", 40, true),
+            ("unsure-u", 30, true),
+            ("hang-h", 20, true),
+            ("ok-o", 10, true),
+        ];
+        let h = Harness::at_start(limits, true, &records, Some("live-l"));
+        h.wait("hang-h didn't answer", |s| {
+            row(s, "hang-h") == Some(&RowState::NoAnswer { at_start: true })
+        });
+        h.wait_calls("the retry of refuse-r", |c| {
+            c.iter()
+                .filter(|c| c.starts_with("mount ") && c.ends_with("/refuse-r.chonk"))
+                .count()
+                == 2
+        });
+        // Long enough for another retry, if there were one.
+        thread::sleep(Duration::from_millis(1000));
+        let counts: Vec<usize> = records.iter().map(|(n, ..)| h.mounts_of(n)).collect();
+        assert_eq!(counts, [0, 2, 1, 1, 1], "{:?}", h.calls());
+        let s = h.latest();
+        assert_eq!(
+            row(&s, "refuse-r"),
+            Some(&RowState::Failed {
+                line: "refused refuse-r".into(),
+                at_start: true
+            })
+        );
+        assert!(matches!(
+            row(&s, "unsure-u"),
+            Some(RowState::Unconfirmed { at_start: true, .. })
+        ));
+        assert!(matches!(row(&s, "live-l"), Some(RowState::Mounted { .. })));
+    }
+
     fn version_script(body: &str) -> String {
         format!(
             "#!/bin/sh\nd='@DIR@'\necho \"$*\" >> \"$d/calls\"\nif [ \"$1\" = --version ]; then {body}; fi\nexit 0\n"
@@ -1608,7 +1851,7 @@ exit 1
         fs::create_dir(dir.path().join("home")).expect("home");
         fs::create_dir(dir.path().join("trial")).expect("trial");
         let missing = dir.path().join("cli/chonkfs");
-        let h = Harness::start(dir, missing, test_limits());
+        let h = Harness::start(dir, missing, test_limits(), false);
         h.wait("cli missing", |s| s.setup == Setup::CliMissing);
     }
 
