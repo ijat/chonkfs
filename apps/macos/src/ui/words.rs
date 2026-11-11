@@ -119,10 +119,7 @@ pub fn mounted_detail(state: &RowState) -> Option<Line> {
     };
     if let Some(note) = eject {
         return Some(match note {
-            EjectNote::Busy(_) => Line::toned(
-                "in use \u{2014} close its files, then eject again",
-                Tone::Warn,
-            ),
+            EjectNote::Busy(_) => Line::toned("still in use, not ejected", Tone::Warn),
             EjectNote::Failed(line) => Line::toned(line.clone(), Tone::Err),
             EjectNote::NoAnswer => Line::toned("eject didn't answer", Tone::Err),
         });
@@ -142,10 +139,10 @@ pub fn mounted_detail(state: &RowState) -> Option<Line> {
                 s.percent()
                     .map_or_else(|| "squeezing".to_owned(), |p| format!("squeezing {p} %")),
             ),
-            Squeeze::Waiting => parts.push("squeeze waits for quiet".to_owned()),
+            Squeeze::Waiting => parts.push("squeeze waiting".to_owned()),
             Squeeze::Off => {}
             Squeeze::Failed => {
-                parts.push("squeeze stopped after an error".to_owned());
+                parts.push("squeeze failed".to_owned());
                 tone = Some(Tone::Err);
             }
         }

@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use lune_ui::access::{Node, Role};
 use lune_ui::input::NamedKey;
-use lune_ui::paint::Rect;
+use lune_ui::paint::{Painter, Rect};
 use lune_ui::text::{Spec, Style};
 use lune_ui::ui::{Sense, Ui};
 use lune_ui::widgets::button::{ButtonKind, ButtonOptions, button_width_with};
@@ -41,8 +41,9 @@ const SEPARATOR: f32 = 11.0;
 const IMAGE_ROW: f32 = 48.0;
 /// A menu-look line's height.
 const LINE: f32 = 28.0;
-/// How many image rows show before the region scrolls.
-pub const MAX_ROWS: usize = 6;
+/// The most the image-row region shows before it scrolls: six rows and half of
+/// the next, so a cut row says there are more.
+pub const MAX_REGION: f32 = 312.0;
 /// The room kept between a row's text and its buttons.
 const TEXT_GAP: f32 = 12.0;
 /// Between the two buttons.
@@ -175,12 +176,12 @@ pub fn tooltip(snapshot: &Snapshot) -> String {
 }
 
 /// How tall the image-row region is for `rows` rows: the rows, up to
-/// [`MAX_ROWS`], or one line for the hint when there are none.
+/// [`MAX_REGION`], or one line for the hint when there are none.
 fn region(rows: usize) -> f32 {
     if rows == 0 {
         LINE
     } else {
-        rows.min(MAX_ROWS) as f32 * IMAGE_ROW
+        (rows as f32 * IMAGE_ROW).min(MAX_REGION)
     }
 }
 
@@ -376,6 +377,29 @@ fn separator(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) {
         .fill(Rect::new(x + 2.0, y + 5.0, w - 4.0, 1.0), 0.0, color);
 }
 
+/// The width the two text lines of an image row `row_w` wide have: the row
+/// minus the text inset on both sides, the two buttons, the gap between them and
+/// the room kept before them.
+fn text_room<H: Copy + PartialEq>(p: &mut Painter<'_, H>, row_w: f32) -> f32 {
+    let (open_w, eject_w) = button_widths(p);
+    row_w - 2.0 * TEXT_INSET - open_w - BUTTON_GAP - eject_w - TEXT_GAP
+}
+
+/// The options of the row's buttons.
+const BUTTON: ButtonOptions<'static> = ButtonOptions {
+    kind: ButtonKind::Primary,
+    small: true,
+    icon: None,
+};
+
+/// The widths of the "Open" and "Eject" buttons.
+fn button_widths<H: Copy + PartialEq>(p: &mut Painter<'_, H>) -> (f32, f32) {
+    (
+        button_width_with(p, "Open", &BUTTON),
+        button_width_with(p, "Eject", &BUTTON),
+    )
+}
+
 /// One image row in `at`: the name over its line, Open and Eject at the right.
 fn image_row(ui: &mut Ui<'_>, at: Rect, r: &ImageRow) -> Option<Action> {
     let t = *ui.theme();
@@ -392,20 +416,15 @@ fn image_row(ui: &mut Ui<'_>, at: Rect, r: &ImageRow) -> Option<Action> {
         ui.painter().fill(at, row::RADIUS, fill);
     }
 
-    let opts = ButtonOptions {
-        kind: ButtonKind::Primary,
-        small: true,
-        icon: None,
-    };
-    let open_w = button_width_with(ui.painter(), "Open", &opts);
-    let eject_w = button_width_with(ui.painter(), "Eject", &opts);
+    let opts = BUTTON;
+    let (open_w, eject_w) = button_widths(ui.painter());
     let by = at.y + (IMAGE_ROW - lune_ui::widgets::button::SMALL_HEIGHT) / 2.0;
     let eject_x = at.right() - TEXT_INSET - eject_w;
     let open_x = eject_x - BUTTON_GAP - open_w;
 
     let tx = at.x + TEXT_INSET;
     let ty = at.y + (IMAGE_ROW - (NAME_LINE + LINE_GAP + DETAIL_LINE)) / 2.0;
-    let room = open_x - TEXT_GAP - tx;
+    let room = text_room(ui.painter(), at.w);
     let name_style = style(t.font_base, NAME_LINE, t.fg_primary);
     text(ui, "name", (tx, ty), room, &r.name, name_style);
     if let Some(path) = &r.at {
@@ -555,7 +574,7 @@ mod tests {
             lines,
             [
                 "3.2\u{d7} smaller",
-                "1.4\u{d7} smaller \u{b7} squeeze waits for quiet",
+                "1.4\u{d7} smaller \u{b7} squeeze waiting",
                 "no saving",
                 "counting\u{2026}",
                 "7.9\u{d7} smaller",
@@ -601,7 +620,8 @@ mod tests {
     fn eight_mounted_are_all_listed_and_the_window_stops_growing_at_six() {
         let v = view_of(Fixture::Eight);
         assert_eq!(v.rows.len(), 8);
-        assert_eq!(size(&v).1, height(6, false));
+        assert_eq!(size(&v).1, height(7, false));
+        assert_eq!(height(8, false), 434.0);
     }
 
     #[test]
@@ -610,10 +630,7 @@ mod tests {
         assert_eq!(names(&v), ["Photos 2024", "Music"]);
         assert_eq!(
             v.rows[1].line,
-            Line::toned(
-                "in use \u{2014} close its files, then eject again",
-                Tone::Warn
-            )
+            Line::toned("still in use, not ejected", Tone::Warn)
         );
         assert_eq!(v.rows[0].line.tone, None);
     }
@@ -655,8 +672,9 @@ mod tests {
         for rows in 1..=6 {
             assert_eq!(height(rows, false), fixed + rows as f32 * 48.0, "{rows}");
         }
+        // From seven rows the region holds six and a half.
         for rows in 7..=8 {
-            assert_eq!(height(rows, false), height(6, false), "{rows}");
+            assert_eq!(height(rows, false), fixed + 312.0, "{rows}");
         }
         assert_eq!(height(2, true), height(2, false) + 28.0 + 11.0);
     }
@@ -680,6 +698,40 @@ mod tests {
             tooltip(&Fixture::Attention.snapshot()),
             "chonkfs \u{2014} 2 images didn't mount at start"
         );
+    }
+
+    #[test]
+    fn no_detail_line_of_any_fixture_is_cut() {
+        // Names may be elided; the line under them may not (it carries the state).
+        // Measured with the App's own fonts at the size the row draws it.
+        let mut text = crate::ui::fonts::text_cache();
+        let win = Rect::new(0.0, 0.0, 4096.0, 4096.0);
+        let mut p: Painter<'_, ()> = Painter::new(2.0, win, &mut text, None, THEME);
+        let room = text_room(&mut p, WIDTH - 2.0 * INSET);
+        let mut widest = 0.0f32;
+        for fixture in Fixture::ALL {
+            for r in view_of(fixture).rows {
+                let spec = Spec::plain(
+                    &r.line.text,
+                    style(THEME.font_s, DETAIL_LINE, THEME.fg_secondary),
+                );
+                let w = p.measure(&spec).0;
+                widest = widest.max(w);
+                assert!(
+                    w <= room,
+                    "{}: {:?} is {w} px in {room} px",
+                    fixture.name(),
+                    r.line.text
+                );
+            }
+        }
+        // The instrument: it sees a line that is too long, and the widest real one is close.
+        let long = Spec::plain(
+            "1.4\u{d7} smaller \u{b7} squeeze stopped after an error \u{b7} damage repaired on read",
+            style(THEME.font_s, DETAIL_LINE, THEME.fg_secondary),
+        );
+        assert!(p.measure(&long).0 > room);
+        assert!(widest > room / 3.0, "widest {widest} of {room}");
     }
 
     #[test]

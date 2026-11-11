@@ -80,7 +80,7 @@ pub struct Rgba {
 /// Sub-samples per axis of each pixel's coverage estimate.
 const SAMPLES: u32 = 4;
 /// The outline's width, in the 1 x 1 design box.
-const STROKE: f32 = 0.09;
+const STROKE: f32 = 0.11;
 
 type P = (f32, f32);
 
@@ -133,7 +133,7 @@ fn capsule(p: P, a: P, b: P, r: f32) -> f32 {
 
 /// The head: a wide rounded skull with two pointed ears.
 fn head(p: P) -> f32 {
-    let skull = ellipse(p, (0.5, 0.60), (0.41, 0.31));
+    let skull = ellipse(p, (0.5, 0.625), (0.41, 0.345));
     let left = triangle(p, (0.10, 0.50), (0.14, 0.10), (0.44, 0.32));
     let right = triangle(p, (0.90, 0.50), (0.86, 0.10), (0.56, 0.32));
     skull.min(left).min(right)
@@ -145,14 +145,12 @@ const EYES: [P; 2] = [(0.34, 0.60), (0.66, 0.60)];
 fn inked(form: GlyphForm, p: P) -> bool {
     let sd = head(p);
     match form {
-        GlyphForm::Idle => {
-            (sd <= 0.0 && sd > -STROKE) || EYES.iter().any(|&e| circle(p, e, 0.055) <= 0.0)
-        }
+        GlyphForm::Idle => sd <= 0.0 && sd > -STROKE,
         GlyphForm::Mounted => sd <= 0.0 && EYES.iter().all(|&e| circle(p, e, 0.07) > 0.0),
         GlyphForm::Attention => {
             (sd <= 0.0 && sd > -STROKE)
-                || capsule(p, (0.5, 0.48), (0.5, 0.64), 0.035) <= 0.0
-                || circle(p, (0.5, 0.76), 0.045) <= 0.0
+                || capsule(p, (0.5, 0.50), (0.5, 0.555), 0.05) <= 0.0
+                || circle(p, (0.5, 0.722), 0.055) <= 0.0
         }
     }
 }
@@ -278,5 +276,51 @@ mod tests {
         assert_eq!(Ink::for_bar(None), Ink::Black);
         assert_eq!(Ink::for_bar(Some(false)), Ink::Black);
         assert_eq!(Ink::for_bar(Some(true)), Ink::White);
+    }
+
+    fn alpha_at(g: &Rgba, x: u32, y: u32) -> u8 {
+        g.rgba[((y * g.width + x) * 4 + 3) as usize]
+    }
+
+    #[test]
+    fn the_outline_is_solid_on_both_sides_at_1x() {
+        // The stroke (about 2 px at 18 px) must not go grey: across the centre row
+        // each side of the outline has a pixel that is nearly opaque.
+        for form in [GlyphForm::Idle, GlyphForm::Attention] {
+            let g = render(form, 18, Ink::White);
+            let solid = |xs: std::ops::Range<u32>| xs.clone().any(|x| alpha_at(&g, x, 9) >= 230);
+            assert!(solid(0..9) && solid(9..18), "{form:?}");
+        }
+    }
+
+    #[test]
+    fn the_exclamation_mark_is_separate_from_itself_and_the_outline_at_1x() {
+        // Down the centre column: the outline's top, the stem, the point and the
+        // outline's bottom are four runs of ink with a nearly clear pixel between.
+        let g = render(GlyphForm::Attention, 18, Ink::White);
+        for x in [8, 9] {
+            let mut runs = 0;
+            let mut inked = false;
+            for y in 0..18 {
+                let on = alpha_at(&g, x, y) >= 64;
+                if on && !inked {
+                    runs += 1;
+                }
+                inked = on;
+            }
+            assert_eq!(runs, 4, "column {x}");
+        }
+        // The stem is at least 1.8 px wide.
+        let stem = (0..18).filter(|&x| alpha_at(&g, x, 9) >= 230).count();
+        assert!(stem >= 2, "stem {stem} px");
+    }
+
+    #[test]
+    fn the_idle_head_has_no_eyes() {
+        let g = render(GlyphForm::Idle, 36, Ink::White);
+        // The head's middle, where eyes would be, is clear.
+        for (x, y) in [(12, 22), (24, 22), (18, 22)] {
+            assert_eq!(alpha_at(&g, x, y), 0, "({x}, {y})");
+        }
     }
 }
