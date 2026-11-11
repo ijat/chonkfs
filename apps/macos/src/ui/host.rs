@@ -49,7 +49,7 @@ use super::menubar::{self, Action};
 use super::render::{BLUR_SATURATION, BLUR_SIGMA};
 use super::theme::{MATERIAL, THEME};
 use super::window::{self, Routing, Trigger};
-use super::{AppEvent, fonts, images};
+use super::{AppEvent, fonts, images, settings};
 use crate::appkit::{self, Choice, FolderPurpose};
 use crate::config::{Launch, Paths};
 use crate::controller::{self, Command, Config, Controller, Limits};
@@ -112,22 +112,25 @@ pub fn run(launch: &Launch) -> Result<(), HostError> {
         }),
     );
     let snapshot = Arc::new(empty_snapshot());
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
     let mut app = App {
         running: None,
         login: launch.login,
         asked_mount_at_start: false,
         waiting_open: Vec::new(),
         panel_open: false,
-        location_for: None,
-        home: std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default(),
+        home: home.clone(),
         start: Instant::now(),
         failure: None,
         controller,
         proxy: event_loop.create_proxy(),
         view: menubar::view(&snapshot),
-        images_view: images::View::loading(),
+        window_view: window::View {
+            images: images::View::loading(),
+            settings: settings::view(&snapshot, &home),
+        },
         snapshot,
     };
     event_loop
@@ -146,6 +149,7 @@ fn empty_snapshot() -> Snapshot {
         },
         setup: Setup::NotChecked,
         login: login::State::Off,
+        login_error: None,
         attention: Vec::new(),
         default_folder: None,
     }
@@ -207,8 +211,6 @@ struct App {
     /// An open panel is on screen: a second request is ignored, and its answer
     /// is the one the pending request asked for.
     panel_open: bool,
-    /// The image whose location the folder panel is choosing.
-    location_for: Option<PathBuf>,
     /// The user's home folder, shown as `~` in paths.
     home: PathBuf,
     /// The app's time origin: frames get the time since it.
@@ -224,8 +226,8 @@ struct App {
     snapshot: Arc<Snapshot>,
     /// What the menu bar surface says for it.
     view: menubar::View,
-    /// What the main window's Images section says for it.
-    images_view: images::View,
+    /// What the main window says for it.
+    window_view: window::View,
 }
 
 impl App {
@@ -305,12 +307,15 @@ impl App {
                 remember: None,
             });
         }
-        // The mount sheet is the next step's: until it exists the image waits.
-        for image in sheet {
-            tracing::info!(image = %image.display(), "an image the App doesn't know: the mount sheet is due");
-        }
         if show_window {
             self.show_window(event_loop);
+        }
+        // Images the App doesn't know get the mount sheet, in the window.
+        if let Some(main) = self.running.as_mut().and_then(|r| r.main.as_mut()) {
+            for image in sheet {
+                main.state.queue_sheet(image);
+            }
+            main.redraw();
         }
     }
 
@@ -363,10 +368,11 @@ impl App {
             window::Action::MountFile => {
                 self.choose(Choice::Image);
             }
-            window::Action::ChangeLocation(image) => {
-                if self.choose(Choice::Folder(FolderPurpose::Location)) {
-                    self.location_for = Some(image);
-                }
+            window::Action::ChooseLocation => {
+                self.choose(Choice::Folder(FolderPurpose::Location));
+            }
+            window::Action::ChooseDefaultFolder => {
+                self.choose(Choice::Folder(FolderPurpose::DefaultFolder));
             }
             other => {
                 if let Some(command) = other.command() {
@@ -382,19 +388,17 @@ impl App {
         match (kind, path) {
             (Choice::Image, Some(image)) => self.route(event_loop, Trigger::PickedImage(&image)),
             (Choice::Folder(FolderPurpose::Location), Some(folder)) => {
-                if let Some(image) = self.location_for.take() {
-                    self.controller.send(Command::SetLocation {
-                        image,
-                        location: Some(folder),
-                    });
+                if let Some(main) = self.running.as_mut().and_then(|r| r.main.as_mut()) {
+                    main.state.sheet_location(&folder);
+                    main.redraw();
                 }
             }
-            (Choice::Folder(FolderPurpose::DefaultFolder), Some(_)) => {
-                tracing::info!("a default folder was picked; Settings is the next step's");
+            (Choice::Folder(FolderPurpose::DefaultFolder), Some(folder)) => {
+                self.controller
+                    .send(Command::SetDefaultFolder(Some(folder)));
             }
             (_, None) => {}
         }
-        self.location_for = None;
     }
 
     /// The window's own keys: Cmd-W closes it, Cmd-Q quits (mounts stay).
@@ -424,7 +428,7 @@ impl App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let drawn = main.render(&mut r.renderer, &self.images_view, now, self.start);
+                let drawn = main.render(&mut r.renderer, &self.window_view, now, self.start);
                 match drawn {
                     Ok(Some(frame)) => {
                         for action in frame.actions {
@@ -509,7 +513,7 @@ impl ApplicationHandler<AppEvent> for App {
                     "snapshot"
                 );
                 self.view = menubar::view(&snapshot);
-                self.images_view = images::view(&snapshot, &self.home);
+                self.window_view = window::view(&snapshot, &self.home);
                 self.snapshot = snapshot;
                 // The controller has read the App's files: Mount at start can
                 // run (it waits for the registry's first reading itself).
@@ -762,7 +766,7 @@ impl MainWindow {
     fn render(
         &mut self,
         r: &mut Renderer,
-        view: &images::View,
+        view: &window::View,
         now: Duration,
         start: Instant,
     ) -> Result<Option<window::Frame>, String> {

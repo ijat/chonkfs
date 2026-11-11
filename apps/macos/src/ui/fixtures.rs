@@ -2,13 +2,15 @@
 //! (no clock, no files), so every picture of a state is the same one. [`Fixture`]
 //! is for the menu bar surface, [`WindowFixture`] for the main window.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use chonkfs_registry::status::Squeeze;
 
 use crate::login;
 use crate::model::{Attention, EjectNote, Row, RowState, Setup, Snapshot, SqueezeView, menu_of};
 use crate::state::images::Totals;
+use crate::ui::sheet::{Context, Progress, Sheet};
 
 /// A state of the menu bar surface worth a picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +116,7 @@ fn snapshot(rows: Vec<Row>, attention: Vec<Attention>) -> Snapshot {
         rows,
         setup: Setup::Ready,
         login: login::State::Off,
+        login_error: None,
         attention,
         default_folder: None,
     }
@@ -482,4 +485,251 @@ fn states() -> Vec<Row> {
             false,
         ),
     ]
+}
+
+// ---- the mount sheet and Settings -----------------------------------------------------------------
+
+/// The home folder the fixtures' paths are under.
+const HOME: &str = "/Users/me";
+
+/// A state of the mount sheet worth a picture; the Images section of W3 is behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SheetFixture {
+    /// S1: a new image, the field empty, a default folder set.
+    New,
+    /// S2: S1 with a location that isn't accepted.
+    InputError,
+    /// S3: the CLI refused the mount the sheet started.
+    Refused,
+    /// S4: Change location of a known image.
+    Change,
+    /// S5: the mount the sheet started is running.
+    Mounting,
+    /// S6: no default folder, a long image path.
+    NoDefault,
+    /// S7: S3 at the least window size.
+    Narrow,
+}
+
+impl SheetFixture {
+    /// Every fixture, in order.
+    pub const ALL: [SheetFixture; 7] = [
+        SheetFixture::New,
+        SheetFixture::InputError,
+        SheetFixture::Refused,
+        SheetFixture::Change,
+        SheetFixture::Mounting,
+        SheetFixture::NoDefault,
+        SheetFixture::Narrow,
+    ];
+
+    /// A file-name-safe name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            SheetFixture::New => "new",
+            SheetFixture::InputError => "input-error",
+            SheetFixture::Refused => "refused",
+            SheetFixture::Change => "change",
+            SheetFixture::Mounting => "mounting",
+            SheetFixture::NoDefault => "no-default",
+            SheetFixture::Narrow => "narrow",
+        }
+    }
+
+    /// The window's size for the picture, in logical pixels.
+    #[must_use]
+    pub fn size(self) -> (f32, f32) {
+        match self {
+            SheetFixture::Narrow => (760.0, 460.0),
+            _ => (900.0, 580.0),
+        }
+    }
+
+    /// The snapshot behind the sheet: W3's, plus the row the sheet's own
+    /// mount gave its image when it has started one.
+    #[must_use]
+    pub fn snapshot(self) -> Snapshot {
+        let mut rows = three();
+        match self {
+            SheetFixture::Refused | SheetFixture::Narrow => rows.push(sheet_row(
+                "/Users/me/Music.chonk",
+                "Music",
+                RowState::Failed {
+                    line: "mount point /Users/me/chonk/Music is not empty".to_owned(),
+                    at_start: false,
+                },
+            )),
+            SheetFixture::Mounting => rows.push(sheet_row(
+                "/Users/me/Downloads/Photos 2024.chonk",
+                "Photos 2024",
+                RowState::Mounting,
+            )),
+            _ => {}
+        }
+        let mut s = snapshot(rows, Vec::new());
+        if self != SheetFixture::NoDefault {
+            s.default_folder = Some(PathBuf::from("/Users/me/chonk"));
+        }
+        s
+    }
+
+    /// The open sheet.
+    #[must_use]
+    pub fn sheet(self) -> Sheet {
+        let snapshot = self.snapshot();
+        let ctx = Context {
+            home: Path::new(HOME),
+            default_folder: snapshot.default_folder.as_deref(),
+        };
+        let downloads = || PathBuf::from("/Users/me/Downloads/Photos 2024.chonk");
+        let mut sheet = match self {
+            SheetFixture::New | SheetFixture::InputError | SheetFixture::Mounting => {
+                Sheet::mount(downloads(), &ctx)
+            }
+            SheetFixture::Refused | SheetFixture::Narrow => {
+                Sheet::mount(PathBuf::from("/Users/me/Music.chonk"), &ctx)
+            }
+            SheetFixture::Change => Sheet::change(
+                PathBuf::from("/Users/me/images/Old laptop backup.chonk"),
+                Some(Path::new("/Users/me/Mounts/backup")),
+                true,
+                false,
+                &ctx,
+            ),
+            SheetFixture::NoDefault => Sheet::mount(
+                PathBuf::from(
+                    "/Users/me/Documents/Projects/Clients/2019/Archive/Scans/Family archive \u{2013} scanned letters and photographs 1962\u{2013}1998.chonk",
+                ),
+                &ctx,
+            ),
+        };
+        match self {
+            SheetFixture::InputError => "Mounts/photos".clone_into(&mut sheet.location),
+            SheetFixture::Refused | SheetFixture::Narrow => {
+                "~/chonk/Music".clone_into(&mut sheet.location);
+                sheet.mount_at_start = true;
+                sheet.confirm(Duration::ZERO, &Progress::Idle);
+            }
+            SheetFixture::Mounting => {
+                "~/Mounts/photos".clone_into(&mut sheet.location);
+                sheet.confirm(Duration::ZERO, &Progress::Idle);
+            }
+            _ => {}
+        }
+        sheet
+    }
+}
+
+/// A row of an image outside `/Users/me/images/`.
+fn sheet_row(image: &str, name: &str, state: RowState) -> Row {
+    Row {
+        image: PathBuf::from(image),
+        ..window_row(name, state, None, false)
+    }
+}
+
+/// A state of the Settings section worth a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsFixture {
+    /// P1: login off, a default folder, setup Ready.
+    Ready,
+    /// P2: login on, no default folder, setup not checked.
+    NotChecked,
+    /// P3: login unavailable, setup checking.
+    Unavailable,
+    /// P4: login off, the mount tool doesn't start.
+    CantStart,
+    /// P5: login on, the trial mount failed.
+    TrialFailed,
+    /// P6: a failed Start at login change, setup without an answer.
+    LoginError,
+    /// P7: the CLI is missing.
+    CliMissing,
+    /// P8: P4 at the least window size.
+    Narrow,
+}
+
+impl SettingsFixture {
+    /// Every fixture, in order.
+    pub const ALL: [SettingsFixture; 8] = [
+        SettingsFixture::Ready,
+        SettingsFixture::NotChecked,
+        SettingsFixture::Unavailable,
+        SettingsFixture::CantStart,
+        SettingsFixture::TrialFailed,
+        SettingsFixture::LoginError,
+        SettingsFixture::CliMissing,
+        SettingsFixture::Narrow,
+    ];
+
+    /// A file-name-safe name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            SettingsFixture::Ready => "ready",
+            SettingsFixture::NotChecked => "not-checked",
+            SettingsFixture::Unavailable => "unavailable",
+            SettingsFixture::CantStart => "cant-start",
+            SettingsFixture::TrialFailed => "trial-failed",
+            SettingsFixture::LoginError => "login-error",
+            SettingsFixture::CliMissing => "cli-missing",
+            SettingsFixture::Narrow => "narrow",
+        }
+    }
+
+    /// The window's size for the picture, in logical pixels.
+    #[must_use]
+    pub fn size(self) -> (f32, f32) {
+        match self {
+            SettingsFixture::Narrow => (760.0, 460.0),
+            _ => (900.0, 580.0),
+        }
+    }
+
+    /// The snapshot of the state.
+    #[must_use]
+    pub fn snapshot(self) -> Snapshot {
+        let mut s = snapshot(Vec::new(), Vec::new());
+        s.default_folder = Some(PathBuf::from("/Users/me/chonk"));
+        let cant_start = || {
+            Setup::CantStart(
+                "dyld[812]: Library not loaded: /usr/local/lib/libfuse3.4.dylib".to_owned(),
+            )
+        };
+        match self {
+            SettingsFixture::Ready => {}
+            SettingsFixture::NotChecked => {
+                s.login = login::State::On;
+                s.default_folder = None;
+                s.setup = Setup::NotChecked;
+            }
+            SettingsFixture::Unavailable => {
+                s.login = login::State::Unavailable(
+                    login::Refusal::NotInstalled(PathBuf::from(
+                        "/Users/me/Projects/chonkfs/target/release/chonkfs.app",
+                    ))
+                    .to_string(),
+                );
+                s.setup = Setup::Checking;
+            }
+            SettingsFixture::CantStart | SettingsFixture::Narrow => s.setup = cant_start(),
+            SettingsFixture::TrialFailed => {
+                s.login = login::State::On;
+                s.setup = Setup::TrialFailed(
+                    "mount_macfuse: the file system extension is not enabled in System Settings"
+                        .to_owned(),
+                );
+            }
+            SettingsFixture::LoginError => {
+                s.login_error = Some(
+                    "can't write /Users/me/Library/LaunchAgents/dev.izzat.chonkfs.login.plist: Permission denied (os error 13)"
+                        .to_owned(),
+                );
+                s.setup = Setup::NoAnswer;
+            }
+            SettingsFixture::CliMissing => s.setup = Setup::CliMissing,
+        }
+        s
+    }
 }

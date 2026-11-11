@@ -258,6 +258,9 @@ pub struct Snapshot {
     pub setup: Setup,
     /// Start at login.
     pub login: login::State,
+    /// Why the last change of Start at login failed; cleared by the next
+    /// change that works (Q6).
+    pub login_error: Option<String>,
     /// What needs attention, most important first.
     pub attention: Vec<Attention>,
     /// The default folder from Settings.
@@ -279,6 +282,8 @@ pub struct Inputs<'a> {
     pub setup: &'a Setup,
     /// Start at login.
     pub login: &'a login::State,
+    /// Why the last change of Start at login failed.
+    pub login_error: Option<&'a str>,
 }
 
 fn totals_of(status: &Status) -> Option<Totals> {
@@ -395,6 +400,7 @@ pub fn build(inputs: &Inputs<'_>, now: u64) -> Snapshot {
         rows,
         setup: inputs.setup.clone(),
         login: inputs.login.clone(),
+        login_error: inputs.login_error.map(str::to_owned),
         default_folder: inputs.default_folder.map(Path::to_owned),
     }
 }
@@ -594,6 +600,7 @@ mod tests {
                     default_folder: self.default_folder.as_deref(),
                     setup: &Setup::NotChecked,
                     login: &login::State::Off,
+                    login_error: None,
                 },
                 now,
             )
@@ -1044,11 +1051,13 @@ mod tests {
                 default_folder: None,
                 setup: &setup,
                 login: &login,
+                login_error: Some("can't write the plist"),
             },
             base(),
         );
         assert_eq!(s.setup, setup);
         assert_eq!(s.login, login);
+        assert_eq!(s.login_error.as_deref(), Some("can't write the plist"));
         assert!(s.rows.is_empty());
         assert_eq!(
             s.menu,

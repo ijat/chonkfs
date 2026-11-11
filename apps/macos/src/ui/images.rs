@@ -25,6 +25,7 @@ use lune_ui::widgets::row;
 use lune_ui::widgets::tone::Tone;
 
 use super::menubar::{style, text};
+use super::sheet::Progress;
 use super::window::{Action, State};
 use super::words::{self, Line};
 use crate::model::{RowState, Snapshot};
@@ -127,6 +128,11 @@ pub struct Item {
     pub menu: Vec<MenuAction>,
     /// The mount point of a live mount, for Open and Eject.
     pub mounted_at: Option<PathBuf>,
+    /// The image's own location, if it has one (the sheet's field starts
+    /// with it).
+    pub stored_location: Option<PathBuf>,
+    /// What the image is doing, for a sheet that follows its mount.
+    pub progress: Progress,
 }
 
 /// The location line: words around a path, so the path can be cut in the
@@ -160,6 +166,11 @@ pub struct View {
     pub notice: Option<String>,
     /// The images, in the model's order.
     pub items: Vec<Item>,
+    /// The user's home folder: `~` in paths, and what `~/` in a typed location
+    /// means.
+    pub home: PathBuf,
+    /// The default folder from Settings.
+    pub default_folder: Option<PathBuf>,
 }
 
 impl View {
@@ -171,6 +182,8 @@ impl View {
             subtitle: String::new(),
             notice: None,
             items: Vec::new(),
+            home: PathBuf::new(),
+            default_folder: None,
         }
     }
 }
@@ -244,6 +257,16 @@ fn location_words(row: &crate::model::Row, show: &dyn Fn(&Path) -> String) -> Pl
     }
 }
 
+fn progress_of(state: &RowState) -> Progress {
+    match state {
+        RowState::Mounted { .. } => Progress::Mounted,
+        RowState::NotMounted { .. } => Progress::Idle,
+        RowState::Waiting | RowState::Mounting | RowState::Ejecting => Progress::Busy,
+        RowState::Failed { line, .. } => Progress::Failed(line.clone()),
+        RowState::Unconfirmed { .. } | RowState::NoAnswer { .. } => Progress::Ended,
+    }
+}
+
 /// The section's rows and words for `snapshot`; `home` is shown as `~`.
 #[must_use]
 pub fn view(snapshot: &Snapshot, home: &Path) -> View {
@@ -266,6 +289,8 @@ pub fn view(snapshot: &Snapshot, home: &Path) -> View {
                     RowState::Mounted { at, .. } => Some(at.clone()),
                     _ => None,
                 },
+                stored_location: row.location.clone(),
+                progress: progress_of(&row.state),
             }
         })
         .collect();
@@ -274,6 +299,8 @@ pub fn view(snapshot: &Snapshot, home: &Path) -> View {
         subtitle: words::header_status(&snapshot.menu),
         notice: notice(&snapshot.setup),
         items,
+        home: home.to_owned(),
+        default_folder: snapshot.default_folder.clone(),
     }
 }
 
@@ -478,11 +505,27 @@ pub fn state_lines<H: Copy + PartialEq>(
         .state
         .tone
         .map_or(t.fg_secondary, |tone| tone.color(&t));
-    let st = style(t.font_s, LINE, color);
-    let text = item.state.text.as_str();
+    wrap_lines(
+        p,
+        &item.state.text,
+        style(t.font_s, LINE, color),
+        width,
+        MAX_STATE_LINES,
+    )
+}
+
+/// `text` in `st` wrapped to `width` and cut to `max` lines: the last line
+/// ends in an ellipsis when text is left over.
+pub fn wrap_lines<H: Copy + PartialEq>(
+    p: &mut Painter<'_, H>,
+    text: &str,
+    st: lune_ui::text::Style,
+    width: f32,
+    max: usize,
+) -> StateLines {
     let spans = p.text_lines(&Spec::plain(text, st).wrapped(width));
     let piece = |s: usize, e: usize| text.get(s..e).unwrap_or_default().trim_end();
-    if spans.len() <= MAX_STATE_LINES {
+    if spans.len() <= max {
         // An empty text has no span: it still takes its line.
         let mut lines: Vec<Spec> = spans
             .iter()
@@ -493,13 +536,11 @@ pub fn state_lines<H: Copy + PartialEq>(
         }
         return StateLines { lines, cut: false };
     }
-    let mut lines: Vec<Spec> = spans[..MAX_STATE_LINES - 1]
+    let mut lines: Vec<Spec> = spans[..max - 1]
         .iter()
         .map(|l| Spec::plain(piece(l.start, l.end), st))
         .collect();
-    let rest = text
-        .get(spans[MAX_STATE_LINES - 1].start..)
-        .unwrap_or_default();
+    let rest = text.get(spans[max - 1].start..).unwrap_or_default();
     lines.push(p.elide(&Spec::plain(rest, st), width));
     StateLines { lines, cut: true }
 }
@@ -704,7 +745,7 @@ fn item_row(
 }
 
 /// A tooltip over `rect` (a hover-only hit region).
-fn tip(ui: &mut Ui<'_>, key: &str, rect: Rect, words: &str) {
+pub(super) fn tip(ui: &mut Ui<'_>, key: &str, rect: Rect, words: &str) {
     let id = ui.id(key);
     let resp = ui.interact(id, rect, Sense::HOVER);
     ui.tooltip(&resp, words);

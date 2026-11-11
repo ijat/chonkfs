@@ -296,7 +296,8 @@ enum OpResult {
     Made(Result<(), String>),
     Child(Exit),
     Setup(Setup),
-    Login(login::State),
+    /// The state read, and why a change just asked for failed.
+    Login(login::State, Option<String>),
 }
 
 /// Why a worker gave no result.
@@ -332,6 +333,8 @@ struct State {
     live: Vec<Live>,
     setup: Setup,
     login: login::State,
+    /// Why the last change of Start at login failed (Q6).
+    login_error: Option<String>,
     activity: HashMap<PathBuf, Activity>,
     /// The last mount outcome of each image this session (Mount at start's
     /// retry reads it).
@@ -389,6 +392,7 @@ impl State {
             live: Vec::new(),
             setup: Setup::NotChecked,
             login,
+            login_error: None,
             activity: HashMap::new(),
             outcomes: HashMap::new(),
             blocked: HashSet::new(),
@@ -626,7 +630,10 @@ impl State {
                 Ok(other) => unexpected(&other),
             },
             OpKind::Login => match result {
-                Ok(OpResult::Login(state)) => self.login = state,
+                Ok(OpResult::Login(state, error)) => {
+                    self.login = state;
+                    self.login_error = error;
+                }
                 Err(why) => tracing::warn!(?why, "start at login unknown"),
                 Ok(other) => unexpected(&other),
             },
@@ -864,10 +871,15 @@ impl State {
                 Some(false) => login::disable(&home),
                 None => login::refresh_on_start(&home, bundle).map(drop),
             };
-            if let Err(e) = changed {
-                tracing::warn!(error = %e, "start at login");
-            }
-            OpResult::Login(login::state(&home, bundle))
+            // Only a change the user asked for has an error to show.
+            let error = match changed {
+                Err(e) => {
+                    tracing::warn!(error = %e, "start at login");
+                    set.is_some().then(|| e.to_string())
+                }
+                Ok(()) => None,
+            };
+            OpResult::Login(login::state(&home, bundle), error)
         });
     }
 
@@ -1163,6 +1175,7 @@ impl State {
                 default_folder: self.settings.default_folder.as_deref(),
                 setup: &self.setup,
                 login: &self.login,
+                login_error: self.login_error.as_deref(),
             },
             unix_now(),
         );
@@ -1877,6 +1890,28 @@ exit 1
         let missing = dir.path().join("cli/chonkfs");
         let h = Harness::start(dir, missing, test_limits(), false);
         h.wait("cli missing", |s| s.setup == Setup::CliMissing);
+    }
+
+    #[test]
+    fn a_refused_login_change_says_why_until_a_change_works() {
+        // The harness runs outside a bundle: turning Start at login on is refused.
+        let h = Harness::new(test_limits());
+        let s = h.wait("unavailable", |s| {
+            matches!(s.login, login::State::Unavailable(_))
+        });
+        assert_eq!(s.login_error, None, "nothing was asked yet");
+        h.ctl().send(Command::SetStartAtLogin(true));
+        let s = h.wait("the refusal", |s| s.login_error.is_some());
+        assert!(
+            s.login_error
+                .as_deref()
+                .is_some_and(|e| e.contains("app bundle")),
+            "{:?}",
+            s.login_error
+        );
+        // Turning it off removes a file that isn't there: that works.
+        h.ctl().send(Command::SetStartAtLogin(false));
+        h.wait("the error gone", |s| s.login_error.is_none());
     }
 
     #[test]

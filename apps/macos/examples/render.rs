@@ -15,10 +15,10 @@
 #[cfg(target_os = "macos")]
 mod pictures {
     use chonkfs_app::glyph::{self, GlyphForm, Ink};
-    use chonkfs_app::ui::fixtures::{Fixture, WindowFixture};
+    use chonkfs_app::ui::fixtures::{Fixture, SettingsFixture, SheetFixture, WindowFixture};
+    use chonkfs_app::ui::menubar;
     use chonkfs_app::ui::render::{self, Located, encode_png};
     use chonkfs_app::ui::window::{self, Section};
-    use chonkfs_app::ui::{images, menubar};
     use lune_ui::access::Role;
     use lune_ui::input::{Event, Modifiers, PointerButton};
     use lune_ui::paint::Rect;
@@ -154,7 +154,7 @@ mod pictures {
     pub fn window(dir: &std::path::Path) -> Result<()> {
         for fixture in WindowFixture::ALL {
             let size = fixture.size();
-            let view = images::view(&fixture.snapshot(), std::path::Path::new(HOME));
+            let view = window::view(&fixture.snapshot(), std::path::Path::new(HOME));
             for scale in [1u32, 2] {
                 let mut state = window::State::default();
                 if fixture == WindowFixture::Settings {
@@ -197,7 +197,7 @@ mod pictures {
                 std::fs::write(dir.join(&name), &cap.png)?;
                 eprintln!("wrote {name}");
                 if scale == 2 && ROW_CROPS.contains(&fixture) {
-                    for (i, item) in view.items.iter().enumerate() {
+                    for (i, item) in view.images.items.iter().enumerate() {
                         let row = cap
                             .nodes
                             .iter()
@@ -221,28 +221,130 @@ mod pictures {
         }
         Ok(())
     }
+
+    /// A crop the renders ask for: its name and the rect, when the frame has it.
+    type Crop = (&'static str, Option<Rect>);
+
+    /// The first node of `role` named `name`.
+    fn rect_of(nodes: &[Located], role: Role, name: &str) -> Option<Rect> {
+        nodes
+            .iter()
+            .find(|(r, n, _)| *r == role && n == name)
+            .map(|(_, _, b)| *b)
+    }
+
+    /// Renders `draw` at 1x and 2x as `<stem>@<n>x.png` and writes at 2x a
+    /// crop around each rect `crops` finds in the last frame's nodes, named
+    /// `<stem>-<suffix>@2x.png`.
+    fn picture(
+        dir: &std::path::Path,
+        stem: &str,
+        size: (f32, f32),
+        mut draw: impl FnMut(&mut lune_ui::ui::Ui<'_>),
+        crops: &dyn Fn(&[Located]) -> Vec<Crop>,
+    ) -> Result<()> {
+        for scale in [1u32, 2] {
+            let cap = render::capture(size, scale as f32, &mut draw, 8, |_, _| Vec::new())?;
+            let name = format!("{stem}@{scale}x.png");
+            std::fs::write(dir.join(&name), &cap.png)?;
+            eprintln!("wrote {name}");
+            if scale == 2 {
+                for (suffix, rect) in crops(&cap.nodes) {
+                    let Some(rect) = rect else {
+                        eprintln!("{stem}: no {suffix} node");
+                        continue;
+                    };
+                    let file = format!("{stem}-{suffix}@2x.png");
+                    std::fs::write(dir.join(&file), crop(&cap.png, rect, 2.0)?)?;
+                    eprintln!("wrote {file}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn sheet(dir: &std::path::Path) -> Result<()> {
+        for fixture in SheetFixture::ALL {
+            let view = window::view(&fixture.snapshot(), std::path::Path::new(HOME));
+            let mut state = window::State::default();
+            state.sheet = Some(fixture.sheet());
+            picture(
+                dir,
+                &format!("sheet-{}", fixture.name()),
+                fixture.size(),
+                |ui| {
+                    let area = ui.painter().window;
+                    ui.painter().on(LayerId::Base);
+                    ui.painter().fill(area, 0.0, BACKDROP);
+                    window::draw(ui, area, &view, &mut state);
+                },
+                &|nodes| {
+                    vec![(
+                        "card",
+                        nodes
+                            .iter()
+                            .find(|(r, _, _)| *r == Role::Dialog)
+                            .map(|(_, _, b)| *b),
+                    )]
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn settings(dir: &std::path::Path) -> Result<()> {
+        for fixture in SettingsFixture::ALL {
+            let view = window::view(&fixture.snapshot(), std::path::Path::new(HOME));
+            let mut state = window::State::default();
+            state.section = Section::Settings;
+            picture(
+                dir,
+                &format!("settings-{}", fixture.name()),
+                fixture.size(),
+                |ui| {
+                    let area = ui.painter().window;
+                    ui.painter().on(LayerId::Base);
+                    ui.painter().fill(area, 0.0, BACKDROP);
+                    window::draw(ui, area, &view, &mut state);
+                },
+                &|nodes| {
+                    vec![
+                        ("setup", rect_of(nodes, Role::Group, "Setup")),
+                        ("general", rect_of(nodes, Role::Group, "General")),
+                    ]
+                },
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
     let mut args = std::env::args_os().skip(1);
-    let (Some(dir), what, None) = (args.next(), args.next(), args.next()) else {
-        eprintln!("usage: render <dir> [menubar|window]");
+    let Some(dir) = args.next() else {
+        eprintln!("usage: render <dir> [menubar|window|sheet|settings]...");
         return std::process::ExitCode::from(2);
     };
     let dir = std::path::PathBuf::from(dir);
-    let set = what.as_deref().and_then(std::ffi::OsStr::to_str);
-    if !matches!(set, None | Some("menubar" | "window")) {
-        eprintln!("render: unknown picture set {set:?} (menubar, window)");
+    let sets: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+    if let Some(bad) = sets
+        .iter()
+        .find(|s| !matches!(s.as_str(), "menubar" | "window" | "sheet" | "settings"))
+    {
+        eprintln!("render: unknown picture set {bad:?} (menubar, window, sheet, settings)");
         return std::process::ExitCode::from(2);
     }
     let run = || -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(&dir)?;
         pictures::forms(&dir)?;
-        match set {
-            Some("menubar") => pictures::menubar(&dir)?,
-            Some("window") => pictures::window(&dir)?,
-            _ => {}
+        for set in &sets {
+            match set.as_str() {
+                "menubar" => pictures::menubar(&dir)?,
+                "window" => pictures::window(&dir)?,
+                "sheet" => pictures::sheet(&dir)?,
+                _ => pictures::settings(&dir)?,
+            }
         }
         Ok(())
     };

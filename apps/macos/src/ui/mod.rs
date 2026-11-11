@@ -7,6 +7,8 @@ pub mod host;
 pub mod images;
 pub mod menubar;
 pub mod render;
+pub mod settings;
+pub mod sheet;
 pub mod theme;
 pub mod window;
 pub mod words;

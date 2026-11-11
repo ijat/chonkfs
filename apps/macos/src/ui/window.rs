@@ -6,7 +6,7 @@
 //! switch (Regular while it is open) and the close. [`route`] is the pure
 //! decision of what a launch, a reopen or an opened document does (D20, D21).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -20,7 +20,9 @@ use lune_ui::widgets::page::{PageOptions, PageSlot};
 use lune_ui::widgets::sidebar::{self, Sidebar, SidebarBody};
 
 use super::images::{self, TOGGLE_HOLD};
-use crate::controller::Command;
+use super::settings;
+use super::sheet::{self, Sheet};
+use crate::controller::{Command, Remember, Url};
 use crate::model::Snapshot;
 use crate::state::images::ImageRecord;
 
@@ -64,6 +66,24 @@ impl Section {
     }
 }
 
+/// What the window says for one snapshot: each section's rows and words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct View {
+    /// The Images section.
+    pub images: images::View,
+    /// The Settings section.
+    pub settings: settings::View,
+}
+
+/// The window's view of `snapshot`; `home` is shown as `~`.
+#[must_use]
+pub fn view(snapshot: &Snapshot, home: &Path) -> View {
+    View {
+        images: images::view(snapshot, home),
+        settings: settings::view(snapshot, home),
+    }
+}
+
 /// What the window remembers between frames.
 #[derive(Debug, Default)]
 pub struct State {
@@ -71,6 +91,13 @@ pub struct State {
     pub section: Section,
     /// The image whose "More" menu is open.
     pub menu: Option<PathBuf>,
+    /// The mount sheet, while it is open.
+    pub sheet: Option<Sheet>,
+    /// Images the App doesn't know that wait for the sheet, in the order
+    /// they were asked for.
+    queued: VecDeque<PathBuf>,
+    /// The Start at login value the user just set, with the time it was set.
+    login_toggle: Option<(bool, Duration)>,
     /// Mount at start values the user just set, with the time they were set:
     /// shown until the snapshot agrees.
     toggles: HashMap<PathBuf, (bool, Duration)>,
@@ -98,6 +125,44 @@ impl State {
     pub fn set_mount_at_start(&mut self, image: &Path, on: bool, now: Duration) {
         self.toggles.insert(image.to_owned(), (on, now));
     }
+
+    /// The value to show for the Start at login toggle: the user's own change
+    /// until the snapshot (`snapshot`) agrees or [`TOGGLE_HOLD`] has passed.
+    pub fn shown_start_at_login(&mut self, snapshot: bool, now: Duration) -> bool {
+        match self.login_toggle {
+            Some((value, since))
+                if value != snapshot && now.saturating_sub(since) < TOGGLE_HOLD =>
+            {
+                value
+            }
+            Some(_) => {
+                self.login_toggle = None;
+                snapshot
+            }
+            None => snapshot,
+        }
+    }
+
+    /// Notes that the user set Start at login to `on` at `now`.
+    pub fn set_start_at_login(&mut self, on: bool, now: Duration) {
+        self.login_toggle = Some((on, now));
+    }
+
+    /// Asks for the mount sheet for an image the App doesn't know; it opens
+    /// when the one before it is done.
+    pub fn queue_sheet(&mut self, image: PathBuf) {
+        let open = self.sheet.as_ref().is_some_and(|s| s.image == image);
+        if !open && !self.queued.contains(&image) {
+            self.queued.push_back(image);
+        }
+    }
+
+    /// The folder panel picked `folder` for the open sheet.
+    pub fn sheet_location(&mut self, folder: &Path) {
+        if let Some(sheet) = &mut self.sheet {
+            sheet.choose_location(folder);
+        }
+    }
 }
 
 /// What a click in the window asks for.
@@ -109,7 +174,8 @@ pub enum Action {
     Eject(PathBuf),
     /// Open the volume at this mount point in Finder.
     Open(PathBuf),
-    /// Pick a new location for this image.
+    /// Open the sheet to change this image's location. [`draw`] handles it
+    /// itself.
     ChangeLocation(PathBuf),
     /// Drop this image's record.
     Forget(PathBuf),
@@ -119,6 +185,29 @@ pub enum Action {
     MountFile,
     /// Show Settings, where the setup is checked. [`draw`] handles it itself.
     ShowSetup,
+    /// The sheet's Mount: mount the image and store what the sheet chose.
+    MountRemembering {
+        /// The image.
+        image: PathBuf,
+        /// Open it in Finder once mounted.
+        open_after: bool,
+        /// The location and Mount at start the sheet chose.
+        remember: Remember,
+    },
+    /// Set or clear an image's location (the sheet's Save).
+    SetLocation(PathBuf, Option<PathBuf>),
+    /// Pick a folder for the open sheet's location field.
+    ChooseLocation,
+    /// Pick the default folder.
+    ChooseDefaultFolder,
+    /// Set or clear the default folder.
+    SetDefaultFolder(Option<PathBuf>),
+    /// Turn Start at login on or off.
+    SetStartAtLogin(bool),
+    /// Run the setup check again.
+    CheckSetup,
+    /// Open System Settings or macFUSE's site.
+    OpenUrl(Url),
 }
 
 impl Action {
@@ -144,7 +233,28 @@ impl Action {
                 image: image.clone(),
                 on: *on,
             }),
-            Action::ChangeLocation(_) | Action::MountFile | Action::ShowSetup => None,
+            Action::MountRemembering {
+                image,
+                open_after,
+                remember,
+            } => Some(Command::Mount {
+                image: image.clone(),
+                open_after: *open_after,
+                remember: Some(remember.clone()),
+            }),
+            Action::SetLocation(image, location) => Some(Command::SetLocation {
+                image: image.clone(),
+                location: location.clone(),
+            }),
+            Action::SetDefaultFolder(folder) => Some(Command::SetDefaultFolder(folder.clone())),
+            Action::SetStartAtLogin(on) => Some(Command::SetStartAtLogin(*on)),
+            Action::CheckSetup => Some(Command::CheckSetup),
+            Action::OpenUrl(url) => Some(Command::OpenUrl(*url)),
+            Action::ChangeLocation(_)
+            | Action::MountFile
+            | Action::ShowSetup
+            | Action::ChooseLocation
+            | Action::ChooseDefaultFolder => None,
         }
     }
 }
@@ -159,7 +269,7 @@ pub struct Frame {
 }
 
 /// Draws the window filling `area`, the window's own rect.
-pub fn draw(ui: &mut Ui<'_>, area: Rect, view: &images::View, state: &mut State) -> Frame {
+pub fn draw(ui: &mut Ui<'_>, area: Rect, view: &View, state: &mut State) -> Frame {
     let t = *ui.theme();
     let mut frame = Frame::default();
     {
@@ -193,13 +303,71 @@ pub fn draw(ui: &mut Ui<'_>, area: Rect, view: &images::View, state: &mut State)
     nav(ui, body, state);
     page(ui, body, view, state, &mut frame.actions);
 
-    // Showing Settings is the window's own business.
-    if frame.actions.contains(&Action::ShowSetup) {
-        state.section = Section::Settings;
-        state.menu = None;
-        frame.actions.retain(|a| *a != Action::ShowSetup);
+    // Showing Settings and opening the sheet are the window's own business.
+    let actions = std::mem::take(&mut frame.actions);
+    for action in actions {
+        match action {
+            Action::ShowSetup => {
+                state.section = Section::Settings;
+                state.menu = None;
+            }
+            Action::ChangeLocation(image) => {
+                state.menu = None;
+                open_change_sheet(state, &view.images, &image);
+            }
+            other => frame.actions.push(other),
+        }
     }
+    sheet_frame(ui, view, state, &mut frame);
     frame
+}
+
+/// The sheet's context from what the Images view knows.
+fn sheet_context(view: &images::View) -> sheet::Context<'_> {
+    sheet::Context {
+        home: &view.home,
+        default_folder: view.default_folder.as_deref(),
+    }
+}
+
+/// Opens the Change location sheet for `image`, if the view has it.
+fn open_change_sheet(state: &mut State, view: &images::View, image: &Path) {
+    let Some(item) = view.items.iter().find(|i| i.image == image) else {
+        return;
+    };
+    state.sheet = Some(Sheet::change(
+        item.image.clone(),
+        item.stored_location.as_deref(),
+        item.mount_at_start,
+        item.mounted_at.is_some(),
+        &sheet_context(view),
+    ));
+}
+
+/// Draws the open sheet, opening the next queued one first, and folds what it
+/// asked for into `frame`.
+fn sheet_frame(ui: &mut Ui<'_>, view: &View, state: &mut State, frame: &mut Frame) {
+    if !view.images.loaded {
+        return;
+    }
+    if state.sheet.is_none()
+        && let Some(image) = state.queued.pop_front()
+    {
+        state.sheet = Some(Sheet::mount(image, &sheet_context(&view.images)));
+    }
+    let Some(open) = &mut state.sheet else { return };
+    let progress = view
+        .images
+        .items
+        .iter()
+        .find(|i| i.image == open.image)
+        .map(|i| i.progress.clone())
+        .unwrap_or_default();
+    let out = sheet::draw(ui, open, &progress);
+    frame.actions.extend(out.actions);
+    if out.close {
+        state.sheet = None;
+    }
 }
 
 /// The sidebar: the two sections, selected = the one shown. No footer: the
@@ -237,13 +405,7 @@ fn nav(ui: &mut Ui<'_>, body: Rect, state: &mut State) {
 }
 
 /// The page card of the section shown.
-fn page(
-    ui: &mut Ui<'_>,
-    body: Rect,
-    view: &images::View,
-    state: &mut State,
-    actions: &mut Vec<Action>,
-) {
+fn page(ui: &mut Ui<'_>, body: Rect, view: &View, state: &mut State, actions: &mut Vec<Action>) {
     let t = *ui.theme();
     let rect = Rect::new(
         body.x + sidebar::WIDTH,
@@ -255,10 +417,10 @@ fn page(
     let images_shown = section == Section::Images;
     // The header button is for a list with something in it; the empty state
     // carries the same action.
-    let header_button = images_shown && view.loaded && !view.items.is_empty();
+    let header_button = images_shown && view.images.loaded && !view.images.items.is_empty();
     let opts = PageOptions {
         title: section.label(),
-        subtitle: (images_shown && view.loaded).then_some(view.subtitle.as_str()),
+        subtitle: (images_shown && view.images.loaded).then_some(view.images.subtitle.as_str()),
         glass: t.glass.panel,
         under: t.glass.window.premultiplied(),
         actions_w: if header_button {
@@ -282,9 +444,8 @@ fn page(
             0.0
         }
         PageSlot::Body(_, inner) => match section {
-            Section::Images => images::draw(ui, inner, view, state, actions),
-            // Settings arrive in the next step.
-            Section::Settings => 0.0,
+            Section::Images => images::draw(ui, inner, &view.images, state, actions),
+            Section::Settings => settings::draw(ui, inner, &view.settings, state, actions),
         },
         PageSlot::Footer(_) => 0.0,
     });
@@ -528,7 +689,7 @@ mod tests {
     struct Win {
         h: UiHarness,
         size: (f32, f32),
-        view: images::View,
+        view: View,
         state: State,
     }
 
@@ -538,7 +699,7 @@ mod tests {
             let size = (w, h);
             let mut h = UiHarness::new(size);
             h.theme = THEME;
-            let view = images::view(&fixture.snapshot(), Path::new(HOME));
+            let view = view(&fixture.snapshot(), Path::new(HOME));
             Self {
                 h,
                 size,
@@ -654,25 +815,74 @@ mod tests {
     }
 
     #[test]
+    fn check_setup_selects_settings_with_the_setup_in_view() {
+        let mut w = Win::new(WindowFixture::StartFailed);
+        let f = w.click(Role::Button, "Check setup\u{2026}");
+        assert!(f.actions.is_empty(), "handled by the window");
+        assert_eq!(w.state.section, Section::Settings);
+        let nodes = w.settle();
+        let setup = nodes
+            .iter()
+            .find(|(r, n, _)| *r == Role::Group && n == "Setup")
+            .expect("the Setup panel");
+        assert!(setup.2.y < 140.0, "at the top of the page: {:?}", setup.2);
+    }
+
+    #[test]
+    fn settings_opens_scrolled_to_the_top_after_a_scrolled_list() {
+        let mut w = Win::new(WindowFixture::TwentyFive);
+        let row_y = |nodes: &[(Role, String, Rect)]| {
+            nodes
+                .iter()
+                .find(|(r, n, _)| *r == Role::Group && n == "Photos 2024")
+                .map(|(_, _, b)| b.y)
+        };
+        let before = row_y(&w.settle());
+        w.h.input.pointer_to(500.0, 300.0);
+        w.h.input.scroll_pixels(0.0, -400.0);
+        w.frame(900);
+        let after = row_y(&w.frame(1000).1);
+        assert_ne!(before, after, "the list scrolled");
+        w.click(Role::ListItem, "Settings");
+        let nodes = w.settle();
+        let setup = nodes
+            .iter()
+            .find(|(r, n, _)| *r == Role::Group && n == "Setup")
+            .expect("the Setup panel");
+        assert!(setup.2.y < 140.0, "{:?}", setup.2);
+    }
+
+    #[test]
     fn the_more_menu_offers_change_location_and_forget() {
         let backup = PathBuf::from("/Users/me/images/Old laptop backup.chonk");
-        for (item, want) in [
-            (
-                "Change location\u{2026}",
-                Action::ChangeLocation(backup.clone()),
-            ),
-            ("Forget (keeps the file)", Action::Forget(backup.clone())),
-        ] {
-            let mut w = Win::new(WindowFixture::Three);
-            w.click(Role::Button, "More for Old laptop backup");
-            assert_eq!(w.state.menu.as_deref(), Some(backup.as_path()));
-            assert_eq!(w.click(Role::MenuItem, item).actions, [want]);
-            assert_eq!(w.state.menu, None);
-        }
+        let mut w = Win::new(WindowFixture::Three);
+        w.click(Role::Button, "More for Old laptop backup");
+        assert_eq!(w.state.menu.as_deref(), Some(backup.as_path()));
+        assert_eq!(
+            w.click(Role::MenuItem, "Forget (keeps the file)").actions,
+            [Action::Forget(backup.clone())]
+        );
+        assert_eq!(w.state.menu, None);
         // A mounted row has no "…".
         let mut w = Win::new(WindowFixture::Three);
         let nodes = w.settle();
         assert!(!nodes.iter().any(|(_, n, _)| n == "More for Photos 2024"));
+    }
+
+    #[test]
+    fn change_location_opens_the_sheet_with_what_the_image_has() {
+        let backup = PathBuf::from("/Users/me/images/Old laptop backup.chonk");
+        let mut w = Win::new(WindowFixture::Three);
+        w.click(Role::Button, "More for Old laptop backup");
+        let f = w.click(Role::MenuItem, "Change location\u{2026}");
+        assert!(f.actions.is_empty(), "the window handles it itself");
+        assert_eq!(w.state.menu, None);
+        let sheet = w.state.sheet.as_ref().expect("a sheet");
+        assert_eq!(
+            (sheet.image.as_path(), sheet.kind),
+            (backup.as_path(), sheet::Kind::Change)
+        );
+        assert_eq!(sheet.location, "~/Mounts/backup");
     }
 
     #[test]
