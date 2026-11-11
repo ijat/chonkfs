@@ -19,10 +19,9 @@ use std::time::{Duration, Instant};
 use lune_ui::frame::{FrameParams, FrameRenderer};
 use lune_ui::gpu::Gpu;
 use lune_ui::input::{OutputState, Repaint, Translator, control_flow, keymap};
-use lune_ui::lunegit_dark::THEME;
-use lune_ui::material::{self, Material};
+use lune_ui::material;
 use lune_ui::motion::{Cadence, MotionTier};
-use lune_ui::paint::{Painter, Rect};
+use lune_ui::paint::Rect;
 use lune_ui::popover::PopoverWindow;
 use lune_ui::shortcuts::Shortcuts;
 use lune_ui::strings::{DisplayFormat, StringTable};
@@ -33,21 +32,24 @@ use lune_ui::tray::{
     TrayToggle, bar_from_tray, place_surface, set_event_handler, tray_surface,
 };
 use lune_ui::ui::{FrameConfig, Ui, UiStore};
-use lune_ui::widgets::menu::{MenuItem, MenuRow, menu_size};
 use lune_ui::window::popover_attributes;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{StartCause, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 use winit::window::{Window, WindowId};
 
+use super::menubar::{self, Action};
 use super::render::{BLUR_SATURATION, BLUR_SIGMA};
+use super::theme::{MATERIAL, THEME};
 use super::{AppEvent, fonts};
 use crate::appkit;
 use crate::config::{Launch, Paths};
 use crate::controller::{self, Config, Controller, Limits};
 use crate::glyph::{self, GlyphForm, Ink};
+use crate::login;
+use crate::model::{Menu, Setup, Snapshot};
 
 /// Why the host stopped with an error.
 #[derive(Debug, thiserror::Error)]
@@ -61,9 +63,6 @@ pub enum HostError {
     Setup(String),
 }
 
-/// The tooltip of the status item, its accessible name.
-const TOOLTIP: &str = "chonkfs";
-
 /// How many times a frame polls for the status item to be placed before the
 /// bar's look is left as guessed (300 polls of 50 ms: 15 s).
 const TONE_POLLS: u32 = 300;
@@ -75,7 +74,7 @@ const SETTLE: Duration = Duration::from_millis(300);
 /// The corner radius of the OS glass behind the surface.
 const GLASS_RADIUS: f64 = 9.0;
 /// The popover window's size before the surface sizes it.
-const INITIAL_SIZE: (f64, f64) = (240.0, 120.0);
+const INITIAL_SIZE: (f64, f64) = (340.0, 120.0);
 
 /// Runs the App until it quits.
 ///
@@ -106,17 +105,36 @@ pub fn run(launch: &Launch) -> Result<(), HostError> {
             let _ = proxy.send_event(AppEvent::Snapshot(snapshot));
         }),
     );
+    let snapshot = Arc::new(empty_snapshot());
     let mut app = App {
         running: None,
         login: launch.login,
         start: Instant::now(),
         failure: None,
         controller,
+        proxy: event_loop.create_proxy(),
+        view: menubar::view(&snapshot),
+        snapshot,
     };
     event_loop
         .run_app(&mut app)
         .map_err(|e| HostError::EventLoop(e.to_string()))?;
     app.failure.map_or(Ok(()), |e| Err(HostError::Setup(e)))
+}
+
+/// What the surfaces draw until the controller's first snapshot arrives.
+fn empty_snapshot() -> Snapshot {
+    Snapshot {
+        rows: Vec::new(),
+        menu: Menu {
+            mounted: 0,
+            saved: 0,
+        },
+        setup: Setup::NotChecked,
+        login: login::State::Off,
+        attention: Vec::new(),
+        default_folder: None,
+    }
 }
 
 /// The controller's configuration for this process: the CLI beside the App's
@@ -169,9 +187,20 @@ struct App {
     failure: Option<String>,
     /// Does everything but drawing; stopped (bounded) when the loop exits.
     controller: Controller,
+    /// Posts events to the loop from inside its own handler, so an action never
+    /// re-enters it.
+    proxy: EventLoopProxy<AppEvent>,
+    /// The controller's newest snapshot.
+    snapshot: Arc<Snapshot>,
+    /// What the menu bar surface says for it.
+    view: menubar::View,
 }
 
 impl App {
+    fn tooltip(&self) -> String {
+        menubar::tooltip(&self.snapshot)
+    }
+
     fn fail(&mut self, event_loop: &ActiveEventLoop, why: String) {
         tracing::error!("{why}");
         self.failure.get_or_insert(why);
@@ -200,10 +229,11 @@ impl App {
                 text: fonts::text_cache(),
             }
         };
-        let popover = Popover::new(event_loop, &mut renderer.gpu)?;
+        let mut popover = Popover::new(event_loop, &mut renderer.gpu)?;
+        popover.view = self.view.clone();
         let scale = popover.window().scale_factor();
-        let status =
-            StatusItem::new(GlyphForm::Idle, scale).map_err(|e| format!("status item: {e}"))?;
+        let status = StatusItem::new(menubar::glyph_form(&self.snapshot), scale, &self.tooltip())
+            .map_err(|e| format!("status item: {e}"))?;
         Ok(Running {
             popover,
             status,
@@ -247,7 +277,11 @@ impl ApplicationHandler<AppEvent> for App {
                 tracing::info!(?kind, picked = path.is_some(), "panel closed");
                 return;
             }
-            // The surfaces (steps 10-12) draw it.
+            // The window (step 11) shows it; until then the host only logs.
+            AppEvent::OpenWindow => {
+                tracing::info!("open the main window");
+                return;
+            }
             AppEvent::Snapshot(snapshot) => {
                 tracing::debug!(
                     rows = snapshot.rows.len(),
@@ -255,13 +289,20 @@ impl ApplicationHandler<AppEvent> for App {
                     setup = ?snapshot.setup,
                     "snapshot"
                 );
+                self.view = menubar::view(&snapshot);
+                self.snapshot = snapshot;
+                let tooltip = self.tooltip();
+                if let Some(r) = &mut self.running {
+                    r.status.set_tooltip(&tooltip);
+                    r.popover.set_view(self.view.clone());
+                }
                 return;
             }
         };
         let now = self.start.elapsed();
         let Some(r) = &mut self.running else { return };
         // A click that opens the surface only asks for a redraw; the frame comes with it.
-        r.status.click(&mut r.popover, &mut r.renderer, click, now);
+        r.status.click(&mut r.popover, click, now);
     }
 
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
@@ -276,7 +317,8 @@ impl ApplicationHandler<AppEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(r) = &mut self.running else { return };
-        r.status.sync(event_loop, GlyphForm::Idle);
+        r.status
+            .sync(event_loop, menubar::glyph_form(&self.snapshot));
         let surface = r.popover.flow;
         self.set_flow(event_loop, surface);
     }
@@ -310,13 +352,24 @@ impl ApplicationHandler<AppEvent> for App {
         }
         match r.popover.render(&mut r.renderer, now) {
             Ok(Some(drawn)) => {
-                if drawn.frame.dismissed || drawn.frame.picked.is_some() {
+                if drawn.closed {
                     r.status.closed();
                 }
-                if drawn.frame.picked == Some(QUIT_ROW) {
-                    tracing::info!("quit from the status menu");
-                    event_loop.exit();
-                    return;
+                match drawn.frame.action {
+                    Some(Action::Quit) => {
+                        tracing::info!("quit from the status menu");
+                        event_loop.exit();
+                        return;
+                    }
+                    Some(Action::OpenWindow) => {
+                        let _ = self.proxy.send_event(AppEvent::OpenWindow);
+                    }
+                    Some(action) => {
+                        if let Some(command) = action.command() {
+                            self.controller.send(command);
+                        }
+                    }
+                    None => {}
                 }
                 let (flow, redraw) = control_flow(drawn.repaint, self.start);
                 r.popover.flow = if drawn.hidden {
@@ -350,51 +403,6 @@ fn merge_flow(a: ControlFlow, b: ControlFlow) -> ControlFlow {
     }
 }
 
-// ---- the surface's content: a placeholder until the menu bar step ----------------------------
-
-/// The row index of "Quit chonkfs" in [`rows`].
-const QUIT_ROW: usize = 2;
-
-/// The placeholder surface: a disabled title and Quit. The menu bar step (10)
-/// replaces it with the real one.
-fn rows() -> [MenuRow<'static>; 3] {
-    [
-        MenuRow::Entry(MenuItem {
-            text: "chonkfs",
-            disabled: true,
-            ..MenuItem::default()
-        }),
-        MenuRow::Separator,
-        MenuRow::Item {
-            glyph: None,
-            text: "Quit chonkfs",
-            shortcut: "",
-        },
-    ]
-}
-
-/// What a surface frame reports.
-#[derive(Debug, Clone, Copy, Default)]
-struct SurfaceFrame {
-    dismissed: bool,
-    picked: Option<usize>,
-}
-
-fn draw_surface(ui: &mut Ui<'_>, area: Rect) -> SurfaceFrame {
-    let r = ui.menu_window_in("status-menu", area, &rows());
-    SurfaceFrame {
-        dismissed: r.dismissed,
-        picked: r.picked,
-    }
-}
-
-/// The surface's size in logical pixels.
-fn surface_size(text: &mut TextCache, scale: f64) -> (f32, f32) {
-    let win = Rect::new(0.0, 0.0, 4096.0, 4096.0);
-    let mut p: Painter<'_, ()> = Painter::new(scale as f32, win, text, None, THEME);
-    menu_size(&mut p, &rows())
-}
-
 // ---- the popover window ------------------------------------------------------------------------
 
 /// What a window event meant for the status item.
@@ -406,9 +414,11 @@ enum Signal {
 }
 
 /// What one popover frame did.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Drawn {
-    frame: SurfaceFrame,
+    frame: menubar::Frame,
+    /// The surface closed on this frame (dismissed, or an action that ends it).
+    closed: bool,
     repaint: Repaint,
     /// The window was hidden after this frame: the surface had closed and gone still.
     hidden: bool,
@@ -436,6 +446,11 @@ struct Popover {
     had_focus: bool,
     /// The control flow the last frame asked for.
     flow: ControlFlow,
+    /// What the surface says now.
+    view: menubar::View,
+    /// The status item's rect the surface was opened from, to place it again
+    /// when its size changes while it is open.
+    anchor: Option<TrayRect>,
 }
 
 impl Popover {
@@ -447,7 +462,7 @@ impl Popover {
                 .map_err(|e| format!("popover window: {e}"))?,
         );
         let guard = PopoverWindow::wrap(window.clone())?;
-        if let Err(e) = material::apply_rounded(&window, Material::Vibrancy, GLASS_RADIUS) {
+        if let Err(e) = material::apply_rounded(&window, MATERIAL, GLASS_RADIUS) {
             tracing::warn!("popover glass: {e}");
         }
         let target = gpu
@@ -471,6 +486,8 @@ impl Popover {
             visible: false,
             had_focus: false,
             flow: ControlFlow::Wait,
+            view: menubar::view(&empty_snapshot()),
+            anchor: None,
         })
     }
 
@@ -508,16 +525,10 @@ impl Popover {
 
     /// Opens the surface from the item at `tray`: sizes the window to it,
     /// places it and shows it. Reopening what is shown moves and resizes it.
-    fn open(&mut self, renderer: &mut Renderer, tray: TrayRect) {
-        let (screen, scale) = self.screen_of(tray);
-        let logical = surface_size(&mut renderer.text, scale);
-        let at = placed_position(screen, scale, tray, logical);
+    fn open(&mut self, tray: TrayRect) {
+        self.anchor = Some(tray);
         let window = self.window().clone();
-        // Size first, then move: macOS keeps a resized window's bottom edge where
-        // it was, so a move made before the resize lands a different top edge.
-        let _ =
-            window.request_inner_size(LogicalSize::new(f64::from(logical.0), f64::from(logical.1)));
-        window.set_outer_position(PhysicalPosition::new(at.0.round(), at.1.round()));
+        self.place(tray);
         self.open = true;
         self.had_focus = had_focus_at_open(self.visible, window.has_focus());
         if !self.visible {
@@ -525,6 +536,34 @@ impl Popover {
             self.visible = true;
         }
         window.request_redraw();
+    }
+
+    /// Sizes the window to the view and puts it under the item at `tray`.
+    fn place(&self, tray: TrayRect) {
+        let (screen, scale) = self.screen_of(tray);
+        let logical = menubar::size(&self.view);
+        let at = placed_position(screen, scale, tray, logical);
+        let window = self.window();
+        // Size first, then move: macOS keeps a resized window's bottom edge where
+        // it was, so a move made before the resize lands a different top edge.
+        let _ =
+            window.request_inner_size(LogicalSize::new(f64::from(logical.0), f64::from(logical.1)));
+        window.set_outer_position(PhysicalPosition::new(at.0.round(), at.1.round()));
+    }
+
+    /// Takes a new view; a shown surface is sized to it and redrawn.
+    fn set_view(&mut self, view: menubar::View) {
+        if self.view == view {
+            return;
+        }
+        let resized = menubar::size(&view) != menubar::size(&self.view);
+        self.view = view;
+        if self.visible {
+            if resized && let Some(tray) = self.anchor {
+                self.place(tray);
+            }
+            self.window().request_redraw();
+        }
     }
 
     /// Asks the surface to close: its exit plays, then the window hides.
@@ -587,11 +626,12 @@ impl Popover {
             shortcuts: &self.shortcuts,
         };
         let mut ui = Ui::begin(&mut self.store, &input, config, &mut r.text);
-        let mut drawn = SurfaceFrame::default();
+        let mut drawn = menubar::Frame::default();
         if self.open {
+            let view = &self.view;
             ui.scope("status", |ui| {
                 let area = ui.painter().window;
-                drawn = draw_surface(ui, area);
+                drawn = menubar::draw(ui, area, view);
             });
         }
         let (display, out) = ui.finish();
@@ -608,7 +648,10 @@ impl Popover {
         window.pre_present_notify();
         self.surface.present(&r.gpu, frame);
         r.gpu.end_frame(&mut r.text);
-        if drawn.dismissed || drawn.picked.is_some() {
+        // Eject keeps the surface open: its row shows the progress and the outcome.
+        let closed =
+            drawn.dismissed || matches!(&drawn.action, Some(a) if !matches!(a, Action::Eject(_)));
+        if closed {
             self.open = false;
         }
         // Closed and still: the exit has played out, so the window can go.
@@ -619,6 +662,7 @@ impl Popover {
         }
         Ok(Some(Drawn {
             frame: drawn,
+            closed,
             repaint: out.repaint,
             hidden,
         }))
@@ -694,11 +738,15 @@ struct StatusItem {
 
 impl StatusItem {
     /// Puts the item in the menu bar. Call [`set_event_handler`] first.
-    fn new(form: GlyphForm, display_scale: f64) -> Result<Self, lune_ui::tray::TrayError> {
+    fn new(
+        form: GlyphForm,
+        display_scale: f64,
+        tooltip: &str,
+    ) -> Result<Self, lune_ui::tray::TrayError> {
         let px = if display_scale >= 1.5 { 36 } else { 18 };
         // Black until the bar can say what it is.
         let ink = Ink::for_bar(None);
-        let tray = Tray::new(image(form, px, ink), TOOLTIP)?;
+        let tray = Tray::new(image(form, px, ink), tooltip)?;
         Ok(Self {
             tray,
             toggle: TrayToggle::new(),
@@ -749,6 +797,13 @@ impl StatusItem {
         }
     }
 
+    /// Says the state in words, for the tooltip and VoiceOver.
+    fn set_tooltip(&self, tooltip: &str) {
+        if let Err(e) = self.tray.set_tooltip(tooltip) {
+            tracing::warn!("status item tooltip: {e}");
+        }
+    }
+
     /// Whether the item still waits to learn what bar it is on, so the loop
     /// should wake again soon.
     fn wants_poll(&self) -> bool {
@@ -778,13 +833,7 @@ impl StatusItem {
 
     /// A click on the item, at `now`: the click rules say whether to open,
     /// close or ignore it.
-    fn click(
-        &mut self,
-        popover: &mut Popover,
-        renderer: &mut Renderer,
-        event: TrayEvent,
-        now: Duration,
-    ) {
+    fn click(&mut self, popover: &mut Popover, event: TrayEvent, now: Duration) {
         let TrayEvent::Click { button, rect } = event;
         let left = match button {
             TrayButton::Left => true,
@@ -795,7 +844,7 @@ impl StatusItem {
             .toggle
             .click(tray_surface(TrayPlatform::MacOs, left), now)
         {
-            TrayAction::Open(_) => popover.open(renderer, rect),
+            TrayAction::Open(_) => popover.open(rect),
             TrayAction::Close => popover.close(),
             TrayAction::None => {}
         }
@@ -922,17 +971,6 @@ mod tests {
             merge_flow(ControlFlow::Wait, ControlFlow::Wait),
             ControlFlow::Wait
         );
-    }
-
-    #[test]
-    fn the_placeholder_has_quit_where_the_loop_looks_for_it() {
-        assert!(matches!(
-            rows()[QUIT_ROW],
-            MenuRow::Item {
-                text: "Quit chonkfs",
-                ..
-            }
-        ));
     }
 
     #[test]

@@ -441,7 +441,7 @@ fn mounted_row(
     (row_base(image, record, inputs, state), since)
 }
 
-fn menu_of(rows: &[Row]) -> Menu {
+pub(crate) fn menu_of(rows: &[Row]) -> Menu {
     let mut mounted = 0;
     let mut saved = 0u64;
     for row in rows {

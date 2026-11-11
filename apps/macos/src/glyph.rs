@@ -2,9 +2,9 @@
 //!
 //! The status item takes a bitmap, not a vector, so the App draws its own: a
 //! cat head after `branding/mascot.jpg`, in three forms that tell the state
-//! apart by shape (a dot or badge would be a second channel the bar can't
-//! take: the picture must read in one ink). The shapes are provisional; the
-//! director settles them in the menu-bar step.
+//! apart by shape (a dot or tag would be a second channel the bar can't
+//! take: the picture must read in one ink). The director settles the three forms
+//! in the menu-bar step.
 //!
 //! Pure and platform-independent, so it is tested everywhere and the render
 //! example can write the forms without a window or a GPU.

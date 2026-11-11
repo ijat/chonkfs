@@ -8,8 +8,7 @@ use std::time::Duration;
 use lune_ui::dump;
 use lune_ui::frame::FrameRenderer;
 use lune_ui::gpu::{self, Gpu};
-use lune_ui::input::Keymap;
-use lune_ui::lunegit_dark::THEME;
+use lune_ui::input::{Keymap, Repaint};
 use lune_ui::motion::{Cadence, MotionTier};
 use lune_ui::scene::FrameParams;
 use lune_ui::shortcuts::Shortcuts;
@@ -17,12 +16,19 @@ use lune_ui::strings::{DisplayFormat, StringTable};
 use lune_ui::ui::{FrameConfig, Ui, UiStore};
 
 use super::fonts;
+use super::theme::THEME;
 
 /// The gaussian sigma and saturation of the glass blur, the toolkit gallery's own
 /// values (physical pixels).
 pub const BLUR_SIGMA: f32 = 8.0;
 /// See [`BLUR_SIGMA`].
 pub const BLUR_SATURATION: f32 = 1.8;
+
+/// The most frames a render runs while waiting for the surface to settle (an
+/// overlay's open motion): 60 frames of 16 ms is about a second.
+const MAX_FRAMES: u32 = 60;
+/// The time between two of those frames.
+const FRAME: Duration = Duration::from_millis(16);
 
 /// The colour format of an offscreen target.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
@@ -38,11 +44,12 @@ pub enum RenderError {
     Png(#[from] png::EncodingError),
 }
 
-/// Renders one frame of `size` logical pixels at `scale` and returns it as a
-/// PNG. `draw` runs inside the frame's `Ui`; the window is the whole target,
-/// and what `draw` leaves unpainted is transparent (there is no desktop behind
-/// it). The frame is drawn twice, a warm-up and the capture, as the gallery's
-/// dump does.
+/// Renders `size` logical pixels at `scale` and returns the frame as a PNG.
+/// `draw` runs inside every frame's `Ui`; the window is the whole target, and
+/// what `draw` leaves unpainted is transparent (there is no desktop behind it).
+/// Frames run on one `UiStore` at 16 ms steps until the surface asks for no more
+/// repaint (so an overlay's open motion has played out), then the last one is
+/// drawn twice, a warm-up and the capture, as the gallery's dump does.
 ///
 /// # Errors
 /// [`RenderError`] when there is no GPU device or a step fails.
@@ -63,25 +70,34 @@ pub fn png(
     let mut store = UiStore::default();
     let strings = StringTable::default();
     let shortcuts = Shortcuts::default();
-    let input = lune_ui::input::RawInput {
-        size,
-        scale,
-        time: Duration::ZERO,
-        focused: true,
-        events: Vec::new(),
-    };
-    let config = FrameConfig {
-        theme: THEME,
-        tier: MotionTier::Full,
-        busy_cadence: Cadence::BUSY,
-        strings: &strings,
-        arg_format: &DisplayFormat,
-        keymap: Keymap::MAC,
-        shortcuts: &shortcuts,
-    };
-    let mut ui = Ui::begin(&mut store, &input, config, &mut text);
-    draw(&mut ui);
-    let (display, _out) = ui.finish();
+    let mut display = None;
+    for n in 0..MAX_FRAMES {
+        let input = lune_ui::input::RawInput {
+            size,
+            scale,
+            time: FRAME * n,
+            focused: true,
+            events: Vec::new(),
+        };
+        let config = FrameConfig {
+            theme: THEME,
+            tier: MotionTier::Full,
+            busy_cadence: Cadence::BUSY,
+            strings: &strings,
+            arg_format: &DisplayFormat,
+            keymap: Keymap::MAC,
+            shortcuts: &shortcuts,
+        };
+        let mut ui = Ui::begin(&mut store, &input, config, &mut text);
+        draw(&mut ui);
+        let (scene, out) = ui.finish();
+        display = Some(scene);
+        // One frame past the first: the first only registers the hit regions.
+        if n >= 1 && out.repaint == Repaint::Idle {
+            break;
+        }
+    }
+    let display = display.ok_or_else(|| RenderError::Gpu("no frame ran".to_owned()))?;
 
     let target = dump::target(&gpu.device, FORMAT, physical);
     let view = target.create_view(&Default::default());

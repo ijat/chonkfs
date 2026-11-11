@@ -1,9 +1,13 @@
 //! The App's windows and status item: everything that links the toolkit and
 //! AppKit. macOS only; the pure modules around it build everywhere.
 
+pub mod fixtures;
 pub mod fonts;
 pub mod host;
+pub mod menubar;
 pub mod render;
+pub mod theme;
+pub mod words;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,6 +30,8 @@ pub enum AppEvent {
     Reopen,
     /// An open panel closed: what it was for and the path picked, `None` when cancelled.
     Picked(Choice, Option<PathBuf>),
+    /// A surface asked for the main window (the attention line, "Open chonkfs…").
+    OpenWindow,
     /// The controller's newest snapshot: what the surfaces draw.
     Snapshot(Arc<Snapshot>),
 }
