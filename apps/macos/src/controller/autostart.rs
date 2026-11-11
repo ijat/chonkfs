@@ -106,6 +106,12 @@ impl AutoStart {
         }
     }
 
+    /// The user mounted `image` while its Mount-at-start job waited: that
+    /// mount is the image's attempt, so the login retry leaves it alone.
+    pub(crate) fn taken_by_user(&mut self, image: &Path) {
+        self.queued.retain(|p| p != image);
+    }
+
     /// The images the first pass queued.
     pub(crate) fn queued(&self) -> &[PathBuf] {
         &self.queued
@@ -199,6 +205,16 @@ mod tests {
         for n in 1..5 {
             assert_eq!(a.due(t0 + RETRY * n, true, false, RETRY), Due::Nothing);
         }
+    }
+
+    #[test]
+    fn an_image_the_user_mounted_is_no_longer_the_first_passs_to_retry() {
+        let mut a = AutoStart::new(true);
+        let pass = [PathBuf::from("/a.chonk"), "/b.chonk".into()];
+        a.first_pass_queued(&pass);
+        a.taken_by_user(Path::new("/a.chonk"));
+        a.taken_by_user(Path::new("/other.chonk"));
+        assert_eq!(a.queued(), [PathBuf::from("/b.chonk")]);
     }
 
     #[test]

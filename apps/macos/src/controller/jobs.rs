@@ -67,15 +67,25 @@ impl Queue {
         self.user.pop_front().or_else(|| self.auto.pop_front())
     }
 
-    /// The queued mount job of `image`, if any.
-    pub(crate) fn job_mut(&mut self, image: &Path) -> Option<&mut MountJob> {
-        self.user
-            .iter_mut()
-            .chain(self.auto.iter_mut())
-            .find_map(|w| match w {
-                Work::Mount(job) if job.image == image => Some(job),
-                _ => None,
-            })
+    /// Merges the user's mount of `image` into the job of `image` already
+    /// queued: `open_after` is added, and a Mount-at-start job becomes the
+    /// user's (no longer `at_start`), moved behind the user's earlier work and
+    /// ahead of every Mount-at-start job. `None` when no job of `image` waits;
+    /// `Some(true)` when a Mount-at-start job was moved.
+    pub(crate) fn promote(&mut self, image: &Path, open_after: bool) -> Option<bool> {
+        let is_image = |w: &Work| matches!(w, Work::Mount(job) if job.image == image);
+        if let Some(Work::Mount(job)) = self.user.iter_mut().find(|w| is_image(w)) {
+            job.open_after |= open_after;
+            return Some(false);
+        }
+        let at = self.auto.iter().position(is_image)?;
+        let mut work = self.auto.remove(at)?;
+        if let Work::Mount(job) = &mut work {
+            job.open_after |= open_after;
+            job.at_start = false;
+        }
+        self.user.push_back(work);
+        Some(true)
     }
 
     /// Whether a mount job of `image` waits.
@@ -270,20 +280,64 @@ mod tests {
         assert!(!q.has_trial() && !q.has_auto());
     }
 
+    fn auto_job(image: &str) -> Work {
+        Work::Mount(MountJob {
+            image: image.into(),
+            open_after: false,
+            at_start: true,
+        })
+    }
+
     #[test]
-    fn a_queued_job_can_be_found_by_its_image() {
+    fn a_user_mount_of_a_queued_user_job_only_adds_open_after() {
         let mut q = Queue::default();
-        q.push_auto(job("/a"));
-        q.job_mut(Path::new("/a")).expect("queued").open_after = true;
-        assert!(q.contains(Path::new("/a")) && !q.contains(Path::new("/b")));
-        assert!(q.job_mut(Path::new("/b")).is_none());
+        q.push_user(job("/u"));
+        q.push_user(job("/v"));
+        assert_eq!(q.promote(Path::new("/u"), true), Some(false));
+        assert_eq!(q.promote(Path::new("/b"), true), None);
+        assert!(q.contains(Path::new("/u")) && !q.contains(Path::new("/b")));
+        let mut opened = MountJob {
+            image: "/u".into(),
+            open_after: true,
+            at_start: false,
+        };
+        assert_eq!(q.pop(), Some(Work::Mount(opened.clone())));
+        // A later click without open_after doesn't take it back.
+        q.push_user(Work::Mount(opened.clone()));
+        assert_eq!(q.promote(Path::new("/u"), false), Some(false));
+        opened.open_after = true;
+        assert_eq!(q.pop(), Some(job("/v")));
+        assert_eq!(q.pop(), Some(Work::Mount(opened)));
+    }
+
+    #[test]
+    fn a_user_mount_of_a_queued_mount_at_start_job_makes_it_the_users_ahead_of_the_rest() {
+        let mut q = Queue::default();
+        q.push_auto(auto_job("/a1"));
+        q.push_auto(auto_job("/a2"));
+        q.push_auto(auto_job("/a3"));
+        q.push_user(job("/u"));
+        assert_eq!(q.promote(Path::new("/a2"), true), Some(true));
+        assert!(q.has_auto());
+        let order: Vec<Work> = std::iter::from_fn(|| q.pop()).collect();
         assert_eq!(
-            q.pop(),
-            Some(Work::Mount(MountJob {
-                image: "/a".into(),
-                open_after: true,
-                at_start: false
-            }))
+            order,
+            [
+                job("/u"),
+                Work::Mount(MountJob {
+                    image: "/a2".into(),
+                    open_after: true,
+                    at_start: false,
+                }),
+                auto_job("/a1"),
+                auto_job("/a3"),
+            ]
+        );
+        q.push_auto(auto_job("/a"));
+        assert_eq!(q.promote(Path::new("/a"), false), Some(true));
+        assert!(
+            !q.has_auto(),
+            "the last Mount-at-start job left the auto queue"
         );
     }
 

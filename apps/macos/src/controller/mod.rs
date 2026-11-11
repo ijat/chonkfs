@@ -744,11 +744,21 @@ impl State {
             }
             return;
         }
-        if let Some(queued) = self.queue.job_mut(&job.image) {
-            queued.open_after |= job.open_after;
-            return;
+        // Already queued: the user's click takes the job over, so a
+        // Mount-at-start job becomes the user's (ahead of the other
+        // Mount-at-start jobs, not dropped when Mount at start is off, its
+        // outcome not a start failure) and is this image's attempt.
+        match self.queue.promote(&job.image, job.open_after) {
+            Some(true) => {
+                self.autostart.taken_by_user(&job.image);
+                return;
+            }
+            Some(false) => return,
+            None => {}
         }
-        if self.in_flight(&job.image) {
+        // Already running: it still opens in Finder once mounted.
+        if let Some(running) = self.in_flight_mut(&job.image) {
+            running.open_after |= job.open_after;
             return;
         }
         self.activity.insert(job.image.clone(), Activity::Waiting);
@@ -760,6 +770,15 @@ impl State {
         self.ops.values().any(|op| match &op.kind {
             OpKind::Mkdir { job, .. } | OpKind::Mount { job } => job.image == image,
             _ => false,
+        })
+    }
+
+    /// The job of the mount of `image` that holds the slot, if any; what it
+    /// holds reaches the row's [`Settle`] when it ends.
+    fn in_flight_mut(&mut self, image: &Path) -> Option<&mut MountJob> {
+        self.ops.values_mut().find_map(|op| match &mut op.kind {
+            OpKind::Mkdir { job, .. } | OpKind::Mount { job } if job.image == image => Some(job),
+            _ => None,
         })
     }
 
@@ -1862,6 +1881,87 @@ exit 1
             Some(RowState::Unconfirmed { at_start: true, .. })
         ));
         assert!(matches!(row(&s, "live-l"), Some(RowState::Mounted { .. })));
+    }
+
+    #[test]
+    fn a_users_mount_of_a_waiting_mount_at_start_job_runs_next_even_with_mount_at_start_off() {
+        // hang-h runs first and holds the slot; ok-y and ok-x wait behind it.
+        let h = Harness::at_start(
+            test_limits(),
+            true,
+            &[("hang-h", 30, true), ("ok-y", 20, true), ("ok-x", 10, true)],
+            None,
+        );
+        h.wait_running("hang-h");
+        h.wait("x waits", |s| row(s, "ok-x") == Some(&RowState::Waiting));
+        h.ctl().send(Command::SetMountAtStart {
+            image: image_path(h.dir.path(), "ok-x"),
+            on: false,
+        });
+        h.mount("ok-x");
+        h.wait("x stays queued with its record off", |s| {
+            s.rows
+                .iter()
+                .any(|r| r.name == "ok-x" && !r.mount_at_start && r.state == RowState::Waiting)
+        });
+        // The click is merged in the same step that saves its last use.
+        let x = image_path(h.dir.path(), "ok-x");
+        let deadline = Instant::now() + WAIT;
+        while Images::load(&state::images_path(&h.home), 0)
+            .get(&x)
+            .is_none_or(|r| r.last_used == 10)
+        {
+            assert!(Instant::now() < deadline, "the click never arrived");
+            thread::sleep(Duration::from_millis(20));
+        }
+        fs::remove_file(h.path("flags/hang-h")).expect("release");
+        h.wait("all mounted", |s| {
+            ["hang-h", "ok-y", "ok-x"].iter().all(|n| not_mounted(s, n))
+        });
+        let order: Vec<String> = h
+            .mount_calls()
+            .iter()
+            .filter_map(|c| c.rsplit('/').next().map(str::to_owned))
+            .collect();
+        assert_eq!(order, ["hang-h.chonk", "ok-x.chonk", "ok-y.chonk"]);
+    }
+
+    #[test]
+    fn a_mount_merged_into_one_already_running_keeps_its_open_after() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = Config {
+            cli: dir.path().join("cli/chonkfs"),
+            home: dir.path().join("home"),
+            login: false,
+            bundle: None,
+            trial_root: dir.path().join("trial"),
+            limits: test_limits(),
+        };
+        let (tx, _rx) = mpsc::channel();
+        // Not run: no thread, no worker, no child; only accept_mount is called.
+        let mut state = State::new(cfg, Box::new(|_| {}), tx);
+        let job = |open_after| MountJob {
+            image: dir.path().join("a.chonk"),
+            open_after,
+            at_start: true,
+        };
+        state.ops.insert(
+            7,
+            Op {
+                kind: OpKind::Mount { job: job(false) },
+                deadline: Instant::now() + WAIT,
+            },
+        );
+        state.accept_mount(job(true), None);
+        let Some(Op {
+            kind: OpKind::Mount { job: running },
+            ..
+        }) = state.ops.get(&7)
+        else {
+            unreachable!("still running");
+        };
+        assert!(running.open_after);
+        assert!(!state.queue.contains(&dir.path().join("a.chonk")));
     }
 
     fn version_script(body: &str) -> String {
