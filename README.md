@@ -61,8 +61,26 @@ Rough expectation for a typical 200 GB dev folder: about **half the size**. That
 4. ~~Compression pipeline: type detection, packing, deduplication, squeeze~~ ✅ (pending review)
 5. Sync-friendly split images: ~512 MB slices so Syncthing/Dropbox only rescan and send what changed
 6. Safety: fuzzing and the preflight ✅ (pending merge), recovery data written and checked ✅ (0.4.0, pending merge), repair with `scrub`, read-path self-heal, `rollback` ✅ (built, pending merge; benchmark of the recovery cost and the merge gate still to do)
-7. `chonkfs.app`: double-click mounting and a menu bar item
+7. ~~`chonkfs.app`: double-click mounting and a menu bar item~~ ✅ (pending merge; see *Using the App*)
 8. Later: encryption, snapshots, JPEG/zip recompression, NFS add-on, parity across slices, Linux, Windows
+
+## Using the App
+
+`chonkfs.app` mounts `.chonk` images for you. It never serves a volume itself: every mount and eject runs the `chonkfs` command-line tool bundled inside it (`chonkfs.app/Contents/MacOS/chonkfs`), so each volume keeps its own daemon, and the App's state comes from the registry and status files those daemons already write. It is built with [luneui-rs](https://github.com/lune-rs/luneui-rs) and is not signed with a Developer ID (ad-hoc only).
+
+```sh
+apps/macos/bundle.sh             # builds target/chonkfs.app (release build of the CLI and the App; needs macFUSE's headers)
+apps/macos/bundle.sh --install   # copies it to ~/Applications/chonkfs.app and registers it with Launch Services
+apps/macos/bundle.sh --uninstall # unregisters and deletes that copy and the login item's plist
+```
+
+- **First run.** The App lives in the menu bar (no Dock icon until its window is open). Open it by hand and its window shows two sections, *Images* and *Settings*. If macFUSE isn't usable yet, *Images* says so at the top and *Settings → Setup* has the steps: install macFUSE (*Get macFUSE*), enable its FSKit extension in *System Settings → General → Login Items & Extensions → By Category → File System Extensions* (*Open System Settings*), then *Check again*, which mounts and ejects a scratch image to prove it works.
+- **Mounting.** Double-click a `.chonk` (or *Open With → chonkfs*). An image the App has not seen before opens the mount sheet in its window: where to mount it, and whether to mount it at start. An image it knows mounts at once at its stored location and opens the volume in Finder. *Mount a file…* in *Images* picks an image from a panel, and *Images* lists recent images (the last 20 you used, plus any that has its own location or Mount at start) with *Mount*, *Open*, *Eject*, and under *More*: *Change location…* and *Forget* (drops the App's record; the file stays). A mounted image shows its ratio and what background squeeze is doing; an unmounted one shows the ratio from its last mount, as such.
+- **Where a volume mounts.** The image's own location if you set one, otherwise the default folder from *Settings* plus `/<image name>` (the App creates that one folder if it's missing), otherwise `/Volumes/<image name>`, as `chonkfs mount` does. Locations are absolute (`/…` or `~/…`). The mount command's own checks and messages decide whether the place is usable, and the App shows them next to the field.
+- **Mount at start.** A per-image switch (in the list and in the sheet). Every time the App starts, the images that have it on and aren't mounted are mounted, one after another, most recently used first. One that fails says why in its row. An image whose mount didn't answer in time is left alone for the rest of the session (a stuck mount point is never hit twice); quit and reopen chonkfs to try it again.
+- **Start at login.** A switch in *Settings*. It writes a LaunchAgent, `~/Library/LaunchAgents/dev.izzat.chonkfs.login.plist`, that opens the App in the menu bar at login (no window) so Mount at start runs; an image that was refused gets one more try a minute later. It is available only when the App runs from `/Applications` or `~/Applications` (use `--install`). macOS may also switch the item off under *System Settings → General → Login Items & Extensions*; the App can't read that switch, and *Settings* has a button that opens the pane.
+- **Quit.** *Quit chonkfs* in the menu bar item ends only the App: volumes stay mounted, each served by its own daemon. Closing the window keeps the App in the menu bar. Eject from the App, or `chonkfs eject`, as usual.
+- **Uninstall.** `bundle.sh --uninstall` removes the installed App, its Launch Services registration and the login plist. It leaves your images, the App's own state (the list of images and settings, in `~/Library/Application Support/chonkfs/app/`), its log (`~/Library/Logs/chonkfs/app.log`) and any mounts.
 
 ## Building and using
 
