@@ -978,3 +978,20 @@ No finding in chonkfs code, so no regression file. The machine was not quiet (Lu
 - Rollback reach: the ring holds 8 roots, a commit comes about 1 s after activity stops and at least every 5 s while busy, and `squeeze --compact` keeps 1. So it is the last 8 commits, whenever they happened: seconds to minutes on a busy volume, longer on an idle one. A background squeeze pass that changes something takes a slot too.
 - x86_64 engine parity of the Reed-Solomon crate is still unverified (arm64 only).
 - A `PROBLEM` line from `check` that no repair covers (a leak, a namespace error) keeps scrub at exit 1 by Q10; scrub does not purge orphans or change names.
+
+## App split M1 — whole-volume totals in the status file (step 2, 2026-11-12)
+
+Plan decision D40: the daemon publishes `logical_bytes`, `logical_files`, `image_bytes` and `totals_at` in its status file; `chonkfs status` prints a `contents` line from them. The App reads the figures only from that file (roadmap C1 rev 1).
+
+- **What counts.** `Volume::totals` walks `fs.inode` once, in one read transaction, through `checked.rs`; each regular-file row counts once (a hard-linked file once), at its `size` (a sparse file at its full size); directories, symlinks and special files don't. A file unlinked but still open counts until the volume purges it, since its data still takes room in the image. Sums use `checked_add`; overflow is `Corrupt`. `image_bytes` is `Store::image_bytes`, the backing's length (the one image file today).
+- **P-STATS (measured 2026-11-12, `measure_totals_scan`, release, on `5d54c62`'s code, APFS temp dir).** Process snapshot before the run (`ps -Ao pcpu,comm | sort -rn | head`): only macOS system processes above 20 % CPU (`ApplicationsStorageExtension` 85-120 %, `StorageManagementService` 45-76 %, WindowServer 10-32 %), nothing of the user's apps. Files are empty (a scan reads inode rows only), 1000 per directory; counted files equal created files (known answer).
+
+  | files | build | `totals()`, volume just built (3 runs) | first `totals()` after a fresh read-only open |
+  |---|---|---|---|
+  | 36,067 | 1.5 s | 2.3-2.8 ms | 12 ms |
+  | 1,000,000 | 48 s | 75-84 ms | 360 ms |
+
+  The slowest figure is 360 ms with a warm OS page cache; on a cold page cache the first scan reads about 95 MB for 1M files, still well under the 2 s line, so no idle gate was added (the plan's "over 2 s" branch is not taken). Not measured: a cold OS page cache.
+- **Refresh rule shipped.** The scan runs on its own thread (`chonkfs-totals`), started by the status writer's tick: first at the writer's first tick (never before READY, never on a FUSE thread), then only when at least 60 s passed since the last scan started and the header's commit sequence moved since (a scan that has not yet produced figures retries on time alone). At most one scan in flight. The writer keeps its 2 s cadence meanwhile. A failed scan logs a warning and keeps the last good figures. `StatusWriter::stop` sets the scan's stop flag (checked before the first row and every 4096 rows) and joins the scan before returning. The scan holds a redb read snapshot for its duration (under half a second at 1M files); that only delays reuse of pages freed meanwhile.
+- **`chonkfs status` line.** `contents  <logical> in <n> files, image <image> (<ratio>x), counted <ago> ago`; ratio from `figures::ratio` with one decimal, left out when `image_bytes` is 0; no line at all without the keys (an older daemon's file).
+- **Existing status tests.** The four render tests' assertions are unchanged; their `encode` calls gained a trailing `None` for the new totals argument.

@@ -885,6 +885,18 @@ fn mount_rollback_serves_the_older_tree_read_only() {
         text(&o.stdout).contains(", read-only, rolled back 1, pid "),
         "{o:?}"
     );
+    // The daemon counts the volume on its own thread, so the line shows up a
+    // tick or two after the mount: root 1 holds `old.txt` (3 bytes) only.
+    let mut counted = false;
+    for _ in 0..20 {
+        let o = env.chonkfs(&[Path::new("status"), &mp]);
+        counted = text(&o.stdout).contains("contents  3 B in 1 file, image ");
+        if counted {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    assert!(counted, "no totals line in `chonkfs status` within 10 s");
 
     let o = env.eject(&mp);
     assert_eq!(o.status.code(), Some(0), "{o:?}");
