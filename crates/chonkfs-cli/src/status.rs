@@ -10,14 +10,16 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
-use chonkfs_core::{BackgroundState, BackgroundStatus, Volume};
+use chonkfs_core::{BackgroundState, BackgroundStatus, CoreError, Volume, VolumeTotals};
 use chonkfs_format::ROOT_RING_LEN;
 use chonkfs_registry::entry::{self as registry, Entry, Liveness};
+use chonkfs_registry::figures;
 use chonkfs_registry::kv::{self, Fields};
 use chonkfs_registry::status::{self as file, Squeeze, Status, key};
 
@@ -27,6 +29,10 @@ use crate::ui;
 const EVERY: Duration = Duration::from_secs(2);
 /// A status older than this means the daemon stopped updating it.
 const STALE: Duration = Duration::from_secs(10);
+/// The shortest time between two whole-volume scans (see [`TotalsScan`]).
+/// One scan of a million files takes well under a second (DECISIONS.md →
+/// app-split, P-STATS), so no idle-time gate is needed beside it.
+const RESCAN_AFTER: Duration = Duration::from_secs(60);
 
 /// The daemon's status file writer: a thread that rewrites the file until
 /// [`stop`](Self::stop)ped. Holds a reference to the volume, so stop it
@@ -41,28 +47,35 @@ impl StatusWriter {
     /// Starts writing `entry`'s status file. A failure to start only logs:
     /// status is a convenience, never a reason not to serve.
     pub fn start(volume: Arc<Volume>, entry: &Entry) -> Option<Self> {
-        let path = match entry.status_path() {
-            Ok(p) => p,
+        match entry.status_path() {
+            Ok(path) => Self::start_at(volume, path),
             Err(e) => {
                 tracing::warn!("no status file: {e:#}");
-                return None;
+                None
             }
-        };
+        }
+    }
+
+    /// [`start`](Self::start) for the file at `path`.
+    fn start_at(volume: Arc<Volume>, path: PathBuf) -> Option<Self> {
         let since = unix(SystemTime::now());
         let (stop, stopped) = mpsc::channel::<()>();
         let file = path.clone();
         let thread = std::thread::Builder::new()
             .name("chonkfs-status".into())
             .spawn(move || {
+                let mut scan = TotalsScan::new(volume.clone());
                 loop {
-                    if let Err(e) = write_status(&file, &volume, since) {
+                    let counted = scan.poll();
+                    if let Err(e) = write_status(&file, &volume, since, counted) {
                         tracing::debug!(error = %e, "can't write the status file");
                     }
                     match stopped.recv_timeout(EVERY) {
                         Err(RecvTimeoutError::Timeout) => {}
-                        _ => return,
+                        _ => break,
                     }
                 }
+                scan.cancel();
             });
         match thread {
             Ok(thread) => Some(Self { stop, thread, path }),
@@ -81,6 +94,117 @@ impl StatusWriter {
     }
 }
 
+/// Whole-volume figures and when the scan that made them finished (seconds
+/// since the epoch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Counted {
+    totals: VolumeTotals,
+    at: u64,
+}
+
+/// A scan's result, as its thread hands it back.
+type ScanResult = Result<Option<VolumeTotals>, CoreError>;
+
+/// The refresh policy for the whole-volume totals (D40), driven from the
+/// status writer's tick.
+///
+/// The first scan starts at the first tick, on a thread of its own: it never
+/// runs on a FUSE thread or before the mount is READY, and the writer keeps
+/// its cadence while it runs. After that a scan starts only when
+/// [`RESCAN_AFTER`] has passed since the last one started and the image's
+/// commit sequence moved since then (a scan that never produced figures
+/// retries on time alone). At most one scan is in flight. A failed scan logs
+/// a warning and leaves the last good figures.
+struct TotalsScan {
+    volume: Arc<Volume>,
+    stop: Arc<AtomicBool>,
+    last: Option<Counted>,
+    /// When the newest scan started and the commit sequence it saw.
+    started: Option<(Instant, Option<u64>)>,
+    running: Option<JoinHandle<ScanResult>>,
+}
+
+impl TotalsScan {
+    fn new(volume: Arc<Volume>) -> Self {
+        Self {
+            volume,
+            stop: Arc::new(AtomicBool::new(false)),
+            last: None,
+            started: None,
+            running: None,
+        }
+    }
+
+    /// Takes in a finished scan, starts one if the policy says so, and
+    /// returns the figures to publish: the last good ones.
+    fn poll(&mut self) -> Option<Counted> {
+        if self.running.as_ref().is_some_and(JoinHandle::is_finished)
+            && let Some(done) = self.running.take()
+        {
+            match done.join() {
+                Ok(Ok(Some(totals))) => {
+                    self.last = Some(Counted {
+                        totals,
+                        at: unix(SystemTime::now()),
+                    });
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(e)) => tracing::warn!(error = %e, "can't count the volume's files"),
+                Err(_) => tracing::warn!("the volume totals scan panicked"),
+            }
+        }
+        if self.running.is_none() && self.due() {
+            self.start();
+        }
+        self.last
+    }
+
+    fn sequence(&self) -> Option<u64> {
+        self.volume
+            .image_position()
+            .ok()
+            .map(|(sequence, _)| sequence)
+    }
+
+    fn due(&self) -> bool {
+        match self.started {
+            None => true,
+            Some((at, sequence)) => {
+                at.elapsed() >= RESCAN_AFTER && (self.last.is_none() || self.sequence() != sequence)
+            }
+        }
+    }
+
+    fn start(&mut self) {
+        let sequence = self.sequence();
+        let volume = self.volume.clone();
+        let stop = self.stop.clone();
+        let spawned = std::thread::Builder::new()
+            .name("chonkfs-totals".into())
+            .spawn(move || volume.totals(&stop));
+        match spawned {
+            Ok(handle) => {
+                self.running = Some(handle);
+                self.started = Some((Instant::now(), sequence));
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "can't start the totals scan");
+                // Counts as an attempt, so the next one waits RESCAN_AFTER.
+                self.started = Some((Instant::now(), sequence));
+            }
+        }
+    }
+
+    /// Ends a scan in flight and waits for it: it holds the volume, and the
+    /// scan reads the flag every 4096 rows, so this takes milliseconds.
+    fn cancel(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(running) = self.running.take() {
+            let _ = running.join();
+        }
+    }
+}
+
 /// Reads the volume has served from recovery data or a mirror copy because the
 /// stored bytes were damaged. Either being nonzero means the image needs
 /// `chonkfs scrub`.
@@ -93,7 +217,12 @@ struct DamageCounters {
 }
 
 /// Writes one status snapshot atomically (temp file + rename).
-fn write_status(path: &Path, volume: &Volume, since: u64) -> std::io::Result<()> {
+fn write_status(
+    path: &Path,
+    volume: &Volume,
+    since: u64,
+    counted: Option<Counted>,
+) -> std::io::Result<()> {
     let text = encode(
         &volume.background_squeeze(),
         volume.image_position().ok(),
@@ -104,6 +233,7 @@ fn write_status(path: &Path, volume: &Volume, since: u64) -> std::io::Result<()>
             degraded: volume.degraded_reads().unwrap_or(0),
         },
         since,
+        counted,
     )
     .map_err(std::io::Error::other)?;
     let tmp = path.with_extension("status.tmp");
@@ -119,6 +249,7 @@ fn encode(
     position: Option<(u64, u64)>,
     damage: DamageCounters,
     since: u64,
+    counted: Option<Counted>,
 ) -> Result<String, chonkfs_registry::Error> {
     let mut pairs: Vec<(&str, String)> = vec![
         (key::SINCE, since.to_string()),
@@ -172,6 +303,16 @@ fn encode(
         }
         if let Some(r) = &p.squeeze {
             pairs.push((key::PASS_STORED, r.bytes_stored.to_string()));
+        }
+    }
+    if let Some(c) = counted {
+        for (k, v) in [
+            (key::LOGICAL_BYTES, c.totals.logical_bytes),
+            (key::LOGICAL_FILES, c.totals.logical_files),
+            (key::IMAGE_BYTES, c.totals.image_bytes),
+            (key::TOTALS_AT, c.at),
+        ] {
+            pairs.push((k, v.to_string()));
         }
     }
     let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -288,6 +429,32 @@ fn show(entry: &Entry) {
     }
 }
 
+/// `contents  1.20 GiB in 36067 files, image 410.00 MiB (2.9x), counted 2 minutes ago`:
+/// what the volume holds against what its image takes. `None` until the
+/// daemon has finished its first count, and for a file an older chonkfs wrote.
+/// An image of no size has no ratio.
+fn totals_line(status: &Status, now: u64) -> Option<String> {
+    let (logical, files, image) = (
+        status.logical_bytes()?,
+        status.logical_files()?,
+        status.image_bytes()?,
+    );
+    let mut line = format!(
+        "contents  {} in {files} file{}, image {}",
+        ui::bytes(logical),
+        if files == 1 { "" } else { "s" },
+        ui::bytes(image)
+    );
+    if let Some(ratio) = figures::ratio(logical, image) {
+        line.push_str(&format!(" ({ratio:.1}x)"));
+    }
+    if let Some(at) = status.totals_at() {
+        let ago = ui::duration(Duration::from_secs(now.saturating_sub(at)));
+        line.push_str(&format!(", counted {ago} ago"));
+    }
+    Some(line)
+}
+
 /// The status lines of one mount, from its decoded status file, at `now`
 /// (seconds since the epoch).
 fn render(status: &Status, now: u64) -> Vec<String> {
@@ -302,6 +469,9 @@ fn render(status: &Status, now: u64) -> Vec<String> {
     }
     if let (Some(end), Some(commit)) = (num(key::DATA_END), num(key::COMMIT)) {
         lines.push(format!("image     {}, commit {commit}", ui::bytes(end)));
+    }
+    if let Some(line) = totals_line(status, now) {
+        lines.push(line);
     }
     // Absent keys (an older chonkfs wrote the file) read as 0.
     let (healed, degraded) = (status.healed(), status.degraded());
@@ -431,7 +601,14 @@ mod tests {
     }
 
     fn lines(b: &BackgroundStatus) -> Vec<String> {
-        let text = encode(b, Some((42, 97 << 20)), DamageCounters::default(), 1_000).unwrap();
+        let text = encode(
+            b,
+            Some((42, 97 << 20)),
+            DamageCounters::default(),
+            1_000,
+            None,
+        )
+        .unwrap();
         let status = Status::decode(&text).unwrap();
         render(&status, status.updated().unwrap())
     }
@@ -467,6 +644,7 @@ mod tests {
             None,
             DamageCounters::default(),
             1_000,
+            None,
         )
         .unwrap();
         let status = Status::decode(&text).unwrap();
@@ -480,7 +658,7 @@ mod tests {
 
     fn damage_lines(damage: DamageCounters) -> Vec<String> {
         let b = status(BackgroundState::Running);
-        let text = encode(&b, None, damage, 1_000).unwrap();
+        let text = encode(&b, None, damage, 1_000, None).unwrap();
         let status = Status::decode(&text).unwrap();
         render(&status, status.updated().unwrap())
     }
@@ -518,5 +696,84 @@ mod tests {
         let text = "since=1\nupdated=5\nsqueeze=off\ndetail=x\n";
         let all = render(&Status::decode(text).unwrap(), 5).join("\n");
         assert!(!all.contains("damage"), "{all}");
+    }
+
+    fn totals_lines(image_bytes: u64, at: u64) -> String {
+        let counted = Counted {
+            totals: VolumeTotals {
+                logical_bytes: 1 << 30,
+                logical_files: 36_067,
+                image_bytes,
+            },
+            at,
+        };
+        let text = encode(
+            &status(BackgroundState::Running),
+            None,
+            DamageCounters::default(),
+            1_000,
+            Some(counted),
+        )
+        .unwrap();
+        let status = Status::decode(&text).unwrap();
+        let now = status.updated().unwrap();
+        render(&status, now + 120).join("\n")
+    }
+
+    #[test]
+    fn the_totals_line_gives_sizes_ratio_and_age() {
+        let now = unix(SystemTime::now());
+        let all = totals_lines(400 << 20, now);
+        assert!(
+            all.contains(
+                "contents  1.00 GiB in 36067 files, image 400.00 MiB (2.6x), counted 2 minutes ago"
+            ),
+            "{all}"
+        );
+        assert_eq!(all.matches("contents").count(), 1, "{all}");
+    }
+
+    #[test]
+    fn an_image_of_no_size_has_no_ratio() {
+        let all = totals_lines(0, 1_000);
+        assert!(all.contains("image 0 B, counted"), "{all}");
+        let contents = all.lines().find(|l| l.starts_with("contents")).unwrap();
+        assert!(!contents.contains('('), "{contents}");
+    }
+
+    #[test]
+    fn no_totals_keys_mean_no_totals_line() {
+        let plain = lines(&status(BackgroundState::Running)).join("\n");
+        assert!(!plain.contains("contents"), "{plain}");
+        let partial = "since=1\nupdated=5\nsqueeze=off\ndetail=x\nlogical_bytes=5\n";
+        let all = render(&Status::decode(partial).unwrap(), 5).join("\n");
+        assert!(!all.contains("contents"), "{all}");
+    }
+
+    #[test]
+    fn the_writer_publishes_the_totals_and_stops_promptly() {
+        let f = chonkfs_core::testing::fixture(true);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.status");
+        let writer = StatusWriter::start_at(Arc::new(f.vol), path.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(s) = file::read(&path)
+                .unwrap()
+                .filter(|s| s.logical_files().is_some())
+            {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "no totals in the status file");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.logical_files(), Some(0));
+        assert_eq!(status.logical_bytes(), Some(0));
+        assert!(status.image_bytes().unwrap() > 0);
+        assert!(status.totals_at().unwrap() > 0);
+        let t0 = Instant::now();
+        writer.stop();
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        assert!(!path.exists());
     }
 }
