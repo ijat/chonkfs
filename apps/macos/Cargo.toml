@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 chonkfs-registry.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 # The GUI stack is macOS only: `cargo tree -p chonkfs-app --target
 # x86_64-unknown-linux-gnu` must list none of it, so the pure modules build and
@@ -65,10 +66,10 @@ wgpu = "30"
 pollster = "0.4"
 # Encodes the offscreen frame as PNG; already in the lock through lune-ui.
 png = "0.18"
-tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile.workspace = true
 
 [lints.rust]

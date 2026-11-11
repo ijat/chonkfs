@@ -1,4 +1,325 @@
 //! The App's persistent and cross-process state. Pure Rust, no toolkit, so it
 //! builds and tests on every platform.
+//!
+//! The App's own files live in one directory (mode 0700, files 0600: they list
+//! the user's image paths): [`images`] (the recent images and their choices),
+//! [`settings`] and [`lock`]. This module names them and holds the two file
+//! rules every one of them follows:
+//!
+//! - **Reading** never loses a file: one that isn't UTF-8, is over
+//!   [`MAX_BYTES`] or can't be read is renamed to `<name>.unreadable-<unix s>`
+//!   (never overwriting anything) and the App starts empty.
+//! - **Writing** replaces the whole file atomically: a private temp file in the
+//!   same directory, then a rename.
+//!
+//! Nothing here reads the environment; callers hand in `home` and the time.
 
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+pub mod images;
 pub mod lock;
+pub mod settings;
+
+/// The largest state file the App reads (D22); a bigger one is set aside.
+pub const MAX_BYTES: usize = 1024 * 1024;
+
+/// The mode of the App's files (D47).
+const FILE_MODE: u32 = 0o600;
+
+/// `<home>/Library/Application Support/chonkfs/app`: the App's state
+/// directory, beside the CLI's registry.
+#[must_use]
+pub fn state_dir(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/chonkfs/app")
+}
+
+/// The recent-images file.
+#[must_use]
+pub fn images_path(home: &Path) -> PathBuf {
+    state_dir(home).join("images")
+}
+
+/// The settings file.
+#[must_use]
+pub fn settings_path(home: &Path) -> PathBuf {
+    state_dir(home).join("settings")
+}
+
+/// The single-instance lock file.
+#[must_use]
+pub fn lock_path(home: &Path) -> PathBuf {
+    state_dir(home).join("lock")
+}
+
+/// Why a state file couldn't be written.
+#[derive(Debug, thiserror::Error)]
+pub enum WriteError {
+    /// The contents can't be encoded (a path with a line break or that isn't
+    /// UTF-8).
+    #[error(transparent)]
+    Encode(#[from] chonkfs_registry::Error),
+    /// A file operation failed.
+    #[error("can't {what} {path}: {source}")]
+    Io {
+        /// The verb (`write`, `rename`).
+        what: &'static str,
+        /// The path acted on.
+        path: String,
+        /// What failed.
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Reads a state file whole. `None` when it doesn't exist or was set aside
+/// (see the module docs); the caller then starts empty.
+///
+/// `now` (unix seconds) names the set-aside file.
+pub(crate) fn read_text(path: &Path, now: u64) -> Option<String> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "state file can't be opened");
+            set_aside(path, now);
+            return None;
+        }
+    };
+    let mut bytes = Vec::new();
+    if let Err(e) = (&mut file)
+        .take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+    {
+        tracing::warn!(path = %path.display(), error = %e, "state file can't be read");
+        set_aside(path, now);
+        return None;
+    }
+    if bytes.len() > MAX_BYTES {
+        tracing::warn!(path = %path.display(), "state file is over 1 MiB");
+        set_aside(path, now);
+        return None;
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            tracing::warn!(path = %path.display(), "state file is not UTF-8");
+            set_aside(path, now);
+            None
+        }
+    }
+}
+
+/// How many names `<name>.unreadable-<now>[-n]` are tried before giving up.
+const ASIDE_TRIES: u32 = 100;
+
+/// Renames `path` to `<name>.unreadable-<now>` (with `-1`, `-2`, … when that
+/// exists): a hard link, which fails instead of replacing, then the old name is
+/// removed. Failure is logged; the file stays where it is and the next save
+/// replaces it.
+fn set_aside(path: &Path, now: u64) {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return;
+    };
+    for n in 0..ASIDE_TRIES {
+        let suffix = if n == 0 {
+            format!("{name}.unreadable-{now}")
+        } else {
+            format!("{name}.unreadable-{now}-{n}")
+        };
+        let target = path.with_file_name(suffix);
+        match fs::hard_link(path, &target) {
+            Ok(()) => {
+                if let Err(e) = fs::remove_file(path) {
+                    tracing::warn!(path = %path.display(), error = %e, "can't remove the file set aside");
+                } else {
+                    tracing::warn!(from = %path.display(), to = %target.display(), "state file set aside");
+                }
+                return;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "can't set the state file aside");
+                return;
+            }
+        }
+    }
+    tracing::warn!(path = %path.display(), "no free name to set the state file aside");
+}
+
+/// Replaces `path` with `text`: a temp file in the same directory (mode 0600),
+/// then a rename. The directory must exist. A failure leaves the old file and
+/// no temp file.
+pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<(), WriteError> {
+    let io_err = |what, p: &Path, source| WriteError::Io {
+        what,
+        path: p.display().to_string(),
+        source,
+    };
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    // A leftover from a crash: removed, so the new one is created private.
+    match fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_err("remove", &tmp, e)),
+    }
+    let written = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(FILE_MODE)
+            .open(&tmp)
+            .map_err(|e| io_err("write", &tmp, e))?;
+        file.write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| io_err("write", &tmp, e))
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        io_err("rename", path, e)
+    })
+}
+
+/// A path as text for a `key=value` file; an error when it isn't UTF-8 or holds
+/// a line break (D28), so it can't be stored.
+pub(crate) fn path_text(path: &Path) -> Result<&str, chonkfs_registry::Error> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| chonkfs_registry::Error::PathNotUtf8 { path: path.into() })?;
+    if text.contains(['\n', '\r']) {
+        return Err(chonkfs_registry::Error::PathLineBreak { path: path.into() });
+    }
+    Ok(text)
+}
+
+/// The value of a path key: `Ok(None)` when absent, the path when absolute,
+/// `Err` (with why) when present but not absolute.
+pub(crate) fn absolute_path(
+    fields: &chonkfs_registry::kv::Fields,
+    key: &str,
+) -> Result<Option<PathBuf>, String> {
+    match fields.get(key) {
+        None => Ok(None),
+        Some(v) if v.starts_with('/') => Ok(Some(PathBuf::from(v))),
+        Some(_) => Err(format!("{key} is not an absolute path")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn the_paths_hang_off_the_home_dir() {
+        let home = Path::new("/h");
+        assert_eq!(
+            state_dir(home),
+            Path::new("/h/Library/Application Support/chonkfs/app")
+        );
+        assert_eq!(
+            images_path(home),
+            Path::new("/h/Library/Application Support/chonkfs/app/images")
+        );
+        assert_eq!(
+            settings_path(home),
+            Path::new("/h/Library/Application Support/chonkfs/app/settings")
+        );
+        assert_eq!(
+            lock_path(home),
+            Path::new("/h/Library/Application Support/chonkfs/app/lock")
+        );
+    }
+
+    #[test]
+    fn a_missing_file_reads_as_nothing_and_nothing_is_set_aside() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert_eq!(read_text(&tmp.path().join("images"), 5), None);
+        assert_eq!(fs::read_dir(tmp.path()).expect("ls").count(), 0);
+    }
+
+    #[test]
+    fn a_file_over_a_mebibyte_is_renamed_aside_not_deleted() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("images");
+        let big = vec![b'a'; MAX_BYTES + 1];
+        fs::write(&file, &big).expect("write");
+        assert_eq!(read_text(&file, 77), None);
+        assert!(!file.exists());
+        let aside = tmp.path().join("images.unreadable-77");
+        assert_eq!(fs::read(&aside).expect("aside"), big);
+    }
+
+    #[test]
+    fn a_file_of_exactly_a_mebibyte_is_read() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("images");
+        fs::write(&file, vec![b'a'; MAX_BYTES]).expect("write");
+        assert_eq!(read_text(&file, 1).map(|t| t.len()), Some(MAX_BYTES));
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn a_file_that_isnt_utf8_is_set_aside_and_an_earlier_aside_is_kept() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("settings");
+        let earlier = tmp.path().join("settings.unreadable-9");
+        fs::write(&earlier, b"first").expect("write");
+        fs::write(&file, [0xff, 0xfe, b'\n']).expect("write");
+        assert_eq!(read_text(&file, 9), None);
+        assert_eq!(fs::read(&earlier).expect("read"), b"first");
+        assert_eq!(
+            fs::read(tmp.path().join("settings.unreadable-9-1")).expect("aside"),
+            [0xff, 0xfe, b'\n']
+        );
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn writing_is_atomic_private_and_leaves_no_temp_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("images");
+        write_atomic(&file, "a=1\n").expect("write");
+        write_atomic(&file, "a=2\n").expect("rewrite");
+        assert_eq!(fs::read_to_string(&file).expect("read"), "a=2\n");
+        let mode = fs::metadata(&file).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let names: Vec<_> = fs::read_dir(tmp.path())
+            .expect("ls")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, ["images"]);
+    }
+
+    #[test]
+    fn a_stale_temp_file_with_another_mode_is_replaced_by_a_private_one() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let stale = tmp.path().join(".images.tmp");
+        fs::write(&stale, b"junk").expect("write");
+        fs::set_permissions(&stale, fs::Permissions::from_mode(0o644)).expect("chmod");
+        let file = tmp.path().join("images");
+        write_atomic(&file, "a=1\n").expect("write");
+        assert!(!stale.exists());
+        let mode = fs::metadata(&file).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn a_write_into_a_missing_directory_fails_and_names_the_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("gone/images");
+        let err = write_atomic(&file, "a=1\n").expect_err("must fail");
+        assert!(err.to_string().contains("gone"), "{err}");
+    }
+}

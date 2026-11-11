@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use chonkfs_registry::entry::logs_dir_in;
 
+use crate::state;
+
 /// The argument the login item passes: the App was started by logging in, not
 /// by the user.
 pub const LOGIN_ARG: &str = "--login";
@@ -67,10 +69,10 @@ impl Paths {
     /// The paths under `home`.
     #[must_use]
     pub fn in_home(home: &Path) -> Paths {
-        let state_dir = home.join("Library/Application Support/chonkfs/app");
+        let state_dir = state::state_dir(home);
         let logs_dir = logs_dir_in(home);
         Paths {
-            lock_file: state_dir.join("lock"),
+            lock_file: state::lock_path(home),
             log_file: logs_dir.join(LOG_FILE_NAME),
             state_dir,
             logs_dir,

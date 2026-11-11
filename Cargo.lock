@@ -698,6 +698,7 @@ dependencies = [
  "objc2-uniform-type-identifiers 0.3.2",
  "png",
  "pollster",
+ "proptest",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
