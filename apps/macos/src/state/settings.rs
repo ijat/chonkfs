@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use chonkfs_registry::kv;
 
-use super::{WriteError, absolute_path, path_text, read_text, write_atomic};
+use super::{FILE_MODE, WriteError, absolute_path, path_text, read_text, write_atomic};
 
 const DEFAULT_FOLDER: &str = "default_folder";
 
@@ -68,7 +68,7 @@ impl Settings {
     /// # Errors
     /// [`WriteError`] when it can't be encoded or written.
     pub fn save(&self, path: &Path) -> Result<(), WriteError> {
-        write_atomic(path, &self.encode()?)
+        write_atomic(path, &self.encode()?, FILE_MODE)
     }
 }
 

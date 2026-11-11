@@ -14,9 +14,9 @@
 //!
 //! Nothing here reads the environment; callers hand in `home` and the time.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub mod images;
@@ -27,7 +27,7 @@ pub mod settings;
 pub const MAX_BYTES: usize = 1024 * 1024;
 
 /// The mode of the App's files (D47).
-const FILE_MODE: u32 = 0o600;
+pub(crate) const FILE_MODE: u32 = 0o600;
 
 /// `<home>/Library/Application Support/chonkfs/app`: the App's state
 /// directory, beside the CLI's registry.
@@ -149,10 +149,10 @@ fn set_aside(path: &Path, now: u64) {
     tracing::warn!(path = %path.display(), "no free name to set the state file aside");
 }
 
-/// Replaces `path` with `text`: a temp file in the same directory (mode 0600),
-/// then a rename. The directory must exist. A failure leaves the old file and
-/// no temp file.
-pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<(), WriteError> {
+/// Replaces `path` with `text`: a temp file in the same directory with the
+/// given `mode` (not narrowed by the umask), then a rename. The directory must
+/// exist. A failure leaves the old file and no temp file.
+pub(crate) fn write_atomic(path: &Path, text: &str, mode: u32) -> Result<(), WriteError> {
     let io_err = |what, p: &Path, source| WriteError::Io {
         what,
         path: p.display().to_string(),
@@ -173,10 +173,11 @@ pub(crate) fn write_atomic(path: &Path, text: &str) -> Result<(), WriteError> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(FILE_MODE)
+            .mode(mode)
             .open(&tmp)
             .map_err(|e| io_err("write", &tmp, e))?;
-        file.write_all(text.as_bytes())
+        file.set_permissions(Permissions::from_mode(mode))
+            .and_then(|()| file.write_all(text.as_bytes()))
             .and_then(|()| file.sync_all())
             .map_err(|e| io_err("write", &tmp, e))
     })();
@@ -217,8 +218,6 @@ pub(crate) fn absolute_path(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
     #[test]
@@ -290,8 +289,8 @@ mod tests {
     fn writing_is_atomic_private_and_leaves_no_temp_file() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let file = tmp.path().join("images");
-        write_atomic(&file, "a=1\n").expect("write");
-        write_atomic(&file, "a=2\n").expect("rewrite");
+        write_atomic(&file, "a=1\n", FILE_MODE).expect("write");
+        write_atomic(&file, "a=2\n", FILE_MODE).expect("rewrite");
         assert_eq!(fs::read_to_string(&file).expect("read"), "a=2\n");
         let mode = fs::metadata(&file).expect("meta").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
@@ -309,17 +308,26 @@ mod tests {
         fs::write(&stale, b"junk").expect("write");
         fs::set_permissions(&stale, fs::Permissions::from_mode(0o644)).expect("chmod");
         let file = tmp.path().join("images");
-        write_atomic(&file, "a=1\n").expect("write");
+        write_atomic(&file, "a=1\n", FILE_MODE).expect("write");
         assert!(!stale.exists());
         let mode = fs::metadata(&file).expect("meta").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }
 
     #[test]
+    fn the_mode_is_the_one_asked_for_whatever_the_umask() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("agent.plist");
+        write_atomic(&file, "x", 0o644).expect("write");
+        let mode = fs::metadata(&file).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+    }
+
+    #[test]
     fn a_write_into_a_missing_directory_fails_and_names_the_file() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let file = tmp.path().join("gone/images");
-        let err = write_atomic(&file, "a=1\n").expect_err("must fail");
+        let err = write_atomic(&file, "a=1\n", FILE_MODE).expect_err("must fail");
         assert!(err.to_string().contains("gone"), "{err}");
     }
 }

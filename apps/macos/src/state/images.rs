@@ -12,7 +12,7 @@ use chonkfs_registry::figures;
 use chonkfs_registry::kv::{self, Fields};
 use chonkfs_registry::status::key::{IMAGE_BYTES, LOGICAL_BYTES, TOTALS_AT};
 
-use super::{WriteError, absolute_path, path_text, read_text, write_atomic};
+use super::{FILE_MODE, WriteError, absolute_path, path_text, read_text, write_atomic};
 use crate::mountpoint::default_target;
 
 /// How many images without Mount at start or a location of their own are kept
@@ -268,7 +268,7 @@ impl Images {
     /// [`WriteError`] when it can't be encoded or written.
     pub fn save(&mut self, path: &Path) -> Result<(), WriteError> {
         self.apply_list_rule();
-        write_atomic(path, &self.encode()?)
+        write_atomic(path, &self.encode()?, FILE_MODE)
     }
 
     /// The list rule (D22): keep every record with Mount at start on or a
