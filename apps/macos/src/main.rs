@@ -1,5 +1,7 @@
 //! The `chonkfs-app` executable: the process `chonkfs.app` runs.
 
+#![deny(unsafe_code)]
+
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
     match start() {

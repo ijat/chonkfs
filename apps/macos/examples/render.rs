@@ -3,6 +3,8 @@
 //! menu-bar glyph forms at 1x and 2x (`glyph-<form>@<n>x.png`). Later steps add
 //! the surfaces.
 
+#![deny(unsafe_code)]
+
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
     use chonkfs_app::glyph::{self, GlyphForm, Ink};
