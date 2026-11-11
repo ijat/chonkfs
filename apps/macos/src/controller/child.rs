@@ -1,0 +1,419 @@
+//! One child process, run without ever waiting on it (C2 rev 1, D32, D33).
+//!
+//! A `chonkfs` child can block in the kernel for as long as a dead mount
+//! lasts, and a process in that state ignores every signal. So a child is never
+//! killed and never `wait()`ed: [`run`] polls it with `try_wait` up to its
+//! bound, and a child still running then is handed back as abandoned, for the
+//! controller to reap with `try_wait` whenever it ends. Its pipes are drained
+//! on their own threads, so a child that writes a lot never blocks on a full
+//! pipe and nobody blocks reading one.
+//!
+//! [`run`] itself blocks for up to its bound: it runs on a worker thread,
+//! never on the controller's.
+
+use std::ffi::OsStr;
+use std::io::{ErrorKind, Read};
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use chonkfs_registry::PREFLIGHT_TIMEOUT_VAR;
+
+/// Opens Finder windows and URLs (D42): a child, so a dead mount point can
+/// hang it but never the App.
+pub(crate) const OPEN: &str = "/usr/bin/open";
+
+/// How often a running child is asked whether it has ended.
+const POLL_EVERY: Duration = Duration::from_millis(20);
+/// How long, after the child ended, its stderr gets to reach end of file. The
+/// pipes close with the child unless something it started kept them; the
+/// mount daemon doesn't (`chonkfs-cli/src/mount.rs`: its stdin is null, its
+/// stdout a pipe to the CLI, its stderr the log file).
+const READER_GRACE: Duration = Duration::from_millis(500);
+/// The longest line kept from a child's stderr, in characters.
+const MAX_LINE_CHARS: usize = 512;
+/// The most bytes of one line buffered before the rest of it is dropped.
+const MAX_LINE_BYTES: usize = 4 * MAX_LINE_CHARS;
+
+/// What a child said on stderr: its first and last non-empty lines.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Said {
+    /// The first non-empty line (the setup check shows it: dyld's complaint
+    /// comes first).
+    pub first: Option<String>,
+    /// The last non-empty line (the CLI's error comes last).
+    pub last: Option<String>,
+}
+
+/// How a child ended, as far as the App waited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Exit {
+    /// It exited with this status code.
+    Code {
+        /// The exit status.
+        code: i32,
+        /// Its stderr.
+        said: Said,
+    },
+    /// A signal ended it.
+    Signal {
+        /// The signal number.
+        signal: i32,
+        /// Its stderr.
+        said: Said,
+    },
+    /// It was still running at the bound and was abandoned.
+    NoAnswer,
+    /// It couldn't be started.
+    SpawnFailed(String),
+}
+
+impl Exit {
+    /// The stderr of a child that ended.
+    pub(crate) fn said(&self) -> Option<&Said> {
+        match self {
+            Exit::Code { said, .. } | Exit::Signal { said, .. } => Some(said),
+            Exit::NoAnswer | Exit::SpawnFailed(_) => None,
+        }
+    }
+}
+
+/// What [`run`] found, and the child when it was abandoned.
+#[derive(Debug)]
+pub(crate) struct Ran {
+    /// How it ended.
+    pub exit: Exit,
+    /// The child, still running, when the bound passed (or it couldn't be
+    /// watched): whoever gets this must reap it with `try_wait`.
+    pub abandoned: Option<Child>,
+}
+
+/// A `chonkfs` child: `args`, then `--` and `paths` (D32: a path that starts
+/// with `-` is never taken for an option), with the CLI's own preflight
+/// deadline (D33: the variable removed), `HOME` set, stdin null and both
+/// outputs piped.
+///
+/// # Errors
+/// When a path isn't absolute: the App passes absolute paths only (a relative
+/// one would resolve against `/` under LaunchServices).
+pub(crate) fn cli(
+    program: &Path,
+    home: &Path,
+    args: &[&str],
+    paths: &[&Path],
+) -> Result<Command, String> {
+    if let Some(p) = paths.iter().find(|p| !p.is_absolute()) {
+        return Err(format!("{} isn't an absolute path", p.display()));
+    }
+    let mut cmd = base(program, home);
+    cmd.args(args);
+    if !paths.is_empty() {
+        cmd.arg("--").args(paths);
+    }
+    Ok(cmd)
+}
+
+/// `/usr/bin/open <target>` (D42), set up like a CLI child. `target` is an
+/// absolute path or a URL, so it can't be read as an option.
+pub(crate) fn open(home: &Path, target: &OsStr) -> Command {
+    let mut cmd = base(Path::new(OPEN), home);
+    cmd.arg(target);
+    cmd
+}
+
+fn base(program: &Path, home: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_remove(PREFLIGHT_TIMEOUT_VAR)
+        .env("HOME", home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+/// Starts `cmd` and polls it until it ends or `bound` passes. Blocks the
+/// calling (worker) thread for at most `bound` plus [`READER_GRACE`].
+pub(crate) fn run(mut cmd: Command, bound: Duration) -> Ran {
+    let started = Instant::now();
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            return Ran {
+                exit: Exit::SpawnFailed(e.to_string()),
+                abandoned: None,
+            };
+        }
+    };
+    if let Some(out) = child.stdout.take() {
+        drain(out, None);
+    }
+    let said = Arc::new(Mutex::new(Said::default()));
+    let (eof_tx, eof_rx) = mpsc::channel::<()>();
+    if let Some(err) = child.stderr.take() {
+        drain(err, Some((Arc::clone(&said), eof_tx)));
+    }
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // Disconnected (end of file) or the grace ran out: either way
+                // what was read so far is what it said.
+                let _ = eof_rx.recv_timeout(READER_GRACE);
+                let said = match said.lock() {
+                    Ok(said) => said.clone(),
+                    Err(poisoned) => poisoned.into_inner().clone(),
+                };
+                return Ran {
+                    exit: exit_of(status, said),
+                    abandoned: None,
+                };
+            }
+            Ok(None) if started.elapsed() >= bound => {
+                return Ran {
+                    exit: Exit::NoAnswer,
+                    abandoned: Some(child),
+                };
+            }
+            Ok(None) => thread::sleep(POLL_EVERY),
+            Err(e) => {
+                tracing::warn!(error = %e, "can't watch a child; abandoning it");
+                return Ran {
+                    exit: Exit::NoAnswer,
+                    abandoned: Some(child),
+                };
+            }
+        }
+    }
+}
+
+fn exit_of(status: ExitStatus, said: Said) -> Exit {
+    match (status.code(), status.signal()) {
+        (Some(code), _) => Exit::Code { code, said },
+        (None, Some(signal)) => Exit::Signal { signal, said },
+        // Neither: not possible on Unix; read as a failure.
+        (None, None) => Exit::Code { code: -1, said },
+    }
+}
+
+/// Keeps only the abandoned children that are still running: one that has
+/// ended is reaped by its `try_wait` (no zombie left). One that can't be asked
+/// any more (already reaped) is dropped. Never blocks.
+pub(crate) fn reap(abandoned: &mut Vec<Child>) {
+    abandoned.retain_mut(|child| match child.try_wait() {
+        Ok(None) => true,
+        Ok(Some(status)) => {
+            tracing::info!(pid = child.id(), %status, "an abandoned child ended");
+            false
+        }
+        Err(e) => {
+            tracing::warn!(pid = child.id(), error = %e, "an abandoned child can't be asked");
+            false
+        }
+    });
+}
+
+/// Reads `pipe` to its end on its own thread; with a sink, notes the first and
+/// last non-empty lines and drops the sender at the end.
+fn drain<R: Read + Send + 'static>(pipe: R, sink: Option<(Arc<Mutex<Said>>, mpsc::Sender<()>)>) {
+    let spawned = thread::Builder::new()
+        .name("chonkfs-app-pipe".into())
+        .spawn(move || read_lines(pipe, sink));
+    if let Err(e) = spawned {
+        // The pipe end went with the closure: the child gets EPIPE on its
+        // next write, and its output is lost.
+        tracing::warn!(error = %e, "can't start a pipe reader");
+    }
+}
+
+fn read_lines<R: Read>(mut pipe: R, sink: Option<(Arc<Mutex<Said>>, mpsc::Sender<()>)>) {
+    let said = sink.as_ref().map(|(said, _)| said);
+    let mut buf = [0u8; 4096];
+    let mut line = Vec::new();
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                for &b in &buf[..n] {
+                    if b == b'\n' {
+                        note(said, &line);
+                        line.clear();
+                    } else if line.len() < MAX_LINE_BYTES {
+                        line.push(b);
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    note(said, &line);
+}
+
+fn note(said: Option<&Arc<Mutex<Said>>>, line: &[u8]) {
+    let Some(said) = said else { return };
+    let text = String::from_utf8_lossy(line);
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let text: String = text.chars().take(MAX_LINE_CHARS).collect();
+    let mut said = match said.lock() {
+        Ok(said) => said,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if said.first.is_none() {
+        said.first = Some(text.clone());
+    }
+    said.last = Some(text);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn sh(script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    #[test]
+    fn the_builder_puts_double_dash_before_the_paths_and_fixes_the_environment() {
+        let cmd = cli(
+            Path::new("/app/chonkfs"),
+            Path::new("/h"),
+            &["mount"],
+            &[Path::new("/i/-x.chonk"), Path::new("/m")],
+        )
+        .expect("absolute");
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(args, ["mount", "--", "/i/-x.chonk", "/m"]);
+        assert_eq!(cmd.get_program(), "/app/chonkfs");
+        let envs: Vec<(OsString, Option<OsString>)> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_owned(), v.map(OsStr::to_owned)))
+            .collect();
+        assert!(
+            envs.contains(&(PREFLIGHT_TIMEOUT_VAR.into(), None)),
+            "the preflight variable is removed"
+        );
+        assert!(envs.contains(&("HOME".into(), Some("/h".into()))));
+        assert_eq!(envs.len(), 2, "nothing else is set or removed");
+    }
+
+    #[test]
+    fn a_call_without_paths_has_no_double_dash() {
+        let cmd = cli(Path::new("/c"), Path::new("/h"), &["--version"], &[]).expect("ok");
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(args, ["--version"]);
+    }
+
+    #[test]
+    fn a_relative_path_is_refused_before_anything_runs() {
+        let err = cli(
+            Path::new("/c"),
+            Path::new("/h"),
+            &["eject"],
+            &[Path::new("mnt")],
+        )
+        .expect_err("relative");
+        assert!(err.contains("mnt"), "{err}");
+    }
+
+    #[test]
+    fn open_passes_its_target_alone() {
+        let cmd = open(Path::new("/h"), OsStr::new("/Volumes/a"));
+        assert_eq!(cmd.get_program(), OPEN);
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(args, ["/Volumes/a"]);
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == PREFLIGHT_TIMEOUT_VAR && v.is_none())
+        );
+    }
+
+    #[test]
+    fn exit_codes_signals_and_the_lines_said_are_reported() {
+        let r = run(
+            sh("echo first >&2; echo; echo 'chonkfs: last' >&2; exit 2"),
+            Duration::from_secs(5),
+        );
+        assert!(r.abandoned.is_none());
+        assert_eq!(
+            r.exit,
+            Exit::Code {
+                code: 2,
+                said: Said {
+                    first: Some("first".into()),
+                    last: Some("chonkfs: last".into()),
+                },
+            }
+        );
+        let r = run(sh("kill -ABRT $$"), Duration::from_secs(5));
+        assert!(
+            matches!(r.exit, Exit::Signal { signal: 6, .. }),
+            "{:?}",
+            r.exit
+        );
+        let r = run(
+            Command::new(PathBuf::from("/nonexistent/chonkfs")),
+            Duration::from_secs(1),
+        );
+        assert!(matches!(r.exit, Exit::SpawnFailed(_)), "{:?}", r.exit);
+    }
+
+    #[test]
+    fn a_long_line_is_cut_and_a_flood_of_output_doesnt_block_the_child() {
+        let r = run(
+            sh(
+                "head -c 300000 /dev/zero | tr '\\0' x; head -c 300000 /dev/zero | tr '\\0' y >&2; exit 0",
+            ),
+            Duration::from_secs(10),
+        );
+        let said = r.exit.said().expect("ended").clone();
+        let last = said.last.expect("a line");
+        assert_eq!(last.chars().count(), MAX_LINE_CHARS);
+        assert!(last.chars().all(|c| c == 'y'));
+    }
+
+    #[test]
+    fn a_child_still_running_at_the_bound_is_abandoned_and_reaped_once_it_ends() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let flag = dir.path().join("flag");
+        std::fs::write(&flag, b"").expect("flag");
+        let script = format!(
+            "while [ -e '{}' ]; do sleep 0.05; done; exit 0",
+            flag.display()
+        );
+        let started = Instant::now();
+        let r = run(sh(&script), Duration::from_millis(200));
+        assert_eq!(r.exit, Exit::NoAnswer);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let mut abandoned: Vec<Child> = r.abandoned.into_iter().collect();
+        assert_eq!(abandoned.len(), 1);
+        let pid = abandoned[0].id();
+        reap(&mut abandoned);
+        assert_eq!(abandoned.len(), 1, "still running: kept");
+        std::fs::remove_file(&flag).expect("release");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !abandoned.is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+            reap(&mut abandoned);
+        }
+        assert!(abandoned.is_empty(), "reaped after its flag went");
+        // Reaped, not a zombie: the pid no longer names our child.
+        let mut probe = Command::new("/bin/sh");
+        probe.arg("-c").arg(format!("kill -0 {pid} 2>/dev/null"));
+        let alive = probe.status().expect("probe").success();
+        assert!(!alive, "pid {pid} is gone");
+    }
+}

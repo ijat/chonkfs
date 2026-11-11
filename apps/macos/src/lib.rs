@@ -1,7 +1,7 @@
 //! chonkfs.app: mounts `.chonk` images by driving the bundled `chonkfs` CLI.
 //!
 //! The crate is split so that what can be tested without a window is: `config`,
-//! `glyph`, `login`, `model`, `mountpoint` and `state` are plain Rust and build
+//! `controller`, `glyph`, `login`, `model`, `mountpoint` and `state` are plain Rust and build
 //! on every platform; `logging` and `ui` need macOS (the GUI toolkit and AppKit) and are compiled there only.
 //! `appkit`, the AppKit glue (macOS only), is the one module allowed to hold
 //! FFI code; the crate root forbids it everywhere else.
@@ -9,6 +9,7 @@
 #![deny(unsafe_code)]
 
 pub mod config;
+pub mod controller;
 pub mod glyph;
 pub mod login;
 pub mod model;

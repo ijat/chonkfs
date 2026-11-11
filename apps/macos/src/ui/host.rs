@@ -4,14 +4,15 @@
 //! it never takes the front from the user's app. Its first window is the
 //! popover a click on the status item opens. The main thread only draws and
 //! routes events: it never reads a file, stats a path or waits on a child (a
-//! volume that has gone away would hang it; the controller, step 8, does that
-//! work elsewhere).
+//! volume that has gone away would hang it); the [controller] does that work
+//! on its own threads and posts snapshots back as [`AppEvent::Snapshot`].
 //!
 //! The shape follows the toolkit gallery's tray host (luneui-rs v0.5.0
 //! `apps/gallery/src/popover.rs`): the item and its click rules, one hidden
 //! popover window made on the app's one `Gpu` and `TextCache`, placement from
 //! the item's rect, and the surface hidden on focus loss.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -44,7 +45,8 @@ use winit::window::{Window, WindowId};
 use super::render::{BLUR_SATURATION, BLUR_SIGMA};
 use super::{AppEvent, fonts};
 use crate::appkit;
-use crate::config::Launch;
+use crate::config::{Launch, Paths};
+use crate::controller::{self, Config, Controller, Limits};
 use crate::glyph::{self, GlyphForm, Ink};
 
 /// Why the host stopped with an error.
@@ -97,16 +99,49 @@ pub fn run(launch: &Launch) -> Result<(), HostError> {
     set_event_handler(move |event| {
         let _ = proxy.send_event(AppEvent::Tray(event));
     });
+    let proxy = event_loop.create_proxy();
+    let controller = Controller::start(
+        controller_config(launch)?,
+        Box::new(move |snapshot| {
+            let _ = proxy.send_event(AppEvent::Snapshot(snapshot));
+        }),
+    );
     let mut app = App {
         running: None,
         login: launch.login,
         start: Instant::now(),
         failure: None,
+        controller,
     };
     event_loop
         .run_app(&mut app)
         .map_err(|e| HostError::EventLoop(e.to_string()))?;
     app.failure.map_or(Ok(()), |e| Err(HostError::Setup(e)))
+}
+
+/// The controller's configuration for this process: the CLI beside the App's
+/// own executable (D35), the user's home, the running bundle and the system's
+/// temp folder for the setup trial.
+fn controller_config(launch: &Launch) -> Result<Config, HostError> {
+    let home = std::env::var_os("HOME");
+    // Checked the same way as the App's own paths (main already did).
+    Paths::from_home(home.clone()).map_err(|e| HostError::Setup(e.to_string()))?;
+    let cli = match std::env::current_exe() {
+        Ok(exe) => controller::cli_beside(&exe),
+        Err(e) => {
+            // An empty path can't be run: the setup shows the CLI missing.
+            tracing::error!(error = %e, "can't tell where the App runs from");
+            PathBuf::new()
+        }
+    };
+    Ok(Config {
+        cli,
+        home: home.map(PathBuf::from).unwrap_or_default(),
+        login: launch.login,
+        bundle: appkit::bundle_path(),
+        trial_root: std::env::temp_dir(),
+        limits: Limits::default(),
+    })
 }
 
 /// The GPU and the text cache every window of the App draws with.
@@ -132,6 +167,8 @@ struct App {
     start: Instant,
     /// Why the loop was stopped from inside, when it was.
     failure: Option<String>,
+    /// Does everything but drawing; stopped (bounded) when the loop exits.
+    controller: Controller,
 }
 
 impl App {
@@ -210,6 +247,16 @@ impl ApplicationHandler<AppEvent> for App {
                 tracing::info!(?kind, picked = path.is_some(), "panel closed");
                 return;
             }
+            // The surfaces (steps 10-12) draw it.
+            AppEvent::Snapshot(snapshot) => {
+                tracing::debug!(
+                    rows = snapshot.rows.len(),
+                    mounted = snapshot.menu.mounted,
+                    setup = ?snapshot.setup,
+                    "snapshot"
+                );
+                return;
+            }
         };
         let now = self.start.elapsed();
         let Some(r) = &mut self.running else { return };
@@ -234,8 +281,12 @@ impl ApplicationHandler<AppEvent> for App {
         self.set_flow(event_loop, surface);
     }
 
-    /// The loop is done: the window goes through its guard, then the item.
+    /// The loop is done: the controller saves the last figures (bounded), the
+    /// window goes through its guard, then the item.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if !self.controller.shutdown() {
+            tracing::warn!("the controller didn't stop in time");
+        }
         self.running = None;
     }
 
