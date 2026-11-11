@@ -1,5 +1,7 @@
 # STATE — resume here
 
+**2026-11-11: program `chonkfs/app-split` (App, then Split images) is paused by the user.** Roadmap approved (rev 1; D13 = A, refuse half-synced copies; Mount at start uses the toolkit's switch). M1 (App) detail plan written: `~/.claude/orch-data/tasks/chonkfs/app-split/m01-app/plan.md` (14 S/M steps, plan-check OK), not yet approved by the orchestrator; no code written. Worktree `.claude/worktrees/orch-app-split` (branch `orch/app-split` at 9d181d7). Resume: "resume" → `orch current`.
+
 _Last updated: 2026-11-08. **M5 M2 (recovery data) and M3 (repair: `scrub`, read-path self-heal, `rollback`) are merged into `main` (0e9a7d6, `--no-ff`, not pushed).** Gate at the tip 382630c: fmt and clippy clean, `cargo test --workspace` 1010 / 0 / 49 with FUSE, Linux `rust:1.92` stub 1003 / 0 / 3, `crash_squeeze` release 13 / 0, gated mount suites 5 consecutive clean rounds (posix 19, e2e 2, mount 21, smoke 4), code review and security round 7 passed. **Still not measured: step 12, the bench A/B of `create --recovery 0` against the default 5 %** (needs a quiet machine and the user's go; `BENCH_CREATE_ARGS` in `bench/bench.sh`). The macFUSE FSKit extension works again (Q11) even though `pluginkit` doesn't list it. `DECISIONS.md` → "M5 M3" has the decisions, tests, fuzz table and limits._
 
 **Start a session from `~/Projects/chonkfs`** so CLAUDE.md and the project memory load. Nothing is mounted; wedge-2 leftovers stay until the next reboot (see "Shelved: Finder visibility").
