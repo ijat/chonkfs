@@ -427,7 +427,7 @@ pub fn draw(ui: &mut Ui<'_>, sheet: &mut Sheet, progress: &Progress) -> Outcome 
         },
         &DialogOptions {
             width,
-            scrim_blur: false,
+            scrim_blur: true,
             confirm_enabled: enabled,
         },
         &glass,
@@ -449,6 +449,41 @@ pub fn draw(ui: &mut Ui<'_>, sheet: &mut Sheet, progress: &Progress) -> Outcome 
     out
 }
 
+/// The field's placeholder: the default's path and " (default)", whole, in
+/// `width`. The path loses its middle and keeps its last component (step 11's
+/// rule); when even that doesn't fit, the last component is cut at its end
+/// with an ellipsis. " (default)" is always whole.
+pub fn placeholder<H: Copy + PartialEq>(
+    p: &mut lune_ui::paint::Painter<'_, H>,
+    st: lune_ui::text::Style,
+    path: &str,
+    width: f32,
+) -> String {
+    const SUFFIX: &str = " (default)";
+    let place = Place {
+        prefix: String::new(),
+        path: path.to_owned(),
+        suffix: SUFFIX.to_owned(),
+    };
+    let wide =
+        |p: &mut lune_ui::paint::Painter<'_, H>, text: &str| p.measure(&Spec::plain(text, st)).0;
+    let fitted = fit_place(p, st, &place, width);
+    if wide(p, &fitted) <= width {
+        return fitted;
+    }
+    // The last component alone is too long: "…/" and as much of it as fits.
+    let last = path.rsplit('/').next().unwrap_or(path);
+    let chars: Vec<char> = last.chars().collect();
+    for keep in (0..chars.len()).rev() {
+        let head: String = chars[..keep].iter().collect();
+        let line = format!("\u{2026}/{}\u{2026}{SUFFIX}", head.trim_end());
+        if wide(p, &line) <= width {
+            return line;
+        }
+    }
+    format!("\u{2026}{SUFFIX}")
+}
+
 /// The body: the field with Choose…, the note, the Mount at start line.
 /// Returns whether Enter was pressed in the field.
 fn body(ui: &mut Ui<'_>, sheet: &mut Sheet, at: Rect, asks: &mut Vec<Action>) -> bool {
@@ -462,15 +497,10 @@ fn body(ui: &mut Ui<'_>, sheet: &mut Sheet, at: Rect, asks: &mut Vec<Action>) ->
 
     // The placeholder says where the default puts the image; it loses its
     // middle before it is cut.
-    let place = Place {
-        prefix: String::new(),
-        path: sheet.default_path.clone(),
-        suffix: " (default)".to_owned(),
-    };
-    let placeholder = fit_place(
+    let placeholder = placeholder(
         ui.painter(),
         style(t.font_base, 20.0, t.fg_tertiary),
-        &place,
+        &sheet.default_path,
         (control_w - 2.0 * FIELD_INSET).max(0.0),
     );
 
@@ -761,6 +791,40 @@ mod tests {
         assert!(!s.note().1);
         s.choose_location(Path::new("/Volumes/else"));
         assert_eq!(s.location, "/Volumes/else");
+    }
+
+    #[test]
+    fn a_long_placeholder_loses_its_middle_then_its_end_and_keeps_default_whole() {
+        let mut text = crate::ui::fonts::text_cache();
+        let win = Rect::new(0.0, 0.0, 4096.0, 4096.0);
+        let mut p = lune_ui::paint::Painter::<()>::new(2.0, win, &mut text, None, THEME);
+        let st = style(THEME.font_base, 20.0, THEME.fg_tertiary);
+        let choose = button_width_with(&mut p, CHOOSE, &CHOOSE_OPTIONS);
+        let width = 552.0 - GAP - choose - 2.0 * FIELD_INSET;
+        let wide =
+            |p: &mut lune_ui::paint::Painter<'_, ()>, t: &str| p.measure(&Spec::plain(t, st)).0;
+        // S6: the last folder is itself longer than the field.
+        let long = SheetFixture::NoDefault.sheet().default_path;
+        let got = placeholder(&mut p, st, &long, width);
+        assert!(got.ends_with(" (default)"), "{got}");
+        assert!(got.contains('\u{2026}'), "{got}");
+        assert!(
+            wide(&mut p, &got) <= width,
+            "{got} is {}",
+            wide(&mut p, &got)
+        );
+        // A short one is left alone; a long path with a short end loses its middle.
+        assert_eq!(
+            placeholder(&mut p, st, "~/chonk/Photos 2024", width),
+            "~/chonk/Photos 2024 (default)"
+        );
+        let deep = "/Users/me/Documents/Projects/Clients/2019/Archive/Scans/Originals before the restoration/Mount here";
+        let got = placeholder(&mut p, st, deep, width);
+        assert!(
+            got.ends_with("/Mount here (default)") && got.contains("/\u{2026}/"),
+            "{got}"
+        );
+        assert!(wide(&mut p, &got) <= width);
     }
 
     // ---- the drawn sheet (headless frame loop) ----

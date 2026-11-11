@@ -45,6 +45,8 @@ const BUTTON_GAP: f32 = 8.0;
 const PANEL_GAP: f32 = 16.0;
 /// Above the instructions and below their buttons.
 const BLOCK_PAD: f32 = 12.0;
+/// A small button's side padding: its label sits this far inside its rect.
+const BUTTON_PAD: f32 = 12.0;
 /// The instructions' line.
 const PARAGRAPH_LINE: f32 = 20.0;
 
@@ -444,16 +446,24 @@ fn setup(ui: &mut Ui<'_>, at: Rect, setup: &SetupView, out: &mut Vec<Action>) ->
                 Rect::new(x, y, w, h),
             ));
             y += h + BUTTON_GAP;
-            let slot = Rect::new(x, y, w, SMALL_HEIGHT);
+            // The buttons have no fill at rest, so their labels line up with
+            // the paragraph: each rect starts one button padding to the left.
+            let slot = Rect::new(x - BUTTON_PAD, y, w, SMALL_HEIGHT);
             let open_w = small_width(ui, OPEN_SETTINGS, &SMALL);
-            let (_, opened) = button_right(ui, slot, x + open_w, OPEN_SETTINGS, &SMALL, true);
+            let (_, opened) = button_right(ui, slot, slot.x + open_w, OPEN_SETTINGS, &SMALL, true);
             if opened {
                 out.push(Action::OpenUrl(Url::SettingsPane));
             }
             let get = "Get macFUSE";
             let get_w = small_width(ui, get, &SMALL);
-            let (_, got) =
-                button_right(ui, slot, x + open_w + BUTTON_GAP + get_w, get, &SMALL, true);
+            let (_, got) = button_right(
+                ui,
+                slot,
+                slot.x + open_w + BUTTON_GAP + get_w,
+                get,
+                &SMALL,
+                true,
+            );
             if got {
                 out.push(Action::OpenUrl(Url::MacfuseSite));
             }
@@ -883,6 +893,33 @@ mod tests {
         assert!(on, "shown on at once");
         assert!(r.state.shown_start_at_login(true, Duration::from_secs(2)));
         assert!(!r.state.shown_start_at_login(false, Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn the_instruction_buttons_label_lines_up_with_the_paragraph() {
+        for f in SettingsFixture::ALL {
+            if f == SettingsFixture::Ready {
+                continue;
+            }
+            let nodes = Rig::new(f).settle();
+            let paragraph = find(&nodes, Role::StaticText, INSTRUCTIONS).bounds;
+            let first = find(&nodes, Role::Button, OPEN_SETTINGS);
+            // The Open System Settings of the Setup panel is the first one.
+            let first = nodes
+                .iter()
+                .filter(|n| n.role == Role::Button && n.name == OPEN_SETTINGS)
+                .map(|n| n.bounds)
+                .min_by(|a, b| a.y.total_cmp(&b.y))
+                .unwrap_or(first.bounds);
+            assert!(
+                (first.x + BUTTON_PAD - paragraph.x).abs() < 0.5,
+                "{f:?}: label at {}, paragraph at {}",
+                first.x + BUTTON_PAD,
+                paragraph.x
+            );
+            let get = find(&nodes, Role::Button, "Get macFUSE").bounds;
+            assert!((get.x - first.right() - BUTTON_GAP).abs() < 0.5, "{f:?}");
+        }
     }
 
     // ---- fit ----
