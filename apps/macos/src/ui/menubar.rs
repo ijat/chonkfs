@@ -228,7 +228,14 @@ pub fn draw(ui: &mut Ui<'_>, area: Rect, view: &View) -> Frame {
 
 /// Text at `x`, `y` in `style`, cut with an ellipsis to `max_w`, with its
 /// accessible node. Returns the width drawn.
-fn text(ui: &mut Ui<'_>, key: &str, at: (f32, f32), max_w: f32, words: &str, style: Style) -> f32 {
+pub(super) fn text(
+    ui: &mut Ui<'_>,
+    key: &str,
+    at: (f32, f32),
+    max_w: f32,
+    words: &str,
+    style: Style,
+) -> f32 {
     let id = ui.id(key);
     let spec = ui
         .painter()
@@ -244,7 +251,7 @@ fn text(ui: &mut Ui<'_>, key: &str, at: (f32, f32), max_w: f32, words: &str, sty
 }
 
 /// The style of a line of text: `size` on a `line` px line.
-fn style(size: f32, line: f32, color: [u8; 4]) -> Style {
+pub(super) fn style(size: f32, line: f32, color: [u8; 4]) -> Style {
     Style {
         line,
         ..Style::ui(size, color)

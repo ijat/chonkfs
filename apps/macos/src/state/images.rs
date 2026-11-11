@@ -107,6 +107,13 @@ impl ImageRecord {
         })
     }
 
+    /// Whether the App can store this record: every path in it is UTF-8 and
+    /// free of line breaks (D28).
+    #[must_use]
+    pub fn can_be_remembered(&self) -> bool {
+        self.pairs().is_ok()
+    }
+
     /// The pairs of this record, in file order; owned, because numbers are
     /// formatted here.
     fn pairs(&self) -> Result<Vec<(&'static str, String)>, chonkfs_registry::Error> {

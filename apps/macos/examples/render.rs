@@ -3,7 +3,9 @@
 //! the menu-bar glyph forms at 1x and 2x (`glyph-<form>@<n>x.png`). With
 //! `menubar` also the menu bar surface in each fixture state
 //! (`menubar-<fixture>@<n>x.png`) and the three glyph forms on a dark and a
-//! light bar (`glyph-bar-<dark|light>@<n>x.png`).
+//! light bar (`glyph-bar-<dark|light>@<n>x.png`); with `window` the main window
+//! in each fixture state (`window-<fixture>@<n>x.png`) and, at 2x, a crop of
+//! every row of a few of them (`row-<fixture>-<i>@2x.png`).
 //!
 //! OS glass isn't in these renders (P-LIVE-LOOK): the surface is drawn over an
 //! opaque `#1C1C1E` standing in for the material.
@@ -13,9 +15,13 @@
 #[cfg(target_os = "macos")]
 mod pictures {
     use chonkfs_app::glyph::{self, GlyphForm, Ink};
-    use chonkfs_app::ui::fixtures::Fixture;
-    use chonkfs_app::ui::menubar;
-    use chonkfs_app::ui::render::{self, encode_png};
+    use chonkfs_app::ui::fixtures::{Fixture, WindowFixture};
+    use chonkfs_app::ui::render::{self, Located, encode_png};
+    use chonkfs_app::ui::window::{self, Section};
+    use chonkfs_app::ui::{images, menubar};
+    use lune_ui::access::Role;
+    use lune_ui::input::{Event, Modifiers, PointerButton};
+    use lune_ui::paint::Rect;
     use lune_ui::scene::LayerId;
 
     /// The stand-in for the OS material behind the surface.
@@ -102,29 +108,141 @@ mod pictures {
         }
         Ok(())
     }
+
+    /// The fixtures whose rows get a crop each, at 2x.
+    const ROW_CROPS: [WindowFixture; 4] = [
+        WindowFixture::Three,
+        WindowFixture::StartFailed,
+        WindowFixture::LongPaths,
+        WindowFixture::States,
+    ];
+    /// The home folder the fixtures' paths are under.
+    const HOME: &str = "/Users/me";
+    /// Padding around a row crop, in physical pixels at 2x.
+    const CROP_PAD: i64 = 16;
+
+    /// The centre of the first node of `role` named `name`.
+    fn centre_of(nodes: &[Located], role: Role, name: &str) -> Option<(f32, f32)> {
+        nodes
+            .iter()
+            .find(|(r, n, _)| *r == role && n == name)
+            .map(|(_, _, b)| (b.x + b.w / 2.0, b.y + b.h / 2.0))
+    }
+
+    /// A crop of `png` (RGBA, 8 bits) around `rect` (physical pixels), re-encoded.
+    fn crop(png: &[u8], rect: Rect, scale: f32) -> Result<Vec<u8>> {
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info()?;
+        let mut buf = vec![0u8; reader.output_buffer_size().ok_or("a PNG too large")?];
+        let info = reader.next_frame(&mut buf)?;
+        let (w, h) = (i64::from(info.width), i64::from(info.height));
+        let x0 = ((f64::from(rect.x * scale)) as i64 - CROP_PAD).clamp(0, w);
+        let y0 = ((f64::from(rect.y * scale)) as i64 - CROP_PAD).clamp(0, h);
+        let x1 = ((f64::from(rect.right() * scale)) as i64 + CROP_PAD).clamp(0, w);
+        let y1 = ((f64::from(rect.bottom() * scale)) as i64 + CROP_PAD).clamp(0, h);
+        if x1 <= x0 || y1 <= y0 {
+            return Err("the crop is outside the frame".into());
+        }
+        let mut out = Vec::new();
+        for y in y0..y1 {
+            let start = ((y * w + x0) * 4) as usize;
+            let end = ((y * w + x1) * 4) as usize;
+            out.extend_from_slice(&buf[start..end]);
+        }
+        Ok(encode_png(((x1 - x0) as u32, (y1 - y0) as u32), &out)?)
+    }
+
+    pub fn window(dir: &std::path::Path) -> Result<()> {
+        for fixture in WindowFixture::ALL {
+            let size = fixture.size();
+            let view = images::view(&fixture.snapshot(), std::path::Path::new(HOME));
+            for scale in [1u32, 2] {
+                let mut state = window::State::default();
+                if fixture == WindowFixture::Settings {
+                    state.section = Section::Settings;
+                }
+                // The row menu: point at a row's More button, press, release.
+                let mut at = None;
+                let script = |n: u32, nodes: &[Located]| -> Vec<Event> {
+                    if fixture != WindowFixture::RowMenu {
+                        return Vec::new();
+                    }
+                    let pos = |at: &Option<(f32, f32)>| at.unwrap_or((0.0, 0.0));
+                    match n {
+                        2 => {
+                            at = centre_of(nodes, Role::Button, "More for Old laptop backup");
+                            vec![Event::PointerMoved { pos: pos(&at) }]
+                        }
+                        4 | 5 => vec![Event::PointerButton {
+                            pos: pos(&at),
+                            button: PointerButton::Primary,
+                            pressed: n == 4,
+                            modifiers: Modifiers::default(),
+                        }],
+                        _ => Vec::new(),
+                    }
+                };
+                let cap = render::capture(
+                    size,
+                    scale as f32,
+                    |ui| {
+                        let area = ui.painter().window;
+                        ui.painter().on(LayerId::Base);
+                        ui.painter().fill(area, 0.0, BACKDROP);
+                        window::draw(ui, area, &view, &mut state);
+                    },
+                    8,
+                    script,
+                )?;
+                let name = format!("window-{}@{scale}x.png", fixture.name());
+                std::fs::write(dir.join(&name), &cap.png)?;
+                eprintln!("wrote {name}");
+                if scale == 2 && ROW_CROPS.contains(&fixture) {
+                    for (i, item) in view.items.iter().enumerate() {
+                        let row = cap
+                            .nodes
+                            .iter()
+                            .find(|(r, n, b)| *r == Role::Group && *n == item.name && b.h > 60.0)
+                            .map(|(_, _, b)| *b);
+                        let Some(rect) = row else {
+                            eprintln!("no row node for {} in {}", item.name, fixture.name());
+                            continue;
+                        };
+                        let file = format!("row-{}-{i}@2x.png", fixture.name());
+                        match crop(&cap.png, rect, 2.0) {
+                            Ok(bytes) => {
+                                std::fs::write(dir.join(&file), bytes)?;
+                                eprintln!("wrote {file}");
+                            }
+                            Err(e) => eprintln!("{file}: {e}"),
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
     let mut args = std::env::args_os().skip(1);
     let (Some(dir), what, None) = (args.next(), args.next(), args.next()) else {
-        eprintln!("usage: render <dir> [menubar]");
+        eprintln!("usage: render <dir> [menubar|window]");
         return std::process::ExitCode::from(2);
     };
     let dir = std::path::PathBuf::from(dir);
-    let menubar = match what.as_deref().and_then(std::ffi::OsStr::to_str) {
-        None => false,
-        Some("menubar") => true,
-        Some(other) => {
-            eprintln!("render: unknown picture set {other:?} (menubar)");
-            return std::process::ExitCode::from(2);
-        }
-    };
+    let set = what.as_deref().and_then(std::ffi::OsStr::to_str);
+    if !matches!(set, None | Some("menubar" | "window")) {
+        eprintln!("render: unknown picture set {set:?} (menubar, window)");
+        return std::process::ExitCode::from(2);
+    }
     let run = || -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(&dir)?;
         pictures::forms(&dir)?;
-        if menubar {
-            pictures::menubar(&dir)?;
+        match set {
+            Some("menubar") => pictures::menubar(&dir)?,
+            Some("window") => pictures::window(&dir)?,
+            _ => {}
         }
         Ok(())
     };

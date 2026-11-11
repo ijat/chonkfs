@@ -666,13 +666,18 @@ impl State {
                 self.edit_record(&image, |r| r.mount_at_start = on);
             }
             Command::Forget { image } => {
-                if self.images.forget(&image) {
-                    if !matches!(
+                let recorded = self.images.forget(&image);
+                // The row of an image that never had a record is its failure:
+                // Forget dismisses it.
+                if (recorded || self.live_mountpoint(&image).is_none())
+                    && !matches!(
                         self.activity.get(&image),
                         Some(Activity::Waiting | Activity::Mounting | Activity::Ejecting)
-                    ) {
-                        self.activity.remove(&image);
-                    }
+                    )
+                {
+                    self.activity.remove(&image);
+                }
+                if recorded {
                     self.save_images();
                 }
             }
@@ -1669,6 +1674,25 @@ exit 1
         assert_eq!(last_figures.expect("kept").ratio(), Some(4.0));
         let saved = fs::read_to_string(state::images_path(&h.home)).expect("saved");
         assert!(saved.contains("logical_bytes=4000"), "{saved}");
+    }
+
+    #[test]
+    fn an_image_the_app_cannot_remember_shows_its_failure_until_forgotten() {
+        let h = Harness::new(test_limits());
+        let odd = entry::normalize(&h.image("bad\nname")).expect("normalize");
+        h.ctl().send(Command::Mount {
+            image: odd.clone(),
+            open_after: false,
+            remember: None,
+        });
+        let s = h.wait("failed row", |s| {
+            s.rows
+                .iter()
+                .any(|r| matches!(r.state, RowState::Failed { .. }) && !r.remembered)
+        });
+        assert_eq!(s.rows.len(), 1);
+        h.ctl().send(Command::Forget { image: odd });
+        h.wait("row gone", |s| s.rows.is_empty());
     }
 
     #[test]

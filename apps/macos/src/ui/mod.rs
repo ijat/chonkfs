@@ -4,9 +4,11 @@
 pub mod fixtures;
 pub mod fonts;
 pub mod host;
+pub mod images;
 pub mod menubar;
 pub mod render;
 pub mod theme;
+pub mod window;
 pub mod words;
 
 use std::path::PathBuf;

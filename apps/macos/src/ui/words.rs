@@ -157,6 +157,67 @@ pub fn mounted_detail(state: &RowState) -> Option<Line> {
     })
 }
 
+/// What a row of the window's Images list says about its state, in one line
+/// (the line may wrap in the list; the words are the same).
+///
+/// A line in a tone is drawn whole in it; the words carry the meaning.
+#[must_use]
+pub fn row_state(state: &RowState) -> Line {
+    match state {
+        RowState::Mounted { eject, .. } => {
+            if let Some(note) = eject {
+                return match note {
+                    EjectNote::Busy(_) => Line::toned(
+                        "Still in use: close its files, then eject again",
+                        Tone::Warn,
+                    ),
+                    EjectNote::Failed(line) => {
+                        Line::toned(format!("Didn't eject: {line}"), Tone::Err)
+                    }
+                    EjectNote::NoAnswer => Line::toned("Eject didn't respond", Tone::Warn),
+                };
+            }
+            match mounted_detail(state) {
+                Some(Line { text, tone }) => Line {
+                    text: format!("Mounted \u{b7} {text}"),
+                    tone,
+                },
+                None => Line::plain("Mounted"),
+            }
+        }
+        RowState::NotMounted { last_figures } => {
+            let known = last_figures
+                .filter(|t| t.logical_bytes == 0 || t.image_bytes > 0)
+                .map(|t| format!(" \u{b7} {} when last mounted", ratio(&t)));
+            Line::plain(format!("Not mounted{}", known.unwrap_or_default()))
+        }
+        RowState::Waiting => Line::plain("Waiting to mount"),
+        RowState::Mounting => Line::plain("Mounting\u{2026}"),
+        RowState::Ejecting => Line::plain("Ejecting\u{2026}"),
+        RowState::Failed { line, at_start } => Line::toned(
+            format!(
+                "Didn't mount{}: {line}",
+                if *at_start { " at start" } else { "" }
+            ),
+            Tone::Err,
+        ),
+        RowState::Unconfirmed { line, at_start } => Line::toned(
+            format!(
+                "Mount{} not confirmed: {line}",
+                if *at_start { " at start" } else { "" }
+            ),
+            Tone::Warn,
+        ),
+        RowState::NoAnswer { at_start } => Line::toned(
+            format!(
+                "Didn't respond{}, so chonkfs won't try again now. Quit and reopen chonkfs to try again.",
+                if *at_start { " at start" } else { "" }
+            ),
+            Tone::Warn,
+        ),
+    }
+}
+
 /// The one line of the menu bar surface that opens the window: the sentence of
 /// the only item, or "<n> things need a look". `None` when nothing needs it.
 #[must_use]
@@ -238,5 +299,81 @@ mod tests {
             header_status(&menu(5, 41_000_000_000)),
             "5 mounted \u{b7} 41 GB saved"
         );
+    }
+
+    #[test]
+    fn the_windows_state_lines() {
+        use crate::model::{EjectNote, RowState};
+        let t = |l, i| Totals {
+            logical_bytes: l,
+            image_bytes: i,
+            at: None,
+        };
+        let mounted = |eject, stale| RowState::Mounted {
+            at: "/m".into(),
+            figures: Some(t(3_200, 1_000)),
+            squeeze: None,
+            stale,
+            healed: 0,
+            degraded: 0,
+            eject,
+        };
+        assert_eq!(
+            row_state(&mounted(None, false)).text,
+            "Mounted \u{b7} 3.2\u{d7} smaller"
+        );
+        assert_eq!(
+            row_state(&mounted(None, true)),
+            Line::toned("Mounted \u{b7} status not updating", Tone::Warn)
+        );
+        assert_eq!(
+            row_state(&mounted(Some(EjectNote::Busy("x".into())), false)),
+            Line::toned(
+                "Still in use: close its files, then eject again",
+                Tone::Warn
+            )
+        );
+        assert_eq!(
+            row_state(&mounted(Some(EjectNote::Failed("busy".into())), false)),
+            Line::toned("Didn't eject: busy", Tone::Err)
+        );
+        assert_eq!(
+            row_state(&mounted(Some(EjectNote::NoAnswer), false)),
+            Line::toned("Eject didn't respond", Tone::Warn)
+        );
+        let last = |l, i| RowState::NotMounted {
+            last_figures: Some(t(l, i)),
+        };
+        assert_eq!(
+            row_state(&last(3_100, 1_000)).text,
+            "Not mounted \u{b7} 3.1\u{d7} smaller when last mounted"
+        );
+        assert_eq!(row_state(&last(5, 0)).text, "Not mounted");
+        assert_eq!(
+            row_state(&RowState::NotMounted { last_figures: None }).text,
+            "Not mounted"
+        );
+        assert_eq!(row_state(&RowState::Waiting).text, "Waiting to mount");
+        assert_eq!(
+            row_state(&RowState::Failed {
+                line: "no".into(),
+                at_start: true
+            }),
+            Line::toned("Didn't mount at start: no", Tone::Err)
+        );
+        assert_eq!(
+            row_state(&RowState::Unconfirmed {
+                line: "?".into(),
+                at_start: false
+            }),
+            Line::toned("Mount not confirmed: ?", Tone::Warn)
+        );
+        let gone = row_state(&RowState::NoAnswer { at_start: true });
+        assert!(
+            gone.text
+                .starts_with("Didn't respond at start, so chonkfs won't try again now.")
+        );
+        assert!(gone.text.ends_with("Quit and reopen chonkfs to try again."));
+        assert_eq!(gone.tone, Some(Tone::Warn));
     }
 }

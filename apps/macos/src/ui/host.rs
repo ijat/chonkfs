@@ -1,8 +1,12 @@
-//! The event loop, the status item and the window its surface fills.
+//! The event loop, the status item, the window its surface fills and the main
+//! window.
 //!
 //! The App starts as an accessory: no Dock icon, no menu bar of its own, and
 //! it never takes the front from the user's app. Its first window is the
-//! popover a click on the status item opens. The main thread only draws and
+//! popover a click on the status item opens. The main window (D20) opens on a
+//! manual launch, a reopen or "Open chonkfs…"; while it is open the App is a
+//! regular app (Dock, Cmd-Tab), and closing it makes the App an accessory
+//! again without quitting. The main thread only draws and
 //! routes events: it never reads a file, stats a path or waits on a child (a
 //! volume that has gone away would hang it); the [controller] does that work
 //! on its own threads and posts snapshots back as [`AppEvent::Snapshot`].
@@ -32,19 +36,21 @@ use lune_ui::tray::{
     TrayToggle, bar_from_tray, place_surface, set_event_handler, tray_surface,
 };
 use lune_ui::ui::{FrameConfig, Ui, UiStore};
-use lune_ui::window::popover_attributes;
+use lune_ui::window::{glass_attributes, popover_attributes};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
-use winit::event::{StartCause, WindowEvent};
+use winit::event::{ElementState, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, ModifiersState};
 use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 use winit::window::{Window, WindowId};
 
 use super::menubar::{self, Action};
 use super::render::{BLUR_SATURATION, BLUR_SIGMA};
 use super::theme::{MATERIAL, THEME};
-use super::{AppEvent, fonts};
-use crate::appkit;
+use super::window::{self, Routing, Trigger};
+use super::{AppEvent, fonts, images};
+use crate::appkit::{self, Choice, FolderPurpose};
 use crate::config::{Launch, Paths};
 use crate::controller::{self, Command, Config, Controller, Limits};
 use crate::glyph::{self, GlyphForm, Ink};
@@ -110,11 +116,18 @@ pub fn run(launch: &Launch) -> Result<(), HostError> {
         running: None,
         login: launch.login,
         asked_mount_at_start: false,
+        waiting_open: Vec::new(),
+        panel_open: false,
+        location_for: None,
+        home: std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default(),
         start: Instant::now(),
         failure: None,
         controller,
         proxy: event_loop.create_proxy(),
         view: menubar::view(&snapshot),
+        images_view: images::View::loading(),
         snapshot,
     };
     event_loop
@@ -171,8 +184,9 @@ struct Renderer {
 
 /// Everything that exists once the event loop is running.
 struct Running {
-    // Fields drop in this order: the window and its surface first, then the
+    // Fields drop in this order: the windows and their surfaces first, then the
     // status item, then the GPU they draw on.
+    main: Option<MainWindow>,
     popover: Popover,
     status: StatusItem,
     renderer: Renderer,
@@ -184,8 +198,19 @@ struct App {
     /// once (its [`Config::login`]); the main window never opens by itself
     /// (D20).
     login: bool,
-    /// Mount at start has been asked for (once, after the first snapshot).
+    /// Mount at start has been asked for (once, after the first snapshot):
+    /// the snapshot has arrived and the App knows its images.
     asked_mount_at_start: bool,
+    /// Files Finder asked to open before the first snapshot: whether they are
+    /// known images isn't decidable until it arrives.
+    waiting_open: Vec<PathBuf>,
+    /// An open panel is on screen: a second request is ignored, and its answer
+    /// is the one the pending request asked for.
+    panel_open: bool,
+    /// The image whose location the folder panel is choosing.
+    location_for: Option<PathBuf>,
+    /// The user's home folder, shown as `~` in paths.
+    home: PathBuf,
     /// The app's time origin: frames get the time since it.
     start: Instant,
     /// Why the loop was stopped from inside, when it was.
@@ -199,6 +224,8 @@ struct App {
     snapshot: Arc<Snapshot>,
     /// What the menu bar surface says for it.
     view: menubar::View,
+    /// What the main window's Images section says for it.
+    images_view: images::View,
 }
 
 impl App {
@@ -212,7 +239,18 @@ impl App {
         event_loop.exit();
     }
 
-    /// Hands the loop the earlier of what the surface asks for and the poll for
+    /// The earlier of what the popover and the main window ask for.
+    fn surfaces_flow(&self) -> ControlFlow {
+        match &self.running {
+            Some(r) => merge_flow(
+                r.popover.flow,
+                r.main.as_ref().map_or(ControlFlow::Wait, |m| m.flow),
+            ),
+            None => ControlFlow::Wait,
+        }
+    }
+
+    /// Hands the loop the earlier of what the surfaces ask for and the poll for
     /// the bar's look.
     fn set_flow(&self, event_loop: &ActiveEventLoop, surface: ControlFlow) {
         let poll = match &self.running {
@@ -240,10 +278,172 @@ impl App {
         let status = StatusItem::new(menubar::glyph_form(&self.snapshot), scale, &self.tooltip())
             .map_err(|e| format!("status item: {e}"))?;
         Ok(Running {
+            main: None,
             popover,
             status,
             renderer,
         })
+    }
+
+    /// Does what `trigger` decides (D20, D21): mounts the known images, shows
+    /// the window, and notes the images that need the mount sheet.
+    fn route(&mut self, event_loop: &ActiveEventLoop, trigger: Trigger<'_>) {
+        let routing = window::route(trigger, &self.snapshot);
+        self.apply(event_loop, routing);
+    }
+
+    fn apply(&mut self, event_loop: &ActiveEventLoop, routing: Routing) {
+        let Routing {
+            show_window,
+            mount,
+            sheet,
+        } = routing;
+        for request in mount {
+            self.controller.send(Command::Mount {
+                image: request.image,
+                open_after: request.open_after,
+                remember: None,
+            });
+        }
+        // The mount sheet is the next step's: until it exists the image waits.
+        for image in sheet {
+            tracing::info!(image = %image.display(), "an image the App doesn't know: the mount sheet is due");
+        }
+        if show_window {
+            self.show_window(event_loop);
+        }
+    }
+
+    /// Opens the main window, or brings it forward, and makes the App a regular
+    /// app while it is open.
+    fn show_window(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(r) = &mut self.running else { return };
+        if r.main.is_none() {
+            match MainWindow::new(event_loop, &mut r.renderer.gpu) {
+                Ok(main) => r.main = Some(main),
+                Err(why) => {
+                    tracing::error!("main window: {why}");
+                    return;
+                }
+            }
+        }
+        appkit::set_regular(true);
+        if let Some(main) = &mut r.main {
+            main.show();
+        }
+        let flow = self.surfaces_flow();
+        self.set_flow(event_loop, flow);
+    }
+
+    /// Closes the main window: the App goes back to being an accessory and
+    /// keeps running; mounts stay (A3).
+    fn close_window(&mut self) {
+        if let Some(main) = self.running.as_mut().and_then(|r| r.main.as_mut()) {
+            main.hide();
+        }
+        appkit::set_regular(false);
+    }
+
+    /// Asks for an open panel unless one is on screen. Returns whether it was shown.
+    fn choose(&mut self, kind: Choice) -> bool {
+        if self.panel_open {
+            tracing::info!(?kind, "an open panel is already shown");
+            return false;
+        }
+        self.panel_open = true;
+        // A panel opened from an accessory app can appear behind others.
+        appkit::set_regular(true);
+        appkit::choose(kind);
+        true
+    }
+
+    /// What a click in the main window asked for.
+    fn window_action(&mut self, action: window::Action) {
+        match action {
+            window::Action::MountFile => {
+                self.choose(Choice::Image);
+            }
+            window::Action::ChangeLocation(image) => {
+                if self.choose(Choice::Folder(FolderPurpose::Location)) {
+                    self.location_for = Some(image);
+                }
+            }
+            other => {
+                if let Some(command) = other.command() {
+                    self.controller.send(command);
+                }
+            }
+        }
+    }
+
+    /// A panel closed with `path` picked, or cancelled.
+    fn picked(&mut self, event_loop: &ActiveEventLoop, kind: Choice, path: Option<PathBuf>) {
+        self.panel_open = false;
+        match (kind, path) {
+            (Choice::Image, Some(image)) => self.route(event_loop, Trigger::PickedImage(&image)),
+            (Choice::Folder(FolderPurpose::Location), Some(folder)) => {
+                if let Some(image) = self.location_for.take() {
+                    self.controller.send(Command::SetLocation {
+                        image,
+                        location: Some(folder),
+                    });
+                }
+            }
+            (Choice::Folder(FolderPurpose::DefaultFolder), Some(_)) => {
+                tracing::info!("a default folder was picked; Settings is the next step's");
+            }
+            (_, None) => {}
+        }
+        self.location_for = None;
+    }
+
+    /// The window's own keys: Cmd-W closes it, Cmd-Q quits (mounts stay).
+    fn shortcut(&mut self, event_loop: &ActiveEventLoop, shortcut: Shortcut) {
+        match shortcut {
+            Shortcut::CloseWindow => self.close_window(),
+            Shortcut::Quit => event_loop.exit(),
+        }
+    }
+
+    /// A window event of the main window.
+    fn main_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        let now = self.start.elapsed();
+        let Some(r) = &mut self.running else { return };
+        let Some(main) = &mut r.main else { return };
+        match &event {
+            WindowEvent::CloseRequested => {
+                // Closing never quits.
+                self.close_window();
+                return;
+            }
+            WindowEvent::ModifiersChanged(m) => main.mods = m.state(),
+            WindowEvent::KeyboardInput { event: key, .. } if key.state == ElementState::Pressed => {
+                if let Some(shortcut) = shortcut(&key.logical_key, main.mods) {
+                    self.shortcut(event_loop, shortcut);
+                    return;
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let drawn = main.render(&mut r.renderer, &self.images_view, now, self.start);
+                match drawn {
+                    Ok(Some(frame)) => {
+                        for action in frame.actions {
+                            self.window_action(action);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(why) => {
+                        self.fail(event_loop, format!("main window: {why}"));
+                        return;
+                    }
+                }
+                let flow = self.surfaces_flow();
+                self.set_flow(event_loop, flow);
+                return;
+            }
+            _ => {}
+        }
+        main.window_event(&event);
     }
 }
 
@@ -260,31 +460,45 @@ impl ApplicationHandler<AppEvent> for App {
                 appkit::launch_finished();
                 tracing::info!(login = self.login, documents, "running");
                 self.running = Some(running);
-                self.set_flow(event_loop, ControlFlow::Wait);
+                self.route(
+                    event_loop,
+                    Trigger::Launch {
+                        login: self.login,
+                        documents_seen: documents,
+                    },
+                );
+                let flow = self.surfaces_flow();
+                self.set_flow(event_loop, flow);
             }
             Err(why) => self.fail(event_loop, why),
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         let click = match event {
             AppEvent::Tray(click) => click,
-            // The controller (step 8) and the window (step 11) act on these.
             AppEvent::Open(paths) => {
                 tracing::info!(files = paths.len(), "open documents");
+                if self.asked_mount_at_start {
+                    self.route(event_loop, Trigger::Documents(&paths));
+                } else {
+                    // Which of them are known isn't decidable before the first snapshot.
+                    self.waiting_open.extend(paths);
+                }
                 return;
             }
             AppEvent::Reopen => {
                 tracing::info!("reopen");
+                self.route(event_loop, Trigger::Reopen);
                 return;
             }
             AppEvent::Picked(kind, path) => {
                 tracing::info!(?kind, picked = path.is_some(), "panel closed");
+                self.picked(event_loop, kind, path);
                 return;
             }
-            // The window (step 11) shows it; until then the host only logs.
             AppEvent::OpenWindow => {
-                tracing::info!("open the main window");
+                self.route(event_loop, Trigger::OpenWindow);
                 return;
             }
             AppEvent::Snapshot(snapshot) => {
@@ -295,17 +509,25 @@ impl ApplicationHandler<AppEvent> for App {
                     "snapshot"
                 );
                 self.view = menubar::view(&snapshot);
+                self.images_view = images::view(&snapshot, &self.home);
                 self.snapshot = snapshot;
                 // The controller has read the App's files: Mount at start can
                 // run (it waits for the registry's first reading itself).
                 if !self.asked_mount_at_start {
                     self.asked_mount_at_start = true;
                     self.controller.send(Command::MountAtStart);
+                    let waiting = std::mem::take(&mut self.waiting_open);
+                    if !waiting.is_empty() {
+                        self.route(event_loop, Trigger::Documents(&waiting));
+                    }
                 }
                 let tooltip = self.tooltip();
                 if let Some(r) = &mut self.running {
                     r.status.set_tooltip(&tooltip);
                     r.popover.set_view(self.view.clone());
+                    if let Some(main) = &r.main {
+                        main.redraw();
+                    }
                 }
                 return;
             }
@@ -317,12 +539,16 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
-        // A `Repaint::At` request of the surface: its time has come.
+        // A `Repaint::At` request of a surface: its time has come.
         if matches!(cause, StartCause::ResumeTimeReached { .. })
             && let Some(r) = &self.running
-            && r.popover.is_visible()
         {
-            r.popover.window().request_redraw();
+            if r.popover.is_visible() {
+                r.popover.window().request_redraw();
+            }
+            if let Some(main) = &r.main {
+                main.redraw();
+            }
         }
     }
 
@@ -330,12 +556,12 @@ impl ApplicationHandler<AppEvent> for App {
         let Some(r) = &mut self.running else { return };
         r.status
             .sync(event_loop, menubar::glyph_form(&self.snapshot));
-        let surface = r.popover.flow;
+        let surface = self.surfaces_flow();
         self.set_flow(event_loop, surface);
     }
 
     /// The loop is done: the controller saves the last figures (bounded), the
-    /// window goes through its guard, then the item.
+    /// windows go through their guards, then the item.
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         if !self.controller.shutdown() {
             tracing::warn!("the controller didn't stop in time");
@@ -350,6 +576,10 @@ impl ApplicationHandler<AppEvent> for App {
         }
         let now = self.start.elapsed();
         let Some(r) = &mut self.running else { return };
+        if r.main.as_ref().is_some_and(|m| m.id() == id) {
+            self.main_window_event(event_loop, event);
+            return;
+        }
         if r.popover.id() != id {
             return;
         }
@@ -398,7 +628,7 @@ impl ApplicationHandler<AppEvent> for App {
                 return;
             }
         }
-        let surface = r.popover.flow;
+        let surface = self.surfaces_flow();
         self.set_flow(event_loop, surface);
     }
 }
@@ -411,6 +641,193 @@ fn merge_flow(a: ControlFlow, b: ControlFlow) -> ControlFlow {
         (ControlFlow::WaitUntil(t), ControlFlow::Wait)
         | (ControlFlow::Wait, ControlFlow::WaitUntil(t)) => ControlFlow::WaitUntil(t),
         (ControlFlow::Wait, ControlFlow::Wait) => ControlFlow::Wait,
+    }
+}
+
+// ---- the main window ---------------------------------------------------------------------------
+
+/// A key chord the main window handles itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shortcut {
+    /// Cmd-W.
+    CloseWindow,
+    /// Cmd-Q.
+    Quit,
+}
+
+/// What a key means in the main window: Cmd-W and Cmd-Q, and no other chord.
+/// The default app menu (A3) may take Cmd-Q first; this is the same answer.
+fn shortcut(key: &Key, mods: ModifiersState) -> Option<Shortcut> {
+    let only_cmd = mods.super_key() && !mods.shift_key() && !mods.alt_key() && !mods.control_key();
+    let Key::Character(c) = key else { return None };
+    match (only_cmd, c.to_ascii_lowercase().as_str()) {
+        (true, "w") => Some(Shortcut::CloseWindow),
+        (true, "q") => Some(Shortcut::Quit),
+        _ => None,
+    }
+}
+
+/// The glass window with the Images and Settings sections. Made on the first
+/// request for it and kept, hidden, when it is closed.
+struct MainWindow {
+    // Fields drop in this order: the surface (it holds a handle to the window)
+    // first, then the window.
+    surface: WindowSurface,
+    window: Arc<Window>,
+    frame: FrameRenderer,
+    store: UiStore,
+    translator: Translator,
+    output: OutputState,
+    strings: StringTable,
+    shortcuts: Shortcuts,
+    mods: ModifiersState,
+    state: window::State,
+    visible: bool,
+    /// The control flow the last frame asked for.
+    flow: ControlFlow,
+}
+
+impl MainWindow {
+    /// A hidden window with a surface on `gpu`.
+    fn new(event_loop: &ActiveEventLoop, gpu: &mut Gpu) -> Result<Self, String> {
+        let attributes = glass_attributes("chonkfs", window::SIZE, window::MIN_SIZE, false);
+        let window = Arc::new(
+            event_loop
+                .create_window(attributes)
+                .map_err(|e| format!("window: {e}"))?,
+        );
+        if let Err(e) = material::apply(&window, MATERIAL) {
+            tracing::warn!("window glass: {e}");
+        }
+        let target = gpu
+            .instance
+            .create_surface(window.clone())
+            .map_err(|e| format!("window surface: {e}"))?;
+        let size = window.inner_size();
+        let surface = WindowSurface::new(gpu, target, (size.width, size.height))?;
+        let frame = FrameRenderer::new(gpu, surface.format());
+        let translator = Translator::new(size, window.scale_factor());
+        Ok(Self {
+            surface,
+            window,
+            frame,
+            store: UiStore::default(),
+            translator,
+            output: OutputState::new(),
+            strings: StringTable::default(),
+            shortcuts: Shortcuts::default(),
+            mods: ModifiersState::empty(),
+            state: window::State::default(),
+            visible: false,
+            flow: ControlFlow::Wait,
+        })
+    }
+
+    fn id(&self) -> WindowId {
+        self.window.id()
+    }
+
+    fn redraw(&self) {
+        if self.visible {
+            self.window.request_redraw();
+        }
+    }
+
+    /// Shows the window and takes the focus.
+    fn show(&mut self) {
+        if !self.visible {
+            self.window.set_visible(true);
+            self.visible = true;
+        }
+        self.window.focus_window();
+        self.window.request_redraw();
+    }
+
+    /// Hides the window; its state stays for the next time.
+    fn hide(&mut self) {
+        self.window.set_visible(false);
+        self.visible = false;
+        self.flow = ControlFlow::Wait;
+    }
+
+    /// Feeds a window event of the window to the toolkit.
+    fn window_event(&mut self, event: &WindowEvent) {
+        self.translator.window_event(event);
+        if self.visible {
+            self.window.request_redraw();
+        }
+    }
+
+    /// Draws one frame if the window is shown; what the frame asked for.
+    fn render(
+        &mut self,
+        r: &mut Renderer,
+        view: &images::View,
+        now: Duration,
+        start: Instant,
+    ) -> Result<Option<window::Frame>, String> {
+        if !self.visible {
+            return Ok(None);
+        }
+        // A size asked for a moment ago has not always arrived as an event yet.
+        let inner = self.window.inner_size();
+        if (inner.width, inner.height) != self.surface.size() {
+            self.surface.resize(&r.gpu, inner.width, inner.height);
+            self.translator.resized(inner);
+        }
+        let frame = match self.surface.acquire(&r.gpu)? {
+            Acquired::Frame(frame) => frame,
+            Acquired::Skip => return Ok(None),
+            Acquired::Redraw => {
+                self.window.request_redraw();
+                return Ok(None);
+            }
+        };
+        let target = frame.texture.create_view(&Default::default());
+        let size = self.surface.size();
+        let scale = self.window.scale_factor() as f32;
+        let input = self.translator.take(now);
+        let config = FrameConfig {
+            theme: THEME,
+            tier: MotionTier::Full,
+            busy_cadence: Cadence::BUSY,
+            strings: &self.strings,
+            arg_format: &DisplayFormat,
+            keymap: keymap(),
+            shortcuts: &self.shortcuts,
+        };
+        let mut ui = Ui::begin(&mut self.store, &input, config, &mut r.text);
+        let mut drawn = window::Frame::default();
+        let state = &mut self.state;
+        ui.scope("main", |ui| {
+            let area = ui.painter().window;
+            drawn = window::draw(ui, area, view, state);
+        });
+        let (display, out) = ui.finish();
+        self.output.apply(&self.window, &out, scale);
+        let params = FrameParams {
+            size,
+            scale,
+            blur_sigma: BLUR_SIGMA,
+            saturation: BLUR_SATURATION,
+            ..FrameParams::default()
+        };
+        self.frame
+            .draw_with(&mut r.gpu, &mut r.text, &display, &target, params, &mut [])?;
+        self.window.pre_present_notify();
+        self.surface.present(&r.gpu, frame);
+        r.gpu.end_frame(&mut r.text);
+        if drawn.drag
+            && let Err(e) = self.window.drag_window()
+        {
+            tracing::warn!("window drag: {e}");
+        }
+        let (flow, redraw) = control_flow(out.repaint, start);
+        self.flow = flow;
+        if redraw {
+            self.window.request_redraw();
+        }
+        Ok(Some(drawn))
     }
 }
 
@@ -887,6 +1304,24 @@ mod tests {
     use super::*;
 
     const LOST: WindowEvent = WindowEvent::Focused(false);
+
+    #[test]
+    fn cmd_w_closes_and_cmd_q_quits_and_no_other_chord_does() {
+        let key = |c: &str| Key::Character(c.into());
+        let cmd = ModifiersState::SUPER;
+        assert_eq!(shortcut(&key("w"), cmd), Some(Shortcut::CloseWindow));
+        assert_eq!(shortcut(&key("W"), cmd), Some(Shortcut::CloseWindow));
+        assert_eq!(shortcut(&key("q"), cmd), Some(Shortcut::Quit));
+        assert_eq!(shortcut(&key("w"), ModifiersState::empty()), None);
+        assert_eq!(shortcut(&key("w"), cmd | ModifiersState::SHIFT), None);
+        assert_eq!(shortcut(&key("w"), cmd | ModifiersState::ALT), None);
+        assert_eq!(shortcut(&key("w"), ModifiersState::CONTROL), None);
+        assert_eq!(shortcut(&key("e"), cmd), None);
+        assert_eq!(
+            shortcut(&Key::Named(winit::keyboard::NamedKey::Enter), cmd),
+            None
+        );
+    }
 
     #[test]
     fn a_window_shown_for_the_first_time_has_no_focus_until_it_gets_it() {

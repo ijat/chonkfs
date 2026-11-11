@@ -329,7 +329,8 @@ fn state_of_idle(activity: Option<&Activity>, last_figures: Option<Totals>) -> R
 
 /// Builds the snapshot at `now` (unix seconds).
 ///
-/// Mounted images always show, with a record or not. A live image shows as
+/// Mounted images always show, with a record or not, and so does an image
+/// whose last try failed without ever getting a record. A live image shows as
 /// mounted whatever its last outcome was, unless an eject is running. Order
 /// (D48): mounted first, newest mount first, then the rest by last use, newest
 /// first; ties by path, so the order is deterministic.
@@ -360,6 +361,21 @@ pub fn build(inputs: &Inputs<'_>, now: u64) -> Snapshot {
         if let Some(live) = live_by_image.remove(live.entry.image.as_path()) {
             let (row, since) = mounted_row(None, live, inputs, now);
             mounted.push((since, row));
+        }
+    }
+
+    // An image the App won't remember (a path it can't store, D28) or couldn't
+    // find still shows what went wrong, until its next try or Forget.
+    for (image, activity) in inputs.activity {
+        let ended = matches!(
+            activity,
+            Activity::Failed { .. } | Activity::Unconfirmed { .. } | Activity::NoAnswer { .. }
+        );
+        let known = inputs.images.get(image).is_some()
+            || inputs.live.iter().any(|l| l.entry.image == *image);
+        if ended && !known {
+            let state = state_of_idle(Some(activity), None);
+            idle.push((now, row_base(image, None, inputs, state)));
         }
     }
 
@@ -881,6 +897,25 @@ mod tests {
             w.snapshot(now).rows[0].state,
             RowState::NotMounted { .. }
         ));
+    }
+
+    #[test]
+    fn an_image_that_failed_without_a_record_still_has_a_failed_row() {
+        let now = base();
+        let mut w = World::new(Images::new());
+        w.activity.insert(
+            "/i/bad\nname.chonk".into(),
+            Activity::Failed {
+                line: "no".into(),
+                at_start: false,
+            },
+        );
+        // A try in progress or an eject note without a record shows nothing.
+        w.activity.insert("/i/x.chonk".into(), Activity::Mounting);
+        let s = w.snapshot(now);
+        assert_eq!(s.rows.len(), 1);
+        assert!(matches!(s.rows[0].state, RowState::Failed { .. }));
+        assert!(!s.rows[0].remembered);
     }
 
     #[test]

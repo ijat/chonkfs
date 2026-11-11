@@ -5,11 +5,13 @@
 
 use std::time::Duration;
 
+use lune_ui::access::Role;
 use lune_ui::dump;
 use lune_ui::frame::FrameRenderer;
 use lune_ui::gpu::{self, Gpu};
-use lune_ui::input::{Keymap, Repaint};
+use lune_ui::input::{Event, Keymap, Repaint};
 use lune_ui::motion::{Cadence, MotionTier};
+use lune_ui::paint::Rect;
 use lune_ui::scene::FrameParams;
 use lune_ui::shortcuts::Shortcuts;
 use lune_ui::strings::{DisplayFormat, StringTable};
@@ -44,6 +46,19 @@ pub enum RenderError {
     Png(#[from] png::EncodingError),
 }
 
+/// A node of the last frame: its role, accessible name and rect in logical pixels.
+pub type Located = (Role, String, Rect);
+
+/// A rendered frame and where the last frame put its nodes.
+#[derive(Debug)]
+pub struct Capture {
+    /// The frame as a PNG.
+    pub png: Vec<u8>,
+    /// The semantic nodes of the last frame, so a caller can find a control or a
+    /// row to crop or to point at.
+    pub nodes: Vec<Located>,
+}
+
 /// Renders `size` logical pixels at `scale` and returns the frame as a PNG.
 /// `draw` runs inside every frame's `Ui`; the window is the whole target, and
 /// what `draw` leaves unpainted is transparent (there is no desktop behind it).
@@ -56,8 +71,25 @@ pub enum RenderError {
 pub fn png(
     size: (f32, f32),
     scale: f32,
-    mut draw: impl FnMut(&mut Ui<'_>),
+    draw: impl FnMut(&mut Ui<'_>),
 ) -> Result<Vec<u8>, RenderError> {
+    Ok(capture(size, scale, draw, 2, |_, _| Vec::new())?.png)
+}
+
+/// [`png`] with input: before frame `n` (from 0) `script` is given `n` and the
+/// nodes of the frame before it and returns the events that frame receives (a
+/// pointer move, a click). At least `min_frames` frames run, so the effect of
+/// the last event settles.
+///
+/// # Errors
+/// [`RenderError`] when there is no GPU device or a step fails.
+pub fn capture(
+    size: (f32, f32),
+    scale: f32,
+    mut draw: impl FnMut(&mut Ui<'_>),
+    min_frames: u32,
+    mut script: impl FnMut(u32, &[Located]) -> Vec<Event>,
+) -> Result<Capture, RenderError> {
     let physical = (
         (size.0 * scale).round() as u32,
         (size.1 * scale).round() as u32,
@@ -71,13 +103,14 @@ pub fn png(
     let strings = StringTable::default();
     let shortcuts = Shortcuts::default();
     let mut display = None;
+    let mut nodes: Vec<Located> = Vec::new();
     for n in 0..MAX_FRAMES {
         let input = lune_ui::input::RawInput {
             size,
             scale,
             time: FRAME * n,
             focused: true,
-            events: Vec::new(),
+            events: script(n, &nodes),
         };
         let config = FrameConfig {
             theme: THEME,
@@ -92,8 +125,14 @@ pub fn png(
         draw(&mut ui);
         let (scene, out) = ui.finish();
         display = Some(scene);
+        nodes = out
+            .tree
+            .nodes
+            .iter()
+            .map(|node| (node.role, node.name.clone(), node.bounds))
+            .collect();
         // One frame past the first: the first only registers the hit regions.
-        if n >= 1 && out.repaint == Repaint::Idle {
+        if n >= min_frames.max(1) && out.repaint == Repaint::Idle {
             break;
         }
     }
@@ -115,7 +154,10 @@ pub fn png(
         gpu.end_frame(&mut text);
     }
     let rgba = dump::read_rgba(&gpu.device, &gpu.queue, &target).map_err(RenderError::Gpu)?;
-    encode_png(physical, &rgba)
+    Ok(Capture {
+        png: encode_png(physical, &rgba)?,
+        nodes,
+    })
 }
 
 /// Encodes `rgba` (8 bits per channel, `size` wide and high) as a PNG.
