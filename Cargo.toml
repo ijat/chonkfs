@@ -11,6 +11,7 @@ default-members = [
     "crates/chonkfs-format",
     "crates/chonkfs-meta",
     "crates/chonkfs-mount-fuse",
+    "crates/chonkfs-registry",
     "crates/chonkfs-store",
     "crates/chonkfs-vfs",
 ]
@@ -32,6 +33,7 @@ chonkfs-format = { path = "crates/chonkfs-format" }
 chonkfs-store = { path = "crates/chonkfs-store" }
 chonkfs-meta = { path = "crates/chonkfs-meta" }
 chonkfs-mount-fuse = { path = "crates/chonkfs-mount-fuse" }
+chonkfs-registry = { path = "crates/chonkfs-registry" }
 chonkfs-vfs = { path = "crates/chonkfs-vfs" }
 
 anyhow = "1.0.104"

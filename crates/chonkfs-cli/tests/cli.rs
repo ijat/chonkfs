@@ -1827,3 +1827,31 @@ fn mount_rollback_refuses_sync_at_parse_time_and_mounts_nothing() {
         "no registry or log: nothing started"
     );
 }
+
+#[test]
+fn mount_refuses_a_path_with_a_line_break_before_starting_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a\nb.chonk");
+    created(&img);
+    let plain = dir.path().join("plain.chonk");
+    created(&plain);
+    let mp = dir.path().join("mp");
+    std::fs::create_dir(&mp).unwrap();
+    let bad_mp = dir.path().join("mp\rx");
+    std::fs::create_dir(&bad_mp).unwrap();
+    for (image, mountpoint) in [(&img, &mp), (&plain, &bad_mp)] {
+        let o = run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
+            .env("HOME", dir.path())
+            .arg("mount")
+            .arg("--")
+            .arg(image)
+            .arg(mountpoint));
+        assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+        assert!(stderr(&o).contains("line break"), "{}", both(&o));
+        assert!(
+            !dir.path().join("Library").exists(),
+            "nothing registered or logged: {}",
+            both(&o)
+        );
+    }
+}

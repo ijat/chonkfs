@@ -198,6 +198,7 @@ dependencies = [
  "chonkfs-fuzz",
  "chonkfs-meta",
  "chonkfs-mount-fuse",
+ "chonkfs-registry",
  "chonkfs-store",
  "chonkfs-vfs",
  "clap",
@@ -295,6 +296,17 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "chonkfs-registry"
+version = "0.4.0"
+dependencies = [
+ "proptest",
+ "rustix",
+ "tempfile",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]

@@ -1,0 +1,20 @@
+[package]
+name = "chonkfs-registry"
+description = "chonkfs mount registry, status file and the other contracts between the CLI and its apps"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rustix.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -9,7 +9,6 @@ mod import;
 mod mount;
 mod preflight;
 mod profile;
-mod registry;
 mod rollback;
 mod scrub;
 mod squeeze;

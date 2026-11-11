@@ -6,9 +6,8 @@
 //! touches a mount point (whose daemon may be dead) or the image, so it can't
 //! hang.
 
-use std::collections::HashMap;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -18,8 +17,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Result, bail};
 use chonkfs_core::{BackgroundState, BackgroundStatus, Volume};
 use chonkfs_format::ROOT_RING_LEN;
+use chonkfs_registry::entry::{self as registry, Entry, Liveness};
+use chonkfs_registry::kv::{self, Fields};
+use chonkfs_registry::status::{self as file, Squeeze, Status, key};
 
-use crate::registry::{self, Entry, Liveness};
 use crate::ui;
 
 /// How often a daemon rewrites its status file.
@@ -103,7 +104,8 @@ fn write_status(path: &Path, volume: &Volume, since: u64) -> std::io::Result<()>
             degraded: volume.degraded_reads().unwrap_or(0),
         },
         since,
-    );
+    )
+    .map_err(std::io::Error::other)?;
     let tmp = path.with_extension("status.tmp");
     {
         let mut f = fs::File::create(&tmp)?;
@@ -117,62 +119,63 @@ fn encode(
     position: Option<(u64, u64)>,
     damage: DamageCounters,
     since: u64,
-) -> String {
-    let mut kv: Vec<(&str, String)> = vec![
-        ("since", since.to_string()),
-        ("updated", unix(SystemTime::now()).to_string()),
+) -> Result<String, chonkfs_registry::Error> {
+    let mut pairs: Vec<(&str, String)> = vec![
+        (key::SINCE, since.to_string()),
+        (key::UPDATED, unix(SystemTime::now()).to_string()),
     ];
     if let Some((commit, end)) = position {
-        kv.push(("commit", commit.to_string()));
-        kv.push(("data_end", end.to_string()));
+        pairs.push((key::COMMIT, commit.to_string()));
+        pairs.push((key::DATA_END, end.to_string()));
     }
-    kv.push(("healed", damage.healed.to_string()));
-    kv.push(("degraded", damage.degraded.to_string()));
+    pairs.push((key::HEALED, damage.healed.to_string()));
+    pairs.push((key::DEGRADED, damage.degraded.to_string()));
     let (state, detail) = match &b.state {
-        BackgroundState::Off(why) => ("off", (*why).to_owned()),
-        BackgroundState::Waiting { ready_in } => ("waiting", ms(*ready_in).to_string()),
-        BackgroundState::Running => ("running", String::new()),
-        BackgroundState::Failed(e) => ("failed", e.clone()),
+        BackgroundState::Off(why) => (Squeeze::Off, (*why).to_owned()),
+        BackgroundState::Waiting { ready_in } => (Squeeze::Waiting, ms(*ready_in).to_string()),
+        BackgroundState::Running => (Squeeze::Running, String::new()),
+        BackgroundState::Failed(e) => (Squeeze::Failed, e.clone()),
     };
-    kv.push(("squeeze", state.into()));
-    kv.push(("detail", one_line(&detail)));
-    kv.push(("idle_ms", ms(b.idle_for).to_string()));
+    pairs.push((key::SQUEEZE, state.as_str().into()));
+    pairs.push((key::DETAIL, one_line(&detail)));
+    pairs.push((key::IDLE_MS, ms(b.idle_for).to_string()));
     if let Some(c) = &b.config {
-        kv.push(("cfg_idle_ms", ms(c.idle).to_string()));
-        kv.push(("cfg_cold_ms", ms(c.cold_age).to_string()));
+        pairs.push((key::CFG_IDLE_MS, ms(c.idle).to_string()));
+        pairs.push((key::CFG_COLD_MS, ms(c.cold_age).to_string()));
     }
     let t = &b.totals;
     for (k, v) in [
-        ("passes", b.passes),
-        ("interrupted", b.interrupted),
-        ("commits", b.commits),
-        ("files", t.files_squeezed),
-        ("bytes_in", t.bytes_in),
-        ("bytes_stored", t.bytes_stored),
-        ("packs", t.packs),
-        ("dedup_bytes", t.dedup_bytes),
-        ("repacked_bytes", t.repacked_bytes),
-        ("moved", b.extents_moved),
+        (key::PASSES, b.passes),
+        (key::INTERRUPTED, b.interrupted),
+        (key::COMMITS, b.commits),
+        (key::FILES, t.files_squeezed),
+        (key::BYTES_IN, t.bytes_in),
+        (key::BYTES_STORED, t.bytes_stored),
+        (key::PACKS, t.packs),
+        (key::DEDUP_BYTES, t.dedup_bytes),
+        (key::REPACKED_BYTES, t.repacked_bytes),
+        (key::MOVED, b.extents_moved),
     ] {
-        kv.push((k, v.to_string()));
+        pairs.push((k, v.to_string()));
     }
     if b.caught_up {
-        kv.push(("caught_up", "1".into()));
+        pairs.push((key::CAUGHT_UP, "1".into()));
     }
     if let Some(d) = b.since_last_pass {
-        kv.push(("last_pass_ago_ms", ms(d).to_string()));
+        pairs.push((key::LAST_PASS_AGO_MS, ms(d).to_string()));
     }
     if let Some(p) = &b.current {
-        kv.push(("phase", p.phase.to_owned()));
-        kv.push(("done", p.done.to_string()));
+        pairs.push((key::PHASE, one_line(p.phase)));
+        pairs.push((key::DONE, p.done.to_string()));
         if let Some(t) = p.total {
-            kv.push(("total", t.to_string()));
+            pairs.push((key::TOTAL, t.to_string()));
         }
         if let Some(r) = &p.squeeze {
-            kv.push(("pass_stored", r.bytes_stored.to_string()));
+            pairs.push((key::PASS_STORED, r.bytes_stored.to_string()));
         }
     }
-    kv.into_iter().map(|(k, v)| format!("{k}={v}\n")).collect()
+    let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    kv::encode(&borrowed)
 }
 
 /// What the damage counters say happened, for the status line.
@@ -203,6 +206,8 @@ pub(crate) fn files_after(cold: Duration) -> String {
     }
 }
 
+/// `s` on one line: the one rule for free text in the status file, which
+/// `kv` would otherwise refuse.
 fn one_line(s: &str) -> String {
     s.replace(['\n', '\r'], " ")
 }
@@ -267,75 +272,68 @@ fn show(entry: &Entry) {
         entry.image.display(),
         entry.pid
     );
-    let text = entry
-        .status_path()
-        .ok()
-        .and_then(|p| match fs::read_to_string(p) {
-            Ok(t) => Some(t),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => {
-                tracing::warn!(error = %e, "can't read the status file");
-                None
-            }
-        });
-    let Some(text) = text else {
+    let status = entry.status_path().ok().and_then(|p| match file::read(&p) {
+        Ok(status) => status,
+        Err(e) => {
+            tracing::warn!("can't read the status file: {e}");
+            None
+        }
+    });
+    let Some(status) = status else {
         crate::out!("  no status yet (the mount just started, or its chonkfs is older)");
         return;
     };
-    for line in render(&parse(&text), unix(SystemTime::now())) {
+    for line in render(&status, unix(SystemTime::now())) {
         crate::out!("  {line}");
     }
 }
 
-fn parse(text: &str) -> HashMap<&str, &str> {
-    text.lines().filter_map(|l| l.split_once('=')).collect()
-}
-
-/// The status lines of one mount, from its status file's fields, at `now`
+/// The status lines of one mount, from its decoded status file, at `now`
 /// (seconds since the epoch).
-fn render(kv: &HashMap<&str, &str>, now: u64) -> Vec<String> {
-    let num = |k: &str| kv.get(k).and_then(|v| v.parse::<u64>().ok());
+fn render(status: &Status, now: u64) -> Vec<String> {
+    let kv: &Fields = status.fields();
+    let num = |k: &str| kv.u64(k);
     let secs = |n: u64| ui::duration(Duration::from_secs(n));
     let millis = |n: u64| ui::duration(Duration::from_millis(n));
     let mut lines = Vec::new();
 
-    if let Some(since) = num("since") {
+    if let Some(since) = num(key::SINCE) {
         lines.push(format!("mounted   {} ago", secs(now.saturating_sub(since))));
     }
-    if let (Some(end), Some(commit)) = (num("data_end"), num("commit")) {
+    if let (Some(end), Some(commit)) = (num(key::DATA_END), num(key::COMMIT)) {
         lines.push(format!("image     {}, commit {commit}", ui::bytes(end)));
     }
     // Absent keys (an older chonkfs wrote the file) read as 0.
-    let (healed, degraded) = (num("healed").unwrap_or(0), num("degraded").unwrap_or(0));
+    let (healed, degraded) = (status.healed(), status.degraded());
     if healed > 0 || degraded > 0 {
         lines.push(format!(
             "damage    {}; the image is damaged: eject it and run `chonkfs scrub` on it",
             damage_text(healed, degraded)
         ));
     }
-    let detail = kv.get("detail").copied().unwrap_or_default();
-    let squeeze = match kv.get("squeeze").copied() {
-        Some("off") => format!("off: {detail}"),
-        Some("failed") => format!("stopped after an error: {detail} (see the mount's log)"),
-        Some("running") => {
+    let detail = kv.get(key::DETAIL).unwrap_or_default();
+    let squeeze = match status.squeeze() {
+        Some(Squeeze::Off) => format!("off: {detail}"),
+        Some(Squeeze::Failed) => format!("stopped after an error: {detail} (see the mount's log)"),
+        Some(Squeeze::Running) => {
             let mut s = format!(
                 "running: {} {}",
-                kv.get("phase").copied().unwrap_or("starting"),
-                ui::bytes(num("done").unwrap_or(0))
+                status.phase().unwrap_or("starting"),
+                ui::bytes(num(key::DONE).unwrap_or(0))
             );
-            if let Some(t) = num("total") {
+            if let Some(t) = num(key::TOTAL) {
                 s.push_str(&format!(" of {}", ui::bytes(t)));
             }
-            if let Some(st) = num("pass_stored") {
+            if let Some(st) = num(key::PASS_STORED) {
                 s.push_str(&format!(" → {} stored", ui::bytes(st)));
             }
             s
         }
-        Some("waiting") if kv.get("caught_up") == Some(&"1") => {
+        Some(Squeeze::Waiting) if kv.get(key::CAUGHT_UP) == Some("1") => {
             "up to date: everything cold enough is squeezed".to_owned()
         }
-        Some("waiting") => {
-            let idle = num("idle_ms").unwrap_or(0);
+        Some(Squeeze::Waiting) => {
+            let idle = num(key::IDLE_MS).unwrap_or(0);
             match detail.parse::<u64>() {
                 Ok(0) => format!("about to start (idle for {})", millis(idle)),
                 Ok(left) => format!(
@@ -349,22 +347,22 @@ fn render(kv: &HashMap<&str, &str>, now: u64) -> Vec<String> {
         _ => "unknown".to_owned(),
     };
     lines.push(format!("squeeze   {squeeze}"));
-    if let (Some(idle), Some(cold)) = (num("cfg_idle_ms"), num("cfg_cold_ms")) {
+    if let (Some(idle), Some(cold)) = (num(key::CFG_IDLE_MS), num(key::CFG_COLD_MS)) {
         lines.push(format!(
             "          {} after {} without requests",
             files_after(Duration::from_millis(cold)),
             millis(idle)
         ));
     }
-    let passes = num("passes").unwrap_or(0);
-    if passes > 0 && num("bytes_in").unwrap_or(0) == 0 {
+    let passes = num(key::PASSES).unwrap_or(0);
+    if passes > 0 && num(key::BYTES_IN).unwrap_or(0) == 0 {
         lines.push(format!(
             "so far    nothing squeezed in {passes} pass{}",
             if passes == 1 { "" } else { "es" }
         ));
     } else if passes > 0 {
-        let input = num("bytes_in").unwrap_or(0);
-        let stored = num("bytes_stored").unwrap_or(0);
+        let input = num(key::BYTES_IN).unwrap_or(0);
+        let stored = num(key::BYTES_STORED).unwrap_or(0);
         let mut s = format!(
             "so far    {} squeezed into {} ({}) in {} pass{}, {} commit{}",
             ui::bytes(input),
@@ -372,13 +370,17 @@ fn render(kv: &HashMap<&str, &str>, now: u64) -> Vec<String> {
             ui::ratio(input, stored),
             passes,
             if passes == 1 { "" } else { "es" },
-            num("commits").unwrap_or(0),
-            if num("commits") == Some(1) { "" } else { "s" },
+            num(key::COMMITS).unwrap_or(0),
+            if num(key::COMMITS) == Some(1) {
+                ""
+            } else {
+                "s"
+            },
         );
-        if let Some(d) = num("dedup_bytes").filter(|&d| d > 0) {
+        if let Some(d) = num(key::DEDUP_BYTES).filter(|&d| d > 0) {
             s.push_str(&format!(", {} deduplicated", ui::bytes(d)));
         }
-        if let Some(ago) = num("last_pass_ago_ms") {
+        if let Some(ago) = num(key::LAST_PASS_AGO_MS) {
             s.push_str(&format!("; last pass {} ago", millis(ago)));
         }
         lines.push(s);
@@ -388,7 +390,7 @@ fn render(kv: &HashMap<&str, &str>, now: u64) -> Vec<String> {
              `chonkfs squeeze --compact` after ejecting"
         ));
     }
-    if let Some(updated) = num("updated") {
+    if let Some(updated) = num(key::UPDATED) {
         let age = now.saturating_sub(updated);
         if age > STALE.as_secs() {
             lines.push(format!(
@@ -429,9 +431,9 @@ mod tests {
     }
 
     fn lines(b: &BackgroundStatus) -> Vec<String> {
-        let text = encode(b, Some((42, 97 << 20)), DamageCounters::default(), 1_000);
-        let now: u64 = parse(&text)["updated"].parse().unwrap();
-        render(&parse(&text), now)
+        let text = encode(b, Some((42, 97 << 20)), DamageCounters::default(), 1_000).unwrap();
+        let status = Status::decode(&text).unwrap();
+        render(&status, status.updated().unwrap())
     }
 
     #[test]
@@ -465,9 +467,10 @@ mod tests {
             None,
             DamageCounters::default(),
             1_000,
-        );
-        let updated: u64 = parse(&text)["updated"].parse().unwrap();
-        let stale = render(&parse(&text), updated + 60).join("\n");
+        )
+        .unwrap();
+        let status = Status::decode(&text).unwrap();
+        let stale = render(&status, status.updated().unwrap() + 60).join("\n");
         assert!(
             stale.contains("warning   this status is 60 seconds old"),
             "{stale}"
@@ -477,9 +480,9 @@ mod tests {
 
     fn damage_lines(damage: DamageCounters) -> Vec<String> {
         let b = status(BackgroundState::Running);
-        let text = encode(&b, None, damage, 1_000);
-        let now: u64 = parse(&text)["updated"].parse().unwrap();
-        render(&parse(&text), now)
+        let text = encode(&b, None, damage, 1_000).unwrap();
+        let status = Status::decode(&text).unwrap();
+        render(&status, status.updated().unwrap())
     }
 
     #[test]
@@ -513,7 +516,7 @@ mod tests {
     #[test]
     fn a_status_file_without_the_damage_keys_reads_as_undamaged() {
         let text = "since=1\nupdated=5\nsqueeze=off\ndetail=x\n";
-        let all = render(&parse(text), 5).join("\n");
+        let all = render(&Status::decode(text).unwrap(), 5).join("\n");
         assert!(!all.contains("damage"), "{all}");
     }
 }

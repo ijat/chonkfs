@@ -28,6 +28,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use chonkfs_core::{BackgroundSqueeze, InheritedXattrs, Volume, VolumeOptions};
 use chonkfs_meta::Meta;
+use chonkfs_registry::entry::{self as registry, Entry, Liveness, Registration};
+use chonkfs_registry::names;
 use chonkfs_store::{FileBacking, OpenOptions, Store};
 use chonkfs_vfs::{Filesystem, MountBackend, MountOptions, ServingBackend, SystemBackend};
 use rustix::process::{Pid, Signal, kill_process};
@@ -36,7 +38,6 @@ use tracing::{error, info, warn};
 use crate::backend;
 use crate::preflight;
 use crate::profile::Profile;
-use crate::registry::{self, Entry, Liveness, Registration};
 use crate::status::StatusWriter;
 
 /// How long a background parent waits for its child's `READY`, on top of
@@ -188,15 +189,16 @@ struct Target {
 
 fn resolve(args: &Args) -> Result<Target> {
     let image = registry::normalize(&args.image)?;
-    let stem = image
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("can't derive a name from {}", image.display()))?;
+    let no_name = || anyhow!("can't derive a name from {}", image.display());
+    let stem = names::mount_name(&image).ok_or_else(no_name)?;
     let mountpoint = match &args.mountpoint {
         Some(mp) => registry::normalize(mp)?,
-        None => Path::new("/Volumes").join(&stem),
+        None => names::default_mountpoint(&image).ok_or_else(no_name)?,
     };
+    // The registry entry stores both paths as text; one it can't store is
+    // refused here, before anything is started or mounted.
+    registry::check_storable(&image)?;
+    registry::check_storable(&mountpoint)?;
     Ok(Target {
         image,
         mountpoint,
@@ -706,7 +708,7 @@ fn announce_when_mounted(
             return;
         }
         if mounted {
-            let registration = match entry.register() {
+            let registration = match entry.register().map_err(anyhow::Error::from) {
                 Ok(registration) => registration,
                 Err(e) => {
                     // Without an entry `eject` can't find this mount: unmount

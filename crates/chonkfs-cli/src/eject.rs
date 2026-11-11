@@ -22,8 +22,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-
-use crate::registry::{self, Entry, Liveness, Release};
+use chonkfs_registry::EJECT_EXIT_BUSY;
+use chonkfs_registry::entry::{self as registry, Entry, Liveness, Release};
 
 /// Longest wait for `umount` to return (T3).
 const UMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -72,7 +72,7 @@ fn eject_live(entry: &Entry, force: bool, timeout: Duration) -> Result<u8> {
                 "chonkfs: {} is busy: files on it are open (close them, or eject with --force)",
                 mp.display()
             );
-            return Ok(1);
+            return Ok(EJECT_EXIT_BUSY);
         }
         Umount::Failed(why) => bail!("umount {} failed: {why}", mp.display()),
         Umount::Stuck(pid) => bail!(

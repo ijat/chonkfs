@@ -16,9 +16,12 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow};
 use rustix::io::Errno;
 use rustix::process::{Pid, test_kill_process};
+
+use crate::{Error, kv};
+
+type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Suffix of committed entries; temp files use another name, so a reader never
 /// sees a half-written entry.
@@ -28,7 +31,7 @@ const STATUS_SUFFIX: &str = "status";
 
 /// One registered mount.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Entry {
+pub struct Entry {
     /// File name without the suffix; unique per mount.
     pub id: String,
     /// The serving process.
@@ -48,7 +51,7 @@ pub(crate) struct Entry {
 
 /// Whether a registered daemon is still serving.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Liveness {
+pub enum Liveness {
     /// Its process exists and holds its entry's lock.
     Alive,
     /// Its process is gone, or the entry's lock is free: the mount ended
@@ -59,7 +62,7 @@ pub(crate) enum Liveness {
 /// How a daemon's registration ended, seen from outside (see
 /// [`Entry::wait_released`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Release {
+pub enum Release {
     /// The daemon closed the image cleanly and removed its entry.
     Closed,
     /// The daemon let go of its entry without removing it: closing the image
@@ -74,7 +77,7 @@ pub(crate) enum Release {
 /// of life (see the module docs); the descriptor is close-on-exec and the CLI
 /// never forks, so no other process can inherit it.
 #[derive(Debug)]
-pub(crate) struct Registration {
+pub struct Registration {
     entry: Entry,
     path: PathBuf,
     _lock: fs::File,
@@ -86,9 +89,7 @@ impl Registration {
     /// a clean close from a failed one ([`Entry::wait_released`]).
     pub fn remove(self) -> Result<()> {
         match fs::remove_file(&self.path) {
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                Err(e).with_context(|| format!("can't remove {}", self.path.display()))
-            }
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::io("remove", &self.path, e)),
             _ => Ok(()),
         }
     }
@@ -123,47 +124,36 @@ impl Entry {
         }
     }
 
-    fn encode(&self) -> String {
-        format!(
-            "pid={}\nimage={}\nmountpoint={}\nuuid={}\nreadonly={}\nrollback={}\n",
-            self.pid,
-            self.image.display(),
-            self.mountpoint.display(),
-            self.uuid,
-            u8::from(self.read_only),
-            self.rollback
-        )
+    /// The entry file's text. Fails, writing nothing, when a path isn't UTF-8
+    /// or any field holds a line break: the file couldn't be read back as
+    /// written (plan D28).
+    fn encode(&self) -> Result<String> {
+        let pid = self.pid.to_string();
+        let read_only = u8::from(self.read_only).to_string();
+        let rollback = self.rollback.to_string();
+        kv::encode(&[
+            ("pid", &pid),
+            ("image", path_text(&self.image)?),
+            ("mountpoint", path_text(&self.mountpoint)?),
+            ("uuid", &self.uuid),
+            ("readonly", &read_only),
+            ("rollback", &rollback),
+        ])
     }
 
     fn decode(id: &str, text: &str) -> Option<Self> {
-        let mut pid = None;
-        let mut image = None;
-        let mut mountpoint = None;
-        let mut uuid = String::new();
-        let mut read_only = false;
-        let mut rollback = 0;
-        for line in text.lines() {
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            match key {
-                "pid" => pid = value.parse().ok(),
-                "image" => image = Some(PathBuf::from(value)),
-                "mountpoint" => mountpoint = Some(PathBuf::from(value)),
-                "uuid" => uuid = value.to_owned(),
-                "readonly" => read_only = value == "1",
-                "rollback" => rollback = value.parse().unwrap_or(0),
-                _ => {}
-            }
-        }
+        let fields = kv::decode(text).ok()?;
         Some(Self {
             id: id.to_owned(),
-            pid: pid?,
-            image: image?,
-            mountpoint: mountpoint?,
-            uuid,
-            read_only,
-            rollback,
+            pid: fields.get("pid")?.parse().ok()?,
+            image: PathBuf::from(fields.get("image")?),
+            mountpoint: PathBuf::from(fields.get("mountpoint")?),
+            uuid: fields.get("uuid").unwrap_or_default().to_owned(),
+            read_only: fields.get("readonly") == Some("1"),
+            rollback: fields
+                .get("rollback")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
         })
     }
 
@@ -174,12 +164,14 @@ impl Entry {
     }
 
     fn register_in(self, dir: &Path) -> Result<Registration> {
-        fs::create_dir_all(dir).with_context(|| format!("can't create {}", dir.display()))?;
+        // Encoded first: an entry that can't be written leaves nothing behind.
+        let text = self.encode()?;
+        fs::create_dir_all(dir).map_err(|e| Error::io("create", dir, e))?;
         let tmp = dir.join(format!(".{}.tmp", self.id));
         let path = self.path(dir);
         let res = (|| -> io::Result<fs::File> {
             let mut f = fs::File::create(&tmp)?;
-            f.write_all(self.encode().as_bytes())?;
+            f.write_all(text.as_bytes())?;
             f.sync_all()?;
             // Locked before it gets its listed name, so no reader ever sees
             // this entry unlocked while the daemon lives. A fresh temp file
@@ -196,14 +188,20 @@ impl Entry {
             }),
             Err(e) => {
                 let _ = fs::remove_file(&tmp);
-                Err(e).with_context(|| format!("can't write {}", path.display()))
+                Err(Error::io("write", path, e))
             }
         }
     }
 
     /// Where the daemon publishes its status for `chonkfs status`.
     pub fn status_path(&self) -> Result<PathBuf> {
-        Ok(dir()?.join(format!("{}.{STATUS_SUFFIX}", self.id)))
+        Ok(self.status_path_in(&dir()?))
+    }
+
+    /// [`status_path`](Self::status_path) in `dir` (see [`dir_in`]).
+    #[must_use]
+    pub fn status_path_in(&self, dir: &Path) -> PathBuf {
+        dir.join(format!("{}.{STATUS_SUFFIX}", self.id))
     }
 
     /// Removes a stale entry (and its status file); already gone is fine.
@@ -213,9 +211,7 @@ impl Entry {
         }
         let path = self.path(&dir()?);
         match fs::remove_file(&path) {
-            Err(e) if e.kind() != ErrorKind::NotFound => {
-                Err(e).with_context(|| format!("can't remove {}", path.display()))
-            }
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::io("remove", path, e)),
             _ => Ok(()),
         }
     }
@@ -276,39 +272,72 @@ fn wait_released_at(path: &Path, deadline: Instant, poll: std::time::Duration) -
     }
 }
 
-/// `~/Library/Application Support/chonkfs/mounts`.
-pub(crate) fn dir() -> Result<PathBuf> {
-    Ok(home()?.join("Library/Application Support/chonkfs/mounts"))
+/// `<home>/Library/Application Support/chonkfs/mounts`.
+#[must_use]
+pub fn dir_in(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/chonkfs/mounts")
 }
 
-/// `~/Library/Logs/chonkfs`, where background mounts log.
-pub(crate) fn logs_dir() -> Result<PathBuf> {
-    Ok(home()?.join("Library/Logs/chonkfs"))
+/// [`dir_in`] the user's `HOME`.
+pub fn dir() -> Result<PathBuf> {
+    Ok(dir_in(&home()?))
+}
+
+/// `<home>/Library/Logs/chonkfs`, where background mounts log.
+#[must_use]
+pub fn logs_dir_in(home: &Path) -> PathBuf {
+    home.join("Library/Logs/chonkfs")
+}
+
+/// [`logs_dir_in`] the user's `HOME`.
+pub fn logs_dir() -> Result<PathBuf> {
+    Ok(logs_dir_in(&home()?))
 }
 
 fn home() -> Result<PathBuf> {
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
-        .ok_or_else(|| anyhow!("HOME is not set"))
+        .ok_or(Error::HomeNotSet)
+}
+
+/// `path` as the text an entry stores, or why it can't be stored.
+fn path_text(path: &Path) -> Result<&str> {
+    let text = path.to_str().ok_or_else(|| Error::PathNotUtf8 {
+        path: path.to_owned(),
+    })?;
+    if text.contains(['\n', '\r']) {
+        return Err(Error::PathLineBreak {
+            path: path.to_owned(),
+        });
+    }
+    Ok(text)
+}
+
+/// Whether an image or mount point path can be recorded in an entry: UTF-8,
+/// without a line break. Checked before anything is started, so a mount is
+/// refused instead of running unregistered.
+pub fn check_storable(path: &Path) -> Result<()> {
+    path_text(path).map(drop)
 }
 
 /// Every readable entry with its daemon's [`Liveness`] at the time of
 /// listing. Unreadable or malformed files are skipped with a warning: they
 /// can't name a mount point or image, so they never block or match anything.
-pub(crate) fn list() -> Result<Vec<(Entry, Liveness)>> {
+pub fn list() -> Result<Vec<(Entry, Liveness)>> {
     list_in(&dir()?)
 }
 
-fn list_in(dir: &Path) -> Result<Vec<(Entry, Liveness)>> {
+/// [`list`] for the entries in `dir` (see [`dir_in`]).
+pub fn list_in(dir: &Path) -> Result<Vec<(Entry, Liveness)>> {
     let read = match fs::read_dir(dir) {
         Ok(read) => read,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e).with_context(|| format!("can't read {}", dir.display())),
+        Err(e) => return Err(Error::io("read", dir, e)),
     };
     let mut entries = Vec::new();
     for item in read {
-        let path = item?.path();
+        let path = item.map_err(|e| Error::io("read", dir, e))?.path();
         if path.extension().and_then(|e| e.to_str()) != Some(SUFFIX) {
             continue;
         }
@@ -365,13 +394,12 @@ fn liveness(entry: &Entry, file: &fs::File, path: &Path) -> Liveness {
 /// (`/tmp/x` and `/private/tmp/x`): the parent directory is resolved, the
 /// last component is kept as is. The path itself is never `stat`ed, since it
 /// may be a mount point whose daemon died.
-pub(crate) fn normalize(path: &Path) -> Result<PathBuf> {
-    let abs =
-        std::path::absolute(path).with_context(|| format!("can't resolve {}", path.display()))?;
+pub fn normalize(path: &Path) -> Result<PathBuf> {
+    let abs = std::path::absolute(path).map_err(|e| Error::io("resolve", path, e))?;
     match (abs.parent(), abs.file_name()) {
         (Some(parent), Some(name)) => Ok(parent
             .canonicalize()
-            .with_context(|| format!("can't resolve {}", parent.display()))?
+            .map_err(|e| Error::io("resolve", parent, e))?
             .join(name)),
         _ => Ok(abs),
     }
@@ -388,10 +416,13 @@ fn pid_exists(pid: i32) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use super::*;
+
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
     /// Held while a child process is being spawned and for the whole of a
     /// test that releases an entry lock and then checks for it. Tests run in
@@ -405,7 +436,7 @@ mod tests {
         SPAWN.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn spawn_true() -> Result<std::process::Child> {
+    fn spawn_true() -> TestResult<std::process::Child> {
         let _guard = spawn_guard();
         Ok(std::process::Command::new("/usr/bin/true").spawn()?)
     }
@@ -425,7 +456,7 @@ mod tests {
     #[test]
     fn encode_decode_round_trip() {
         let e = entry();
-        assert_eq!(Entry::decode("42-7", &e.encode()), Some(e));
+        assert_eq!(Entry::decode("42-7", &e.encode().unwrap()), Some(e));
     }
 
     #[test]
@@ -444,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn normalize_resolves_the_parent_only() -> Result<()> {
+    fn normalize_resolves_the_parent_only() -> TestResult {
         let dir = tempfile::tempdir()?;
         let real = dir.path().canonicalize()?;
         // The last component needn't exist (and is never looked at).
@@ -464,7 +495,7 @@ mod tests {
         Entry::new(image.into(), "/Volumes/mp".into(), "00".into(), false, 0)
     }
 
-    fn only(dir: &Path) -> Result<(Entry, Liveness)> {
+    fn only(dir: &Path) -> TestResult<(Entry, Liveness)> {
         let mut all = list_in(dir)?;
         assert_eq!(all.len(), 1, "{all:?}");
         Ok(all.remove(0))
@@ -473,7 +504,7 @@ mod tests {
     /// F1: liveness never looks at the image, so a mount whose image was
     /// moved or deleted (or is unreadable) still resolves to alive or gone.
     #[test]
-    fn liveness_follows_the_entry_lock_not_the_image() -> Result<()> {
+    fn liveness_follows_the_entry_lock_not_the_image() -> TestResult {
         let _guard = spawn_guard();
         let dir = tempfile::tempdir()?;
         let reg = own_entry("/nonexistent/moved.chonk").register_in(dir.path())?;
@@ -494,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn a_held_lock_with_a_dead_pid_is_gone() -> Result<()> {
+    fn a_held_lock_with_a_dead_pid_is_gone() -> TestResult {
         let dir = tempfile::tempdir()?;
         let mut child = spawn_true()?;
         let dead = i32::try_from(child.id())?;
@@ -507,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_and_foreign_files_are_skipped() -> Result<()> {
+    fn malformed_and_foreign_files_are_skipped() -> TestResult {
         let dir = tempfile::tempdir()?;
         fs::write(dir.path().join("junk.mount"), b"\xff\xfe not utf-8")?;
         fs::write(dir.path().join("half.mount"), b"pid=1\n")?;
@@ -524,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn release_tells_a_clean_close_from_an_unconfirmed_one() -> Result<()> {
+    fn release_tells_a_clean_close_from_an_unconfirmed_one() -> TestResult {
         let _guard = spawn_guard();
         let dir = tempfile::tempdir()?;
         let poll = std::time::Duration::from_millis(5);
@@ -559,12 +590,12 @@ mod tests {
         });
         let deadline = now() + std::time::Duration::from_secs(30);
         assert_eq!(wait_released_at(&path, deadline, poll), Release::Closed);
-        closer.join().map_err(|_| anyhow!("closer panicked"))??;
+        closer.join().map_err(|_| "closer panicked")??;
         Ok(())
     }
 
     #[test]
-    fn own_pid_exists_and_reaped_child_does_not() -> Result<()> {
+    fn own_pid_exists_and_reaped_child_does_not() -> TestResult {
         assert!(pid_exists(std::process::id().try_into()?));
         let mut child = spawn_true()?;
         let pid = i32::try_from(child.id())?;
@@ -572,5 +603,69 @@ mod tests {
         assert!(!pid_exists(pid));
         assert!(!pid_exists(0));
         Ok(())
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_encoded_is_not_registered() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        // Never created: registering must fail before it writes anything.
+        let sub = dir.path().join("mounts");
+        let mut cases = vec![own_entry("/tmp/a\nb.chonk"), own_entry("/tmp/a\rb.chonk")];
+        let mut mountpoint = own_entry("/x");
+        mountpoint.mountpoint = "/Volumes/a\nb".into();
+        cases.push(mountpoint);
+        for case in cases {
+            let err = case.register_in(&sub).unwrap_err();
+            assert!(matches!(err, Error::PathLineBreak { .. }), "{err}");
+            assert!(err.to_string().contains("line break"), "{err}");
+        }
+        let mut uuid = own_entry("/x");
+        uuid.uuid = "a\nb".into();
+        assert!(uuid.register_in(&sub).is_err(), "any field, not only paths");
+        assert!(!sub.exists(), "nothing was written, not even the directory");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_path_cannot_be_stored() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/\xff.chonk"));
+        let err = check_storable(path).unwrap_err();
+        assert!(err.to_string().contains("not UTF-8"), "{err}");
+        assert!(check_storable(Path::new("/tmp/ok b.chonk")).is_ok());
+    }
+
+    #[test]
+    fn a_repeated_key_makes_the_file_malformed() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("dup.mount"),
+            b"pid=1\npid=2\nimage=/a\nmountpoint=/b\n",
+        )?;
+        fs::write(
+            dir.path().join("crlf.mount"),
+            b"pid=1\r\nimage=/a\r\nmountpoint=/b\r\n",
+        )?;
+        assert!(list_in(dir.path())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn paths_with_spaces_and_equals_round_trip() {
+        let mut e = entry();
+        e.image = "/a b/x=y .chonk".into();
+        e.mountpoint = "/Volumes/ x=1 ".into();
+        assert_eq!(Entry::decode("42-7", &e.encode().unwrap()), Some(e));
+    }
+
+    #[test]
+    fn directories_hang_off_home() {
+        let home = Path::new("/h");
+        assert_eq!(
+            dir_in(home),
+            Path::new("/h/Library/Application Support/chonkfs/mounts")
+        );
+        assert_eq!(logs_dir_in(home), Path::new("/h/Library/Logs/chonkfs"));
     }
 }
