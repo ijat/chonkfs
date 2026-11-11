@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use chonkfs_registry::{EJECT_EXIT_BUSY, MOUNT_EXIT_UNCONFIRMED};
 
 use super::child::Exit;
-use crate::model::Activity;
+use crate::model::{Activity, EjectNote};
 
 /// The mode of a mount directory the App creates in the default folder (D47).
 const MOUNT_DIR_MODE: u32 = 0o755;
@@ -137,6 +137,19 @@ pub(crate) enum EjectOutcome {
     Failed(String),
     /// No answer in time: abandoned.
     NoAnswer,
+}
+
+impl EjectOutcome {
+    /// What the row says when the volume is still mounted after this outcome;
+    /// `None` for a volume that closed.
+    pub(crate) fn note(&self) -> Option<EjectNote> {
+        match self {
+            Self::Closed => None,
+            Self::Busy(line) => Some(EjectNote::Busy(line.clone())),
+            Self::Failed(line) => Some(EjectNote::Failed(line.clone())),
+            Self::NoAnswer => Some(EjectNote::NoAnswer),
+        }
+    }
 }
 
 /// The CLI's line: the last one it wrote on stderr, without its `chonkfs: `.
@@ -304,6 +317,20 @@ mod tests {
         for (exit, want) in cases {
             assert_eq!(mount_outcome(&exit), want, "{exit:?}");
         }
+    }
+
+    #[test]
+    fn only_an_eject_that_left_the_volume_mounted_has_a_note() {
+        assert_eq!(EjectOutcome::Closed.note(), None);
+        assert_eq!(
+            EjectOutcome::Busy("in use".into()).note(),
+            Some(EjectNote::Busy("in use".into()))
+        );
+        assert_eq!(
+            EjectOutcome::Failed("x".into()).note(),
+            Some(EjectNote::Failed("x".into()))
+        );
+        assert_eq!(EjectOutcome::NoAnswer.note(), Some(EjectNote::NoAnswer));
     }
 
     #[test]

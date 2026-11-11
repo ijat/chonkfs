@@ -791,10 +791,12 @@ impl State {
                 self.nudge_poller();
             }
             // Still mounted (or unknown): the row goes back to what the
-            // registry says.
+            // registry says, with the reason (Q6) until the next eject.
             EjectOutcome::Busy(_) | EjectOutcome::Failed(_) | EjectOutcome::NoAnswer => {
-                if self.activity.get(&image) == Some(&Activity::Ejecting) {
-                    self.activity.remove(&image);
+                if self.activity.get(&image) == Some(&Activity::Ejecting)
+                    && let Some(note) = outcome.note()
+                {
+                    self.activity.insert(image, Activity::EjectFailed(note));
                 }
             }
         }
@@ -1101,7 +1103,7 @@ mod tests {
     use std::sync::mpsc::Receiver;
 
     use super::*;
-    use crate::model::RowState;
+    use crate::model::{EjectNote, RowState};
 
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -1512,6 +1514,30 @@ exit 1
         assert_eq!(last_figures.expect("kept").ratio(), Some(4.0));
         let saved = fs::read_to_string(state::images_path(&h.home)).expect("saved");
         assert!(saved.contains("logical_bytes=4000"), "{saved}");
+    }
+
+    #[test]
+    fn an_eject_that_leaves_the_volume_mounted_tells_the_row_why() {
+        let h = Harness::new(test_limits());
+        let image = entry::normalize(&h.image("ok-busy")).expect("normalize");
+        let _lock = register(&h.home, &image, "updated=1\n");
+        h.wait("live", |s| {
+            matches!(row(s, "ok-busy"), Some(RowState::Mounted { eject: None, .. }))
+        });
+        fs::write(h.path("eject_fails"), b"").expect("flag");
+        h.ctl().send(Command::Eject {
+            mountpoint: "/Volumes/live".into(),
+        });
+        let s = h.wait("busy", |s| {
+            matches!(
+                row(s, "ok-busy"),
+                Some(RowState::Mounted { eject: Some(_), .. })
+            )
+        });
+        let Some(RowState::Mounted { eject, .. }) = row(&s, "ok-busy") else {
+            unreachable!("mounted");
+        };
+        assert_eq!(eject, &Some(EjectNote::Busy("it is busy".into())));
     }
 
     #[test]

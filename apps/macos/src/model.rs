@@ -64,6 +64,21 @@ pub enum Activity {
         /// The attempt was a Mount at start.
         at_start: bool,
     },
+    /// An eject ended and the volume is still mounted (Q6). Shown on the
+    /// mounted row until the next eject; an image that is no longer mounted
+    /// ignores it.
+    EjectFailed(EjectNote),
+}
+
+/// Why an eject left the volume mounted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EjectNote {
+    /// Files on the volume are open (`chonkfs eject` exited 1); the CLI's line.
+    Busy(String),
+    /// The eject failed for another reason; the CLI's line.
+    Failed(String),
+    /// The CLI didn't answer in time and was abandoned.
+    NoAnswer,
 }
 
 /// Whether the setup check has run and what it found (D9).
@@ -132,6 +147,8 @@ pub enum RowState {
         healed: u64,
         /// Metadata reads served from the second copy.
         degraded: u64,
+        /// The last eject left it mounted, and why (Q6); `None` otherwise.
+        eject: Option<EjectNote>,
     },
     /// Not mounted. `last_figures` is the ratio from the last time it was
     /// seen mounted (D30).
@@ -305,6 +322,8 @@ fn state_of_idle(activity: Option<&Activity>, last_figures: Option<Totals>) -> R
         Some(Activity::NoAnswer { at_start }) => RowState::NoAnswer {
             at_start: *at_start,
         },
+        // Unmounted since: the note is about a mount that is gone.
+        Some(Activity::EjectFailed(_)) => RowState::NotMounted { last_figures },
     }
 }
 
@@ -407,6 +426,10 @@ fn mounted_row(
             stale: status.is_some_and(|s| stale(s, now)),
             healed: status.map_or(0, Status::healed),
             degraded: status.map_or(0, Status::degraded),
+            eject: match inputs.activity.get(image) {
+                Some(Activity::EjectFailed(note)) => Some(note.clone()),
+                _ => None,
+            },
         }
     };
     let since = live
@@ -834,6 +857,30 @@ mod tests {
         assert!(s.attention.is_empty(), "the failure is over: it is mounted");
         w.activity.insert("/i/a.chonk".into(), Activity::Ejecting);
         assert_eq!(w.snapshot(now).rows[0].state, RowState::Ejecting);
+    }
+
+    #[test]
+    fn a_failed_eject_shows_on_the_mounted_row_and_is_ignored_once_unmounted() {
+        let now = base();
+        let note = EjectNote::Busy("in use".into());
+        let mut w = World::new(images(&[("/i/a.chonk", 1)]));
+        w.activity
+            .insert("/i/a.chonk".into(), Activity::EjectFailed(note.clone()));
+        w.live = vec![live(
+            "/i/a.chonk",
+            "/Volumes/a",
+            &[("updated", &now.to_string())],
+        )];
+        let RowState::Mounted { eject, .. } = &w.snapshot(now).rows[0].state else {
+            unreachable!("mounted");
+        };
+        assert_eq!(eject, &Some(note));
+        assert!(w.snapshot(now).attention.is_empty());
+        w.live.clear();
+        assert!(matches!(
+            w.snapshot(now).rows[0].state,
+            RowState::NotMounted { .. }
+        ));
     }
 
     #[test]
