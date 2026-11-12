@@ -244,9 +244,9 @@ Crates (verified in a scratch build, 2026-10-14; details and licences: DECISIONS
 2. ~~**Core store:** container, headers, redb backend, allocator, commit, crash-test harness, `create`/`check`. No compression yet.~~ **Done.**
 3. ~~**VFS + libfuse adapter:** full read/write, passes basic POSIX tests; then benchmark (R2).~~ **Done** (merged): `chonkfs-vfs`, `chonkfs-core`, `chonkfs-mount-fuse`, `chonkfs mount`/`eject`, fsck; benchmark recorded, R2 stays open (§9).
 4. ~~**Codec pipeline:** detection, packs, dedup, zstd/LZMA, squeeze, compaction.~~ **Done** (merged): `chonkfs-codec`, packed images (`packed` feature, FORMAT.md), squeeze (offline, background, repack, relocation, `--compact`), `chonkfs upgrade`; benchmark: DECISIONS.md → Milestone 4 — benchmark. Deferred within M4: dictionaries (D5), FastCDC (D3), write-time dedup (D4), hot/warm tiers, `.chonkrules`, the host-disk cache.
-4b. **Sync-friendly split images:** ~512 MB slices, active vs sealed slices, per-slice throttled/scheduled squeeze, sync-safe handoff (DECISIONS.md → Sync-friendly mode).
-5. **Safety:** fuzzing and the child-process preflight (M5 M1, merged); Reed-Solomon recovery data written and checked (M5 M2, format 0.4.0, on branch `orch/m5-safety`, not merged); `scrub` with repair, read-path self-heal and `rollback` (M5 M3, built on the same branch; the benchmark A/B of recovery 5 % against 0 % and the merge gate are not done, so it is not merged).
-6. **App:** ~~double-click, menu bar, `info` stats, first-run extension setup.~~ **Built** (M1 App, pending merge): `chonkfs.app`, `chonkfs info`, whole-volume totals; the live checks that need a login session are listed in DECISIONS.md → "App split M1".
+4b. **Sync-friendly split images** (on hold, user decision 2026-11-12): ~512 MB slices, active vs sealed slices, per-slice throttled/scheduled squeeze, sync-safe handoff (DECISIONS.md → Sync-friendly mode).
+5. ~~**Safety:**~~ **Done** (merged): fuzzing and the child-process preflight (M5 M1); Reed-Solomon recovery data written and checked (M5 M2, format 0.4.0); `scrub` with repair, read-path self-heal and `rollback` (M5 M3; merge 0e9a7d6). Not measured: the benchmark A/B of recovery 5 % against 0 %.
+6. ~~**App:** double-click, menu bar, `info` stats, first-run extension setup.~~ **Done** (merged, cf1651d): `chonkfs.app`, `chonkfs info`, whole-volume totals (DECISIONS.md → "App split M1").
 7. Later: encryption → snapshots → JPEG/zip repack codecs → Linux FUSE → Windows WinFsp.
 
 ## 11. Open questions

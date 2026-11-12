@@ -11,12 +11,11 @@
 </p>
 
 > [!WARNING]
-> **chonkfs is early in development. There is no release yet.** You can create an image, mount it
-> read-write through macFUSE, use it like a folder (git, builds and `fsx` run inside it) and eject
-> it, with crash-safe commits. Files are compressed, packed and deduplicated by "squeeze"
-> (background while mounted, or `chonkfs squeeze` on an unmounted image); that is new in
-> milestone 4 and pending review. chonkfs is far slower than APFS on metadata-heavy work (see
-> [Performance](#performance-today)). Compression numbers below are measurements only where they
+> **chonkfs is early in development; v0.4.0 is a pre-release, not for data you can't lose.** You can
+> create an image, mount it read-write through macFUSE, use it like a folder (git, builds and `fsx`
+> run inside it) and eject it, with crash-safe commits. Files are compressed, packed and
+> deduplicated by "squeeze" (background while mounted, or `chonkfs squeeze` on an unmounted image).
+> chonkfs is far slower than APFS on metadata-heavy work (see [Performance](#performance-today)). Compression numbers below are measurements only where they
 > say so; the rest are goals.
 
 ## Why
@@ -31,7 +30,7 @@ and the alternatives each miss something:
 | Strong, per-file-type compression | one codec | weak, manual | weak (LZNT1) | none / one codec | ✅ |
 | New files compressed automatically | n/a | ❌ | ✅ | ZFS only | ✅ |
 | Duplicates stored once | ❌ | ❌ | ❌ | ZFS only (RAM-hungry) | ✅ |
-| Detects and repairs corruption | ❌ | ❌ | ❌ | ZFS with extra disks | detects ✅; repairs from a mirror copy or recovery data ✅ (`chonkfs scrub`, packs and metadata; pending merge) |
+| Detects and repairs corruption | ❌ | ❌ | ❌ | ZFS with extra disks | detects ✅; repairs from a mirror copy or recovery data ✅ (`chonkfs scrub`, packs and metadata) |
 | Image file shrinks when you delete | ❌ | n/a (not a file) | n/a (not a file) | ❌ | ✅ (`squeeze --compact`) |
 | One portable file | ✅ | ❌ | ❌ | ✅ | ✅ |
 | Works on a Mac without a kernel extension | ✅ | ✅ | ❌ (no NTFS write) | VeraCrypt via macFUSE; ZFS needs a kext | ✅ (macFUSE FSKit backend) |
@@ -57,16 +56,18 @@ Rough expectation for a typical 200 GB dev folder: about **half the size**. That
 
 1. ~~Design and mount-layer spikes~~ ✅
 2. ~~Core store: single-file container, crash-safe commits, metadata, `create` / `check`~~ ✅
-3. ~~File-system core + libfuse adapter, POSIX tests, benchmarks~~ ✅ (pending review)
-4. ~~Compression pipeline: type detection, packing, deduplication, squeeze~~ ✅ (pending review)
-5. Sync-friendly split images: ~512 MB slices so Syncthing/Dropbox only rescan and send what changed
-6. Safety: fuzzing and the preflight ✅ (pending merge), recovery data written and checked ✅ (0.4.0, pending merge), repair with `scrub`, read-path self-heal, `rollback` ✅ (built, pending merge; benchmark of the recovery cost and the merge gate still to do)
-7. ~~`chonkfs.app`: double-click mounting and a menu bar item~~ ✅ (pending merge; see *Using the App*)
+3. ~~File-system core + libfuse adapter, POSIX tests, benchmarks~~ ✅
+4. ~~Compression pipeline: type detection, packing, deduplication, squeeze~~ ✅
+5. Sync-friendly split images: ~512 MB slices so Syncthing/Dropbox only rescan and send what changed (on hold)
+6. ~~Safety: fuzzing and the preflight, recovery data written and checked (0.4.0), repair with `scrub`, read-path self-heal, `rollback`~~ ✅ (the benchmark of the recovery cost is still to do)
+7. ~~`chonkfs.app`: double-click mounting and a menu bar item~~ ✅ (see *Using the App*)
 8. Later: encryption, snapshots, JPEG/zip recompression, NFS add-on, parity across slices, Linux, Windows
 
 ## Using the App
 
 `chonkfs.app` mounts `.chonk` images for you. It never serves a volume itself: every mount and eject runs the `chonkfs` command-line tool bundled inside it (`chonkfs.app/Contents/MacOS/chonkfs`), so each volume keeps its own daemon, and the App's state comes from the registry and status files those daemons already write. It is built with [luneui-rs](https://github.com/lune-rs/luneui-rs) and is not signed with a Developer ID (ad-hoc only).
+
+A pre-release build (`chonkfs.app` with the CLI inside, Apple Silicon, macOS 27+) is attached to each GitHub release. It needs [macFUSE](https://macfuse.github.io) with its FSKit extension enabled (5.4.0 is the only version tested). Because the App is ad-hoc signed and not notarized, a downloaded copy is blocked by Gatekeeper: after unzipping, run `xattr -dr com.apple.quarantine chonkfs.app` (or use *System Settings → Privacy & Security → Open Anyway*). To build it yourself:
 
 ```sh
 apps/macos/bundle.sh             # builds target/chonkfs.app (release build of the CLI and the App; needs macFUSE's headers)
