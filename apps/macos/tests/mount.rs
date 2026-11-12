@@ -21,6 +21,7 @@
 use std::cell::Cell;
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -112,12 +113,62 @@ fn run(cli: &Path, home: &Path, args: &[&std::ffi::OsStr]) -> Option<(ExitStatus
     }
 }
 
+/// The CLI the controller runs: a `/bin/sh` wrapper around the real one
+/// that logs `start`/`end` around every `chonkfs mount` (the setup trial's
+/// included), so the test counts mount children, not rows. A row shows
+/// Mounting until the registry is read again after its child exited 0, so two
+/// Mounting rows at once don't mean two children.
+const COUNTING: &str = r#"#!/bin/sh
+if [ "$1" = mount ]; then
+  echo "start $$" >> '@LOG@'
+  '@CLI@' "$@"
+  rc=$?
+  echo "end $$" >> '@LOG@'
+  exit $rc
+fi
+exec '@CLI@' "$@"
+"#;
+
+/// Writes [`COUNTING`] into `dir`; returns the wrapper and its log.
+fn counting_cli(dir: &Path, cli: &Path) -> (PathBuf, PathBuf) {
+    let log = dir.join("mount-children.log");
+    let (cli_s, log_s) = (cli.display().to_string(), log.display().to_string());
+    assert!(
+        !cli_s.contains('\'') && !log_s.contains('\''),
+        "a quote in {cli_s} or {log_s}"
+    );
+    let wrapper = dir.join("chonkfs-counting");
+    let script = COUNTING.replace("@CLI@", &cli_s).replace("@LOG@", &log_s);
+    fs::write(&wrapper, script).expect("wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod");
+    (wrapper, log)
+}
+
+/// From the wrapper's log: how many mount children ran, and the most at once.
+fn mount_children(log: &Path) -> (usize, usize) {
+    let text = fs::read_to_string(log).unwrap_or_default();
+    let (mut started, mut running, mut most) = (0, 0usize, 0);
+    for line in text.lines() {
+        if line.starts_with("start ") {
+            started += 1;
+            running += 1;
+            most = most.max(running);
+        } else if line.starts_with("end ") {
+            running = running.saturating_sub(1);
+        }
+    }
+    (started, most)
+}
+
 /// One test's world. Dropping it stops the controller and ejects every
 /// mount its registry still lists.
 struct World {
     dir: tempfile::TempDir,
     home: PathBuf,
     cli: PathBuf,
+    /// The wrapper the controller runs, and its log ([`COUNTING`]).
+    counting: PathBuf,
+    mount_log: PathBuf,
     /// Dirs under `$TMPDIR` (mount points, the trial root), removed at the
     /// end when empty.
     outside: Vec<PathBuf>,
@@ -130,10 +181,14 @@ impl World {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = dir.path().join("home");
         fs::create_dir(&home).expect("home");
+        let cli = cli();
+        let (counting, mount_log) = counting_cli(dir.path(), &cli);
         World {
             dir,
             home,
-            cli: cli(),
+            cli,
+            counting,
+            mount_log,
             outside: Vec::new(),
             rx: None,
             ctl: None,
@@ -157,7 +212,7 @@ impl World {
     fn start(&mut self, trial_root: PathBuf) {
         let (tx, rx) = mpsc::channel();
         let cfg = Config {
-            cli: self.cli.clone(),
+            cli: self.counting.clone(),
             home: self.home.clone(),
             login: true,
             bundle: None,
@@ -302,19 +357,11 @@ fn mount_at_start_retries_a_refused_image_once_at_login_then_setup_and_eject() {
     w.wait("the first one", |_| {}, |_| true);
     w.ctl().send(Command::MountAtStart);
 
-    // From every snapshot: the most rows mounting at once, and B's attempts
-    // (each shows Mounting at least once: the slot's start is published
-    // before the child can answer).
-    let most_mounting = Cell::new(0);
+    // From every snapshot: B's attempts (each shows Mounting at least once:
+    // the slot's start is published before the child can answer).
     let b_attempts = Cell::new(0);
     let b_was_mounting = Cell::new(false);
     let track = |s: &Snapshot| {
-        let mounting = s
-            .rows
-            .iter()
-            .filter(|r| r.state == RowState::Mounting)
-            .count();
-        most_mounting.set(most_mounting.get().max(mounting));
         let b_mounting = row(s, &b) == Some(&RowState::Mounting);
         if b_mounting && !b_was_mounting.get() {
             b_attempts.set(b_attempts.get() + 1);
@@ -346,11 +393,6 @@ fn mount_at_start_retries_a_refused_image_once_at_login_then_setup_and_eject() {
         2,
         "B was tried {} times",
         b_attempts.get()
-    );
-    assert!(
-        most_mounting.get() <= 1,
-        "{} mounts ran at once",
-        most_mounting.get()
     );
 
     let live: Vec<Entry> = w
@@ -394,4 +436,26 @@ fn mount_at_start_retries_a_refused_image_once_at_login_then_setup_and_eject() {
         thread::sleep(POLL);
     }
     assert!(w.registry().is_empty(), "{:?}", w.registry());
+
+    // One mount child at a time (D34), the trial's included: A, B twice, the
+    // trial.
+    let (started, most) = mount_children(&w.mount_log);
+    assert_eq!(started, 4, "mount children started");
+    assert!(most <= 1, "{most} mount children ran at once");
+}
+
+/// The instrument itself, on logs whose answer is known.
+#[test]
+fn mount_children_counts_starts_and_the_most_at_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log = dir.path().join("log");
+    for (text, want) in [
+        ("", (0, 0)),
+        ("start 1\nend 1\nstart 2\nend 2\n", (2, 1)),
+        ("start 1\nstart 2\nend 1\nend 2\n", (2, 2)),
+        ("start 1\nend 1\nstart 2\n", (2, 1)),
+    ] {
+        fs::write(&log, text).expect("log");
+        assert_eq!(mount_children(&log), want, "{text:?}");
+    }
 }
