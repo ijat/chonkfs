@@ -365,6 +365,15 @@ impl Store {
         Ok(self.lock()?.alloc.to_state())
     }
 
+    /// How many bytes the image occupies on the host: the length of its
+    /// backing, which is the one image file today (every file of a split
+    /// image in M2). Unlike [`data_end`](Self::data_end) it counts the
+    /// headers and any slack after the extent area, so it is what a copy or
+    /// a sync of the image moves.
+    pub fn image_bytes(&self) -> Result<u64> {
+        Ok(self.backing.len()?)
+    }
+
     /// End of the extent area.
     pub fn data_end(&self) -> Result<u64> {
         Ok(self.lock()?.alloc.data_end())
@@ -1152,6 +1161,22 @@ mod tests {
             space.avail <= space.free && space.free <= space.total,
             "{space:?}"
         );
+    }
+
+    #[test]
+    fn image_bytes_is_the_length_of_the_image_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.chonk");
+        let store = Store::create(
+            FileBacking::create(&path).unwrap(),
+            CreateOptions::default(),
+        )
+        .unwrap();
+        store.write_extent(&[3; 70_000]).unwrap();
+        store.commit(None).unwrap();
+        let on_disk = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(store.image_bytes().unwrap(), on_disk);
+        assert!(store.image_bytes().unwrap() >= store.data_end().unwrap());
     }
 
     /// A second free of a range is refused where it is asked for, so the ring

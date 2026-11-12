@@ -34,6 +34,7 @@ mod scrub;
 mod squeeze;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+mod totals;
 mod volume;
 pub mod walk;
 mod xattr;
@@ -55,5 +56,6 @@ pub use scrub::{
 pub use squeeze::{
     BackgroundSqueeze, BackgroundState, BackgroundStatus, SqueezeOptions, SqueezeReport,
 };
+pub use totals::VolumeTotals;
 pub use volume::{Owner, Volume, VolumeOptions};
 pub use walk::{MAX_RECOVERY_ROWS, RecoveryScan, WalkReport, bounded_walk, scan_recovery_rows};

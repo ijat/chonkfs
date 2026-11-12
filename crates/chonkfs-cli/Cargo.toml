@@ -17,6 +17,7 @@ chonkfs-core.workspace = true
 chonkfs-format.workspace = true
 chonkfs-meta.workspace = true
 chonkfs-mount-fuse.workspace = true
+chonkfs-registry.workspace = true
 chonkfs-store.workspace = true
 chonkfs-vfs.workspace = true
 clap.workspace = true

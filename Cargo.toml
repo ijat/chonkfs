@@ -1,9 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "apps/macos"]
 # The default build leaves out `chonkfs-fuzz`: its normal dependencies turn
 # the crates' `testing` features on, and feature unification would compile
-# those hooks into `cargo build --release`. `--workspace` still builds it.
+# those hooks into `cargo build --release`. It also leaves out `chonkfs-app`
+# (`apps/macos`), which compiles a GUI toolkit the CLI build never needs.
+# `--workspace` still builds both.
 default-members = [
     "crates/chonkfs-cli",
     "crates/chonkfs-codec",
@@ -11,6 +13,7 @@ default-members = [
     "crates/chonkfs-format",
     "crates/chonkfs-meta",
     "crates/chonkfs-mount-fuse",
+    "crates/chonkfs-registry",
     "crates/chonkfs-store",
     "crates/chonkfs-vfs",
 ]
@@ -32,6 +35,7 @@ chonkfs-format = { path = "crates/chonkfs-format" }
 chonkfs-store = { path = "crates/chonkfs-store" }
 chonkfs-meta = { path = "crates/chonkfs-meta" }
 chonkfs-mount-fuse = { path = "crates/chonkfs-mount-fuse" }
+chonkfs-registry = { path = "crates/chonkfs-registry" }
 chonkfs-vfs = { path = "crates/chonkfs-vfs" }
 
 anyhow = "1.0.104"

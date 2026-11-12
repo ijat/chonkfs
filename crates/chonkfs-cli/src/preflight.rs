@@ -32,6 +32,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use chonkfs_core::{Volume, VolumeOptions};
 use chonkfs_format::FeatureSet;
 use chonkfs_meta::Meta;
+use chonkfs_registry::PREFLIGHT_TIMEOUT_VAR;
 use chonkfs_store::{FileBacking, OpenOptions, Store};
 
 /// Opens `path` read-only through store, metadata and volume, then closes it
@@ -57,7 +58,7 @@ pub(crate) fn open_read_only(path: &Path) -> Result<(Volume, FeatureSet)> {
 /// The read-only store of `path` at the root `rollback` commits back (0 = the
 /// newest), with the shared lock; its errors read as every command's "can't
 /// open".
-fn open_store_read_only(path: &Path, rollback: usize) -> Result<Store> {
+pub(crate) fn open_store_read_only(path: &Path, rollback: usize) -> Result<Store> {
     let backing =
         FileBacking::open(path, false).with_context(|| format!("can't open {}", path.display()))?;
     let (store, _) = Store::open(
@@ -100,14 +101,12 @@ pub(crate) fn open_writable(path: &Path, opts: VolumeOptions) -> Result<Volume> 
     opened
 }
 
-/// Environment variable overriding the preflight deadline, in seconds.
-pub(crate) const TIMEOUT_VAR: &str = "CHONKFS_PREFLIGHT_TIMEOUT";
+/// Preflight deadline without [`PREFLIGHT_TIMEOUT_VAR`]. A preflight
+/// normally takes well under a second; the margin is for big images on slow
+/// disks.
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Preflight deadline without [`TIMEOUT_VAR`]. A preflight normally takes
-/// well under a second; the margin is for big images on slow disks.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Largest deadline [`TIMEOUT_VAR`] may ask for, in seconds.
+/// Largest deadline [`PREFLIGHT_TIMEOUT_VAR`] may ask for, in seconds.
 const MAX_TIMEOUT_SECS: u64 = 3600;
 
 /// How long the parent may wait for its preflight child at most: the
@@ -117,11 +116,11 @@ pub(crate) fn longest_wait(deadline: Duration) -> Duration {
     deadline + supervise::TERM_GRACE + supervise::KILL_GRACE + 2 * supervise::PIPE_GRACE
 }
 
-/// The preflight deadline: [`TIMEOUT_VAR`] if set, else 60 s. A value that
+/// The preflight deadline: [`PREFLIGHT_TIMEOUT_VAR`] if set, else 60 s. A value that
 /// isn't a whole number of seconds from 1 to 3600 is an error, not a
 /// fallback to the default, so a typo can't silently change the limit.
 pub(crate) fn timeout() -> Result<Duration> {
-    match std::env::var_os(TIMEOUT_VAR) {
+    match std::env::var_os(PREFLIGHT_TIMEOUT_VAR) {
         None => Ok(DEFAULT_TIMEOUT),
         Some(v) => parse_timeout(v.to_str()),
     }
@@ -135,7 +134,7 @@ fn parse_timeout(value: Option<&str>) -> Result<Duration> {
         .map(Duration::from_secs)
         .ok_or_else(|| {
             anyhow!(
-                "{TIMEOUT_VAR} must be a whole number of seconds from 1 to {MAX_TIMEOUT_SECS}, \
+                "{PREFLIGHT_TIMEOUT_VAR} must be a whole number of seconds from 1 to {MAX_TIMEOUT_SECS}, \
                  not {:?}",
                 value.unwrap_or("(not UTF-8)")
             )
@@ -246,7 +245,7 @@ fn judge(verdict: Verdict, rehearse: bool) -> Result<Option<String>> {
         }
         Verdict::TimedOut(deadline) => bail!(
             "image damaged or crafted: the preflight check took longer than {} s \
-             (set {TIMEOUT_VAR} to allow more); not opened",
+             (set {PREFLIGHT_TIMEOUT_VAR} to allow more); not opened",
             deadline.as_secs()
         ),
     }
@@ -275,8 +274,15 @@ mod tests {
             None,
         ] {
             let e = parse_timeout(bad).unwrap_err().to_string();
-            assert!(e.contains(TIMEOUT_VAR), "{bad:?}: {e}");
+            assert!(e.contains(PREFLIGHT_TIMEOUT_VAR), "{bad:?}: {e}");
         }
+    }
+
+    #[test]
+    fn the_timeout_variable_is_the_one_the_registry_names() {
+        assert_eq!(PREFLIGHT_TIMEOUT_VAR, "CHONKFS_PREFLIGHT_TIMEOUT");
+        let e = parse_timeout(Some("0")).unwrap_err().to_string();
+        assert!(e.starts_with("CHONKFS_PREFLIGHT_TIMEOUT must be"), "{e}");
     }
 
     fn refusal(verdict: Verdict, rehearse: bool) -> String {

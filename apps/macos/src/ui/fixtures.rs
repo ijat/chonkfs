@@ -1,0 +1,735 @@
+//! Snapshots for the surfaces' renders and tests: fixed states built directly
+//! (no clock, no files), so every picture of a state is the same one. [`Fixture`]
+//! is for the menu bar surface, [`WindowFixture`] for the main window.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use chonkfs_registry::status::Squeeze;
+
+use crate::login;
+use crate::model::{Attention, EjectNote, Row, RowState, Setup, Snapshot, SqueezeView, menu_of};
+use crate::state::images::Totals;
+use crate::ui::sheet::{Context, Progress, Sheet};
+
+/// A state of the menu bar surface worth a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fixture {
+    /// M1: nothing mounted.
+    Nothing,
+    /// M2: one mounted.
+    One,
+    /// M3: five mounted, long names, one without figures, one that saves nothing.
+    FiveLongNames,
+    /// M4: one mounted and two images that didn't mount at start.
+    Attention,
+    /// M5: a squeeze running at 42 %.
+    Squeezing,
+    /// M6: the status file stopped updating.
+    Stale,
+    /// M7: eight mounted, so the rows scroll.
+    Eight,
+    /// M8: an eject refused because the volume is busy.
+    EjectBusy,
+}
+
+impl Fixture {
+    /// Every fixture, in order.
+    pub const ALL: [Fixture; 8] = [
+        Fixture::Nothing,
+        Fixture::One,
+        Fixture::FiveLongNames,
+        Fixture::Attention,
+        Fixture::Squeezing,
+        Fixture::Stale,
+        Fixture::Eight,
+        Fixture::EjectBusy,
+    ];
+
+    /// A file-name-safe name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Fixture::Nothing => "nothing",
+            Fixture::One => "one",
+            Fixture::FiveLongNames => "five-long-names",
+            Fixture::Attention => "attention",
+            Fixture::Squeezing => "squeezing",
+            Fixture::Stale => "stale",
+            Fixture::Eight => "eight",
+            Fixture::EjectBusy => "eject-busy",
+        }
+    }
+
+    /// The snapshot of the state.
+    #[must_use]
+    pub fn snapshot(self) -> Snapshot {
+        match self {
+            Fixture::Nothing => snapshot(Vec::new(), Vec::new()),
+            Fixture::One => snapshot(vec![photos(squeeze(Squeeze::Off, None))], Vec::new()),
+            Fixture::FiveLongNames => snapshot(five_long_names(), Vec::new()),
+            Fixture::Attention => snapshot(
+                vec![photos(squeeze(Squeeze::Off, None))],
+                vec![Attention::StartFailures { count: 2 }],
+            ),
+            Fixture::Squeezing => snapshot(
+                vec![photos(squeeze(Squeeze::Running, Some((420, 1000))))],
+                Vec::new(),
+            ),
+            Fixture::Stale => {
+                let mut row = photos(squeeze(Squeeze::Off, None));
+                if let RowState::Mounted { stale, .. } = &mut row.state {
+                    *stale = true;
+                }
+                let image = row.image.clone();
+                snapshot(vec![row], vec![Attention::StaleStatus { image }])
+            }
+            Fixture::Eight => snapshot(
+                (1..=8)
+                    .map(|n| {
+                        mounted(
+                            &format!("Volume {n}"),
+                            Some((2_000_000_000 * n, 1_000_000_000)),
+                            None,
+                            None,
+                        )
+                    })
+                    .collect(),
+                Vec::new(),
+            ),
+            Fixture::EjectBusy => {
+                let music = mounted(
+                    "Music",
+                    Some((30_000_000_000, 21_000_000_000)),
+                    None,
+                    Some(EjectNote::Busy("the volume is in use".into())),
+                );
+                snapshot(vec![photos(squeeze(Squeeze::Off, None)), music], Vec::new())
+            }
+        }
+    }
+}
+
+fn snapshot(rows: Vec<Row>, attention: Vec<Attention>) -> Snapshot {
+    Snapshot {
+        menu: menu_of(&rows),
+        rows,
+        setup: Setup::Ready,
+        login: login::State::Off,
+        login_error: None,
+        attention,
+        default_folder: None,
+    }
+}
+
+fn squeeze(state: Squeeze, progress: Option<(u64, u64)>) -> SqueezeView {
+    SqueezeView {
+        state,
+        phase: progress.map(|_| "pack".to_owned()),
+        done: progress.map(|p| p.0),
+        total: progress.map(|p| p.1),
+        detail: None,
+    }
+}
+
+/// "Photos 2024": 12.4 GB in a 3.9 GB image.
+fn photos(squeeze: SqueezeView) -> Row {
+    mounted(
+        "Photos 2024",
+        Some((12_400_000_000, 3_900_000_000)),
+        Some(squeeze),
+        None,
+    )
+}
+
+fn five_long_names() -> Vec<Row> {
+    vec![
+        mounted(
+            "Family archive \u{2013} scanned letters and photographs 1962\u{2013}1998",
+            Some((12_400_000_000, 3_900_000_000)),
+            None,
+            None,
+        ),
+        mounted(
+            "Build cache for the monorepo (nightly)",
+            Some((88_000_000_000, 61_000_000_000)),
+            Some(squeeze(Squeeze::Waiting, None)),
+            None,
+        ),
+        // Already compressed material: it saves nothing.
+        mounted("Music", Some((30_000_000_000, 29_900_000_000)), None, None),
+        mounted(
+            "Old laptop backup 2019-03-14 before the move",
+            None,
+            None,
+            None,
+        ),
+        mounted(
+            "Datasets",
+            Some((410_000_000_000, 52_000_000_000)),
+            None,
+            None,
+        ),
+    ]
+}
+
+/// A mounted row under `/Users/me/chonk/`.
+fn mounted(
+    name: &str,
+    figures: Option<(u64, u64)>,
+    squeeze: Option<SqueezeView>,
+    eject: Option<EjectNote>,
+) -> Row {
+    Row {
+        image: PathBuf::from(format!("/Users/me/images/{name}.chonk")),
+        name: name.to_owned(),
+        state: RowState::Mounted {
+            at: PathBuf::from(format!("/Users/me/chonk/{name}")),
+            figures: figures.map(|(logical_bytes, image_bytes)| Totals {
+                logical_bytes,
+                image_bytes,
+                at: None,
+            }),
+            squeeze,
+            stale: false,
+            healed: 0,
+            degraded: 0,
+            eject,
+        },
+        location: None,
+        default_target: None,
+        mount_at_start: false,
+        last_used: 0,
+        remembered: true,
+    }
+}
+
+// ---- the main window ---------------------------------------------------------------------------
+
+/// A state of the main window worth a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFixture {
+    /// W1: no images, setup fine.
+    Empty,
+    /// W2: no images and the mount tool doesn't start.
+    FirstRun,
+    /// W3: mounted with a squeeze running, unmounted with last figures, never mounted.
+    Three,
+    /// W4: a failed Mount at start.
+    StartFailed,
+    /// W5: an image that didn't respond.
+    NoAnswer,
+    /// W6: 25 images, so the page scrolls.
+    TwentyFive,
+    /// W7: long names and paths, a two-line failure.
+    LongPaths,
+    /// W8: every other row state, one row each.
+    States,
+    /// W9: W3 with a row's More menu open (the render opens it).
+    RowMenu,
+    /// W10: W3 and W4's rows at the least window size.
+    Narrow,
+    /// W11: W3, Settings selected (the render selects it).
+    Settings,
+}
+
+impl WindowFixture {
+    /// Every fixture, in order.
+    pub const ALL: [WindowFixture; 11] = [
+        WindowFixture::Empty,
+        WindowFixture::FirstRun,
+        WindowFixture::Three,
+        WindowFixture::StartFailed,
+        WindowFixture::NoAnswer,
+        WindowFixture::TwentyFive,
+        WindowFixture::LongPaths,
+        WindowFixture::States,
+        WindowFixture::RowMenu,
+        WindowFixture::Narrow,
+        WindowFixture::Settings,
+    ];
+
+    /// A file-name-safe name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            WindowFixture::Empty => "empty",
+            WindowFixture::FirstRun => "first-run",
+            WindowFixture::Three => "three",
+            WindowFixture::StartFailed => "start-failed",
+            WindowFixture::NoAnswer => "no-answer",
+            WindowFixture::TwentyFive => "twenty-five",
+            WindowFixture::LongPaths => "long-paths",
+            WindowFixture::States => "states",
+            WindowFixture::RowMenu => "row-menu",
+            WindowFixture::Narrow => "narrow",
+            WindowFixture::Settings => "settings",
+        }
+    }
+
+    /// The window's size for the picture, in logical pixels.
+    #[must_use]
+    pub fn size(self) -> (f32, f32) {
+        match self {
+            WindowFixture::Narrow => (760.0, 460.0),
+            // Eight rows, one of each state: tall enough that none is scrolled out.
+            WindowFixture::States => (900.0, 900.0),
+            _ => (900.0, 580.0),
+        }
+    }
+
+    /// The snapshot of the state. The default folder is `/Users/me/chonk`.
+    #[must_use]
+    pub fn snapshot(self) -> Snapshot {
+        let mut s = match self {
+            WindowFixture::Empty | WindowFixture::FirstRun => snapshot(Vec::new(), Vec::new()),
+            WindowFixture::Three | WindowFixture::RowMenu | WindowFixture::Settings => {
+                snapshot(three(), Vec::new())
+            }
+            WindowFixture::StartFailed => snapshot(
+                vec![photos_in_window(), music_failed()],
+                vec![Attention::StartFailures { count: 1 }],
+            ),
+            WindowFixture::NoAnswer => snapshot(
+                vec![
+                    window_row("Music", RowState::NoAnswer { at_start: true }, None, true),
+                    idle("Datasets", None, None, false),
+                ],
+                vec![Attention::StartFailures { count: 1 }],
+            ),
+            WindowFixture::TwentyFive => snapshot(twenty_five(), Vec::new()),
+            WindowFixture::LongPaths => snapshot(long_paths(), Vec::new()),
+            WindowFixture::States => snapshot(states(), Vec::new()),
+            WindowFixture::Narrow => {
+                let mut rows = vec![photos_in_window(), music_failed()];
+                rows.extend(three().into_iter().skip(1));
+                snapshot(rows, vec![Attention::StartFailures { count: 1 }])
+            }
+        };
+        s.default_folder = Some(PathBuf::from("/Users/me/chonk"));
+        if self == WindowFixture::FirstRun {
+            s.setup = Setup::CantStart(
+                "dyld[812]: Library not loaded: /usr/local/lib/libfuse3.4.dylib".to_owned(),
+            );
+        }
+        s
+    }
+}
+
+/// A row of the window's list: the image under `/Users/me/images/`, the
+/// default mount point under `/Users/me/chonk/`.
+fn window_row(name: &str, state: RowState, location: Option<&str>, start: bool) -> Row {
+    Row {
+        image: PathBuf::from(format!("/Users/me/images/{name}.chonk")),
+        name: name.to_owned(),
+        state,
+        location: location.map(PathBuf::from),
+        default_target: Some(PathBuf::from(format!("/Users/me/chonk/{name}"))),
+        mount_at_start: start,
+        last_used: 0,
+        remembered: true,
+    }
+}
+
+/// A mounted state at the default mount point.
+fn mounted_state(
+    name: &str,
+    figures: Option<(u64, u64)>,
+    squeeze: Option<SqueezeView>,
+) -> RowState {
+    RowState::Mounted {
+        at: PathBuf::from(format!("/Users/me/chonk/{name}")),
+        figures: figures.map(|(logical_bytes, image_bytes)| Totals {
+            logical_bytes,
+            image_bytes,
+            at: None,
+        }),
+        squeeze,
+        stale: false,
+        healed: 0,
+        degraded: 0,
+        eject: None,
+    }
+}
+
+/// A not-mounted row with the figures of the last mount, if any.
+fn idle(name: &str, last: Option<(u64, u64)>, location: Option<&str>, start: bool) -> Row {
+    let last_figures = last.map(|(logical_bytes, image_bytes)| Totals {
+        logical_bytes,
+        image_bytes,
+        at: None,
+    });
+    window_row(name, RowState::NotMounted { last_figures }, location, start)
+}
+
+/// "Photos 2024": 12.4 GB in 3.9 GB, a squeeze at 42 %, Mount at start on.
+fn photos_in_window() -> Row {
+    window_row(
+        "Photos 2024",
+        mounted_state(
+            "Photos 2024",
+            Some((12_400_000_000, 3_900_000_000)),
+            Some(squeeze(Squeeze::Running, Some((420, 1000)))),
+        ),
+        None,
+        true,
+    )
+}
+
+fn music_failed() -> Row {
+    window_row(
+        "Music",
+        RowState::Failed {
+            line: "mount point /Users/me/chonk/Music is not empty".to_owned(),
+            at_start: true,
+        },
+        None,
+        true,
+    )
+}
+
+fn three() -> Vec<Row> {
+    vec![
+        photos_in_window(),
+        idle(
+            "Old laptop backup",
+            Some((31_000_000_000, 10_000_000_000)),
+            Some("/Users/me/Mounts/backup"),
+            false,
+        ),
+        idle("Datasets", None, None, false),
+    ]
+}
+
+fn twenty_five() -> Vec<Row> {
+    let mut rows = vec![
+        photos_in_window(),
+        window_row(
+            "Music",
+            mounted_state("Music", Some((30_000_000_000, 29_900_000_000)), None),
+            None,
+            false,
+        ),
+        window_row(
+            "Datasets",
+            mounted_state("Datasets", Some((410_000_000_000, 52_000_000_000)), None),
+            None,
+            true,
+        ),
+    ];
+    for n in 4..=25u64 {
+        let last = (n % 3 != 0).then_some((n * 2_000_000_000, 1_000_000_000 + n * 50_000_000));
+        rows.push(idle(&format!("Project {n:02}"), last, None, n % 4 == 0));
+    }
+    rows
+}
+
+fn long_paths() -> Vec<Row> {
+    let deep = "/Users/me/Documents/Projects/Clients/2019/Scans/Family archive originals before the restoration work started/Mount here";
+    let family = "Family archive \u{2013} scanned letters and photographs 1962\u{2013}1998";
+    let backup = "Old laptop backup 2019-03-14 before the move to the new flat";
+    vec![
+        window_row(
+            family,
+            mounted_state(family, Some((12_400_000_000, 3_900_000_000)), None),
+            Some(deep),
+            false,
+        ),
+        window_row(
+            backup,
+            RowState::Failed {
+                line: "mount point /Users/me/Documents/Mounts/Old laptop backup is not empty (3 items inside it)"
+                    .to_owned(),
+                at_start: false,
+            },
+            Some(deep),
+            true,
+        ),
+        idle("Scans 2019", None, Some(deep), false),
+    ]
+}
+
+fn states() -> Vec<Row> {
+    let figures = Some((8_000_000_000, 2_000_000_000));
+    let mut busy = mounted_state("Busy", figures, None);
+    let mut stale = mounted_state("Stale", figures, None);
+    let mut damage = mounted_state("Damage", figures, None);
+    let mut eject_failed = mounted_state("Eject failed", figures, None);
+    if let RowState::Mounted { eject, .. } = &mut busy {
+        *eject = Some(EjectNote::Busy("the volume is in use".into()));
+    }
+    if let RowState::Mounted { stale, .. } = &mut stale {
+        *stale = true;
+    }
+    if let RowState::Mounted { healed, .. } = &mut damage {
+        *healed = 3;
+    }
+    if let RowState::Mounted { eject, .. } = &mut eject_failed {
+        *eject = Some(EjectNote::Failed("volume is busy: 3 processes".into()));
+    }
+    vec![
+        window_row("Busy", busy, None, false),
+        window_row("Stale", stale, None, false),
+        window_row("Damage", damage, None, false),
+        window_row("Eject failed", eject_failed, None, false),
+        window_row("Waiting", RowState::Waiting, None, true),
+        window_row("Mounting", RowState::Mounting, None, false),
+        window_row("Ejecting", RowState::Ejecting, None, false),
+        window_row(
+            "Unconfirmed",
+            RowState::Unconfirmed {
+                line: "the volume didn't appear within 60 seconds".to_owned(),
+                at_start: false,
+            },
+            None,
+            false,
+        ),
+    ]
+}
+
+// ---- the mount sheet and Settings -----------------------------------------------------------------
+
+/// The home folder the fixtures' paths are under.
+const HOME: &str = "/Users/me";
+
+/// A state of the mount sheet worth a picture; the Images section of W3 is behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SheetFixture {
+    /// S1: a new image, the field empty, a default folder set.
+    New,
+    /// S2: S1 with a location that isn't accepted.
+    InputError,
+    /// S3: the CLI refused the mount the sheet started.
+    Refused,
+    /// S4: Change location of a known image.
+    Change,
+    /// S5: the mount the sheet started is running.
+    Mounting,
+    /// S6: no default folder, a long image path.
+    NoDefault,
+    /// S7: S3 at the least window size.
+    Narrow,
+}
+
+impl SheetFixture {
+    /// Every fixture, in order.
+    pub const ALL: [SheetFixture; 7] = [
+        SheetFixture::New,
+        SheetFixture::InputError,
+        SheetFixture::Refused,
+        SheetFixture::Change,
+        SheetFixture::Mounting,
+        SheetFixture::NoDefault,
+        SheetFixture::Narrow,
+    ];
+
+    /// A file-name-safe name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            SheetFixture::New => "new",
+            SheetFixture::InputError => "input-error",
+            SheetFixture::Refused => "refused",
+            SheetFixture::Change => "change",
+            SheetFixture::Mounting => "mounting",
+            SheetFixture::NoDefault => "no-default",
+            SheetFixture::Narrow => "narrow",
+        }
+    }
+
+    /// The window's size for the picture, in logical pixels.
+    #[must_use]
+    pub fn size(self) -> (f32, f32) {
+        match self {
+            SheetFixture::Narrow => (760.0, 460.0),
+            _ => (900.0, 580.0),
+        }
+    }
+
+    /// The snapshot behind the sheet: W3's, plus the row the sheet's own
+    /// mount gave its image when it has started one.
+    #[must_use]
+    pub fn snapshot(self) -> Snapshot {
+        let mut rows = three();
+        match self {
+            SheetFixture::Refused | SheetFixture::Narrow => rows.push(sheet_row(
+                "/Users/me/Music.chonk",
+                "Music",
+                RowState::Failed {
+                    line: "mount point /Users/me/chonk/Music is not empty".to_owned(),
+                    at_start: false,
+                },
+            )),
+            SheetFixture::Mounting => rows.push(sheet_row(
+                "/Users/me/Downloads/Photos 2024.chonk",
+                "Photos 2024",
+                RowState::Mounting,
+            )),
+            _ => {}
+        }
+        let mut s = snapshot(rows, Vec::new());
+        if self != SheetFixture::NoDefault {
+            s.default_folder = Some(PathBuf::from("/Users/me/chonk"));
+        }
+        s
+    }
+
+    /// The open sheet.
+    #[must_use]
+    pub fn sheet(self) -> Sheet {
+        let snapshot = self.snapshot();
+        let ctx = Context {
+            home: Path::new(HOME),
+            default_folder: snapshot.default_folder.as_deref(),
+        };
+        let downloads = || PathBuf::from("/Users/me/Downloads/Photos 2024.chonk");
+        let mut sheet = match self {
+            SheetFixture::New | SheetFixture::InputError | SheetFixture::Mounting => {
+                Sheet::mount(downloads(), &ctx)
+            }
+            SheetFixture::Refused | SheetFixture::Narrow => {
+                Sheet::mount(PathBuf::from("/Users/me/Music.chonk"), &ctx)
+            }
+            SheetFixture::Change => Sheet::change(
+                PathBuf::from("/Users/me/images/Old laptop backup.chonk"),
+                Some(Path::new("/Users/me/Mounts/backup")),
+                true,
+                false,
+                &ctx,
+            ),
+            SheetFixture::NoDefault => Sheet::mount(
+                PathBuf::from(
+                    "/Users/me/Documents/Projects/Clients/2019/Archive/Scans/Family archive \u{2013} scanned letters and photographs 1962\u{2013}1998.chonk",
+                ),
+                &ctx,
+            ),
+        };
+        match self {
+            SheetFixture::InputError => "Mounts/photos".clone_into(&mut sheet.location),
+            SheetFixture::Refused | SheetFixture::Narrow => {
+                "~/chonk/Music".clone_into(&mut sheet.location);
+                sheet.mount_at_start = true;
+                sheet.confirm(Duration::ZERO, &Progress::Idle);
+            }
+            SheetFixture::Mounting => {
+                "~/Mounts/photos".clone_into(&mut sheet.location);
+                sheet.confirm(Duration::ZERO, &Progress::Idle);
+            }
+            _ => {}
+        }
+        sheet
+    }
+}
+
+/// A row of an image outside `/Users/me/images/`.
+fn sheet_row(image: &str, name: &str, state: RowState) -> Row {
+    Row {
+        image: PathBuf::from(image),
+        ..window_row(name, state, None, false)
+    }
+}
+
+/// A state of the Settings section worth a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsFixture {
+    /// P1: login off, a default folder, setup Ready.
+    Ready,
+    /// P2: login on, no default folder, setup not checked.
+    NotChecked,
+    /// P3: login unavailable, setup checking.
+    Unavailable,
+    /// P4: login off, the mount tool doesn't start.
+    CantStart,
+    /// P5: login on, the trial mount failed.
+    TrialFailed,
+    /// P6: a failed Start at login change, setup without an answer.
+    LoginError,
+    /// P7: the CLI is missing.
+    CliMissing,
+    /// P8: P4 at the least window size.
+    Narrow,
+}
+
+impl SettingsFixture {
+    /// Every fixture, in order.
+    pub const ALL: [SettingsFixture; 8] = [
+        SettingsFixture::Ready,
+        SettingsFixture::NotChecked,
+        SettingsFixture::Unavailable,
+        SettingsFixture::CantStart,
+        SettingsFixture::TrialFailed,
+        SettingsFixture::LoginError,
+        SettingsFixture::CliMissing,
+        SettingsFixture::Narrow,
+    ];
+
+    /// A file-name-safe name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            SettingsFixture::Ready => "ready",
+            SettingsFixture::NotChecked => "not-checked",
+            SettingsFixture::Unavailable => "unavailable",
+            SettingsFixture::CantStart => "cant-start",
+            SettingsFixture::TrialFailed => "trial-failed",
+            SettingsFixture::LoginError => "login-error",
+            SettingsFixture::CliMissing => "cli-missing",
+            SettingsFixture::Narrow => "narrow",
+        }
+    }
+
+    /// The window's size for the picture, in logical pixels.
+    #[must_use]
+    pub fn size(self) -> (f32, f32) {
+        match self {
+            SettingsFixture::Narrow => (760.0, 460.0),
+            _ => (900.0, 580.0),
+        }
+    }
+
+    /// The snapshot of the state.
+    #[must_use]
+    pub fn snapshot(self) -> Snapshot {
+        let mut s = snapshot(Vec::new(), Vec::new());
+        s.default_folder = Some(PathBuf::from("/Users/me/chonk"));
+        let cant_start = || {
+            Setup::CantStart(
+                "dyld[812]: Library not loaded: /usr/local/lib/libfuse3.4.dylib".to_owned(),
+            )
+        };
+        match self {
+            SettingsFixture::Ready => {}
+            SettingsFixture::NotChecked => {
+                s.login = login::State::On;
+                s.default_folder = None;
+                s.setup = Setup::NotChecked;
+            }
+            SettingsFixture::Unavailable => {
+                s.login = login::State::Unavailable(
+                    login::Refusal::NotInstalled(PathBuf::from(
+                        "/Users/me/Projects/chonkfs/target/release/chonkfs.app",
+                    ))
+                    .to_string(),
+                );
+                s.setup = Setup::Checking;
+            }
+            SettingsFixture::CantStart | SettingsFixture::Narrow => s.setup = cant_start(),
+            SettingsFixture::TrialFailed => {
+                s.login = login::State::On;
+                s.setup = Setup::TrialFailed(
+                    "mount_macfuse: the file system extension is not enabled in System Settings"
+                        .to_owned(),
+                );
+            }
+            SettingsFixture::LoginError => {
+                s.login_error = Some(
+                    "can't write /Users/me/Library/LaunchAgents/dev.izzat.chonkfs.login.plist: Permission denied (os error 13)"
+                        .to_owned(),
+                );
+                s.setup = Setup::NoAnswer;
+            }
+            SettingsFixture::CliMissing => s.setup = Setup::CliMissing,
+        }
+        s
+    }
+}

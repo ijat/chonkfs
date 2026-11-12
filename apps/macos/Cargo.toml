@@ -1,0 +1,83 @@
+[package]
+name = "chonkfs-app"
+description = "chonkfs.app: mounts .chonk images through the bundled chonkfs CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "chonkfs_app"
+
+[[bin]]
+name = "chonkfs-app"
+path = "src/main.rs"
+
+[dependencies]
+chonkfs-registry.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+# The GUI stack is macOS only: `cargo tree -p chonkfs-app --target
+# x86_64-unknown-linux-gnu` must list none of it, so the pure modules build and
+# test on every platform.
+[target.'cfg(target_os = "macos")'.dependencies]
+anyhow.workspace = true
+# luneui-rs v0.5.0 (tag 59678ed), pinned by commit (D4 rev 1). `accesskit`
+# lets VoiceOver read the surfaces (D45).
+lune-ui = { git = "https://github.com/lune-rs/luneui-rs", rev = "b767f51f0619d9905bba20f246d160b3fe6368ef", features = ["accesskit"] }
+# The AppKit stack is pinned exactly: these are the versions every App probe ran on (D43).
+winit = "=0.30.13"
+# The AppKit glue (`src/appkit.rs`): Apple Events, the activation policy, open
+# panels and the bundle path. Only the features it uses.
+objc2 = "=0.6.5"
+block2 = "=0.6.2"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "NSAppleEventDescriptor",
+    "NSAppleEventManager",
+    "NSArray",
+    "NSBundle",
+    "NSNotification",
+    "NSOperation",
+    "NSString",
+    "NSURL",
+] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-uniform-type-identifiers",
+    "NSApplication",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSSavePanel",
+    "NSWindow",
+] }
+# The open panel's `.chonk` filter: a type from the filename extension (D41).
+objc2-uniform-type-identifiers = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "UTType",
+] }
+wgpu = "30"
+pollster = "0.4"
+# Encodes the offscreen frame as PNG; already in the lock through lune-ui.
+png = "0.18"
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+undocumented_unsafe_blocks = "deny"

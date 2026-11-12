@@ -978,3 +978,58 @@ No finding in chonkfs code, so no regression file. The machine was not quiet (Lu
 - Rollback reach: the ring holds 8 roots, a commit comes about 1 s after activity stops and at least every 5 s while busy, and `squeeze --compact` keeps 1. So it is the last 8 commits, whenever they happened: seconds to minutes on a busy volume, longer on an idle one. A background squeeze pass that changes something takes a slot too.
 - x86_64 engine parity of the Reed-Solomon crate is still unverified (arm64 only).
 - A `PROBLEM` line from `check` that no repair covers (a leak, a namespace error) keeps scrub at exit 1 by Q10; scrub does not purge orphans or change names.
+
+## App split M1 — whole-volume totals in the status file (step 2, 2026-11-12)
+
+Plan decision D40: the daemon publishes `logical_bytes`, `logical_files`, `image_bytes` and `totals_at` in its status file; `chonkfs status` prints a `contents` line from them. The App reads the figures only from that file (roadmap C1 rev 1).
+
+- **What counts.** `Volume::totals` walks `fs.inode` once, in one read transaction, through `checked.rs`; each regular-file row counts once (a hard-linked file once), at its `size` (a sparse file at its full size); directories, symlinks and special files don't. A file unlinked but still open counts until the volume purges it, since its data still takes room in the image. Sums use `checked_add`; overflow is `Corrupt`. `image_bytes` is `Store::image_bytes`, the backing's length (the one image file today).
+- **P-STATS (measured 2026-11-12, `measure_totals_scan`, release, on `5d54c62`'s code, APFS temp dir).** Process snapshot before the run (`ps -Ao pcpu,comm | sort -rn | head`): only macOS system processes above 20 % CPU (`ApplicationsStorageExtension` 85-120 %, `StorageManagementService` 45-76 %, WindowServer 10-32 %), nothing of the user's apps. Files are empty (a scan reads inode rows only), 1000 per directory; counted files equal created files (known answer).
+
+  | files | build | `totals()`, volume just built (3 runs) | first `totals()` after a fresh read-only open |
+  |---|---|---|---|
+  | 36,067 | 1.5 s | 2.3-2.8 ms | 12 ms |
+  | 1,000,000 | 48 s | 75-84 ms | 360 ms |
+
+  The slowest figure is 360 ms with a warm OS page cache; on a cold page cache the first scan reads about 95 MB for 1M files, still well under the 2 s line, so no idle gate was added (the plan's "over 2 s" branch is not taken). Not measured: a cold OS page cache.
+- **Refresh rule shipped.** The scan runs on its own thread (`chonkfs-totals`), started by the status writer's tick: first at the writer's first tick (never before READY, never on a FUSE thread), then only when at least 60 s passed since the last scan started and the header's commit sequence moved since (a scan that has not yet produced figures retries on time alone). At most one scan in flight. The writer keeps its 2 s cadence meanwhile. A failed scan logs a warning and keeps the last good figures. `StatusWriter::stop` sets the scan's stop flag (checked before the first row and every 4096 rows) and joins the scan before returning. The scan holds a redb read snapshot for its duration (under half a second at 1M files); that only delays reuse of pages freed meanwhile.
+- **`chonkfs status` line.** `contents  <logical> in <n> files, image <image> (<ratio>x), counted <ago> ago`; ratio from `figures::ratio` with one decimal, left out when `image_bytes` is 0; no line at all without the keys (an older daemon's file).
+- **Existing status tests.** The four render tests' assertions are unchanged; their `encode` calls gained a trailing `None` for the new totals argument.
+
+## App split M1 — chonkfs.app (steps 1-14, 2026-11-12)
+
+The App is a Rust program on luneui-rs v0.5.0 (rev b767f51) that drives the bundled CLI. Roadmap decisions D1-D28 (revision 1 where amended) stand; these are the ones the M1 plan added. All are reversible unless marked.
+
+- **D29** `chonkfs mount` exits 3 when it can't confirm the outcome (READY timeout, child gone without READY or ERROR, an ERROR whose child didn't exit in time); refusals and clean failures stay 2. The App's login retry (D23) retries only exit 2. C2 rev 1 holds: 3 only splits non-zero.
+- **D30** An unmounted image shows its last-known ratio: the App copies `logical_bytes`, `image_bytes`, `totals_at` from the last status file it read into the image's record; the row says it is the figure from the last mount.
+- **D31** The smoke runs the target bundle under `open --env HOME=<temp>`, unregisters it with `lsregister -u` (dump count checked), re-registers an installed copy, and checks the real state dir, `app.log` and login plist are unchanged. The login plist is written only by a bundle running from `/Applications/` or `~/Applications/`; any other build shows Start at login unavailable, with the reason.
+- **D32** Every CLI call with paths passes `--` first; the App passes absolute paths only; the location field accepts `/…` or `~/…`.
+- **D33** The App removes `CHONKFS_PREFLIGHT_TIMEOUT` from every child so the CLI uses its 60 s default; the App's bounds are `CLI_MOUNT_LONGEST` (104 s) + 16 s and `CLI_EJECT_LONGEST` (70 s) + 20 s; CLI unit tests pin both constants to the CLI's own timers.
+- **D34** One mount child at a time, counting only children still waited for: after an abandon, the next mount starts beside the stuck child (P-CONCURRENT's untested case), accepted.
+- **D35** The CLI is the `chonkfs` executable beside the App's own (`Contents/MacOS/chonkfs`; `target/<profile>/chonkfs` in a cargo build); no environment override.
+- **D36** Mount at start is the toolkit's toggle, in the list and in the sheet.
+- **D37** Fonts: RznSans v1.007 Regular and Medium for text; RobotoMono Nerd Font Mono only for the toolkit's Codicon glyphs (RznMono v0.007 has none of them, 0/30). Follow-up: RznMono when it carries the Codicons.
+- **D38** `chonkfs-registry` is the CLI-App contract crate (codecs, `mount_name`/`default_mountpoint`, `ratio`/`saved`, `MOUNT_EXIT_UNCONFIRMED` 3, `EJECT_EXIT_BUSY` 1, `PREFLIGHT_TIMEOUT_VAR`, `CLI_MOUNT_LONGEST`, `CLI_EJECT_LONGEST`); a leaf with no workspace dependency and no libfuse.
+- **D39** One key=value codec (`kv`) with D28's rules and a decoded `Status` view with typed getters, shared by the CLI's `status` and the App; no typed mirror of all keys, no second lenient parser.
+- **D40** Totals: `image_bytes` = the image file's length; `logical_bytes`/`logical_files` from one checked scan of `fs.inode`, regular files only, each inode once; overflow is an error; the scan runs on its own thread, never on a FUSE thread or before READY (measured numbers in the previous entry).
+- **D41** The open panel filters to `.chonk` with a `UTType` from the filename extension (objc2-uniform-type-identifiers =0.3.2); `setAllowedFileTypes` is deprecated.
+- **D42** Finder and URLs go through `/usr/bin/open` as a bounded child, not NSWorkspace in-process: a dead mount can hang whoever touches it.
+- **D43** Exact pins for the probed AppKit stack: winit =0.30.13, objc2 =0.6.5, block2 =0.6.2, objc2-foundation / objc2-app-kit / objc2-uniform-type-identifiers =0.3.2; wgpu "30", pollster "0.4"; lune-ui by `rev`.
+- **D44** No App launch in an agent session before the smoke; App steps check themselves headlessly (unit tests, offscreen renders).
+- **D45** lune-ui's `accesskit` feature on, as the gallery.
+- **D46** The App logs with tracing to `~/Library/Logs/chonkfs/app.log`, appended, truncated at start when over 1 MiB; no environment or config values.
+- **D47** File modes: the App state dir 0700 and its files 0600, the login plist 0644, a default-folder mount dir 0755.
+- **D48** Images order: mounted first (newest mount first), then the rest by last use.
+- **D49** An image that "didn't respond" stays blocked for the session, a click on Mount included; its row says quitting and reopening chonkfs allows a new try.
+- **D50** The App installs no signal handler: SIGTERM ends it without its quit path; Quit's own path (`exiting`, saving the last figures) is unit-tested.
+- **Q6** The view model carries an eject outcome (volume busy) and a login error, so the surfaces can say why.
+
+**Probes.** P-DASHDASH (release CLI, temp HOME): without `--` a dash-led positional is a clap error, with `--` it is a positional; relative paths resolve against the cwd; `cli.rs` pins both for `info` and `mount`. P-SMOKE-ENV: `open --env HOME=<dir> -a <bundle>` reaches a LaunchServices-launched app (HOME set, PWD `/`, PPID 1); the launch registers the bundle (`lsregister -dump` hits 0 → 1) and `lsregister -u` removes it (→ 0).
+
+**Bundle and smoke (step 13).** `apps/macos/bundle.sh` builds `target/chonkfs.app` (release profile, `CHONKFS_REQUIRE_FUSE=1`, ad-hoc signed; `plutil -lint` and `codesign --verify --strict` pass; icon from `branding/mascot.jpg` via `sips` and `iconutil`) and has `--install` / `--uninstall` (they never run the CLI and refuse while the installed App runs or when the target isn't a `dev.izzat.chonkfs.app` bundle). `apps/macos/smoke.sh` is the isolated live run (launch with `--login`, reopen, open a `.chonk`, SIGTERM). It reads the App's log, so the host logs four events for it: `tray placed`, `window shown`, the paths of `open documents`, and `sheet shown`. **The smoke has not run yet**: it needs the user's go and a logged-in GUI session (the menu bar icon appears, then the window takes the front).
+
+**Still open for the hands-on run (nothing in code settles these).** P-BTM (what Background Task Management shows for the login plist), P-LOGIN-READY (whether macFUSE is ready when the login retry fires, 60 s after the first pass), P-CONCURRENT (a second mount child beside an abandoned one, D34), P-LIVE-LOOK (the live glass, the Dock), A1 (`x-apple.systempreferences:com.apple.LoginItems-Settings.extension` opens General → Login Items & Extensions on macOS 27.2), A3 (the default app menu gives Cmd-Q once the App is Regular; if not, the window handles it as a key shortcut).
+
+**Toolkit follow-ups (luneui-rs, none done here).** A flyout header without a status dot; a tray glyph parameter (`icon_bitmap` hard-codes another app's crescent); a file/folder panel; an app menu. The App worked around each in its own code.
+
+**Split.** The program ends at M1. M2 and M3 (Split images) are on hold, not planned (the user, 2026-11-12: no use for it for now); the todo is `~/.claude/orch-data/tasks/chonkfs/todo-split-images.md`. The user's answer already given for D13 (what a sync receiver may open) is A, refuse half-synced copies (2026-11-11).

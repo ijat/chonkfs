@@ -65,7 +65,7 @@ pub(crate) fn supervise(path: &Path, rollback: usize) -> Result<u8> {
 
 /// Prints the problem line for a child that crashed (or timed out) and
 /// returns the exit status for "problems found".
-fn crashed(kind: &str) -> u8 {
+pub(crate) fn crashed(kind: &str) -> u8 {
     println!("PROBLEM   the metadata crashed redb ({kind}): image damaged or crafted");
     1
 }
@@ -266,7 +266,7 @@ fn recovery_line(s: &FsStats) -> String {
     )
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

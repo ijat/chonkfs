@@ -119,6 +119,23 @@ fn every_parked_volume_repro_is_refused_without_harming_the_caller() {
         }
         println!("CHECK {name}: exit {}", check.status.code().unwrap());
 
+        // `info` reads the image like `check` does, in a child of its own: it
+        // may show it (0), report what crashed the child (1) or refuse (2),
+        // and never end abnormally itself.
+        let info = run(&["info", "--"]);
+        let shown = format!("{name}: {info:?}");
+        assert!(!text(&info.stdout).contains("panicked"), "{shown}");
+        match info.status.code() {
+            Some(0) => {}
+            Some(1) => assert!(
+                text(&info.stdout).lines().any(|l| l.starts_with("PROBLEM")),
+                "info printed no problem line: {shown}"
+            ),
+            Some(2) => assert!(text(&info.stderr).contains("chonkfs: "), "{shown}"),
+            _ => panic!("info ended abnormally: {shown}"),
+        }
+        println!("INFO {name}: exit {}", info.status.code().unwrap());
+
         let squeeze = run(&["squeeze"]);
         let shown = format!("{name}: {squeeze:?}");
         assert_eq!(squeeze.status.code(), Some(2), "{shown}");

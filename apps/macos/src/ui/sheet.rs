@@ -1,0 +1,961 @@
+//! The mount sheet (D21, D25, D36): a modal dialog over the window with a
+//! location field, "Choose…", the Mount at start toggle and the two buttons.
+//!
+//! It opens for an image the App doesn't know (a file Finder or the file panel
+//! gave) with Mount, and for "Change location…" with Save. [`Sheet`] is the
+//! pure part (what the field's text means, what a confirm sends, how it
+//! follows the mount it started); [`draw`] paints it from the toolkit's dialog,
+//! form field, text field and toggle.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use lune_ui::paint::Rect;
+use lune_ui::text::Spec;
+use lune_ui::ui::Ui;
+use lune_ui::widgets::button::{ButtonKind, ButtonOptions, button_width_with};
+use lune_ui::widgets::dialog::{Cancel, Dialog, DialogGlass, DialogOptions, DialogWidth};
+use lune_ui::widgets::field::FieldOptions;
+use lune_ui::widgets::form_field::{self, FormField};
+
+use super::images::{Place, fit_place, tilde};
+use super::menubar::style;
+use super::window::Action;
+use crate::controller::Remember;
+use crate::mountpoint::{self, LocationError};
+
+/// How long a submitted Mount waits for the controller to show it before the
+/// sheet lets the user try again.
+const SUBMIT_GRACE: Duration = Duration::from_secs(5);
+/// The text field's height.
+const FIELD_HEIGHT: f32 = 32.0;
+/// Between the field and the Choose button.
+const GAP: f32 = 8.0;
+/// Above the Mount at start line.
+const START_GAP: f32 = 16.0;
+/// Between the message and the field's label: the toolkit's body starts right
+/// below the message.
+const MESSAGE_GAP: f32 = 12.0;
+/// The Mount at start line: a 20 px title, 2, a 16 px description.
+const START_HEIGHT: f32 = 38.0;
+/// The toggle's size.
+const TOGGLE: (f32, f32) = (40.0, 20.0);
+/// How far the field's text sits from its edge.
+const FIELD_INSET: f32 = 10.0;
+/// The field's label.
+const LABEL: &str = "Mount location";
+/// The hint under the field while there is nothing to complain about.
+const HINT: &str = "Leave it empty to use the default.";
+/// The Mount at start line's title and description.
+const START_TITLE: &str = "Mount at start";
+const START_NOTE: &str = "Mount this image when chonkfs starts, also at login.";
+/// The Choose… button.
+const CHOOSE: &str = "Choose\u{2026}";
+
+/// What the sheet is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// An image the App doesn't know: mount it, remembering the choices.
+    Mount,
+    /// A known image: change where it mounts.
+    Change,
+}
+
+/// What the image the sheet is about is doing, as the sheet follows it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Progress {
+    /// Nothing is happening (or the App has no row for it yet).
+    #[default]
+    Idle,
+    /// Queued, mounting or ejecting.
+    Busy,
+    /// Mounted.
+    Mounted,
+    /// The CLI refused or failed; its line.
+    Failed(String),
+    /// The CLI's outcome isn't known, or it didn't answer: the row says so.
+    Ended,
+}
+
+/// Where a submitted Mount is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Phase {
+    Editing,
+    Submitted {
+        since: Duration,
+        /// A Waiting or Mounting state has been seen since the submit.
+        seen_busy: bool,
+        /// The failure the row showed at the submit: not the answer.
+        stale: Option<String>,
+    },
+}
+
+/// What the App needs to know to open a sheet.
+#[derive(Debug, Clone, Copy)]
+pub struct Context<'a> {
+    /// The home folder: `~/` in the field is expanded with it.
+    pub home: &'a Path,
+    /// The default folder from Settings.
+    pub default_folder: Option<&'a Path>,
+}
+
+/// The sheet's state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sheet {
+    /// The image.
+    pub image: PathBuf,
+    /// Its volume name; the file name when it has none.
+    pub name: String,
+    /// What it is for.
+    pub kind: Kind,
+    /// Open the volume in Finder once mounted (the image came from a document
+    /// or the file panel).
+    pub open_after: bool,
+    /// The location field's text.
+    pub location: String,
+    /// The Mount at start toggle.
+    pub mount_at_start: bool,
+    /// Where the default puts the image, in words: the field's placeholder.
+    pub default_path: String,
+    /// The image's path in words.
+    pub path_words: String,
+    /// The image is mounted now (a new location applies from the next mount).
+    pub mounted_now: bool,
+    home: PathBuf,
+    /// What the sheet started with, so Save sends only what changed.
+    original: (Option<PathBuf>, bool),
+    phase: Phase,
+    refusal: Option<String>,
+    focus_field: bool,
+}
+
+/// What a frame of the sheet reports.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// What the sheet asked for.
+    pub actions: Vec<Action>,
+    /// The sheet is done and goes away.
+    pub close: bool,
+}
+
+fn name_of(image: &Path) -> String {
+    chonkfs_registry::names::mount_name(image).unwrap_or_else(|| image.display().to_string())
+}
+
+/// The words for a location that isn't accepted.
+fn input_words(why: &LocationError) -> &'static str {
+    match why {
+        LocationError::LineBreak => "A location can't hold a line break.",
+        LocationError::Nul => "A location can't hold a NUL character.",
+        LocationError::NotAbsolute => "Start the location with / or ~/.",
+        LocationError::Root => "The root folder can't be a location.",
+    }
+}
+
+impl Sheet {
+    fn new(image: PathBuf, kind: Kind, ctx: &Context<'_>) -> Self {
+        let default_path = match mountpoint::default_target(&image, ctx.default_folder) {
+            Some(target) => tilde(&target, ctx.home),
+            None => "/Volumes".to_owned(),
+        };
+        Self {
+            name: name_of(&image),
+            path_words: tilde(&image, ctx.home),
+            image,
+            kind,
+            open_after: false,
+            location: String::new(),
+            mount_at_start: false,
+            default_path,
+            mounted_now: false,
+            home: ctx.home.to_owned(),
+            original: (None, false),
+            phase: Phase::Editing,
+            refusal: None,
+            focus_field: true,
+        }
+    }
+
+    /// The sheet for an image the App doesn't know: Mount, the default place,
+    /// Mount at start off. The volume opens in Finder once it is mounted, as a
+    /// known image's open does.
+    #[must_use]
+    pub fn mount(image: PathBuf, ctx: &Context<'_>) -> Self {
+        let mut sheet = Self::new(image, Kind::Mount, ctx);
+        sheet.open_after = true;
+        sheet
+    }
+
+    /// The sheet for "Change location…" of a known image, holding what it has
+    /// now: `location` (its own, if any) and Mount at start.
+    #[must_use]
+    pub fn change(
+        image: PathBuf,
+        location: Option<&Path>,
+        mount_at_start: bool,
+        mounted_now: bool,
+        ctx: &Context<'_>,
+    ) -> Self {
+        let mut sheet = Self::new(image, Kind::Change, ctx);
+        sheet.location = location.map(|l| tilde(l, ctx.home)).unwrap_or_default();
+        sheet.mount_at_start = mount_at_start;
+        sheet.mounted_now = mounted_now;
+        sheet.original = (location.map(Path::to_owned), mount_at_start);
+        sheet
+    }
+
+    /// What the field's text means (D32): the location typed, `None` for the
+    /// default, or the reason it isn't accepted.
+    ///
+    /// # Errors
+    /// [`LocationError`], whose words are shown under the field.
+    pub fn input(&self) -> Result<Option<PathBuf>, LocationError> {
+        mountpoint::parse_location(&self.location, &self.home)
+    }
+
+    /// The title.
+    #[must_use]
+    pub fn title(&self) -> String {
+        match self.kind {
+            Kind::Mount => format!("Mount \u{201c}{}\u{201d}", self.name),
+            Kind::Change => format!("Where \u{201c}{}\u{201d} mounts", self.name),
+        }
+    }
+
+    /// The message under the title.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self.kind {
+            Kind::Mount => format!(
+                "{} is new to chonkfs. Choose where it mounts; chonkfs remembers the choice.",
+                self.path_words
+            ),
+            Kind::Change if self.mounted_now => {
+                "chonkfs uses this from the next mount. It stays where it is until then.".to_owned()
+            }
+            Kind::Change => "chonkfs uses this from the next mount.".to_owned(),
+        }
+    }
+
+    /// The confirm button's label.
+    #[must_use]
+    pub fn confirm_label(&self) -> &'static str {
+        match (self.kind, self.is_submitted()) {
+            (Kind::Mount, true) => "Mounting\u{2026}",
+            (Kind::Mount, false) => "Mount",
+            (Kind::Change, _) => "Save",
+        }
+    }
+
+    /// A submitted Mount is waiting for the controller's answer: the field,
+    /// Choose… and the toggle are off.
+    #[must_use]
+    pub fn is_submitted(&self) -> bool {
+        matches!(self.phase, Phase::Submitted { .. })
+    }
+
+    /// The note under the field and whether it is an error: the reason the
+    /// text isn't accepted, else the CLI's refusal of the last mount, else the
+    /// hint.
+    #[must_use]
+    pub fn note(&self) -> (String, bool) {
+        if let Err(why) = self.input() {
+            return (input_words(&why).to_owned(), true);
+        }
+        match &self.refusal {
+            Some(line) => (format!("Didn't mount: {line}"), true),
+            None => (HINT.to_owned(), false),
+        }
+    }
+
+    /// The confirm button can be used: the field says something acceptable and
+    /// no mount from this sheet is running.
+    #[must_use]
+    pub fn can_confirm(&self) -> bool {
+        self.input().is_ok() && !self.is_submitted()
+    }
+
+    /// Sets the field to a folder the panel returned.
+    pub fn choose_location(&mut self, folder: &Path) {
+        self.location = tilde(folder, &self.home);
+        self.refusal = None;
+    }
+
+    /// The field was edited: a refusal of an earlier try is no longer about
+    /// what it says.
+    pub fn edited(&mut self) {
+        self.refusal = None;
+    }
+
+    /// The confirm: what to send, and whether the sheet closes now. A Mount
+    /// stays open, submitted, until its outcome is seen ([`Self::follow`]).
+    pub fn confirm(&mut self, now: Duration, progress: &Progress) -> Outcome {
+        let Ok(location) = self.input() else {
+            return Outcome::default();
+        };
+        if self.is_submitted() {
+            return Outcome::default();
+        }
+        match self.kind {
+            Kind::Mount => {
+                self.refusal = None;
+                self.phase = Phase::Submitted {
+                    since: now,
+                    seen_busy: false,
+                    stale: match progress {
+                        Progress::Failed(line) => Some(line.clone()),
+                        _ => None,
+                    },
+                };
+                Outcome {
+                    actions: vec![Action::MountRemembering {
+                        image: self.image.clone(),
+                        open_after: self.open_after,
+                        remember: Remember {
+                            location,
+                            mount_at_start: self.mount_at_start,
+                        },
+                    }],
+                    close: false,
+                }
+            }
+            Kind::Change => {
+                let mut actions = Vec::new();
+                if location != self.original.0 {
+                    actions.push(Action::SetLocation(self.image.clone(), location));
+                }
+                if self.mount_at_start != self.original.1 {
+                    actions.push(Action::SetMountAtStart(
+                        self.image.clone(),
+                        self.mount_at_start,
+                    ));
+                }
+                Outcome {
+                    actions,
+                    close: true,
+                }
+            }
+        }
+    }
+
+    /// Follows the mount a submit started: a refusal comes back to the field,
+    /// a mounted image or an outcome the row reports closes the sheet. Returns
+    /// whether it closes.
+    pub fn follow(&mut self, now: Duration, progress: &Progress) -> bool {
+        let Phase::Submitted {
+            since,
+            seen_busy,
+            stale,
+        } = &mut self.phase
+        else {
+            return false;
+        };
+        match progress {
+            Progress::Mounted | Progress::Ended => true,
+            Progress::Busy => {
+                *seen_busy = true;
+                false
+            }
+            Progress::Failed(line) if *seen_busy || stale.as_ref() != Some(line) => {
+                self.refusal = Some(line.clone());
+                self.phase = Phase::Editing;
+                false
+            }
+            Progress::Failed(_) => false,
+            Progress::Idle if *seen_busy => true,
+            Progress::Idle => {
+                if now.saturating_sub(*since) >= SUBMIT_GRACE {
+                    self.phase = Phase::Editing;
+                }
+                false
+            }
+        }
+    }
+}
+
+// ---- drawing ---------------------------------------------------------------------------------
+
+const CHOOSE_OPTIONS: ButtonOptions<'static> = ButtonOptions {
+    kind: ButtonKind::Secondary,
+    small: false,
+    icon: None,
+};
+
+/// The height of the body for `sheet`: the field with its note, then the
+/// Mount at start line.
+fn body_height(ui: &mut Ui<'_>, sheet: &Sheet, w: f32) -> f32 {
+    let t = *ui.theme();
+    let (note, _) = sheet.note();
+    let spec = Spec::plain(&note, style(t.font_s, form_field::NOTE_LINE, t.fg_tertiary)).wrapped(w);
+    let note_h = ui.painter().measure(&spec).1.max(form_field::NOTE_LINE);
+    form_field::LABEL_LINE
+        + form_field::GAP
+        + FIELD_HEIGHT
+        + form_field::GAP
+        + note_h
+        + START_GAP
+        + START_HEIGHT
+}
+
+/// Draws `sheet` over the window and reports what it asked for. Call it every
+/// frame the sheet is open; `progress` is what the image is doing.
+pub fn draw(ui: &mut Ui<'_>, sheet: &mut Sheet, progress: &Progress) -> Outcome {
+    let now = ui.time();
+    let mut out = Outcome::default();
+    if sheet.follow(now, progress) {
+        out.close = true;
+        return out;
+    }
+    let t = *ui.theme();
+    let glass = DialogGlass::of(&t);
+    let width = DialogWidth::Form;
+    let body_w = width.px() - 48.0;
+    let extra_h = body_height(ui, sheet, body_w) + MESSAGE_GAP;
+    let (title, message, confirm) = (sheet.title(), sheet.message(), sheet.confirm_label());
+    let enabled = sheet.can_confirm();
+    let mut enter = false;
+    let mut asks: Vec<Action> = Vec::new();
+
+    let response = ui.dialog_with(
+        "mount-sheet",
+        &Dialog {
+            title: &title,
+            message: &message,
+            extra_h,
+            confirm,
+            cancel: Cancel::Default,
+        },
+        &DialogOptions {
+            width,
+            scrim_blur: true,
+            confirm_enabled: enabled,
+        },
+        &glass,
+        |ui, x, y, w| {
+            let off = sheet.is_submitted();
+            ui.with_enabled(!off, |ui| {
+                enter = body(ui, sheet, Rect::new(x, y + MESSAGE_GAP, w, 0.0), &mut asks);
+            });
+        },
+    );
+    if response.cancelled {
+        out.close = true;
+    } else if response.confirmed || (enter && sheet.can_confirm()) {
+        let o = sheet.confirm(now, progress);
+        asks.extend(o.actions);
+        out.close = o.close;
+    }
+    out.actions = asks;
+    out
+}
+
+/// The field's placeholder: the default's path and " (default)", whole, in
+/// `width`. The path loses its middle and keeps its last component (step 11's
+/// rule); when even that doesn't fit, the last component is cut at its end
+/// with an ellipsis. " (default)" is always whole.
+pub fn placeholder<H: Copy + PartialEq>(
+    p: &mut lune_ui::paint::Painter<'_, H>,
+    st: lune_ui::text::Style,
+    path: &str,
+    width: f32,
+) -> String {
+    const SUFFIX: &str = " (default)";
+    let place = Place {
+        prefix: String::new(),
+        path: path.to_owned(),
+        suffix: SUFFIX.to_owned(),
+    };
+    let wide =
+        |p: &mut lune_ui::paint::Painter<'_, H>, text: &str| p.measure(&Spec::plain(text, st)).0;
+    let fitted = fit_place(p, st, &place, width);
+    if wide(p, &fitted) <= width {
+        return fitted;
+    }
+    // The last component alone is too long: "…/" and as much of it as fits.
+    let last = path.rsplit('/').next().unwrap_or(path);
+    let chars: Vec<char> = last.chars().collect();
+    for keep in (0..chars.len()).rev() {
+        let head: String = chars[..keep].iter().collect();
+        let line = format!("\u{2026}/{}\u{2026}{SUFFIX}", head.trim_end());
+        if wide(p, &line) <= width {
+            return line;
+        }
+    }
+    format!("\u{2026}{SUFFIX}")
+}
+
+/// The body: the field with Choose…, the note, the Mount at start line.
+/// Returns whether Enter was pressed in the field.
+fn body(ui: &mut Ui<'_>, sheet: &mut Sheet, at: Rect, asks: &mut Vec<Action>) -> bool {
+    let t = *ui.theme();
+    let (note, is_error) = sheet.note();
+    let choose_w = button_width_with(ui.painter(), CHOOSE, &CHOOSE_OPTIONS);
+    let control_w = at.w - GAP - choose_w;
+    let mut entered = false;
+    let mut edited = false;
+    let mut focus = std::mem::take(&mut sheet.focus_field);
+
+    // The placeholder says where the default puts the image; it loses its
+    // middle before it is cut.
+    let placeholder = placeholder(
+        ui.painter(),
+        style(t.font_base, 20.0, t.fg_tertiary),
+        &sheet.default_path,
+        (control_w - 2.0 * FIELD_INSET).max(0.0),
+    );
+
+    let hint = (!is_error).then_some(note.as_str());
+    let error = is_error.then_some(note.as_str());
+    let field_h = ui.form_field(
+        "location",
+        at,
+        &FormField {
+            label: LABEL,
+            hint,
+            error,
+            inline: false,
+            control_size: (control_w, FIELD_HEIGHT),
+        },
+        |ui, rect| {
+            let resp = ui.text_field_with(
+                "location-text",
+                rect,
+                &mut sheet.location,
+                &FieldOptions {
+                    placeholder: &placeholder,
+                    error: is_error,
+                    label: Some(LABEL),
+                    ..FieldOptions::default()
+                },
+            );
+            entered = resp.submitted;
+            edited = resp.response.changed;
+            if focus {
+                ui.request_focus(resp.response.id);
+                focus = false;
+            }
+            resp.response.id
+        },
+    );
+    if edited {
+        sheet.edited();
+    }
+    let choose = Rect::new(
+        at.x + at.w - choose_w,
+        at.y + form_field::LABEL_LINE + form_field::GAP,
+        choose_w,
+        FIELD_HEIGHT,
+    );
+    if ui
+        .button_with("choose", choose, CHOOSE, &CHOOSE_OPTIONS)
+        .clicked
+    {
+        asks.push(Action::ChooseLocation);
+    }
+
+    // Mount at start: the words at the left, the toggle at the right.
+    let y = at.y + field_h + START_GAP;
+    let text_w = (at.w - TOGGLE.0 - 16.0).max(0.0);
+    super::menubar::text(
+        ui,
+        "start-title",
+        (at.x, y),
+        text_w,
+        START_TITLE,
+        style(t.font_base, 20.0, t.fg_primary),
+    );
+    super::menubar::text(
+        ui,
+        "start-note",
+        (at.x, y + 22.0),
+        text_w,
+        START_NOTE,
+        style(t.font_s, 16.0, t.fg_tertiary),
+    );
+    let r = Rect::new(
+        at.x + at.w - TOGGLE.0,
+        y + (START_HEIGHT - TOGGLE.1) / 2.0,
+        TOGGLE.0,
+        TOGGLE.1,
+    );
+    let mut on = sheet.mount_at_start;
+    if ui.toggle("start", r, &mut on, START_TITLE).changed {
+        sheet.mount_at_start = on;
+    }
+    entered
+}
+
+#[cfg(test)]
+mod tests {
+    use lune_ui::access::{Node, Role, State};
+    use lune_ui::input::{Key, NamedKey, PointerButton};
+    use lune_ui::testing::UiHarness;
+
+    use super::*;
+    use crate::ui::fixtures::SheetFixture;
+    use crate::ui::theme::THEME;
+
+    const HOME: &str = "/Users/me";
+
+    fn ctx(default_folder: Option<&Path>) -> Context<'_> {
+        Context {
+            home: Path::new(HOME),
+            default_folder,
+        }
+    }
+
+    fn new_sheet() -> Sheet {
+        Sheet::mount(
+            PathBuf::from("/Users/me/Downloads/Photos 2024.chonk"),
+            &ctx(Some(Path::new("/Users/me/chonk"))),
+        )
+    }
+
+    fn at(secs: u64) -> Duration {
+        Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn each_input_error_has_its_words_and_disables_the_confirm() {
+        for (text, words) in [
+            ("/a\nb", "A location can't hold a line break."),
+            ("/a\0b", "A location can't hold a NUL character."),
+            ("Mounts/photos", "Start the location with / or ~/."),
+            ("/", "The root folder can't be a location."),
+        ] {
+            let mut s = new_sheet();
+            text.clone_into(&mut s.location);
+            assert_eq!(s.note(), (words.to_owned(), true), "{text:?}");
+            assert!(!s.can_confirm(), "{text:?}");
+            assert_eq!(s.confirm(at(0), &Progress::Idle), Outcome::default());
+            assert!(!s.is_submitted());
+        }
+    }
+
+    #[test]
+    fn an_empty_field_is_the_default_and_its_placeholder_says_where() {
+        let s = new_sheet();
+        assert_eq!(s.input(), Ok(None));
+        assert_eq!(
+            s.note(),
+            ("Leave it empty to use the default.".to_owned(), false)
+        );
+        assert!(s.can_confirm());
+        assert_eq!(s.default_path, "~/chonk/Photos 2024");
+        let s = Sheet::mount(PathBuf::from("/Users/me/Datasets.chonk"), &ctx(None));
+        assert_eq!(s.default_path, "/Volumes/Datasets");
+    }
+
+    #[test]
+    fn a_refusal_comes_back_to_the_field_and_an_edit_clears_it() {
+        let mut s = new_sheet();
+        s.confirm(at(0), &Progress::Idle);
+        assert!(s.is_submitted() && !s.can_confirm());
+        assert!(!s.follow(at(1), &Progress::Failed("not empty".into())));
+        assert!(!s.is_submitted());
+        assert_eq!(s.note(), ("Didn't mount: not empty".to_owned(), true));
+        assert!(s.can_confirm(), "Mount can be pressed again");
+        s.edited();
+        assert!(!s.note().1);
+    }
+
+    #[test]
+    fn mount_sends_the_parsed_location_and_the_toggle_and_stays_open() {
+        let mut s = new_sheet();
+        s.location = "~/Mounts/photos".to_owned();
+        s.mount_at_start = true;
+        let o = s.confirm(at(0), &Progress::Idle);
+        assert!(!o.close);
+        let want = Action::MountRemembering {
+            image: PathBuf::from("/Users/me/Downloads/Photos 2024.chonk"),
+            open_after: true,
+            remember: Remember {
+                location: Some(PathBuf::from("/Users/me/Mounts/photos")),
+                mount_at_start: true,
+            },
+        };
+        assert_eq!(o.actions, std::slice::from_ref(&want));
+        assert_eq!(
+            want.command(),
+            Some(crate::controller::Command::Mount {
+                image: PathBuf::from("/Users/me/Downloads/Photos 2024.chonk"),
+                open_after: true,
+                remember: Some(Remember {
+                    location: Some(PathBuf::from("/Users/me/Mounts/photos")),
+                    mount_at_start: true,
+                }),
+            })
+        );
+        assert_eq!(s.confirm_label(), "Mounting\u{2026}");
+        // A second confirm while it runs sends nothing.
+        assert_eq!(s.confirm(at(1), &Progress::Busy), Outcome::default());
+    }
+
+    #[test]
+    fn the_sheet_follows_its_mount_to_the_end() {
+        let submit = || {
+            let mut s = new_sheet();
+            s.confirm(at(0), &Progress::Idle);
+            s
+        };
+        assert!(submit().follow(at(1), &Progress::Mounted));
+        assert!(submit().follow(at(1), &Progress::Ended));
+        let mut s = submit();
+        assert!(!s.follow(at(1), &Progress::Busy));
+        assert!(s.follow(at(2), &Progress::Idle), "busy, then nothing: done");
+        // Nothing seen yet: wait, then let the user try again.
+        let mut s = submit();
+        assert!(!s.follow(at(1), &Progress::Idle));
+        assert!(s.is_submitted());
+        assert!(!s.follow(at(6), &Progress::Idle));
+        assert!(!s.is_submitted());
+        // A failure the row already showed at the submit is not the answer.
+        let mut s = Sheet::mount(PathBuf::from("/Users/me/x.chonk"), &ctx(None));
+        s.confirm(at(0), &Progress::Failed("old".into()));
+        assert!(!s.follow(at(1), &Progress::Failed("old".into())));
+        assert!(s.is_submitted());
+        assert!(!s.follow(at(2), &Progress::Failed("new".into())));
+        assert_eq!(s.note().0, "Didn't mount: new");
+    }
+
+    #[test]
+    fn save_sends_the_location_and_the_toggle_only_when_they_changed() {
+        let image = PathBuf::from("/Users/me/images/Old laptop backup.chonk");
+        let backup = PathBuf::from("/Users/me/Mounts/backup");
+        let change = || Sheet::change(image.clone(), Some(&backup), true, false, &ctx(None));
+        let s = change();
+        assert_eq!(s.location, "~/Mounts/backup");
+        assert_eq!(s.confirm_label(), "Save");
+        let o = {
+            let mut s = change();
+            s.confirm(at(0), &Progress::Idle)
+        };
+        assert_eq!(
+            o,
+            Outcome {
+                actions: vec![],
+                close: true
+            },
+            "nothing changed"
+        );
+        let mut s = change();
+        s.location.clear();
+        s.mount_at_start = false;
+        assert_eq!(
+            s.confirm(at(0), &Progress::Idle),
+            Outcome {
+                actions: vec![
+                    Action::SetLocation(image.clone(), None),
+                    Action::SetMountAtStart(image.clone(), false),
+                ],
+                close: true,
+            }
+        );
+        let mut s = change();
+        s.location = "/Volumes/else".to_owned();
+        assert_eq!(
+            s.confirm(at(0), &Progress::Idle).actions,
+            [Action::SetLocation(
+                image,
+                Some(PathBuf::from("/Volumes/else"))
+            )]
+        );
+    }
+
+    #[test]
+    fn the_words_of_the_title_and_message() {
+        let s = new_sheet();
+        assert_eq!(s.title(), "Mount \u{201c}Photos 2024\u{201d}");
+        assert_eq!(
+            s.message(),
+            "~/Downloads/Photos 2024.chonk is new to chonkfs. Choose where it mounts; chonkfs remembers the choice."
+        );
+        let image = PathBuf::from("/Users/me/images/Old laptop backup.chonk");
+        let mut s = Sheet::change(image, None, false, false, &ctx(None));
+        assert_eq!(s.title(), "Where \u{201c}Old laptop backup\u{201d} mounts");
+        assert_eq!(s.message(), "chonkfs uses this from the next mount.");
+        s.mounted_now = true;
+        assert_eq!(
+            s.message(),
+            "chonkfs uses this from the next mount. It stays where it is until then."
+        );
+    }
+
+    #[test]
+    fn a_folder_from_the_panel_fills_the_field_and_clears_the_refusal() {
+        let mut s = new_sheet();
+        s.confirm(at(0), &Progress::Idle);
+        s.follow(at(1), &Progress::Failed("x".into()));
+        s.choose_location(Path::new("/Users/me/Mounts/photos"));
+        assert_eq!(s.location, "~/Mounts/photos");
+        assert!(!s.note().1);
+        s.choose_location(Path::new("/Volumes/else"));
+        assert_eq!(s.location, "/Volumes/else");
+    }
+
+    #[test]
+    fn a_long_placeholder_loses_its_middle_then_its_end_and_keeps_default_whole() {
+        let mut text = crate::ui::fonts::text_cache();
+        let win = Rect::new(0.0, 0.0, 4096.0, 4096.0);
+        let mut p = lune_ui::paint::Painter::<()>::new(2.0, win, &mut text, None, THEME);
+        let st = style(THEME.font_base, 20.0, THEME.fg_tertiary);
+        let choose = button_width_with(&mut p, CHOOSE, &CHOOSE_OPTIONS);
+        let width = 552.0 - GAP - choose - 2.0 * FIELD_INSET;
+        let wide =
+            |p: &mut lune_ui::paint::Painter<'_, ()>, t: &str| p.measure(&Spec::plain(t, st)).0;
+        // S6: the last folder is itself longer than the field.
+        let long = SheetFixture::NoDefault.sheet().default_path;
+        let got = placeholder(&mut p, st, &long, width);
+        assert!(got.ends_with(" (default)"), "{got}");
+        assert!(got.contains('\u{2026}'), "{got}");
+        assert!(
+            wide(&mut p, &got) <= width,
+            "{got} is {}",
+            wide(&mut p, &got)
+        );
+        // A short one is left alone; a long path with a short end loses its middle.
+        assert_eq!(
+            placeholder(&mut p, st, "~/chonk/Photos 2024", width),
+            "~/chonk/Photos 2024 (default)"
+        );
+        let deep = "/Users/me/Documents/Projects/Clients/2019/Archive/Scans/Originals before the restoration/Mount here";
+        let got = placeholder(&mut p, st, deep, width);
+        assert!(
+            got.ends_with("/Mount here (default)") && got.contains("/\u{2026}/"),
+            "{got}"
+        );
+        assert!(wide(&mut p, &got) <= width);
+    }
+
+    // ---- the drawn sheet (headless frame loop) ----
+
+    struct Rig {
+        h: UiHarness,
+        sheet: Sheet,
+        progress: Progress,
+        closed: bool,
+    }
+
+    impl Rig {
+        fn new(sheet: Sheet) -> Self {
+            let mut h = UiHarness::new((900.0, 580.0));
+            h.theme = THEME;
+            Self {
+                h,
+                sheet,
+                progress: Progress::Idle,
+                closed: false,
+            }
+        }
+
+        fn frame(&mut self, ms: u64) -> (Outcome, Vec<Node>) {
+            self.h.at_ms(ms);
+            let (sheet, progress) = (&mut self.sheet, &self.progress);
+            let mut out = Outcome::default();
+            let (_, f) = self.h.frame(|ui| out = draw(ui, sheet, progress));
+            self.closed |= out.close;
+            (out, f.tree.nodes.clone())
+        }
+
+        fn settle(&mut self) -> Vec<Node> {
+            let mut nodes = Vec::new();
+            for ms in [0, 100, 200, 400, 800] {
+                nodes = self.frame(ms).1;
+            }
+            nodes
+        }
+
+        fn click(&mut self, role: Role, name: &str) -> Outcome {
+            let nodes = self.settle();
+            let b = nodes
+                .iter()
+                .find(|n| n.role == role && n.name == name)
+                .unwrap_or_else(|| panic!("no {role:?} {name:?}"))
+                .bounds;
+            self.h.input.pointer_to(b.x + b.w / 2.0, b.y + b.h / 2.0);
+            self.frame(900);
+            self.h.input.click(PointerButton::Primary);
+            self.frame(1000).0
+        }
+    }
+
+    fn disabled(nodes: &[Node], role: Role, name: &str) -> bool {
+        nodes
+            .iter()
+            .find(|n| n.role == role && n.name == name)
+            .unwrap_or_else(|| panic!("no {role:?} {name:?}"))
+            .states
+            .contains(State::Disabled)
+    }
+
+    #[test]
+    fn mounting_turns_the_field_choose_and_the_toggle_off_and_the_confirm_reads_mounting() {
+        let mut r = Rig::new(SheetFixture::Mounting.sheet());
+        let nodes = r.settle();
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.role == Role::Button && n.name == "Mounting\u{2026}")
+        );
+        assert!(disabled(&nodes, Role::Button, "Mounting\u{2026}"));
+        assert!(disabled(&nodes, Role::Button, CHOOSE));
+        assert!(disabled(&nodes, Role::Switch, START_TITLE));
+        let field: Vec<&Node> = nodes
+            .iter()
+            .filter(|n| n.name == LABEL && n.role != Role::Group)
+            .collect();
+        assert!(!field.is_empty(), "the field has a node");
+        assert!(field.iter().all(|n| n.states.contains(State::Disabled)));
+        assert!(!disabled(&nodes, Role::Button, "Cancel"), "Cancel stays");
+        // Cancel closes the sheet; the mount goes on without it.
+        r.click(Role::Button, "Cancel");
+        assert!(r.closed);
+    }
+
+    #[test]
+    fn typing_enter_choose_and_the_toggle_work() {
+        let mut r = Rig::new(new_sheet());
+        r.settle();
+        // The field has the focus when the sheet opens.
+        for c in ["~", "/", "x"] {
+            r.h.input.key_down(Key::Character(c.to_owned()), Some(c));
+            r.frame(900);
+        }
+        assert_eq!(r.sheet.location, "~/x");
+        r.h.input.key_down(Key::Named(NamedKey::Enter), None);
+        let (out, _) = r.frame(1000);
+        assert_eq!(out.actions.len(), 1, "{out:?}");
+        assert!(r.sheet.is_submitted());
+
+        let mut r = Rig::new(new_sheet());
+        assert_eq!(
+            r.click(Role::Button, CHOOSE).actions,
+            [Action::ChooseLocation]
+        );
+        let mut r = Rig::new(new_sheet());
+        r.click(Role::Switch, START_TITLE);
+        assert!(r.sheet.mount_at_start);
+        let mut r = Rig::new(new_sheet());
+        r.click(Role::Button, "Cancel");
+        assert!(r.closed);
+        let mut r = Rig::new(new_sheet());
+        let out = r.click(Role::Button, "Mount");
+        assert!(matches!(out.actions[..], [Action::MountRemembering { .. }]));
+    }
+
+    #[test]
+    fn a_bad_location_disables_mount_and_a_refused_one_shows_its_line() {
+        let mut r = Rig::new(SheetFixture::InputError.sheet());
+        let nodes = r.settle();
+        assert!(disabled(&nodes, Role::Button, "Mount"));
+        let mut r = Rig::new(SheetFixture::Refused.sheet());
+        r.progress = Progress::Failed("mount point /Users/me/chonk/Music is not empty".into());
+        let nodes = r.settle();
+        assert!(!disabled(&nodes, Role::Button, "Mount"));
+        assert!(!r.sheet.is_submitted());
+        assert_eq!(
+            r.sheet.note().0,
+            "Didn't mount: mount point /Users/me/chonk/Music is not empty"
+        );
+    }
+}
