@@ -31,7 +31,7 @@ spikes/        throwaway experiments, not product code (see spikes/CLAUDE.md)
 
 ## Environment facts (checked 2026-10-12; macOS updated to 27.2 by 2026-10-29)
 - macOS 27.2 (was 27.0.1 when checked), Apple Silicon, Xcode 27.0, cargo 1.92, XcodeGen 2.46 (Homebrew).
-- macFUSE 5.4.0 is installed; its FSKit extension is enabled. Headers are in `/usr/local/include/fuse` and `/usr/local/include/fuse3`, libraries in `/usr/local/lib`.
+- macFUSE 5.4.0 is installed; its FSKit extension is enabled, but under heavy mount load (gated suites) it can drop out for ~25 s or stay off (STATE.md → "Where the App (M1) stands"): before blaming a gated mount failure on code, check `/usr/bin/log show` for `fsmodule.macfuse not enabled`. Headers are in `/usr/local/include/fuse` and `/usr/local/include/fuse3`, libraries in `/usr/local/lib`.
 - To enable a third-party FSKit extension in System Settings, use **General → Login Items & Extensions → By Category → File System Extensions**. The toggle in the "By App" list doesn't stay on in macOS 27.0.1.
 - Debug FSKit/macFUSE with `/usr/bin/log show …` (in zsh, plain `log` is a builtin) and `pluginkit -mA -p com.apple.fskit.fsmodule`.
 
