@@ -212,12 +212,29 @@ fn ago(ms: u64, units: Units) -> String {
     }
 }
 
+/// A countdown under this reads "starting": `span` rounds down, so it would
+/// otherwise say "0 s".
+const STARTING_BELOW_MS: u64 = 1_000;
+
+/// The volume is in use and the daemon's wait is the idle time, which every
+/// request restarts (D3): a number would bounce back up, so the words say it
+/// waits for quiet instead. A wait longer than the idle time (the cold-age wait
+/// after a pass) is real and stays a countdown. Without both numbers the wait
+/// can't be told apart, so busy alone decides.
+fn held_by_activity(s: &SqueezeView) -> bool {
+    let busy = s.idle_ms.is_some_and(|ms| ms < BUSY_BELOW_MS);
+    busy && match (s.next_in_ms, s.cfg_idle_ms) {
+        (Some(next), Some(idle)) => next <= idle,
+        _ => true,
+    }
+}
+
 /// What a waiting squeeze says, in order of its parts (D2, D3); empty parts are
 /// left out. Without the daemon's countdown (an older chonkfs, or a number that
 /// doesn't parse) it falls back to the plain "squeeze waiting".
 fn waiting_phrase(s: &SqueezeView, length: Length) -> Vec<String> {
     let last = s.last_pass_ago_ms;
-    let busy = s.idle_ms.is_some_and(|ms| ms < BUSY_BELOW_MS);
+    let held = held_by_activity(s);
     match length {
         Length::Short => {
             let phrase = if s.caught_up {
@@ -225,12 +242,12 @@ fn waiting_phrase(s: &SqueezeView, length: Length) -> Vec<String> {
                     || "up to date".to_owned(),
                     |ms| format!("squeezed {}", ago(ms, Units::Compact)),
                 )
-            } else if busy {
+            } else if held {
                 "squeeze on hold".to_owned()
             } else {
                 match s.next_in_ms {
                     None => "squeeze waiting".to_owned(),
-                    Some(0) => "squeeze starting".to_owned(),
+                    Some(ms) if ms < STARTING_BELOW_MS => "squeeze starting".to_owned(),
                     Some(ms) => format!("squeeze in {}", span(ms, Units::Compact)),
                 }
             };
@@ -239,24 +256,28 @@ fn waiting_phrase(s: &SqueezeView, length: Length) -> Vec<String> {
         Length::Full if s.caught_up => {
             let mut parts = vec!["up to date".to_owned()];
             parts.extend(last.map(|ms| format!("last squeeze {}", ago(ms, Units::Words))));
-            parts.extend(s.next_in_ms.map(|ms| match ms {
-                0 => "next check starting".to_owned(),
-                ms => format!("next check in {}", span(ms, Units::Words)),
-            }));
+            let held_for = s.cfg_idle_ms.filter(|_| held);
+            parts.extend(match (held_for, s.next_in_ms) {
+                (Some(idle), _) => Some(format!(
+                    "next check after {} without file activity",
+                    span(idle, Units::Words)
+                )),
+                (None, Some(ms)) if ms < STARTING_BELOW_MS => {
+                    Some("next check starting".to_owned())
+                }
+                (None, Some(ms)) => Some(format!("next check in {}", span(ms, Units::Words))),
+                (None, None) => None,
+            });
             parts
         }
         Length::Full => {
             let first = last.is_none();
-            let next = if busy {
-                match s.cfg_idle_ms {
-                    Some(idle) => Some(format!(
-                        "next squeeze after {} without file activity",
-                        span(idle, Units::Words)
-                    )),
-                    None => s.next_in_ms.map(|ms| countdown(ms, first)),
-                }
-            } else {
-                s.next_in_ms.map(|ms| countdown(ms, first))
+            let next = match s.cfg_idle_ms.filter(|_| held) {
+                Some(idle) => Some(format!(
+                    "next squeeze after {} without file activity",
+                    span(idle, Units::Words)
+                )),
+                None => s.next_in_ms.map(|ms| countdown(ms, first)),
             };
             let Some(next) = next else {
                 return vec!["squeeze waiting".to_owned()];
@@ -270,10 +291,10 @@ fn waiting_phrase(s: &SqueezeView, length: Length) -> Vec<String> {
 
 /// The window's countdown to a pass that may start once the volume is quiet.
 fn countdown(ms: u64, first: bool) -> String {
-    match (ms, first) {
-        (0, _) => "squeeze starting".to_owned(),
-        (ms, true) => format!("first squeeze in {} if idle", span(ms, Units::Words)),
-        (ms, false) => format!("next squeeze in {} if idle", span(ms, Units::Words)),
+    match (ms < STARTING_BELOW_MS, first) {
+        (true, _) => "squeeze starting".to_owned(),
+        (false, true) => format!("first squeeze in {} if idle", span(ms, Units::Words)),
+        (false, false) => format!("next squeeze in {} if idle", span(ms, Units::Words)),
     }
 }
 
@@ -597,14 +618,43 @@ mod tests {
             "squeezed 3m ago",
             "up to date \u{b7} last squeeze 3 min ago \u{b7} next check in 2 min",
         );
-        // A volume in use doesn't change what has been squeezed.
+        // Busy with a countdown the idle time governs: it would only restart.
+        let busy_up = SqueezeView {
+            idle_ms: Some(10),
+            next_in_ms: Some(29_000),
+            ..up.clone()
+        };
+        with(
+            busy_up.clone(),
+            "squeezed 3m ago",
+            "up to date \u{b7} last squeeze 3 min ago \u{b7} next check after 30 s without file activity",
+        );
+        // Busy but the wait is longer than the idle time (cold age): it is real.
         with(
             SqueezeView {
-                idle_ms: Some(10),
-                ..up.clone()
+                next_in_ms: Some(120_000),
+                ..busy_up.clone()
             },
             "squeezed 3m ago",
             "up to date \u{b7} last squeeze 3 min ago \u{b7} next check in 2 min",
+        );
+        // Without the configured idle time the countdown shows.
+        with(
+            SqueezeView {
+                cfg_idle_ms: None,
+                ..busy_up
+            },
+            "squeezed 3m ago",
+            "up to date \u{b7} last squeeze 3 min ago \u{b7} next check in 29 s",
+        );
+        // Under a second to go reads "starting", not "0 s".
+        with(
+            SqueezeView {
+                next_in_ms: Some(999),
+                ..up.clone()
+            },
+            "squeezed 3m ago",
+            "up to date \u{b7} last squeeze 3 min ago \u{b7} next check starting",
         );
         with(
             SqueezeView {
@@ -651,6 +701,15 @@ mod tests {
         with(
             SqueezeView {
                 next_in_ms: Some(0),
+                ..pending.clone()
+            },
+            "squeeze starting",
+            "squeeze starting \u{b7} last 3 min ago",
+        );
+        // Under a second to go reads "starting", not "0 s".
+        with(
+            SqueezeView {
+                next_in_ms: Some(999),
                 ..pending
             },
             "squeeze starting",
@@ -703,6 +762,15 @@ mod tests {
             },
             "squeeze in 29s",
             "next squeeze in 29 s if idle \u{b7} last 3 min ago",
+        );
+        // A wait longer than the idle time is not the activity's: it counts down.
+        with(
+            SqueezeView {
+                next_in_ms: Some(120_000),
+                ..busy.clone()
+            },
+            "squeeze in 2m",
+            "next squeeze in 2 min if idle \u{b7} last 3 min ago",
         );
         // Without the configured idle time the window falls back to the countdown.
         with(
