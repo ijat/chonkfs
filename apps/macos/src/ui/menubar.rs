@@ -581,7 +581,7 @@ mod tests {
             lines,
             [
                 "3.2\u{d7} smaller",
-                "1.4\u{d7} smaller \u{b7} squeeze waiting",
+                "1.4\u{d7} smaller \u{b7} squeeze in 18s",
                 "no saving",
                 "counting\u{2026}",
                 "7.9\u{d7} smaller",
@@ -739,6 +739,117 @@ mod tests {
         );
         assert!(p.measure(&long).0 > room);
         assert!(widest > room / 3.0, "widest {widest} of {room}");
+    }
+
+    #[test]
+    fn the_squeeze_timing_fixture_shows_each_phrase() {
+        let v = view_of(Fixture::SqueezeTimes);
+        let lines: Vec<&str> = v.rows.iter().map(|r| r.line.text.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                "3.2\u{d7} smaller \u{b7} squeezed 3m ago",
+                "1.4\u{d7} smaller \u{b7} squeeze in 18s",
+                "7.9\u{d7} smaller \u{b7} squeeze on hold",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_squeeze_phrases_at_their_widest_digits_are_not_cut() {
+        use chonkfs_registry::status::Squeeze;
+
+        use crate::model::SqueezeView;
+        use crate::state::images::Totals;
+
+        let mut text = crate::ui::fonts::text_cache();
+        let win = Rect::new(0.0, 0.0, 4096.0, 4096.0);
+        let mut p: Painter<'_, ()> = Painter::new(2.0, win, &mut text, None, THEME);
+        let room = text_room(&mut p, WIDTH - 2.0 * INSET);
+        let measure = |p: &mut Painter<'_, ()>, s: &str| {
+            p.measure(&Spec::plain(
+                s,
+                style(THEME.font_s, DETAIL_LINE, THEME.fg_secondary),
+            ))
+            .0
+        };
+        // The widest ratio text any fixture row opens with.
+        let mut ratio = String::new();
+        let mut widest = 0.0f32;
+        for fixture in Fixture::ALL {
+            for r in view_of(fixture).rows {
+                let head = r.line.text.split(" \u{b7} ").next().unwrap_or_default();
+                if !head.ends_with("smaller") {
+                    continue;
+                }
+                let w = measure(&mut p, head);
+                if w > widest {
+                    widest = w;
+                    ratio = head.to_owned();
+                }
+            }
+        }
+        assert!(ratio.ends_with("smaller"), "{ratio:?}");
+        let waiting = |last, next, idle| SqueezeView {
+            state: Squeeze::Waiting,
+            phase: None,
+            done: None,
+            total: None,
+            detail: None,
+            caught_up: false,
+            last_pass_ago_ms: last,
+            next_in_ms: next,
+            idle_ms: idle,
+            cfg_idle_ms: Some(30_000),
+        };
+        let minute = 60_000;
+        let hour = 60 * minute;
+        let day = 24 * hour;
+        let phrases = [
+            // caught up: "squeezed <n><unit> ago"
+            SqueezeView {
+                caught_up: true,
+                ..waiting(Some(59 * minute), None, None)
+            },
+            SqueezeView {
+                caught_up: true,
+                ..waiting(Some(23 * hour), None, None)
+            },
+            SqueezeView {
+                caught_up: true,
+                ..waiting(Some(59_000), None, None)
+            },
+            SqueezeView {
+                caught_up: true,
+                ..waiting(Some(88 * day), None, None)
+            },
+            SqueezeView {
+                caught_up: true,
+                ..waiting(Some(1_000), None, None)
+            },
+            // pending
+            waiting(None, Some(59_000), Some(10_000)),
+            waiting(None, Some(59 * minute), Some(10_000)),
+            waiting(None, Some(0), Some(10_000)),
+            // busy
+            waiting(None, Some(29_000), Some(10)),
+        ];
+        for squeeze in phrases {
+            let state = RowState::Mounted {
+                at: "/m".into(),
+                figures: None::<Totals>,
+                squeeze: Some(Box::new(squeeze)),
+                stale: false,
+                healed: 0,
+                degraded: 0,
+                eject: None,
+            };
+            let line = words::mounted_detail(&state).expect("mounted").text;
+            let phrase = line.split(" \u{b7} ").nth(1).expect("a squeeze phrase");
+            let whole = format!("{ratio} \u{b7} {phrase}");
+            let w = measure(&mut p, &whole);
+            assert!(w <= room, "{whole:?} is {w} px in {room} px");
+        }
     }
 
     #[test]

@@ -114,6 +114,18 @@ pub struct SqueezeView {
     pub total: Option<u64>,
     /// The line that says why it is off or what failed.
     pub detail: Option<String>,
+    /// Everything cold enough is squeezed.
+    pub caught_up: bool,
+    /// Milliseconds since the last pass ended, corrected for the age of the
+    /// status file (D4).
+    pub last_pass_ago_ms: Option<u64>,
+    /// Milliseconds until the next pass may start, corrected for the age of
+    /// the status file and floored at 0; only while waiting.
+    pub next_in_ms: Option<u64>,
+    /// Milliseconds the volume has had no requests, as of the file's write.
+    pub idle_ms: Option<u64>,
+    /// Configured idle time before a pass starts, in milliseconds.
+    pub cfg_idle_ms: Option<u64>,
 }
 
 impl SqueezeView {
@@ -139,8 +151,9 @@ pub enum RowState {
         at: PathBuf,
         /// The live figures; `None` until the status file has them.
         figures: Option<Totals>,
-        /// The squeeze; `None` without a status file.
-        squeeze: Option<SqueezeView>,
+        /// The squeeze; `None` without a status file. Boxed: with its timing
+        /// it would make this variant far larger than the others.
+        squeeze: Option<Box<SqueezeView>>,
         /// The status file is older than [`STALE_AFTER_SECS`].
         stale: bool,
         /// Reads rebuilt from recovery data.
@@ -294,13 +307,35 @@ fn totals_of(status: &Status) -> Option<Totals> {
     })
 }
 
-fn squeeze_of(status: &Status) -> Option<SqueezeView> {
+/// The squeeze of one status file at `now` (unix seconds). The daemon writes
+/// its times as of the write, so "ago" grows and "in" shrinks by the file's age
+/// (D4); both saturate, so a file dated after `now` is read as fresh.
+fn squeeze_of(status: &Status, now: u64) -> Option<SqueezeView> {
+    let state = status.squeeze()?;
+    let fields = status.fields();
+    let age_ms = status.updated().map_or(0, |updated| {
+        now.saturating_sub(updated).saturating_mul(1000)
+    });
+    let detail = fields.get(status::key::DETAIL);
+    let next_in_ms = match state {
+        Squeeze::Waiting => detail
+            .and_then(|d| d.parse::<u64>().ok())
+            .map(|ms| ms.saturating_sub(age_ms)),
+        _ => None,
+    };
     Some(SqueezeView {
-        state: status.squeeze()?,
+        state,
         phase: status.phase().map(str::to_owned),
         done: status.done(),
         total: status.total(),
-        detail: status.fields().get(status::key::DETAIL).map(str::to_owned),
+        detail: detail.map(str::to_owned),
+        caught_up: fields.get(status::key::CAUGHT_UP) == Some("1"),
+        last_pass_ago_ms: fields
+            .u64(status::key::LAST_PASS_AGO_MS)
+            .map(|ms| ms.saturating_add(age_ms)),
+        next_in_ms,
+        idle_ms: fields.u64(status::key::IDLE_MS),
+        cfg_idle_ms: fields.u64(status::key::CFG_IDLE_MS),
     })
 }
 
@@ -444,7 +479,7 @@ fn mounted_row(
         RowState::Mounted {
             at: live.entry.mountpoint.clone(),
             figures: status.and_then(totals_of),
-            squeeze: status.and_then(squeeze_of),
+            squeeze: status.and_then(|s| squeeze_of(s, now)).map(Box::new),
             stale: status.is_some_and(|s| stale(s, now)),
             healed: status.map_or(0, Status::healed),
             degraded: status.map_or(0, Status::degraded),
@@ -1020,6 +1055,125 @@ mod tests {
         assert_eq!(view.detail.as_deref(), Some("x"));
     }
 
+    fn squeeze_at(now: u64, pairs: &[(&str, &str)]) -> SqueezeView {
+        squeeze_of(&status(pairs), now).expect("squeeze state")
+    }
+
+    #[test]
+    fn a_caught_up_file_reads_its_ago_corrected_by_its_age() {
+        let now = base();
+        let updated = (now - 4).to_string();
+        let view = squeeze_at(
+            now,
+            &[
+                ("updated", &updated),
+                ("squeeze", "waiting"),
+                ("detail", "120000"),
+                ("caught_up", "1"),
+                ("last_pass_ago_ms", "180000"),
+                ("idle_ms", "5000"),
+                ("cfg_idle_ms", "30000"),
+            ],
+        );
+        assert!(view.caught_up);
+        assert_eq!(view.last_pass_ago_ms, Some(184_000));
+        assert_eq!(view.next_in_ms, Some(116_000));
+        assert_eq!(view.idle_ms, Some(5000));
+        assert_eq!(view.cfg_idle_ms, Some(30_000));
+    }
+
+    #[test]
+    fn waiting_next_in_is_corrected_and_floored() {
+        let now = base();
+        let updated = (now - 4).to_string();
+        let view = squeeze_at(
+            now,
+            &[
+                ("updated", &updated),
+                ("squeeze", "waiting"),
+                ("detail", "18000"),
+            ],
+        );
+        assert_eq!(view.next_in_ms, Some(14_000));
+        assert!(!view.caught_up);
+        assert_eq!(view.last_pass_ago_ms, None);
+        // Older than the countdown: floored at 0, no underflow.
+        let old = (now - 60).to_string();
+        let view = squeeze_at(
+            now,
+            &[
+                ("updated", &old),
+                ("squeeze", "waiting"),
+                ("detail", "18000"),
+            ],
+        );
+        assert_eq!(view.next_in_ms, Some(0));
+    }
+
+    #[test]
+    fn a_file_dated_after_now_counts_as_fresh() {
+        let now = base();
+        let future = (now + 50).to_string();
+        let view = squeeze_at(
+            now,
+            &[
+                ("updated", &future),
+                ("squeeze", "waiting"),
+                ("detail", "18000"),
+                ("last_pass_ago_ms", "1000"),
+            ],
+        );
+        assert_eq!(view.next_in_ms, Some(18_000));
+        assert_eq!(view.last_pass_ago_ms, Some(1000));
+    }
+
+    #[test]
+    fn next_in_needs_waiting_and_a_number() {
+        let now = base();
+        let updated = now.to_string();
+        let junk = squeeze_at(
+            now,
+            &[
+                ("updated", &updated),
+                ("squeeze", "waiting"),
+                ("detail", "abc"),
+            ],
+        );
+        assert_eq!(junk.next_in_ms, None);
+        assert_eq!(junk.detail.as_deref(), Some("abc"));
+        let missing = squeeze_at(now, &[("updated", &updated), ("squeeze", "waiting")]);
+        assert_eq!(missing.next_in_ms, None);
+        let running = squeeze_at(
+            now,
+            &[
+                ("updated", &updated),
+                ("squeeze", "running"),
+                ("detail", "18000"),
+            ],
+        );
+        assert_eq!(running.next_in_ms, None);
+        let off = squeeze_at(
+            now,
+            &[("updated", &updated), ("squeeze", "off"), ("detail", "no")],
+        );
+        assert_eq!(off.next_in_ms, None);
+        assert_eq!(off.detail.as_deref(), Some("no"));
+    }
+
+    #[test]
+    fn a_file_without_updated_gets_no_correction() {
+        let view = squeeze_at(
+            base(),
+            &[
+                ("squeeze", "waiting"),
+                ("detail", "18000"),
+                ("last_pass_ago_ms", "1000"),
+            ],
+        );
+        assert_eq!(view.next_in_ms, Some(18_000));
+        assert_eq!(view.last_pass_ago_ms, Some(1000));
+    }
+
     #[test]
     fn percent_is_bounded_and_needs_a_total() {
         let view = |done, total| SqueezeView {
@@ -1028,6 +1182,11 @@ mod tests {
             done,
             total,
             detail: None,
+            caught_up: false,
+            last_pass_ago_ms: None,
+            next_in_ms: None,
+            idle_ms: None,
+            cfg_idle_ms: None,
         };
         assert_eq!(view(Some(1), Some(0)).percent(), None);
         assert_eq!(view(None, Some(10)).percent(), None);

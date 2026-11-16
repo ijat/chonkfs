@@ -8,7 +8,7 @@ use chonkfs_registry::names;
 use chonkfs_registry::status::Squeeze;
 use lune_ui::widgets::tone::Tone;
 
-use crate::model::{Attention, EjectNote, Menu, RowState, Snapshot};
+use crate::model::{Attention, EjectNote, Menu, RowState, Snapshot, SqueezeView};
 use crate::state::images::Totals;
 
 /// A ratio under this is "no saving": the image is no smaller than its contents.
@@ -105,6 +105,18 @@ impl Line {
 /// ratio with the squeeze and any damage. `None` for a row that isn't mounted.
 #[must_use]
 pub fn mounted_detail(state: &RowState) -> Option<Line> {
+    mounted_line(state, Length::Short)
+}
+
+/// How much the squeeze phrase says: the menu bar row is elided at its width,
+/// so it keeps to one short clause; the window's row wraps and says it all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Length {
+    Short,
+    Full,
+}
+
+fn mounted_line(state: &RowState, length: Length) -> Option<Line> {
     let RowState::Mounted {
         figures,
         squeeze,
@@ -139,7 +151,7 @@ pub fn mounted_detail(state: &RowState) -> Option<Line> {
                 s.percent()
                     .map_or_else(|| "squeezing".to_owned(), |p| format!("squeezing {p} %")),
             ),
-            Squeeze::Waiting => parts.push("squeeze waiting".to_owned()),
+            Squeeze::Waiting => parts.extend(waiting_phrase(s, length)),
             Squeeze::Off => {}
             Squeeze::Failed => {
                 parts.push("squeeze failed".to_owned());
@@ -155,6 +167,135 @@ pub fn mounted_detail(state: &RowState) -> Option<Line> {
         text: parts.join(" \u{b7} "),
         tone,
     })
+}
+
+/// The volume has had a request more recently than this: it is in use right
+/// now, so the daemon's idle countdown keeps restarting (D3).
+const BUSY_BELOW_MS: u64 = 2_000;
+
+/// An "ago" under this reads "just now".
+const JUST_NOW_BELOW_MS: u64 = 5_000;
+
+/// How a length of time is written: the window has room for words, the menu
+/// bar row, elided at its width, takes the compact unit letters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Units {
+    Words,
+    Compact,
+}
+
+/// A length of time in its largest whole unit, rounded down: "18 s" under a
+/// minute, then "3 min", "2 h", "2 d"; compact, "18s", "3m", "2h", "2d".
+fn span(ms: u64, units: Units) -> String {
+    const MIN: u64 = 60;
+    const HOUR: u64 = 60 * MIN;
+    const DAY: u64 = 24 * HOUR;
+    let secs = ms / 1000;
+    let (n, words, compact) = match secs {
+        0..MIN => (secs, "s", "s"),
+        MIN..HOUR => (secs / MIN, "min", "m"),
+        HOUR..DAY => (secs / HOUR, "h", "h"),
+        _ => (secs / DAY, "d", "d"),
+    };
+    match units {
+        Units::Words => format!("{n} {words}"),
+        Units::Compact => format!("{n}{compact}"),
+    }
+}
+
+/// How long ago something was: "just now" under 5 s, else "<span> ago".
+fn ago(ms: u64, units: Units) -> String {
+    if ms < JUST_NOW_BELOW_MS {
+        "just now".to_owned()
+    } else {
+        format!("{} ago", span(ms, units))
+    }
+}
+
+/// A countdown under this reads "starting": `span` rounds down, so it would
+/// otherwise say "0 s".
+const STARTING_BELOW_MS: u64 = 1_000;
+
+/// The volume is in use and the daemon's wait is the idle time, which every
+/// request restarts (D3): a number would bounce back up, so the words say it
+/// waits for quiet instead. A wait longer than the idle time (the cold-age wait
+/// after a pass) is real and stays a countdown. Without both numbers the wait
+/// can't be told apart, so busy alone decides.
+fn held_by_activity(s: &SqueezeView) -> bool {
+    let busy = s.idle_ms.is_some_and(|ms| ms < BUSY_BELOW_MS);
+    busy && match (s.next_in_ms, s.cfg_idle_ms) {
+        (Some(next), Some(idle)) => next <= idle,
+        _ => true,
+    }
+}
+
+/// What a waiting squeeze says, in order of its parts (D2, D3); empty parts are
+/// left out. Without the daemon's countdown (an older chonkfs, or a number that
+/// doesn't parse) it falls back to the plain "squeeze waiting".
+fn waiting_phrase(s: &SqueezeView, length: Length) -> Vec<String> {
+    let last = s.last_pass_ago_ms;
+    let held = held_by_activity(s);
+    match length {
+        Length::Short => {
+            let phrase = if s.caught_up {
+                last.map_or_else(
+                    || "up to date".to_owned(),
+                    |ms| format!("squeezed {}", ago(ms, Units::Compact)),
+                )
+            } else if held {
+                "squeeze on hold".to_owned()
+            } else {
+                match s.next_in_ms {
+                    None => "squeeze waiting".to_owned(),
+                    Some(ms) if ms < STARTING_BELOW_MS => "squeeze starting".to_owned(),
+                    Some(ms) => format!("squeeze in {}", span(ms, Units::Compact)),
+                }
+            };
+            vec![phrase]
+        }
+        Length::Full if s.caught_up => {
+            let mut parts = vec!["up to date".to_owned()];
+            parts.extend(last.map(|ms| format!("last squeeze {}", ago(ms, Units::Words))));
+            let held_for = s.cfg_idle_ms.filter(|_| held);
+            parts.extend(match (held_for, s.next_in_ms) {
+                (Some(idle), _) => Some(format!(
+                    "next check after {} without file activity",
+                    span(idle, Units::Words)
+                )),
+                (None, Some(ms)) if ms < STARTING_BELOW_MS => {
+                    Some("next check starting".to_owned())
+                }
+                (None, Some(ms)) => Some(format!("next check in {}", span(ms, Units::Words))),
+                (None, None) => None,
+            });
+            parts
+        }
+        Length::Full => {
+            let first = last.is_none();
+            let next = match s.cfg_idle_ms.filter(|_| held) {
+                Some(idle) => Some(format!(
+                    "next squeeze after {} without file activity",
+                    span(idle, Units::Words)
+                )),
+                None => s.next_in_ms.map(|ms| countdown(ms, first)),
+            };
+            let Some(next) = next else {
+                return vec!["squeeze waiting".to_owned()];
+            };
+            let mut parts = vec![next];
+            parts.extend(last.map(|ms| format!("last {}", ago(ms, Units::Words))));
+            parts
+        }
+    }
+}
+
+/// The window's countdown to a pass that may start once the volume is quiet.
+fn countdown(ms: u64, first: bool) -> String {
+    match (ms < STARTING_BELOW_MS, first) {
+        (true, _) => "squeeze starting".to_owned(),
+        (false, true) => format!("first squeeze in {} if idle", span(ms, Units::Words)),
+        (false, false) => format!("next squeeze in {} if idle", span(ms, Units::Words)),
+    }
 }
 
 /// What a row of the window's Images list says about its state, in one line
@@ -177,7 +318,7 @@ pub fn row_state(state: &RowState) -> Line {
                     EjectNote::NoAnswer => Line::toned("Eject didn't respond", Tone::Warn),
                 };
             }
-            match mounted_detail(state) {
+            match mounted_line(state, Length::Full) {
                 Some(Line { text, tone }) => Line {
                     text: format!("Mounted \u{b7} {text}"),
                     tone,
@@ -375,5 +516,346 @@ mod tests {
         );
         assert!(gone.text.ends_with("Quit and reopen chonkfs to try again."));
         assert_eq!(gone.tone, Some(Tone::Warn));
+    }
+
+    #[test]
+    fn span_rounds_down_to_the_largest_whole_unit() {
+        let cases = [
+            (0, "0 s", "0s"),
+            (999, "0 s", "0s"),
+            (4_999, "4 s", "4s"),
+            (18_000, "18 s", "18s"),
+            (59_999, "59 s", "59s"),
+            (60_000, "1 min", "1m"),
+            (179_999, "2 min", "2m"),
+            (59 * 60_000, "59 min", "59m"),
+            (60 * 60_000, "1 h", "1h"),
+            (23 * 3_600_000 + 3_599_999, "23 h", "23h"),
+            (24 * 3_600_000, "1 d", "1d"),
+            (3 * 24 * 3_600_000, "3 d", "3d"),
+            (30 * 24 * 3_600_000, "30 d", "30d"),
+        ];
+        for (ms, words, compact) in cases {
+            assert_eq!(span(ms, Units::Words), words, "{ms} ms");
+            assert_eq!(span(ms, Units::Compact), compact, "{ms} ms");
+        }
+        assert!(span(u64::MAX, Units::Words).ends_with(" d"));
+        assert!(span(u64::MAX, Units::Compact).ends_with('d'));
+    }
+
+    #[test]
+    fn ago_says_just_now_under_five_seconds() {
+        for units in [Units::Words, Units::Compact] {
+            assert_eq!(ago(0, units), "just now");
+            assert_eq!(ago(4_999, units), "just now");
+        }
+        assert_eq!(ago(5_000, Units::Words), "5 s ago");
+        assert_eq!(ago(180_000, Units::Words), "3 min ago");
+        assert_eq!(ago(24 * 3_600_000, Units::Words), "1 d ago");
+        assert_eq!(ago(5_000, Units::Compact), "5s ago");
+        assert_eq!(ago(30 * 60_000, Units::Compact), "30m ago");
+        assert_eq!(ago(24 * 3_600_000, Units::Compact), "1d ago");
+    }
+
+    fn waiting() -> SqueezeView {
+        SqueezeView {
+            state: Squeeze::Waiting,
+            phase: None,
+            done: None,
+            total: None,
+            detail: None,
+            caught_up: false,
+            last_pass_ago_ms: None,
+            next_in_ms: None,
+            idle_ms: None,
+            cfg_idle_ms: None,
+        }
+    }
+
+    /// The menu bar's and the window's lines for a mounted image with `squeeze`
+    /// (figures 3.2x, so the first part is "3.2x smaller").
+    fn lines(squeeze: SqueezeView) -> (String, String) {
+        let state = RowState::Mounted {
+            at: "/m".into(),
+            figures: Some(Totals {
+                logical_bytes: 3_200,
+                image_bytes: 1_000,
+                at: None,
+            }),
+            squeeze: Some(Box::new(squeeze)),
+            stale: false,
+            healed: 0,
+            degraded: 0,
+            eject: None,
+        };
+        let short = mounted_detail(&state).expect("mounted").text;
+        let full = row_state(&state).text;
+        let full = full
+            .strip_prefix("Mounted \u{b7} ")
+            .expect("prefix")
+            .to_owned();
+        (short, full)
+    }
+
+    fn with(squeeze: SqueezeView, short: &str, full: &str) {
+        let (s, f) = lines(squeeze);
+        assert_eq!(s, format!("3.2\u{d7} smaller \u{b7} {short}"));
+        assert_eq!(f, format!("3.2\u{d7} smaller \u{b7} {full}"));
+    }
+
+    #[test]
+    fn a_caught_up_squeeze_says_so_and_when() {
+        let up = SqueezeView {
+            caught_up: true,
+            last_pass_ago_ms: Some(180_000),
+            next_in_ms: Some(120_000),
+            idle_ms: Some(40_000),
+            cfg_idle_ms: Some(30_000),
+            ..waiting()
+        };
+        with(
+            up.clone(),
+            "squeezed 3m ago",
+            "up to date \u{b7} last squeeze 3 min ago \u{b7} next check in 2 min",
+        );
+        // Busy with a countdown the idle time governs: it would only restart.
+        let busy_up = SqueezeView {
+            idle_ms: Some(10),
+            next_in_ms: Some(29_000),
+            ..up.clone()
+        };
+        with(
+            busy_up.clone(),
+            "squeezed 3m ago",
+            "up to date \u{b7} last squeeze 3 min ago \u{b7} next check after 30 s without file activity",
+        );
+        // Busy but the wait is longer than the idle time (cold age): it is real.
+        with(
+            SqueezeView {
+                next_in_ms: Some(120_000),
+                ..busy_up.clone()
+            },
+            "squeezed 3m ago",
+            "up to date \u{b7} last squeeze 3 min ago \u{b7} next check in 2 min",
+        );
+        // Without the configured idle time the countdown shows.
+        with(
+            SqueezeView {
+                cfg_idle_ms: None,
+                ..busy_up
+            },
+            "squeezed 3m ago",
+            "up to date \u{b7} last squeeze 3 min ago \u{b7} next check in 29 s",
+        );
+        // Under a second to go reads "starting", not "0 s".
+        with(
+            SqueezeView {
+                next_in_ms: Some(999),
+                ..up.clone()
+            },
+            "squeezed 3m ago",
+            "up to date \u{b7} last squeeze 3 min ago \u{b7} next check starting",
+        );
+        with(
+            SqueezeView {
+                last_pass_ago_ms: Some(2_000),
+                next_in_ms: Some(0),
+                ..up.clone()
+            },
+            "squeezed just now",
+            "up to date \u{b7} last squeeze just now \u{b7} next check starting",
+        );
+        with(
+            SqueezeView {
+                last_pass_ago_ms: None,
+                next_in_ms: None,
+                ..up
+            },
+            "up to date",
+            "up to date",
+        );
+    }
+
+    #[test]
+    fn a_pending_squeeze_counts_down() {
+        let pending = SqueezeView {
+            last_pass_ago_ms: Some(180_000),
+            next_in_ms: Some(18_000),
+            idle_ms: Some(12_000),
+            cfg_idle_ms: Some(30_000),
+            ..waiting()
+        };
+        with(
+            pending.clone(),
+            "squeeze in 18s",
+            "next squeeze in 18 s if idle \u{b7} last 3 min ago",
+        );
+        with(
+            SqueezeView {
+                last_pass_ago_ms: Some(1_000),
+                ..pending.clone()
+            },
+            "squeeze in 18s",
+            "next squeeze in 18 s if idle \u{b7} last just now",
+        );
+        with(
+            SqueezeView {
+                next_in_ms: Some(0),
+                ..pending.clone()
+            },
+            "squeeze starting",
+            "squeeze starting \u{b7} last 3 min ago",
+        );
+        // Under a second to go reads "starting", not "0 s".
+        with(
+            SqueezeView {
+                next_in_ms: Some(999),
+                ..pending
+            },
+            "squeeze starting",
+            "squeeze starting \u{b7} last 3 min ago",
+        );
+    }
+
+    #[test]
+    fn a_squeeze_that_never_ran_says_first() {
+        let first = SqueezeView {
+            next_in_ms: Some(18_000),
+            idle_ms: Some(12_000),
+            cfg_idle_ms: Some(30_000),
+            ..waiting()
+        };
+        with(
+            first.clone(),
+            "squeeze in 18s",
+            "first squeeze in 18 s if idle",
+        );
+        with(
+            SqueezeView {
+                next_in_ms: Some(0),
+                ..first
+            },
+            "squeeze starting",
+            "squeeze starting",
+        );
+    }
+
+    #[test]
+    fn a_busy_volume_says_it_is_on_hold() {
+        let busy = SqueezeView {
+            last_pass_ago_ms: Some(180_000),
+            next_in_ms: Some(29_000),
+            idle_ms: Some(1_999),
+            cfg_idle_ms: Some(30_000),
+            ..waiting()
+        };
+        with(
+            busy.clone(),
+            "squeeze on hold",
+            "next squeeze after 30 s without file activity \u{b7} last 3 min ago",
+        );
+        // Quiet for 2 s is no longer busy: the countdown shows.
+        with(
+            SqueezeView {
+                idle_ms: Some(2_000),
+                ..busy.clone()
+            },
+            "squeeze in 29s",
+            "next squeeze in 29 s if idle \u{b7} last 3 min ago",
+        );
+        // A wait longer than the idle time is not the activity's: it counts down.
+        with(
+            SqueezeView {
+                next_in_ms: Some(120_000),
+                ..busy.clone()
+            },
+            "squeeze in 2m",
+            "next squeeze in 2 min if idle \u{b7} last 3 min ago",
+        );
+        // Without the configured idle time the window falls back to the countdown.
+        with(
+            SqueezeView {
+                cfg_idle_ms: None,
+                ..busy
+            },
+            "squeeze on hold",
+            "next squeeze in 29 s if idle \u{b7} last 3 min ago",
+        );
+    }
+
+    #[test]
+    fn a_waiting_squeeze_without_times_keeps_the_plain_words() {
+        with(waiting(), "squeeze waiting", "squeeze waiting");
+    }
+
+    #[test]
+    fn running_failed_and_off_squeezes_keep_their_words() {
+        let running = SqueezeView {
+            state: Squeeze::Running,
+            done: Some(42),
+            total: Some(100),
+            ..waiting()
+        };
+        with(running, "squeezing 42 %", "squeezing 42 %");
+        let failed = SqueezeView {
+            state: Squeeze::Failed,
+            ..waiting()
+        };
+        with(failed.clone(), "squeeze failed", "squeeze failed");
+        let state = |squeeze, stale, eject| RowState::Mounted {
+            at: "/m".into(),
+            figures: None,
+            squeeze: Some(Box::new(squeeze)),
+            stale,
+            healed: 0,
+            degraded: 0,
+            eject,
+        };
+        assert_eq!(
+            mounted_detail(&state(failed, false, None)).map(|l| l.tone),
+            Some(Some(Tone::Err))
+        );
+        let off = SqueezeView {
+            state: Squeeze::Off,
+            ..waiting()
+        };
+        let (short, full) = lines(off);
+        assert_eq!(short, "3.2\u{d7} smaller");
+        assert_eq!(full, "3.2\u{d7} smaller");
+    }
+
+    #[test]
+    fn stale_and_eject_notes_win_over_the_squeeze_timing() {
+        let timed = SqueezeView {
+            caught_up: true,
+            last_pass_ago_ms: Some(180_000),
+            next_in_ms: Some(120_000),
+            ..waiting()
+        };
+        let state = |stale, eject| RowState::Mounted {
+            at: "/m".into(),
+            figures: None,
+            squeeze: Some(Box::new(timed.clone())),
+            stale,
+            healed: 0,
+            degraded: 0,
+            eject,
+        };
+        assert_eq!(
+            mounted_detail(&state(true, None)),
+            Some(Line::toned("status not updating", Tone::Warn))
+        );
+        assert_eq!(
+            row_state(&state(true, None)),
+            Line::toned("Mounted \u{b7} status not updating", Tone::Warn)
+        );
+        assert_eq!(
+            mounted_detail(&state(true, Some(EjectNote::Busy("x".into())))),
+            Some(Line::toned("still in use, not ejected", Tone::Warn))
+        );
+        assert_eq!(
+            row_state(&state(true, Some(EjectNote::NoAnswer))),
+            Line::toned("Eject didn't respond", Tone::Warn)
+        );
     }
 }
