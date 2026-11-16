@@ -176,27 +176,39 @@ const BUSY_BELOW_MS: u64 = 2_000;
 /// An "ago" under this reads "just now".
 const JUST_NOW_BELOW_MS: u64 = 5_000;
 
+/// How a length of time is written: the window has room for words, the menu
+/// bar row, elided at its width, takes the compact unit letters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Units {
+    Words,
+    Compact,
+}
+
 /// A length of time in its largest whole unit, rounded down: "18 s" under a
-/// minute, then "3 min", "2 h", "2 d".
-fn span(ms: u64) -> String {
+/// minute, then "3 min", "2 h", "2 d"; compact, "18s", "3m", "2h", "2d".
+fn span(ms: u64, units: Units) -> String {
     const MIN: u64 = 60;
     const HOUR: u64 = 60 * MIN;
     const DAY: u64 = 24 * HOUR;
     let secs = ms / 1000;
-    match secs {
-        0..MIN => format!("{secs} s"),
-        MIN..HOUR => format!("{} min", secs / MIN),
-        HOUR..DAY => format!("{} h", secs / HOUR),
-        _ => format!("{} d", secs / DAY),
+    let (n, words, compact) = match secs {
+        0..MIN => (secs, "s", "s"),
+        MIN..HOUR => (secs / MIN, "min", "m"),
+        HOUR..DAY => (secs / HOUR, "h", "h"),
+        _ => (secs / DAY, "d", "d"),
+    };
+    match units {
+        Units::Words => format!("{n} {words}"),
+        Units::Compact => format!("{n}{compact}"),
     }
 }
 
 /// How long ago something was: "just now" under 5 s, else "<span> ago".
-fn ago(ms: u64) -> String {
+fn ago(ms: u64, units: Units) -> String {
     if ms < JUST_NOW_BELOW_MS {
         "just now".to_owned()
     } else {
-        format!("{} ago", span(ms))
+        format!("{} ago", span(ms, units))
     }
 }
 
@@ -211,25 +223,25 @@ fn waiting_phrase(s: &SqueezeView, length: Length) -> Vec<String> {
             let phrase = if s.caught_up {
                 last.map_or_else(
                     || "up to date".to_owned(),
-                    |ms| format!("squeezed {}", ago(ms)),
+                    |ms| format!("squeezed {}", ago(ms, Units::Compact)),
                 )
             } else if busy {
-                "squeeze waits for quiet".to_owned()
+                "squeeze on hold".to_owned()
             } else {
                 match s.next_in_ms {
                     None => "squeeze waiting".to_owned(),
                     Some(0) => "squeeze starting".to_owned(),
-                    Some(ms) => format!("squeeze in {}", span(ms)),
+                    Some(ms) => format!("squeeze in {}", span(ms, Units::Compact)),
                 }
             };
             vec![phrase]
         }
         Length::Full if s.caught_up => {
             let mut parts = vec!["up to date".to_owned()];
-            parts.extend(last.map(|ms| format!("last squeeze {}", ago(ms))));
+            parts.extend(last.map(|ms| format!("last squeeze {}", ago(ms, Units::Words))));
             parts.extend(s.next_in_ms.map(|ms| match ms {
                 0 => "next check starting".to_owned(),
-                ms => format!("next check in {}", span(ms)),
+                ms => format!("next check in {}", span(ms, Units::Words)),
             }));
             parts
         }
@@ -239,7 +251,7 @@ fn waiting_phrase(s: &SqueezeView, length: Length) -> Vec<String> {
                 match s.cfg_idle_ms {
                     Some(idle) => Some(format!(
                         "next squeeze after {} without file activity",
-                        span(idle)
+                        span(idle, Units::Words)
                     )),
                     None => s.next_in_ms.map(|ms| countdown(ms, first)),
                 }
@@ -250,7 +262,7 @@ fn waiting_phrase(s: &SqueezeView, length: Length) -> Vec<String> {
                 return vec!["squeeze waiting".to_owned()];
             };
             let mut parts = vec![next];
-            parts.extend(last.map(|ms| format!("last {}", ago(ms))));
+            parts.extend(last.map(|ms| format!("last {}", ago(ms, Units::Words))));
             parts
         }
     }
@@ -260,8 +272,8 @@ fn waiting_phrase(s: &SqueezeView, length: Length) -> Vec<String> {
 fn countdown(ms: u64, first: bool) -> String {
     match (ms, first) {
         (0, _) => "squeeze starting".to_owned(),
-        (ms, true) => format!("first squeeze in {} if idle", span(ms)),
-        (ms, false) => format!("next squeeze in {} if idle", span(ms)),
+        (ms, true) => format!("first squeeze in {} if idle", span(ms, Units::Words)),
+        (ms, false) => format!("next squeeze in {} if idle", span(ms, Units::Words)),
     }
 }
 
@@ -488,32 +500,40 @@ mod tests {
     #[test]
     fn span_rounds_down_to_the_largest_whole_unit() {
         let cases = [
-            (0, "0 s"),
-            (999, "0 s"),
-            (4_999, "4 s"),
-            (18_000, "18 s"),
-            (59_999, "59 s"),
-            (60_000, "1 min"),
-            (179_999, "2 min"),
-            (59 * 60_000, "59 min"),
-            (60 * 60_000, "1 h"),
-            (23 * 3_600_000 + 3_599_999, "23 h"),
-            (24 * 3_600_000, "1 d"),
-            (3 * 24 * 3_600_000, "3 d"),
+            (0, "0 s", "0s"),
+            (999, "0 s", "0s"),
+            (4_999, "4 s", "4s"),
+            (18_000, "18 s", "18s"),
+            (59_999, "59 s", "59s"),
+            (60_000, "1 min", "1m"),
+            (179_999, "2 min", "2m"),
+            (59 * 60_000, "59 min", "59m"),
+            (60 * 60_000, "1 h", "1h"),
+            (23 * 3_600_000 + 3_599_999, "23 h", "23h"),
+            (24 * 3_600_000, "1 d", "1d"),
+            (3 * 24 * 3_600_000, "3 d", "3d"),
+            (30 * 24 * 3_600_000, "30 d", "30d"),
         ];
-        for (ms, want) in cases {
-            assert_eq!(span(ms), want, "{ms} ms");
+        for (ms, words, compact) in cases {
+            assert_eq!(span(ms, Units::Words), words, "{ms} ms");
+            assert_eq!(span(ms, Units::Compact), compact, "{ms} ms");
         }
-        assert!(span(u64::MAX).ends_with(" d"));
+        assert!(span(u64::MAX, Units::Words).ends_with(" d"));
+        assert!(span(u64::MAX, Units::Compact).ends_with('d'));
     }
 
     #[test]
     fn ago_says_just_now_under_five_seconds() {
-        assert_eq!(ago(0), "just now");
-        assert_eq!(ago(4_999), "just now");
-        assert_eq!(ago(5_000), "5 s ago");
-        assert_eq!(ago(180_000), "3 min ago");
-        assert_eq!(ago(24 * 3_600_000), "1 d ago");
+        for units in [Units::Words, Units::Compact] {
+            assert_eq!(ago(0, units), "just now");
+            assert_eq!(ago(4_999, units), "just now");
+        }
+        assert_eq!(ago(5_000, Units::Words), "5 s ago");
+        assert_eq!(ago(180_000, Units::Words), "3 min ago");
+        assert_eq!(ago(24 * 3_600_000, Units::Words), "1 d ago");
+        assert_eq!(ago(5_000, Units::Compact), "5s ago");
+        assert_eq!(ago(30 * 60_000, Units::Compact), "30m ago");
+        assert_eq!(ago(24 * 3_600_000, Units::Compact), "1d ago");
     }
 
     fn waiting() -> SqueezeView {
@@ -574,7 +594,7 @@ mod tests {
         };
         with(
             up.clone(),
-            "squeezed 3 min ago",
+            "squeezed 3m ago",
             "up to date \u{b7} last squeeze 3 min ago \u{b7} next check in 2 min",
         );
         // A volume in use doesn't change what has been squeezed.
@@ -583,7 +603,7 @@ mod tests {
                 idle_ms: Some(10),
                 ..up.clone()
             },
-            "squeezed 3 min ago",
+            "squeezed 3m ago",
             "up to date \u{b7} last squeeze 3 min ago \u{b7} next check in 2 min",
         );
         with(
@@ -617,7 +637,7 @@ mod tests {
         };
         with(
             pending.clone(),
-            "squeeze in 18 s",
+            "squeeze in 18s",
             "next squeeze in 18 s if idle \u{b7} last 3 min ago",
         );
         with(
@@ -625,7 +645,7 @@ mod tests {
                 last_pass_ago_ms: Some(1_000),
                 ..pending.clone()
             },
-            "squeeze in 18 s",
+            "squeeze in 18s",
             "next squeeze in 18 s if idle \u{b7} last just now",
         );
         with(
@@ -648,7 +668,7 @@ mod tests {
         };
         with(
             first.clone(),
-            "squeeze in 18 s",
+            "squeeze in 18s",
             "first squeeze in 18 s if idle",
         );
         with(
@@ -662,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_volume_says_it_waits_for_quiet() {
+    fn a_busy_volume_says_it_is_on_hold() {
         let busy = SqueezeView {
             last_pass_ago_ms: Some(180_000),
             next_in_ms: Some(29_000),
@@ -672,7 +692,7 @@ mod tests {
         };
         with(
             busy.clone(),
-            "squeeze waits for quiet",
+            "squeeze on hold",
             "next squeeze after 30 s without file activity \u{b7} last 3 min ago",
         );
         // Quiet for 2 s is no longer busy: the countdown shows.
@@ -681,7 +701,7 @@ mod tests {
                 idle_ms: Some(2_000),
                 ..busy.clone()
             },
-            "squeeze in 29 s",
+            "squeeze in 29s",
             "next squeeze in 29 s if idle \u{b7} last 3 min ago",
         );
         // Without the configured idle time the window falls back to the countdown.
@@ -690,7 +710,7 @@ mod tests {
                 cfg_idle_ms: None,
                 ..busy
             },
-            "squeeze waits for quiet",
+            "squeeze on hold",
             "next squeeze in 29 s if idle \u{b7} last 3 min ago",
         );
     }

@@ -31,11 +31,13 @@ pub enum Fixture {
     Eight,
     /// M8: an eject refused because the volume is busy.
     EjectBusy,
+    /// M9: three mounted, one squeeze caught up, one counting down, one held back by use.
+    SqueezeTimes,
 }
 
 impl Fixture {
     /// Every fixture, in order.
-    pub const ALL: [Fixture; 8] = [
+    pub const ALL: [Fixture; 9] = [
         Fixture::Nothing,
         Fixture::One,
         Fixture::FiveLongNames,
@@ -44,6 +46,7 @@ impl Fixture {
         Fixture::Stale,
         Fixture::Eight,
         Fixture::EjectBusy,
+        Fixture::SqueezeTimes,
     ];
 
     /// A file-name-safe name.
@@ -58,6 +61,7 @@ impl Fixture {
             Fixture::Stale => "stale",
             Fixture::Eight => "eight",
             Fixture::EjectBusy => "eject-busy",
+            Fixture::SqueezeTimes => "squeeze-times",
         }
     }
 
@@ -106,6 +110,24 @@ impl Fixture {
                 );
                 snapshot(vec![photos(squeeze(Squeeze::Off, None)), music], Vec::new())
             }
+            Fixture::SqueezeTimes => snapshot(
+                vec![
+                    photos(caught_up()),
+                    mounted(
+                        "Build cache",
+                        Some((88_000_000_000, 61_000_000_000)),
+                        Some(counting_down()),
+                        None,
+                    ),
+                    mounted(
+                        "Datasets",
+                        Some((410_000_000_000, 52_000_000_000)),
+                        Some(held_back()),
+                        None,
+                    ),
+                ],
+                Vec::new(),
+            ),
         }
     }
 }
