@@ -882,6 +882,8 @@ fn menu(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chonkfs_registry::status::Squeeze;
+
     use crate::model::{EjectNote, Setup};
     use crate::ui::fixtures::WindowFixture;
     use crate::ui::theme::THEME;
@@ -1134,7 +1136,13 @@ mod tests {
                 }
                 let lines = state_lines(&mut p, &item, c.text_w);
                 // At the least size a line may take a second line; it is never cut.
-                let most = if w >= 900.0 { 1 } else { 2 };
+                // A waiting squeeze says when it last ran and when it runs next, so
+                // it may take one line more.
+                let waiting = matches!(
+                    &row.state,
+                    RowState::Mounted { squeeze: Some(s), .. } if s.state == Squeeze::Waiting
+                );
+                let most = (if w >= 900.0 { 1 } else { 2 }) + usize::from(waiting);
                 assert!(
                     !lines.cut && lines.lines.len() <= most,
                     "{}: {:?} takes {} lines (cut {}) in {} px",

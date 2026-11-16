@@ -581,7 +581,7 @@ mod tests {
             lines,
             [
                 "3.2\u{d7} smaller",
-                "1.4\u{d7} smaller \u{b7} squeeze waiting",
+                "1.4\u{d7} smaller \u{b7} squeeze in 18 s",
                 "no saving",
                 "counting\u{2026}",
                 "7.9\u{d7} smaller",

@@ -151,8 +151,9 @@ pub enum RowState {
         at: PathBuf,
         /// The live figures; `None` until the status file has them.
         figures: Option<Totals>,
-        /// The squeeze; `None` without a status file.
-        squeeze: Option<SqueezeView>,
+        /// The squeeze; `None` without a status file. Boxed: with its timing
+        /// it would make this variant far larger than the others.
+        squeeze: Option<Box<SqueezeView>>,
         /// The status file is older than [`STALE_AFTER_SECS`].
         stale: bool,
         /// Reads rebuilt from recovery data.
@@ -478,7 +479,7 @@ fn mounted_row(
         RowState::Mounted {
             at: live.entry.mountpoint.clone(),
             figures: status.and_then(totals_of),
-            squeeze: status.and_then(|s| squeeze_of(s, now)),
+            squeeze: status.and_then(|s| squeeze_of(s, now)).map(Box::new),
             stale: status.is_some_and(|s| stale(s, now)),
             healed: status.map_or(0, Status::healed),
             degraded: status.map_or(0, Status::degraded),

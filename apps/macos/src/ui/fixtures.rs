@@ -137,6 +137,42 @@ fn squeeze(state: Squeeze, progress: Option<(u64, u64)>) -> SqueezeView {
     }
 }
 
+/// Everything cold enough is squeezed; the last pass ended 3 min ago and the
+/// next check is in 2 min.
+fn caught_up() -> SqueezeView {
+    SqueezeView {
+        caught_up: true,
+        last_pass_ago_ms: Some(180_000),
+        next_in_ms: Some(120_000),
+        idle_ms: Some(40_000),
+        cfg_idle_ms: Some(30_000),
+        ..squeeze(Squeeze::Waiting, None)
+    }
+}
+
+/// Work is left and the volume is quiet: a pass starts in 18 s. It has run
+/// before, 3 min ago.
+fn counting_down() -> SqueezeView {
+    SqueezeView {
+        last_pass_ago_ms: Some(180_000),
+        next_in_ms: Some(18_000),
+        idle_ms: Some(12_000),
+        cfg_idle_ms: Some(30_000),
+        ..squeeze(Squeeze::Waiting, None)
+    }
+}
+
+/// Work is left but files are being used, so the countdown keeps restarting.
+fn held_back() -> SqueezeView {
+    SqueezeView {
+        last_pass_ago_ms: Some(180_000),
+        next_in_ms: Some(29_000),
+        idle_ms: Some(300),
+        cfg_idle_ms: Some(30_000),
+        ..squeeze(Squeeze::Waiting, None)
+    }
+}
+
 /// "Photos 2024": 12.4 GB in a 3.9 GB image.
 fn photos(squeeze: SqueezeView) -> Row {
     mounted(
@@ -158,7 +194,7 @@ fn five_long_names() -> Vec<Row> {
         mounted(
             "Build cache for the monorepo (nightly)",
             Some((88_000_000_000, 61_000_000_000)),
-            Some(squeeze(Squeeze::Waiting, None)),
+            Some(counting_down()),
             None,
         ),
         // Already compressed material: it saves nothing.
@@ -195,7 +231,7 @@ fn mounted(
                 image_bytes,
                 at: None,
             }),
-            squeeze,
+            squeeze: squeeze.map(Box::new),
             stale: false,
             healed: 0,
             degraded: 0,
@@ -349,7 +385,7 @@ fn mounted_state(
             image_bytes,
             at: None,
         }),
-        squeeze,
+        squeeze: squeeze.map(Box::new),
         stale: false,
         healed: 0,
         degraded: 0,
@@ -472,11 +508,22 @@ fn states() -> Vec<Row> {
     if let RowState::Mounted { eject, .. } = &mut eject_failed {
         *eject = Some(EjectNote::Failed("volume is busy: 3 processes".into()));
     }
+    let timed = |name, squeeze| {
+        window_row(
+            name,
+            mounted_state(name, figures, Some(squeeze)),
+            None,
+            false,
+        )
+    };
     vec![
         window_row("Busy", busy, None, false),
         window_row("Stale", stale, None, false),
         window_row("Damage", damage, None, false),
         window_row("Eject failed", eject_failed, None, false),
+        timed("Caught up", caught_up()),
+        timed("Counting down", counting_down()),
+        timed("Held back", held_back()),
         window_row("Waiting", RowState::Waiting, None, true),
         window_row("Mounting", RowState::Mounting, None, false),
         window_row("Ejecting", RowState::Ejecting, None, false),
