@@ -129,6 +129,11 @@ fn squeeze(state: Squeeze, progress: Option<(u64, u64)>) -> SqueezeView {
         done: progress.map(|p| p.0),
         total: progress.map(|p| p.1),
         detail: None,
+        caught_up: false,
+        last_pass_ago_ms: None,
+        next_in_ms: None,
+        idle_ms: None,
+        cfg_idle_ms: None,
     }
 }
 
