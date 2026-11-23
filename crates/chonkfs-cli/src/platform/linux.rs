@@ -28,12 +28,13 @@ pub(crate) fn system_creates_mountpoint_in(_parent: &Path) -> bool {
     false
 }
 
-/// What `eject` adds when a mount's daemon is gone: the kernel's FUSE
-/// helper clears the mount once it notices (`auto_unmount`).
+/// What `eject` adds when a mount's daemon is gone: libfuse's `auto_unmount`
+/// helper removed the mount within milliseconds of the daemon's death
+/// (killed with SIGKILL on the Linux test machine: cleared in 50 ms,
+/// DECISIONS.md), so there is nothing left to clear by hand.
 pub(crate) fn gone_mount_note(mountpoint: &Path) -> String {
     format!(
-        "the system unmounts {mp} itself once its FUSE helper notices (auto_unmount); until then \
-         programs that open it may hang (see the docs on stuck mounts)",
+        "the system removed the mount at {mp} itself (auto_unmount)",
         mp = mountpoint.display()
     )
 }
@@ -50,6 +51,16 @@ mod tests {
     #[test]
     fn nothing_creates_mount_points() {
         assert!(!system_creates_mountpoint_in(Path::new("/Volumes")));
+    }
+
+    #[test]
+    fn a_gone_daemons_note_says_the_system_removed_the_mount() {
+        let note = gone_mount_note(Path::new("/mnt/x"));
+        assert_eq!(
+            note,
+            "the system removed the mount at /mnt/x itself (auto_unmount)"
+        );
+        assert!(!note.contains("fusermount"), "{note}");
     }
 
     #[test]
