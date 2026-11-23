@@ -5,16 +5,21 @@
 //! `--ignored --test-threads=1` (signal handling is process-wide).
 //!
 //! Safety rules (plan D21): mount points are unique temp dirs
-//! (`$TMPDIR/chonkfs-t-<pid>-<n>`); unmounting is `/sbin/umount` with a
-//! bounded wait, forced only while our daemon thread is verifiably alive;
-//! nothing here kills a process, runs `diskutil` or lists the mount table.
+//! (`$TMPDIR/chonkfs-t-<pid>-<n>`); unmounting is the OS's tool
+//! (`common/os.rs`: `/sbin/umount`, `fusermount3 -u`) with a bounded wait,
+//! forced only while our daemon thread is verifiably alive; nothing here
+//! kills a process, runs `diskutil` or lists the mount table.
 //! The daemon is in-process, so a crash here would wedge its mount: the
 //! guard unmounts on panic, and SIGTERM is raised only after checking that
 //! chonkfs's handler (not the default, fatal one) is installed.
 
-// macFUSE only; the errno and xattr constants below are Darwin's.
-#![cfg(target_vendor = "apple")]
+// macFUSE and Linux FUSE; what differs between them is in `common/os.rs`.
+#![cfg(any(target_vendor = "apple", target_os = "linux"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common {
+    pub mod os;
+}
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -31,9 +36,9 @@ use chonkfs_format::{CREATE_FEATURES, Settings};
 use chonkfs_meta::Meta;
 use chonkfs_mount_fuse::{FuseBackend, signal_handlers_active};
 use chonkfs_store::{CreateOptions, FileBacking, OpenOptions, Store};
-use chonkfs_vfs::{Filesystem, MountError, MountOptions, ServingBackend};
+use chonkfs_vfs::{Ctx, Filesystem, Ino, MountError, MountOptions, ServingBackend, XattrMode};
+use common::os;
 use rustix::fs::XattrFlags;
-use rustix::io::Errno;
 use rustix::process::{Signal, getpid, kill_process};
 use tempfile::TempDir;
 
@@ -164,38 +169,6 @@ fn run_bounded(cmd: &mut Command) -> Output {
     }
 }
 
-/// `/sbin/umount [-f] <mnt>`, bounded; whether it succeeded. Never panics
-/// (used from `Drop`).
-fn umount(mnt: &Path, force: bool) -> bool {
-    let mut cmd = Command::new("/sbin/umount");
-    if force {
-        cmd.arg("-f");
-    }
-    let Ok(mut child) = cmd
-        .arg(mnt)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    let deadline = Instant::now() + BOUND;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
-            _ => {
-                eprintln!(
-                    "WEDGED? umount of {} (pid {}) didn't return; stop and report",
-                    mnt.display(),
-                    child.id()
-                );
-                return false;
-            }
-        }
-    }
-}
-
 /// A volume mounted by an in-process daemon thread; unmounts on drop.
 struct Mounted {
     mnt: PathBuf,
@@ -235,16 +208,21 @@ impl Mounted {
         self.daemon.as_ref().is_some_and(|d| !d.is_finished())
     }
 
+    /// Whether the mount point is on another device than its parent.
+    fn is_mounted(&self) -> bool {
+        let parent_dev = fs::metadata(self.mnt.parent().unwrap()).unwrap().dev();
+        fs::metadata(&self.mnt).is_ok_and(|m| m.dev() != parent_dev)
+    }
+
     /// Waits until the mount point is on another device than its parent.
     fn wait_mounted(&mut self) {
-        let parent_dev = fs::metadata(self.mnt.parent().unwrap()).unwrap().dev();
         let deadline = Instant::now() + BOUND;
         loop {
             if !self.daemon_running() {
                 let result = self.daemon.take().unwrap().join().unwrap();
                 panic!("daemon ended before the mount appeared: {result:?}");
             }
-            if fs::metadata(&self.mnt).is_ok_and(|m| m.dev() != parent_dev) {
+            if self.is_mounted() {
                 return;
             }
             assert!(Instant::now() < deadline, "mount didn't appear");
@@ -267,7 +245,7 @@ impl Mounted {
 
     /// Unmounts with `umount`, then closes the volume: the clean path.
     fn unmount_and_close(mut self) {
-        assert!(umount(&self.mnt, false), "umount failed");
+        assert!(os::unmount(&self.mnt, false), "unmount failed");
         self.daemon_returned_ok();
     }
 
@@ -285,8 +263,8 @@ impl Drop for Mounted {
         if self.daemon_running() {
             // Panic path: our daemon is alive (its thread hasn't returned),
             // so umount, and force only while that stays true.
-            if !umount(&self.mnt, false) && self.daemon_running() {
-                umount(&self.mnt, true);
+            if !os::unmount(&self.mnt, false) && self.daemon_running() {
+                os::unmount(&self.mnt, true);
             }
             let deadline = Instant::now() + BOUND;
             while self.daemon_running() && Instant::now() < deadline {
@@ -315,6 +293,40 @@ fn names(dir: &Path) -> Vec<String> {
         .collect();
     v.sort();
     v
+}
+
+/// The xattr names `listxattr(2)` returns for `path`.
+fn xattr_names(path: &Path) -> Vec<Vec<u8>> {
+    let mut list = [0u8; 1024];
+    let n = rustix::fs::listxattr(path, &mut list[..]).unwrap();
+    list[..n]
+        .split(|b| *b == 0)
+        .filter(|n| !n.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+/// Sets xattr `name` on the file at `components` directly in the core,
+/// past the kernel (which might refuse the name).
+fn store_xattr_through_the_core(m: &Mounted, components: &[&str], name: &[u8]) {
+    let volume = m.volume.as_ref().unwrap();
+    let mut ino = Ino::ROOT;
+    let mut looked_up = Vec::new();
+    for c in components {
+        ino = volume.lookup(ino, c.as_bytes()).unwrap().attr.ino;
+        looked_up.push(ino);
+    }
+    let ctx = Ctx {
+        uid: rustix::process::getuid().as_raw(),
+        gid: rustix::process::getgid().as_raw(),
+        pid: 0,
+    };
+    volume
+        .setxattr(&ctx, ino, name, b"x", XattrMode::Upsert)
+        .unwrap();
+    for ino in looked_up {
+        volume.forget(ino, 1);
+    }
 }
 
 fn raise_sigterm() {
@@ -368,30 +380,38 @@ fn files_directories_and_xattrs_round_trip() {
     let mut buf = [0u8; 16];
     let n = rustix::fs::getxattr(&f, "user.k", &mut buf[..]).unwrap();
     assert_eq!(&buf[..n], b"v");
-    let mut list = [0u8; 256];
-    let n = rustix::fs::listxattr(&f, &mut list[..]).unwrap();
-    assert!(list[..n].split(|b| *b == 0).any(|name| name == b"user.k"));
-    // `xattr -d` removes (D18: it arrives as an empty, flag-less SETXATTR).
-    let out = run_bounded(
-        Command::new("/usr/bin/xattr")
-            .arg("-d")
-            .arg("user.k")
-            .arg(&f),
-    );
-    assert!(out.status.success(), "{:?}", out);
+    // A name outside Linux's namespaces, stored through the core (as an
+    // image written on macOS carries `com.apple.FinderInfo`), is listed on
+    // every OS (A4 disproved: Linux tools skip or copy such names fine).
+    store_xattr_through_the_core(&m, &["dir", "greeting.txt"], b"com.apple.test");
+    let listed = xattr_names(&f);
+    assert!(listed.iter().any(|n| n == b"user.k"), "{listed:?}");
+    assert!(listed.iter().any(|n| n == b"com.apple.test"), "{listed:?}");
+    let n = rustix::fs::getxattr(&f, "com.apple.test", &mut buf[..]).unwrap();
+    assert_eq!(&buf[..n], b"x");
+    // The OS's own way to remove one (macOS `xattr -d`: an empty, flag-less
+    // SETXATTR, D18; Linux: REMOVEXATTR).
+    os::remove_xattr(&f, "user.k").unwrap();
     assert_eq!(
         rustix::fs::getxattr(&f, "user.k", &mut buf[..]),
-        Err(Errno::NOATTR)
+        Err(os::NO_ATTRIBUTE)
     );
-    // Removing a missing name succeeds (D18).
-    rustix::fs::removexattr(&f, "user.missing").unwrap();
-    // An empty, flag-less set on a missing name creates nothing (D18)...
+    assert_eq!(
+        rustix::fs::removexattr(&f, "user.missing"),
+        os::REMOVE_MISSING_XATTR
+    );
     rustix::fs::setxattr(&f, "user.empty", b"", XattrFlags::empty()).unwrap();
+    if os::EMPTY_PLAIN_SETXATTR_STORES {
+        // Linux (D7): an empty value is a value, and REMOVEXATTR removes.
+        assert_eq!(rustix::fs::getxattr(&f, "user.empty", &mut buf[..]), Ok(0));
+        rustix::fs::removexattr(&f, "user.empty").unwrap();
+    }
+    // macOS (D18): an empty, flag-less set on a missing name creates nothing.
     assert_eq!(
         rustix::fs::getxattr(&f, "user.empty", &mut buf[..]),
-        Err(Errno::NOATTR)
+        Err(os::NO_ATTRIBUTE)
     );
-    // ...but an empty value with XATTR_CREATE is stored.
+    // An empty value with XATTR_CREATE is stored on every OS.
     rustix::fs::setxattr(&f, "user.empty", b"", XattrFlags::CREATE).unwrap();
     assert_eq!(rustix::fs::getxattr(&f, "user.empty", &mut buf[..]), Ok(0));
     m.unmount_and_close();
@@ -407,10 +427,10 @@ fn files_directories_and_xattrs_round_trip() {
     let out = run_bounded(
         Command::new("/bin/dd")
             .arg(format!("if={}", m.path("big.bin").display()))
-            .arg("bs=1m"),
+            .arg("bs=1048576"),
     );
     assert!(out.status.success(), "dd: {:?}", out.stderr);
-    assert!(out.stdout == big, "dd bs=1m read differs");
+    assert!(out.stdout == big, "dd 1 MiB-block read differs");
     assert_eq!(
         fs::read(m.path("DIR/greeting.txt")).unwrap(),
         b"hello world"
@@ -421,6 +441,44 @@ fn files_directories_and_xattrs_round_trip() {
     assert_eq!(names(&m.mnt), ["big.bin"]);
     m.unmount_and_close();
     assert_fsck_clean(&image.path);
+}
+
+#[test]
+#[ignore = "mounts a volume: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn statvfs_reports_the_core_numbers() {
+    if !enabled() {
+        return;
+    }
+    let image = new_image();
+    let m = mount(&image);
+    // The core derives its totals from the host volume's free space, which
+    // other processes change: compare only when the core reads the same
+    // before and after the `statvfs`.
+    let volume = m.volume.as_ref().unwrap();
+    let mut compared = false;
+    for _ in 0..20 {
+        let before = volume.statfs().unwrap();
+        let st = rustix::fs::statvfs(&m.mnt).unwrap();
+        let after = volume.statfs().unwrap();
+        if before != after {
+            thread::sleep(POLL);
+            continue;
+        }
+        assert_eq!(
+            st.f_frsize * st.f_blocks,
+            u64::from(before.block_size) * before.blocks,
+            "f_frsize {} × f_blocks {} vs {before:?}",
+            st.f_frsize,
+            st.f_blocks
+        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(st.f_namemax, 255);
+        }
+        compared = true;
+        break;
+    }
+    assert!(compared, "the host volume never held still");
+    m.unmount_and_close();
 }
 
 #[test]
@@ -456,10 +514,36 @@ fn sigterm_with_an_open_file_forces_the_unmount() {
     let held_unlinked = File::open(m.path("unlinked-open.txt")).unwrap();
     fs::remove_file(m.path("unlinked-open.txt")).unwrap();
     raise_sigterm();
-    // `umount` is busy, so the watcher forces it; FSKit sends no RELEASE.
-    m.daemon_returned_ok();
-    drop(held);
-    drop(held_unlinked);
+    #[cfg(target_vendor = "apple")]
+    {
+        // `umount` is busy, so the watcher forces it; FSKit sends no RELEASE.
+        m.daemon_returned_ok();
+        drop(held);
+        drop(held_unlinked);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // D6: `fusermount3 -u` is busy, so the watcher detaches lazily: the
+        // mount point is released at once...
+        let deadline = Instant::now() + BOUND;
+        while m.is_mounted() {
+            assert!(Instant::now() < deadline, "mount point not released");
+            thread::sleep(POLL);
+        }
+        // ...while the open files are still served...
+        thread::sleep(Duration::from_millis(500));
+        assert!(m.daemon_running(), "daemon left while files were open");
+        drop(held);
+        drop(held_unlinked);
+        // ...and the daemon ends once the last one is closed.
+        let closed = Instant::now();
+        m.daemon_returned_ok();
+        assert!(
+            closed.elapsed() < Duration::from_secs(10),
+            "daemon took {:?} after the last close",
+            closed.elapsed()
+        );
+    }
     drop(m);
     assert_fsck_clean(&image.path);
 

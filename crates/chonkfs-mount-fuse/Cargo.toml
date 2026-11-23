@@ -1,6 +1,6 @@
 [package]
 name = "chonkfs-mount-fuse"
-description = "Serves a chonkfs volume through libfuse3 (macFUSE's FSKit backend); all FUSE unsafe code lives here"
+description = "Serves a chonkfs volume through libfuse3 (macFUSE's FSKit backend on macOS, the kernel's FUSE on Linux); all FUSE unsafe code lives here"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,7 @@ tracing.workspace = true
 
 [build-dependencies]
 cc.workspace = true
+pkg-config.workspace = true
 
 [dev-dependencies]
 chonkfs-core = { workspace = true, features = ["testing"] }

@@ -811,6 +811,7 @@ dependencies = [
  "chonkfs-meta",
  "chonkfs-store",
  "chonkfs-vfs",
+ "pkg-config",
  "rustix 1.1.5",
  "tempfile",
  "tracing",

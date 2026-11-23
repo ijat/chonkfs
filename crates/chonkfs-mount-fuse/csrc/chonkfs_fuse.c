@@ -1,15 +1,20 @@
 /*
- * libfuse3 low-level shim for chonkfs (macFUSE, FSKit backend).
+ * libfuse3 low-level shim for chonkfs: macFUSE's FSKit backend on macOS,
+ * the kernel's FUSE through libfuse >= 3.17 on Linux.
  *
  * Every libfuse call lives here, because fuse_session_new and
- * fuse_session_loop_mt are version-selecting macros and the Darwin structs
+ * fuse_session_loop_mt are version-selecting macros and the per-OS structs
  * are easiest to fill in C. Each callback converts its arguments into the
  * plain structs of chonkfs_fuse.h, calls the matching ck_* function in Rust
- * and sends the reply. The shim keeps no file-system state of its own; the
+ * and sends the reply. The ck_* ABI is the same on every OS; the
+ * `#if defined(__APPLE__)` sections cover only what libfuse itself spells
+ * differently: attribute and entry structs, macFUSE's Darwin feature flags,
+ * the BTIME/FLAGS setattr bits, the setattr/setxattr/getxattr signatures
+ * and the statfs reply. The shim keeps no file-system state of its own; the
  * only globals are the signal plumbing, which is process-wide by nature.
  *
  * Behaviour verified on macFUSE 5.4.0 / libfuse 3.18.2 by spike r3
- * (spikes/r3-fuse-lowlevel/README.md).
+ * (spikes/r3-fuse-lowlevel/README.md); on Linux against libfuse 3.17.2.
  */
 #define FUSE_USE_VERSION 318
 #include <fuse_lowlevel.h>
@@ -21,6 +26,32 @@
 #include <unistd.h>
 
 #include "chonkfs_fuse.h"
+
+#if defined(__APPLE__)
+/* macFUSE replies with its own Darwin structs (birth time, BSD flags). */
+typedef struct fuse_darwin_attr os_attr;
+typedef struct fuse_darwin_entry_param os_entry;
+#define ATTR_ATIME(a) ((a)->atimespec)
+#define ATTR_MTIME(a) ((a)->mtimespec)
+#define ATTR_CTIME(a) ((a)->ctimespec)
+#define ATTR_MODE(a) ((a)->mode)
+#define ATTR_UID(a) ((a)->uid)
+#define ATTR_GID(a) ((a)->gid)
+#define ATTR_SIZE(a) ((a)->size)
+#else
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+/* Linux libfuse replies with struct stat (no birth time, no BSD flags). */
+typedef struct stat os_attr;
+typedef struct fuse_entry_param os_entry;
+#define ATTR_ATIME(a) ((a)->st_atim)
+#define ATTR_MTIME(a) ((a)->st_mtim)
+#define ATTR_CTIME(a) ((a)->st_ctim)
+#define ATTR_MODE(a) ((a)->st_mode)
+#define ATTR_UID(a) ((a)->st_uid)
+#define ATTR_GID(a) ((a)->st_gid)
+#define ATTR_SIZE(a) ((a)->st_size)
+#endif
 
 /* Name buffers for fuse_add_direntry: names are at most 255 bytes. */
 #define CK_NAME_MAX 255
@@ -67,9 +98,10 @@ static struct ck_time ts_in(struct timespec ts)
 	return t;
 }
 
-static void fill_attr(const struct ck_attr *s, struct fuse_darwin_attr *a)
+static void fill_attr(const struct ck_attr *s, os_attr *a)
 {
 	memset(a, 0, sizeof *a);
+#if defined(__APPLE__)
 	a->ino = (ino_t)s->ino;
 	a->mode = (mode_t)s->mode;
 	a->nlink = (nlink_t)s->nlink;
@@ -84,9 +116,23 @@ static void fill_attr(const struct ck_attr *s, struct fuse_darwin_attr *a)
 	a->blocks = (blkcnt_t)s->blocks;
 	a->blksize = CK_BLKSIZE;
 	a->flags = s->flags;
+#else
+	a->st_ino = (ino_t)s->ino;
+	a->st_mode = (mode_t)s->mode;
+	a->st_nlink = (nlink_t)s->nlink;
+	a->st_uid = (uid_t)s->uid;
+	a->st_gid = (gid_t)s->gid;
+	a->st_rdev = (dev_t)s->rdev;
+	a->st_atim = ts_out(s->atime);
+	a->st_mtim = ts_out(s->mtime);
+	a->st_ctim = ts_out(s->ctime);
+	a->st_size = (off_t)s->size;
+	a->st_blocks = (blkcnt_t)s->blocks;
+	a->st_blksize = CK_BLKSIZE;
+#endif
 }
 
-static void fill_entry(const struct ck_entry *e, struct fuse_darwin_entry_param *p)
+static void fill_entry(const struct ck_entry *e, os_entry *p)
 {
 	memset(p, 0, sizeof *p);
 	p->ino = (fuse_ino_t)e->attr.ino;
@@ -103,7 +149,7 @@ static void reply_entry(fuse_req_t req, void *ud, int err, const struct ck_entry
 		fuse_reply_err(req, err);
 		return;
 	}
-	struct fuse_darwin_entry_param p;
+	os_entry p;
 	fill_entry(e, &p);
 	if (fuse_reply_entry(req, &p) != 0)
 		ck_forget(ud, e->attr.ino, 1); /* the kernel never got the reference */
@@ -115,7 +161,7 @@ static void reply_attr(fuse_req_t req, int err, const struct ck_attr_reply *r)
 		fuse_reply_err(req, err);
 		return;
 	}
-	struct fuse_darwin_attr a;
+	os_attr a;
 	fill_attr(&r->attr, &a);
 	fuse_reply_attr(req, &a, r->timeout);
 }
@@ -124,6 +170,7 @@ static void reply_attr(fuse_req_t req, int err, const struct ck_attr_reply *r)
 
 static void ll_init(void *ud, struct fuse_conn_info *conn)
 {
+#if defined(__APPLE__)
 	/*
 	 * REPLY_BUF (default on) makes every READ reply above 65,024 bytes fail
 	 * with EIO under FSKit (spike r3, finding 2). It must be off; Rust
@@ -142,6 +189,18 @@ static void ll_init(void *ud, struct fuse_conn_info *conn)
 	int reply_buf_cleared = (conn->want_darwin & FUSE_DARWIN_CAP_REPLY_BUF) == 0;
 	ck_init(ud, conn->proto_major, conn->proto_minor, conn->capable_ext, conn->want_ext,
 		conn->capable_darwin, conn->want_darwin, reply_buf_cleared, case_ok);
+#else
+	/*
+	 * Writeback caching stays off whatever libfuse's default: with it the
+	 * kernel would merge writes and send O_APPEND offsets of its own, which
+	 * open_flags (it ignores O_APPEND) relies on not happening. Linux has
+	 * no Darwin words: 0 for both, and the macOS-only checks pass.
+	 * Case-insensitive matching is chonkfs's own; Linux has no flag for it.
+	 */
+	fuse_unset_feature_flag(conn, FUSE_CAP_WRITEBACK_CACHE);
+	ck_init(ud, conn->proto_major, conn->proto_minor, conn->capable_ext, conn->want_ext, 0, 0,
+		1, 1);
+#endif
 }
 
 static void ll_destroy(void *ud)
@@ -180,7 +239,7 @@ static void ll_getattr(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info *fi
 	reply_attr(req, err, &r);
 }
 
-static void ll_setattr(fuse_req_t req, fuse_ino_t ino, struct fuse_darwin_attr *attr, int to_set,
+static void ll_setattr(fuse_req_t req, fuse_ino_t ino, os_attr *attr, int to_set,
 		       struct fuse_file_info *fi)
 {
 	unsigned int bits = (unsigned int)to_set;
@@ -188,40 +247,41 @@ static void ll_setattr(fuse_req_t req, fuse_ino_t ino, struct fuse_darwin_attr *
 	memset(&s, 0, sizeof s);
 	if (bits & FUSE_SET_ATTR_MODE) {
 		s.valid |= CK_SET_MODE;
-		s.mode = (uint32_t)attr->mode;
+		s.mode = (uint32_t)ATTR_MODE(attr);
 	}
 	if (bits & FUSE_SET_ATTR_UID) {
 		s.valid |= CK_SET_UID;
-		s.uid = (uint32_t)attr->uid;
+		s.uid = (uint32_t)ATTR_UID(attr);
 	}
 	if (bits & FUSE_SET_ATTR_GID) {
 		s.valid |= CK_SET_GID;
-		s.gid = (uint32_t)attr->gid;
+		s.gid = (uint32_t)ATTR_GID(attr);
 	}
 	if (bits & FUSE_SET_ATTR_SIZE) {
-		if (attr->size < 0) {
+		if (ATTR_SIZE(attr) < 0) {
 			fuse_reply_err(req, EINVAL);
 			return;
 		}
 		s.valid |= CK_SET_SIZE;
-		s.size = (uint64_t)attr->size;
+		s.size = (uint64_t)ATTR_SIZE(attr);
 	}
 	if (bits & FUSE_SET_ATTR_ATIME) {
 		s.valid |= CK_SET_ATIME;
-		s.atime = ts_in(attr->atimespec);
+		s.atime = ts_in(ATTR_ATIME(attr));
 	}
 	if (bits & FUSE_SET_ATTR_ATIME_NOW)
 		s.valid |= CK_SET_ATIME_NOW;
 	if (bits & FUSE_SET_ATTR_MTIME) {
 		s.valid |= CK_SET_MTIME;
-		s.mtime = ts_in(attr->mtimespec);
+		s.mtime = ts_in(ATTR_MTIME(attr));
 	}
 	if (bits & FUSE_SET_ATTR_MTIME_NOW)
 		s.valid |= CK_SET_MTIME_NOW;
 	if (bits & FUSE_SET_ATTR_CTIME) {
 		s.valid |= CK_SET_CTIME;
-		s.ctime = ts_in(attr->ctimespec);
+		s.ctime = ts_in(ATTR_CTIME(attr));
 	}
+#if defined(__APPLE__)
 	if (bits & FUSE_SET_ATTR_BTIME) {
 		s.valid |= CK_SET_BTIME;
 		s.btime = ts_in(attr->btimespec);
@@ -231,6 +291,7 @@ static void ll_setattr(fuse_req_t req, fuse_ino_t ino, struct fuse_darwin_attr *
 		s.flags = (uint32_t)attr->flags;
 	}
 	/* FUSE_SET_ATTR_BKUPTIME is ignored: chonkfs stores no backup time. */
+#endif
 	struct ck_ctx c = ctx_of(req);
 	struct ck_attr_reply r;
 	int err = ck_setattr(fuse_req_userdata(req), &c, ino, fh_of(fi), &s, &r);
@@ -255,8 +316,12 @@ static void ll_mknod(fuse_req_t req, fuse_ino_t parent, const char *name, mode_t
 	void *ud = fuse_req_userdata(req);
 	struct ck_ctx c = ctx_of(req);
 	struct ck_entry e;
-	int err = ck_mknod(ud, &c, parent, bytes(name), strlen(name), (uint32_t)mode,
-			   (uint64_t)(uint32_t)rdev, &e);
+#if defined(__APPLE__)
+	uint64_t dev = (uint64_t)(uint32_t)rdev; /* dev_t is a signed 32-bit int */
+#else
+	uint64_t dev = (uint64_t)rdev;
+#endif
+	int err = ck_mknod(ud, &c, parent, bytes(name), strlen(name), (uint32_t)mode, dev, &e);
 	reply_entry(req, ud, err, &e);
 }
 
@@ -338,7 +403,7 @@ static void ll_create(fuse_req_t req, fuse_ino_t parent, const char *name, mode_
 		fuse_reply_err(req, err);
 		return;
 	}
-	struct fuse_darwin_entry_param p;
+	os_entry p;
 	fill_entry(&e, &p);
 	fi->fh = fh;
 	if (fuse_reply_create(req, &p, fi) != 0) {
@@ -411,10 +476,15 @@ static int dir_add(void *cookie, const uint8_t *name, size_t len, uint64_t ino, 
 	char z[CK_NAME_MAX + 1];
 	memcpy(z, name, len);
 	z[len] = '\0';
-	struct fuse_darwin_attr a;
+	os_attr a;
 	memset(&a, 0, sizeof a);
+#if defined(__APPLE__)
 	a.ino = (ino_t)ino;
 	a.mode = (mode_t)mode;
+#else
+	a.st_ino = (ino_t)ino;
+	a.st_mode = (mode_t)mode;
+#endif
 	size_t room = b->size - b->used;
 	size_t need = fuse_add_direntry(b->req, b->buf + b->used, room, z, &a, (off_t)next);
 	if (need > room)
@@ -476,10 +546,20 @@ static void ll_statfs(fuse_req_t req, fuse_ino_t ino)
 		fuse_reply_err(req, err);
 		return;
 	}
+#if defined(__APPLE__)
 	struct statfs st;
 	memset(&st, 0, sizeof st);
 	st.f_bsize = s.block_size;
 	st.f_iosize = (int32_t)s.io_size;
+#else
+	struct statvfs st;
+	memset(&st, 0, sizeof st);
+	/* Block counts are in f_frsize units; chonkfs's blocks are both. */
+	st.f_bsize = s.block_size;
+	st.f_frsize = s.block_size;
+	st.f_favail = s.files_free;
+	st.f_namemax = CK_NAME_MAX;
+#endif
 	st.f_blocks = s.blocks;
 	st.f_bfree = s.blocks_free;
 	st.f_bavail = s.blocks_avail;
@@ -499,18 +579,32 @@ static void ll_access(fuse_req_t req, fuse_ino_t ino, int mask)
 
 /* ---- Extended attributes ------------------------------------------------ */
 
+#if defined(__APPLE__)
 static void ll_setxattr(fuse_req_t req, fuse_ino_t ino, const char *name, const char *value,
 			size_t size, int flags, uint32_t position)
 {
+#else
+/* Linux has no resource-fork offset: position is always 0. */
+static void ll_setxattr(fuse_req_t req, fuse_ino_t ino, const char *name, const char *value,
+			size_t size, int flags)
+{
+	const uint32_t position = 0;
+#endif
 	struct ck_ctx c = ctx_of(req);
 	const uint8_t *v = value ? bytes(value) : bytes("");
 	fuse_reply_err(req, ck_setxattr(fuse_req_userdata(req), &c, ino, bytes(name), strlen(name), v,
 					value ? size : 0, (int32_t)flags, position));
 }
 
+#if defined(__APPLE__)
 static void ll_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name, size_t size,
 			uint32_t position)
 {
+#else
+static void ll_getxattr(fuse_req_t req, fuse_ino_t ino, const char *name, size_t size)
+{
+	const uint32_t position = 0;
+#endif
 	uint8_t *buf = malloc(size ? size : 1);
 	if (!buf) {
 		fuse_reply_err(req, ENOMEM);
@@ -637,9 +731,10 @@ const char *chonkfs_fuse_pkgversion(void)
 /* ---- Signals (plan D20) --------------------------------------------------
  *
  * The handler only writes the signal number to a pipe; a Rust thread turns
- * it into `/sbin/umount`, so the daemon always unmounts before it exits.
- * libfuse's own fuse_set_signal_handlers is not used: it leaves the loop
- * and unmounts afterwards, a path never exercised under FSKit.
+ * it into an unmount through the OS's tool (`/sbin/umount`, `fusermount3`),
+ * so the daemon always unmounts before it exits. libfuse's own
+ * fuse_set_signal_handlers is not used: it leaves the loop and unmounts
+ * afterwards, a path never exercised under FSKit.
  */
 
 static const int handled[] = { SIGINT, SIGTERM, SIGHUP };

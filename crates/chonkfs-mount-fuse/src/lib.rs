@@ -1,11 +1,13 @@
-//! Serves a chonkfs volume through libfuse3's low-level API on macFUSE's
-//! FSKit backend: [`FuseBackend`] implements [`ServingBackend`] for any
+//! Serves a chonkfs volume through libfuse3's low-level API: on macOS
+//! through macFUSE's FSKit backend, on Linux through the kernel's FUSE
+//! (libfuse >= 3.17). [`FuseBackend`] implements [`ServingBackend`] for any
 //! [`Filesystem`](chonkfs_vfs::Filesystem).
 //!
 //! All libfuse calls live in a small C shim (`csrc/chonkfs_fuse.c`); Rust and
-//! C talk through a chonkfs-defined ABI of plain structs (`abi`), and every
-//! `unsafe` block of the workspace is in this crate. When libfuse3 isn't
-//! available at build time (CI runners, Linux), the crate builds a stub whose
+//! C talk through a chonkfs-defined ABI of plain structs (`abi`), the same on
+//! every OS, and every `unsafe` block of the workspace is in this crate. What
+//! differs between the OSes on the Rust side lives in `os`. When libfuse3
+//! isn't available at build time (CI runners), the crate builds a stub whose
 //! backend reports [`MountError::Unavailable`].
 //!
 //! The adapter serves in the calling process and never forks or daemonizes;
@@ -15,6 +17,7 @@ mod abi;
 mod errno;
 #[cfg(chonkfs_fuse)]
 mod ffi;
+mod os;
 #[cfg(chonkfs_fuse)]
 mod session;
 #[cfg(not(chonkfs_fuse))]
@@ -24,7 +27,7 @@ use std::sync::Arc;
 
 use chonkfs_vfs::{Filesystem, MountError, MountOptions, ServingBackend};
 
-/// libfuse3 through macFUSE's FSKit backend.
+/// libfuse3: macFUSE's FSKit backend on macOS, the kernel's FUSE on Linux.
 ///
 /// One mount per process at a time: the backend installs process-wide
 /// SIGINT/SIGTERM/SIGHUP handlers while it serves, which turn the signal into

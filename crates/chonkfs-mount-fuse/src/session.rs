@@ -2,42 +2,40 @@
 //! libfuse's loop (plan D20, invariant I-EXIT).
 //!
 //! Order, always in the calling thread: create the session → install signal
-//! handlers → start the unmount watcher → mount → serve until DESTROY →
-//! `fuse_session_unmount` → stop the watcher → restore the handlers →
-//! destroy the session. The process never leaves `run` while the kernel
-//! still has the volume mounted through a clean path: every way out
-//! (SIGINT/SIGTERM/SIGHUP, a volume that fails to start) becomes an
-//! `/sbin/umount` of our own mount point, whose DESTROY ends the loop.
+//! handlers → start the unmount watcher → mount → serve until the kernel
+//! lets go → `fuse_session_unmount` → stop the watcher → restore the
+//! handlers → destroy the session (on Linux this is where `destroy` runs).
+//! The process never leaves `run` while the kernel still has the volume
+//! mounted through a clean path: every way out (SIGINT/SIGTERM/SIGHUP, a
+//! volume that fails to start) becomes an unmount of our own mount point
+//! through the OS's tool ([`os::unmount`]), which ends the loop.
+//!
+//! "The kernel let go" is per OS ([`os::kernel_released`]): macOS sends
+//! DESTROY; Linux sends none (F3) and the mount table decides.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chonkfs_vfs::{Filesystem, MountError, MountOptions};
 use tracing::{error, info, warn};
 
-use crate::abi;
-use crate::ffi;
+use crate::os::{self, UnmountOutcome};
+use crate::{abi, ffi};
 
 /// Request threads for `fuse_session_loop_mt` (as probed, P3).
 const MAX_THREADS: c_uint = 16;
-/// `umount(8)`; never `diskutil` (plan D21 T2).
-const UMOUNT: &str = "/sbin/umount";
-/// Longest wait for one `umount` (plan D21 T3).
-const UMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pause between unmount attempts that failed (e.g. a signal that arrived
 /// while the mount was still being set up).
 const RETRY_EVERY: Duration = Duration::from_millis(500);
 /// Attempts per unmount request: 20 × 500 ms ≈ 10 s.
 const ATTEMPTS: u32 = 20;
-const POLL: Duration = Duration::from_millis(20);
 
 /// Wake-up bytes for the watcher. Signal numbers are sent as themselves.
 const WAKE_QUIT: u8 = 0;
@@ -66,7 +64,8 @@ impl Session {
         self.refusing.load(Ordering::Acquire)
     }
 
-    /// FUSE `init`: checks what macFUSE agreed to, then starts the volume.
+    /// FUSE `init`: checks what macFUSE agreed to (the Linux shim passes
+    /// values that satisfy both checks), then starts the volume.
     pub(crate) fn init(&self, reply_buf_cleared: bool, case_accepted: bool) {
         if !reply_buf_cleared {
             // Fail closed: with REPLY_BUF on, every read above 65,024 bytes
@@ -90,7 +89,9 @@ impl Session {
         }
     }
 
-    /// FUSE `destroy` (or session teardown after a loop that ended without one).
+    /// FUSE `destroy` (macOS), or session teardown after a loop that ended
+    /// without one (Linux, or a failed macOS session); runs the volume's
+    /// `destroy` at most once.
     pub(crate) fn destroy(&self) {
         if !self.destroyed.swap(true, Ordering::AcqRel) {
             self.fs.destroy();
@@ -98,7 +99,7 @@ impl Session {
     }
 
     /// Stops serving: refuse every request and unmount (I-EXIT: the loop
-    /// ends through DESTROY, never by leaving while mounted).
+    /// ends because the kernel let go, never by leaving while mounted).
     fn fail(&self, why: String) {
         error!("{why}");
         self.failure
@@ -138,6 +139,7 @@ pub(crate) fn run(fs: Arc<dyn Filesystem>, opts: &MountOptions) -> Result<(), Mo
     let _slot = Slot::take()?;
     let args = abi::mount_args(opts)?;
     let mountpoint = abi::mountpoint_arg(opts)?;
+    let table_path = os::mount_table_path(&opts.mountpoint);
     let (wake_rx, wake_tx) =
         UnixStream::pair().map_err(|e| mount_error(format!("can't create a socket pair: {e}")))?;
     wake_tx
@@ -166,9 +168,11 @@ pub(crate) fn run(fs: Arc<dyn Filesystem>, opts: &MountOptions) -> Result<(), Mo
         &wake_tx,
         wake_rx,
         &opts.mountpoint,
+        &table_path,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve(
     session: &Arc<Session>,
     args: &[CString],
@@ -176,6 +180,7 @@ fn serve(
     wake_tx: &UnixStream,
     wake_rx: UnixStream,
     mount_path: &Path,
+    table_path: &Path,
 ) -> Result<(), MountError> {
     let ud: *mut c_void = Arc::as_ptr(session).cast_mut().cast();
     let mut argv: Vec<*mut c_char> = args.iter().map(|a| a.as_ptr().cast_mut()).collect();
@@ -199,29 +204,34 @@ fn serve(
         wake_tx,
         mount_path.to_path_buf(),
         RETRY_EVERY,
-        unmount,
+        unmount_for_signal,
     )?;
 
     info!(
         libfuse = %pkgversion(),
         mountpoint = %mount_path.display(),
-        "mounting through macFUSE (FSKit backend)"
+        "mounting through {}",
+        os::MOUNTED_THROUGH
     );
     // SAFETY: `fuse.0` is a live session; `mountpoint` is NUL-terminated and
     // outlives the call.
     if unsafe { ffi::chonkfs_fuse_mount(fuse.0, mountpoint.as_ptr()) } != 0 {
         return Err(mount_error(format!(
-            "macFUSE couldn't mount at {} (is macFUSE installed and its FSKit extension \
-             enabled? details on stderr)",
-            mount_path.display()
+            "{} couldn't mount at {} ({})",
+            os::MOUNT_FAILED.0,
+            mount_path.display(),
+            os::MOUNT_FAILED.1
         )));
     }
     // SAFETY: `fuse.0` is a live, mounted session; the loop returns when the
-    // session ends (DESTROY) or fails.
+    // session ends (macOS: DESTROY; Linux: the kernel drops the connection)
+    // or fails.
     let rc = unsafe { ffi::chonkfs_fuse_loop(fuse.0, MAX_THREADS) };
-    let got_destroy = session.destroyed.load(Ordering::Acquire);
-    // SAFETY: `fuse.0` is live; after DESTROY this only releases the channel
-    // (as in every clean probe run).
+    // Decided before `fuse_session_unmount`, which would clear a mount that
+    // is still there.
+    let released = os::kernel_released(session.destroyed.load(Ordering::Acquire), table_path);
+    // SAFETY: `fuse.0` is live; after the kernel let go this only releases
+    // the channel (as in every clean probe run); otherwise libfuse unmounts.
     unsafe { ffi::chonkfs_fuse_unmount(fuse.0) };
     drop(watcher);
     drop(signals);
@@ -235,10 +245,21 @@ fn serve(
             detail: format!("the FUSE loop ended with error {rc}"),
         });
     }
-    if !got_destroy {
-        return Err(MountError::Serve {
-            detail: "the FUSE loop ended without the kernel unmounting the volume".into(),
-        });
+    match released {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(MountError::Serve {
+                detail: "the FUSE loop ended without the kernel unmounting the volume".into(),
+            });
+        }
+        Err(why) => {
+            return Err(MountError::Serve {
+                detail: format!(
+                    "the FUSE loop ended, but whether the kernel unmounted the volume is \
+                     unknown: {why}"
+                ),
+            });
+        }
     }
     info!(mountpoint = %mount_path.display(), "unmounted");
     Ok(())
@@ -333,60 +354,36 @@ impl Drop for Signals {
     }
 }
 
-/// Result of one unmount attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Unmount {
-    Done,
-    Failed,
-    /// `umount` didn't return in time: the mount may be wedged. Never retried.
-    Stuck,
-}
-
-/// `/sbin/umount <mnt>`, then `/sbin/umount -f <mnt>` if that failed (busy:
-/// FSKit then sends DESTROY without RELEASE, P11), each with a bounded wait.
-fn unmount(mnt: &Path) -> Unmount {
-    match run_bounded(Command::new(UMOUNT).arg(mnt)) {
-        Some(true) => return Unmount::Done,
-        None => return Unmount::Stuck,
-        Some(false) => {}
+/// The watcher's unmount: a plain one, then a forced one if that didn't
+/// succeed (macOS: FSKit then sends DESTROY without RELEASE, P11; Linux: a
+/// lazy detach, D6), each bounded by [`os::UNMOUNT_TIMEOUT`].
+fn unmount_for_signal(mnt: &Path) -> UnmountOutcome {
+    match os::unmount(mnt, false) {
+        UnmountOutcome::Done => return UnmountOutcome::Done,
+        UnmountOutcome::Stuck { pid } => return stuck(mnt, pid),
+        UnmountOutcome::Busy => warn!(mountpoint = %mnt.display(), "unmount busy; forcing"),
+        UnmountOutcome::Failed(why) => {
+            warn!(mountpoint = %mnt.display(), %why, "unmount failed; forcing");
+        }
     }
-    warn!(mountpoint = %mnt.display(), "umount failed; forcing");
-    match run_bounded(Command::new(UMOUNT).arg("-f").arg(mnt)) {
-        Some(true) => Unmount::Done,
-        Some(false) => Unmount::Failed,
-        None => Unmount::Stuck,
+    match os::unmount(mnt, true) {
+        UnmountOutcome::Stuck { pid } => stuck(mnt, pid),
+        UnmountOutcome::Failed(why) => {
+            error!(mountpoint = %mnt.display(), %why, "forced unmount failed");
+            UnmountOutcome::Failed(why)
+        }
+        other => other,
     }
 }
 
-/// Runs `cmd`, waiting at most [`UMOUNT_TIMEOUT`]; `None` on timeout (the
-/// child is left alone, never killed).
-fn run_bounded(cmd: &mut Command) -> Option<bool> {
-    let mut child = match cmd.stdin(Stdio::null()).stdout(Stdio::null()).spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            error!(error = %e, "can't run {UMOUNT}");
-            return Some(false);
-        }
-    };
-    let deadline = Instant::now() + UMOUNT_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status.success()),
-            Ok(None) => {}
-            Err(e) => {
-                error!(error = %e, "can't wait for {UMOUNT}");
-                return Some(false);
-            }
-        }
-        if Instant::now() >= deadline {
-            error!(
-                pid = child.id(),
-                "{UMOUNT} didn't return within {UMOUNT_TIMEOUT:?}; the mount may be stuck"
-            );
-            return None;
-        }
-        thread::sleep(POLL);
-    }
+fn stuck(mnt: &Path, pid: u32) -> UnmountOutcome {
+    error!(
+        mountpoint = %mnt.display(),
+        pid,
+        "the unmount tool didn't return within {:?}; the mount may be stuck",
+        os::UNMOUNT_TIMEOUT
+    );
+    UnmountOutcome::Stuck { pid }
 }
 
 /// The thread that turns signals (and failed starts) into unmounts.
@@ -401,7 +398,7 @@ impl Watcher {
         tx: &UnixStream,
         mountpoint: PathBuf,
         retry: Duration,
-        unmount: impl FnMut(&Path) -> Unmount + Send + 'static,
+        unmount: impl FnMut(&Path) -> UnmountOutcome + Send + 'static,
     ) -> Result<Self, MountError> {
         let tx = tx
             .try_clone()
@@ -432,7 +429,7 @@ fn watch(
     mut rx: UnixStream,
     mnt: &Path,
     retry: Duration,
-    mut unmount: impl FnMut(&Path) -> Unmount,
+    mut unmount: impl FnMut(&Path) -> UnmountOutcome,
 ) {
     let mut attempts_left = 0u32;
     loop {
@@ -466,8 +463,8 @@ fn watch(
         }
         if attempts_left > 0 {
             match unmount(mnt) {
-                Unmount::Done | Unmount::Stuck => attempts_left = 0,
-                Unmount::Failed => {
+                UnmountOutcome::Done | UnmountOutcome::Stuck { .. } => attempts_left = 0,
+                UnmountOutcome::Busy | UnmountOutcome::Failed(_) => {
                     attempts_left -= 1;
                     if attempts_left == 0 {
                         error!(mountpoint = %mnt.display(), "giving up unmounting");
@@ -481,12 +478,14 @@ fn watch(
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
+    use std::time::Instant;
 
     use rustix::process::{Signal, getpid, kill_process};
 
     use super::*;
 
     const FAST: Duration = Duration::from_millis(10);
+    const POLL: Duration = Duration::from_millis(20);
 
     /// The slot, waiting for another test that holds it.
     fn take_slot() -> Slot {
@@ -513,7 +512,7 @@ mod tests {
         let (seen_tx, seen_rx) = mpsc::channel();
         let watcher = Watcher::spawn(rx, &tx, PathBuf::from("/nowhere"), FAST, move |p| {
             seen_tx.send(p.to_path_buf()).unwrap();
-            Unmount::Done
+            UnmountOutcome::Done
         })
         .unwrap();
         let signals = Signals::install(&tx).unwrap();
@@ -535,7 +534,7 @@ mod tests {
         let (seen_tx, seen_rx) = mpsc::channel();
         let watcher = Watcher::spawn(rx, &tx, PathBuf::from("/m"), FAST, move |_| {
             seen_tx.send(()).unwrap();
-            Unmount::Failed
+            UnmountOutcome::Failed("no".into())
         })
         .unwrap();
         wake(&tx, WAKE_UNMOUNT);
@@ -560,7 +559,7 @@ mod tests {
         let (seen_tx, seen_rx) = mpsc::channel();
         let watcher = Watcher::spawn(rx, &tx, PathBuf::from("/m"), FAST, move |_| {
             seen_tx.send(()).unwrap();
-            Unmount::Stuck
+            UnmountOutcome::Stuck { pid: 1 }
         })
         .unwrap();
         wake(&tx, WAKE_UNMOUNT);

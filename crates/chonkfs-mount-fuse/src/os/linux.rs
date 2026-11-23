@@ -1,0 +1,214 @@
+//! Linux: the kernel's FUSE through libfuse3, mounted and unmounted by the
+//! setuid `fusermount3`.
+//!
+//! Nothing derived from the image or the user's arguments reaches
+//! `fusermount3`'s options (plan D2): it runs as root, and its `\` escape
+//! applies to two options only. The mount point travels as libfuse's
+//! positional argument after `--`.
+
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use chonkfs_vfs::MountOptions;
+
+use super::{UNMOUNT_TIMEOUT, UnmountOutcome, outcome, run_bounded};
+
+/// Where `fusermount3` may live; the first that exists is used. Never a
+/// `PATH` lookup.
+const FUSERMOUNT: [&str; 2] = ["/usr/bin/fusermount3", "/bin/fusermount3"];
+/// The `-o` value every Linux mount gets (plan D2): fixed names in the mount
+/// table, and `auto_unmount` so `fusermount3` clears the mount if the daemon
+/// dies. Never `allow_other`, `allow_root`, `default_permissions` (D8),
+/// `suid` or `dev`.
+const OPTIONS: &str = "fsname=chonkfs,subtype=chonkfs,auto_unmount";
+/// The file-system type `subtype=chonkfs` gives in the mount table.
+const FSTYPE: &[u8] = b"fuse.chonkfs";
+const MOUNTINFO: &str = "/proc/self/mountinfo";
+
+/// How the log names the mount mechanism.
+pub(crate) const MOUNTED_THROUGH: &str = "libfuse (kernel FUSE)";
+
+/// Who failed to mount, and what to check, when `fuse_session_mount` fails
+/// (`<who> couldn't mount at <mnt> (<hint>)`).
+pub(crate) const MOUNT_FAILED: (&str, &str) = (
+    "libfuse",
+    "is fuse3 (fusermount3) installed and /dev/fuse usable? details on stderr",
+);
+
+/// `-o` values for `fuse_session_new` besides `ro`: always the same, whatever
+/// the volume is called (plan D2).
+pub(crate) fn mount_options(_opts: &MountOptions) -> Vec<String> {
+    vec![OPTIONS.to_owned()]
+}
+
+/// Linux has a real `REMOVEXATTR`: an empty value is a value.
+pub(crate) const EMPTY_PLAIN_SETXATTR_REMOVES: bool = false;
+
+/// The mount point as the mount table will spell it: `fusermount3` records
+/// the resolved path. Resolved once, before mounting, so the end-of-serve
+/// check never touches the mount point itself.
+pub(crate) fn mount_table_path(mnt: &Path) -> PathBuf {
+    std::fs::canonicalize(mnt).unwrap_or_else(|_| mnt.to_path_buf())
+}
+
+/// `fusermount3 -u [-z] -- <mnt>`, bounded by [`UNMOUNT_TIMEOUT`]. `force`
+/// is a lazy detach (plan D6): the mount point is released at once, open
+/// files keep being served, and the daemon's loop ends when the last one
+/// closes.
+pub(crate) fn unmount(mnt: &Path, force: bool) -> UnmountOutcome {
+    let Some(tool) = FUSERMOUNT.iter().find(|p| Path::new(p).exists()) else {
+        return UnmountOutcome::Failed(format!(
+            "fusermount3 not found (looked for {FUSERMOUNT:?})"
+        ));
+    };
+    let mut cmd = Command::new(tool);
+    cmd.arg("-u");
+    if force {
+        cmd.arg("-z");
+    }
+    cmd.arg("--").arg(mnt).env("LC_ALL", "C");
+    outcome(run_bounded(&mut cmd, UNMOUNT_TIMEOUT), busy, str::to_owned)
+}
+
+/// `fusermount3`'s busy error under `LC_ALL=C` (`failed to unmount <mnt>:
+/// Device or resource busy`, F11).
+fn busy(why: &str) -> bool {
+    why.contains("Device or resource busy")
+}
+
+/// Whether the kernel let go of the volume when libfuse's loop returned.
+/// Linux sends no DESTROY on unmount (F3): the loop ends when the kernel
+/// drops the connection, so the mount table decides. `mount_path` is
+/// [`mount_table_path`]'s answer. `Err` when the table can't be read.
+pub(crate) fn kernel_released(_got_destroy: bool, mount_path: &Path) -> Result<bool, String> {
+    let table = std::fs::read(MOUNTINFO).map_err(|e| format!("can't read {MOUNTINFO}: {e}"))?;
+    Ok(!mountinfo_lists(&table, mount_path))
+}
+
+/// Whether `mountinfo` (the text of `/proc/<pid>/mountinfo`) has a chonkfs
+/// mount at `mount_path`.
+fn mountinfo_lists(mountinfo: &[u8], mount_path: &Path) -> bool {
+    let wanted = escape(mount_path.as_os_str().as_bytes());
+    mountinfo.split(|b| *b == b'\n').any(|line| {
+        let fields: Vec<&[u8]> = line.split(|b| *b == b' ').collect();
+        // id parent major:minor root mountpoint options [optional…] - fstype …
+        let fstype = fields
+            .iter()
+            .position(|f| *f == b"-")
+            .and_then(|sep| fields.get(sep + 1));
+        fields.get(4) == Some(&wanted.as_slice()) && fstype == Some(&FSTYPE)
+    })
+}
+
+/// A path as the kernel writes it in `mountinfo`: space, tab, newline and
+/// backslash as `\ooo` octal escapes.
+fn escape(path: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(path.len());
+    for &b in path {
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\\') {
+            out.extend_from_slice(format!("\\{b:03o}").as_bytes());
+        } else {
+            out.push(b);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::super::{Run, run_bounded};
+    use super::*;
+
+    fn sh(script: &str) -> Command {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(script);
+        cmd
+    }
+
+    fn run(script: &str, bound: Duration) -> UnmountOutcome {
+        outcome(run_bounded(&mut sh(script), bound), busy, str::to_owned)
+    }
+
+    #[test]
+    fn busy_text_is_busy() {
+        assert_eq!(
+            run(
+                "echo 'fusermount3: failed to unmount /m: Device or resource busy' >&2; exit 1",
+                UNMOUNT_TIMEOUT
+            ),
+            UnmountOutcome::Busy
+        );
+    }
+
+    #[test]
+    fn other_failure_text_is_failed_with_the_text() {
+        let text = "fusermount3: entry for /m not found in /etc/mtab";
+        assert_eq!(
+            run(&format!("echo '{text}' >&2; exit 1"), UNMOUNT_TIMEOUT),
+            UnmountOutcome::Failed(text.into())
+        );
+    }
+
+    #[test]
+    fn a_tool_that_outlives_the_bound_is_stuck() {
+        let started = Instant::now();
+        let got = run("exec /bin/sleep 3", Duration::from_millis(200));
+        assert!(
+            matches!(got, UnmountOutcome::Stuck { pid } if pid > 0),
+            "{got:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_silent_failure_reports_the_status() {
+        let got = outcome(
+            Run::Exited {
+                success: false,
+                stderr: String::new(),
+                status: "exit status: 1".into(),
+            },
+            busy,
+            str::to_owned,
+        );
+        assert_eq!(got, UnmountOutcome::Failed("exit status: 1".into()));
+    }
+
+    const TABLE: &[u8] = b"\
+22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+98 22 0:52 / /tmp/chonk\\040dir\\134x rw,nosuid,nodev,relatime shared:60 - fuse.chonkfs chonkfs rw,user_id=1000,group_id=1000
+99 22 0:53 / /tmp/other rw,nosuid,nodev,relatime - fuse.sshfs host: rw,user_id=1000
+";
+
+    #[test]
+    fn mountinfo_matches_escaped_chonkfs_mount_points_only() {
+        assert!(mountinfo_lists(TABLE, Path::new("/tmp/chonk dir\\x")));
+        assert!(!mountinfo_lists(TABLE, Path::new("/tmp/chonk dir")));
+        assert!(
+            !mountinfo_lists(TABLE, Path::new("/tmp/other")),
+            "not chonkfs"
+        );
+        assert!(!mountinfo_lists(TABLE, Path::new("/")), "not chonkfs");
+        assert!(!mountinfo_lists(b"", Path::new("/tmp/chonk dir\\x")));
+    }
+
+    #[test]
+    fn escapes_follow_the_kernel() {
+        assert_eq!(
+            escape(b"/a b\tc\nd\\e"),
+            b"/a\\040b\\011c\\012d\\134e".to_vec()
+        );
+        assert_eq!(escape("/ü".as_bytes()), "/ü".as_bytes().to_vec());
+    }
+
+    #[test]
+    fn the_live_mount_table_is_readable() {
+        assert_eq!(
+            kernel_released(false, Path::new("/nonexistent/chonkfs")),
+            Ok(true)
+        );
+    }
+}
