@@ -578,11 +578,16 @@ fn a_quarantined_images_contents_report_its_quarantine() {
         set_quarantine(mp.join("d"), b"x", XattrFlags::CREATE),
         Err(rustix::io::Errno::EXIST)
     );
-    // Removing drops this mount's value; the inherited one can't be removed
-    // (the call succeeds: macFUSE sends it as an empty set, D18).
+    // Removing drops this mount's value; the inherited one can't be removed.
+    // macFUSE 5.5.0 sends a real REMOVEXATTR, so removing a value the mount
+    // only inherits fails with ENOATTR and records nothing (Q8: the error
+    // stays, fail closed; D18 narrowed). The quarantine is still reported.
     remove_quarantine(mp.join("a.txt")).unwrap();
     assert_eq!(quarantine(mp.join("a.txt")), Some(value.clone()));
-    remove_quarantine(mp.join("evil.txt")).unwrap();
+    assert_eq!(
+        remove_quarantine(mp.join("evil.txt")),
+        Err(rustix::io::Errno::NOATTR)
+    );
     assert_eq!(quarantine(mp.join("evil.txt")), Some(value.clone()));
     set_quarantine(mp.join("evil.txt"), b"own", XattrFlags::empty()).unwrap();
     assert_eq!(quarantine(mp.join("evil.txt")), Some(b"own".to_vec()));
