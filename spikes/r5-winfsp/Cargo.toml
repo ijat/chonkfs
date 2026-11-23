@@ -1,0 +1,5 @@
+# Spike workspace: outside the product workspace (the root Cargo.toml excludes
+# `spikes`) and with its own lockfile. Throwaway.
+[workspace]
+members = ["lockprobe", "serve"]
+resolver = "3"
