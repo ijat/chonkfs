@@ -190,23 +190,28 @@ mod win {
         // The order the contract fixes: dispatcher, file system, then the core's destroy.
         // SAFETY: the shim is used no more after this call.
         unsafe { sh_stop(shim) };
-        volume.destroy();
         // SAFETY: the dispatcher is stopped, no callback runs any more.
         let mapper = unsafe { Box::from_raw(mapper) };
         let c = &mapper.counts;
-        println!(
-            "counters: lookups={} forgets={} held={} open_handles={} file_fsyncs={} volume_flushes={}",
-            c.lookups.load(Relaxed),
-            c.forgets.load(Relaxed),
-            c.held.load(Relaxed),
-            c.handles.load(Relaxed),
-            c.fsyncs.load(Relaxed),
-            c.volume_flushes.load(Relaxed)
-        );
-        let left = mapper.leftovers();
+        let counters = |when: &str| {
+            println!(
+                "counters {when}: lookups={} forgets={} held={} open_handles={} file_fsyncs={} volume_flushes={}",
+                c.lookups.load(Relaxed),
+                c.forgets.load(Relaxed),
+                c.held.load(Relaxed),
+                c.handles.load(Relaxed),
+                c.fsyncs.load(Relaxed),
+                c.volume_flushes.load(Relaxed)
+            );
+        };
+        counters("at stop");
+        // SAFETY: as above.
+        let left = unsafe { mapper.close_leftovers() };
         if !left.is_empty() {
-            println!("handles never closed by WinFsp before the dispatcher stopped: {left:?}");
+            println!("handles never closed by WinFsp before the dispatcher stopped (closed by the spike now): {left:?}");
         }
+        counters("after closing leftovers");
+        volume.destroy();
         drop(mapper);
         let volume = Arc::try_unwrap(volume).map_err(|_| (5, "the volume is still in use after the stop".to_owned()))?;
         volume.close().map_err(|e| (5, format!("closing the image failed: {e}")))?;

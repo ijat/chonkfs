@@ -306,9 +306,38 @@ impl Mapper {
             .insert(boxed as usize, String::from_utf16_lossy(path));
     }
 
-    /// Paths of the handles still open (WinFsp never delivered their `Close`).
-    pub fn leftovers(&self) -> Vec<String> {
-        self.live.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect()
+    /// What `Close` does: the core's `release`, then the lookup reference the handle held.
+    fn close_file(&self, f: Box<OpenFile>) {
+        if f.dir {
+            self.fs.releasedir(f.ino, f.fh);
+        } else {
+            self.fs.release(f.ino, f.fh);
+        }
+        if f.owned {
+            self.forget(f.ino);
+        }
+        self.counts.handles.fetch_sub(1, Relaxed);
+        if self.trace {
+            eprintln!("cb close ino={}", f.ino.0);
+        }
+    }
+
+    /// Closes the handles WinFsp never delivered a `Close` for (the kernel keeps cached file
+    /// objects until the volume goes away, and the dispatcher is already stopped by then), so
+    /// the core sees every `release` and `forget`. Returns their paths.
+    ///
+    /// # Safety
+    /// No callback may run any more (the dispatcher is stopped).
+    pub unsafe fn close_leftovers(&self) -> Vec<String> {
+        let live = std::mem::take(&mut *self.live.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut paths = Vec::with_capacity(live.len());
+        for (addr, path) in live {
+            // SAFETY: `addr` is a box `rs_open`/`rs_create` handed out that `rs_close` never took
+            // back (it would have removed it from `live`); callers guarantee nobody else uses it.
+            self.close_file(unsafe { Box::from_raw(addr as *mut OpenFile) });
+            paths.push(path);
+        }
+        paths
     }
 
     fn log(&self, op: &str, path: Option<&[u16]>, st: i32) -> i32 {
@@ -532,19 +561,7 @@ pub unsafe extern "C" fn rs_close(ctx: *mut c_void, f: *mut c_void) {
         }
         m.live.lock().unwrap_or_else(PoisonError::into_inner).remove(&(f as usize));
         // SAFETY: as above.
-        let f = unsafe { Box::from_raw(f.cast::<OpenFile>()) };
-        if f.dir {
-            m.fs.releasedir(f.ino, f.fh);
-        } else {
-            m.fs.release(f.ino, f.fh);
-        }
-        if f.owned {
-            m.forget(f.ino);
-        }
-        m.counts.handles.fetch_sub(1, Relaxed);
-        if m.trace {
-            eprintln!("cb close ino={}", f.ino.0);
-        }
+        m.close_file(unsafe { Box::from_raw(f.cast::<OpenFile>()) });
         STATUS_SUCCESS
     });
 }
