@@ -68,25 +68,37 @@ pub(crate) fn mount_table_path(mnt: &Path) -> PathBuf {
 /// `fusermount3 -u [-z] -- <mnt>`, bounded by [`UNMOUNT_TIMEOUT`]. `force`
 /// is a lazy detach (plan D6): the mount point is released at once, open
 /// files keep being served, and the daemon's loop ends when the last one
-/// closes.
+/// closes. The daemon's signal watcher uses this raw reading: a "not found"
+/// while the daemon is still mounting is a `Failed` it retries (F5).
 pub(crate) fn unmount(mnt: &Path, force: bool) -> UnmountOutcome {
-    let Some(tool) = FUSERMOUNT.iter().find(|p| Path::new(p).exists()) else {
-        return UnmountOutcome::Failed(format!(
-            "fusermount3 not found (looked for {FUSERMOUNT:?})"
-        ));
-    };
+    match FUSERMOUNT.iter().find(|p| Path::new(p).exists()) {
+        Some(tool) => unmount_with(Path::new(tool), mnt, force),
+        None => {
+            UnmountOutcome::Failed(format!("fusermount3 not found (looked for {FUSERMOUNT:?})"))
+        }
+    }
+}
+
+/// `chonkfs eject`'s unmount: [`unmount`], plus [`already_detached`]'s
+/// reading of a "not found" from a mount an earlier lazy detach released.
+/// Eject's only: the signal watcher must keep retrying a mount that isn't
+/// attached yet (F5).
+pub(crate) fn eject_unmount(mnt: &Path, force: bool) -> UnmountOutcome {
+    already_detached(unmount(mnt, force), || {
+        std::fs::read(MOUNTINFO)
+            .map(|table| !mountinfo_lists(&table, &mount_table_path(mnt)))
+            .unwrap_or(false)
+    })
+}
+
+fn unmount_with(tool: &Path, mnt: &Path, force: bool) -> UnmountOutcome {
     let mut cmd = Command::new(tool);
     cmd.arg("-u");
     if force {
         cmd.arg("-z");
     }
     cmd.arg("--").arg(mnt).env("LC_ALL", "C");
-    let result = outcome(run_bounded(&mut cmd, UNMOUNT_TIMEOUT), busy, str::to_owned);
-    already_detached(result, || {
-        std::fs::read(MOUNTINFO)
-            .map(|table| !mountinfo_lists(&table, &mount_table_path(mnt)))
-            .unwrap_or(false)
-    })
+    outcome(run_bounded(&mut cmd, UNMOUNT_TIMEOUT), busy, str::to_owned)
 }
 
 /// A second unmount after a lazy detach (`eject --force` that timed out while
@@ -95,7 +107,7 @@ pub(crate) fn unmount(mnt: &Path, force: bool) -> UnmountOutcome {
 /// already released, which is what `Done` means. Only that text counts, and
 /// only when `released()` confirms from the mount table that nothing is
 /// mounted there; the daemon still has to close the image, which the caller
-/// then waits for.
+/// then waits for. Eject's path only ([`eject_unmount`]).
 fn already_detached(result: UnmountOutcome, released: impl FnOnce() -> bool) -> UnmountOutcome {
     match result {
         UnmountOutcome::Failed(why) if why.contains("not found in") && released() => {
@@ -230,6 +242,35 @@ mod tests {
             already_detached(UnmountOutcome::Busy, || panic!("read")),
             UnmountOutcome::Busy
         );
+    }
+
+    /// F5: the watcher's helper never reads a "not found" as `Done`, even
+    /// for a path no mount table lists (a mount still being set up); eject's
+    /// does.
+    #[test]
+    fn only_eject_reads_not_found_as_unmounted() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let tool = dir.path().join("fusermount3");
+        std::fs::write(
+            &tool,
+            "#!/bin/sh\necho \"fusermount3: entry for $3 not found in /etc/mtab\" >&2\nexit 1\n",
+        )?;
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))?;
+        let mnt = dir.path().join("mnt");
+        let got = unmount_with(&tool, &mnt, false);
+        assert!(
+            matches!(&got, UnmountOutcome::Failed(why) if why.contains("not found in")),
+            "{got:?}"
+        );
+        // The same failure on eject's path, with the table not listing it.
+        assert_eq!(already_detached(got, || true), UnmountOutcome::Done);
+        // The watcher's real entry point, on a directory nothing is mounted
+        // on (with fusermount3 installed: its "not found"; without: the
+        // missing tool): never `Done`.
+        let got = unmount(dir.path(), false);
+        assert!(matches!(got, UnmountOutcome::Failed(_)), "{got:?}");
+        Ok(())
     }
 
     #[test]

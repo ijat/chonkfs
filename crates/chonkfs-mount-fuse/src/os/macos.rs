@@ -77,6 +77,11 @@ pub(crate) fn unmount(mnt: &Path, force: bool) -> UnmountOutcome {
     outcome(run_bounded(&mut cmd, UNMOUNT_TIMEOUT), busy, clean)
 }
 
+/// `chonkfs eject`'s unmount: the same as the signal watcher's on macOS.
+pub(crate) fn eject_unmount(mnt: &Path, force: bool) -> UnmountOutcome {
+    unmount(mnt, force)
+}
+
 /// `umount`'s busy error (`umount(<mnt>): Resource busy`).
 fn busy(why: &str) -> bool {
     why.contains("Resource busy")

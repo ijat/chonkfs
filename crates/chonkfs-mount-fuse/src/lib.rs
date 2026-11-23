@@ -72,12 +72,14 @@ impl ServingBackend for FuseBackend {
             .is_ok()
     }
 
-    /// The OS's unmount tool (`/sbin/umount`, `fusermount3 -u`), the helper
-    /// the daemon's own signal path uses too. In the stub build there is
-    /// nothing to unmount: `Failed` with the build's reason.
+    /// The OS's unmount tool (`/sbin/umount`, `fusermount3 -u`), the bounded
+    /// run the daemon's own signal path uses too. On Linux, a "not found"
+    /// for a mount the table no longer lists (an earlier lazy detach) counts
+    /// as done here only. In the stub build there is nothing to unmount:
+    /// `Failed` with the build's reason.
     fn unmount(&self, mountpoint: &Path, force: bool) -> UnmountOutcome {
         #[cfg(chonkfs_fuse)]
-        return os::unmount(mountpoint, force);
+        return os::eject_unmount(mountpoint, force);
         #[cfg(not(chonkfs_fuse))]
         {
             let _ = (mountpoint, force);

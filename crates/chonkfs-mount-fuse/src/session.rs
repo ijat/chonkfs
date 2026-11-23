@@ -8,8 +8,11 @@
 //! The process never leaves `run` while the kernel still has the volume
 //! mounted through a clean path: every way out (SIGINT/SIGTERM/SIGHUP, a
 //! volume that fails to start) becomes an unmount of our own mount point
-//! through the OS's tool ([`os::unmount`], the same helper
-//! [`FuseBackend::unmount`](crate::FuseBackend) gives `chonkfs eject`), which ends the loop.
+//! through the OS's tool ([`os::unmount`], the bounded run
+//! [`FuseBackend::unmount`](crate::FuseBackend) gives `chonkfs eject` too), which ends the
+//! loop. Only eject reads Linux's "not found" as already unmounted; here it
+//! is a failure the watcher retries, since the mount may still be coming up
+//! (F5).
 //!
 //! "The kernel let go" is per OS ([`os::kernel_released`]): macOS sends
 //! DESTROY; Linux sends none (F3) and the mount table decides.
