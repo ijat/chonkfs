@@ -1,0 +1,121 @@
+<#
+ r5 step 3 stress round, one per run (the VM to ourselves):
+   powershell -NoProfile -ExecutionPolicy Bypass -File stress.ps1 -Round <n> [-FsxOps 10000]
+ Mounts a fresh copy of plain.chonk with `serve` on X:, then runs on it, every command bounded (D7 W3):
+   1. winfsp-tests (--external --resilient, cwd = the mount), the whole default set in one process; if that
+      does not end with COMPLETE, every test of `--list` again in a process of its own (a failed ASSERT
+      ends a whole run, so a single process cannot list the failures);
+   2. fsx.exe: 4 seeds x -N <FsxOps> ops, then WinFsp's own two invocations;
+ reads serve's peak working set, stops serve through its stop event (never a kill, D7 W1), and prints the
+ raw results. The image copy stays in <R5>\run\s<n>.chonk for the Mac's `chonkfs check`.
+#>
+param(
+    [Parameter(Mandatory)][int]$Round,
+    [int]$FsxOps = 10000,
+    [int]$TestsBoundSec = 900,
+    [int]$FsxBoundSec = 600,
+    [int]$PerTestBoundSec = 60,
+    [string]$Master = 'plain.chonk'
+)
+. (Join-Path $PSScriptRoot 'lib.ps1')
+if (-not $env:R5_SERVE) { $SERVE = Join-Path $R5 'src\spikes\r5-winfsp\target\release\serve.exe' }
+$WT  = Join-Path $R5 'tools\winfsp-tests\winfsp-tests-x64.exe'
+$FSX = Join-Path $R5 'tools\secfs.test\fstools\src\fsx\fsx.exe'
+# winfsp-tests imports winfsp-x64.dll statically: this process's PATH (not the system's) finds it.
+$env:PATH = 'C:\Program Files (x86)\WinFsp\bin;' + $env:PATH
+$name = "st$Round"
+$start = Get-Date
+$free0 = [math]::Round((Get-PSDrive C).Free / 1GB, 2)
+Say "=== round $Round at $($start.ToString('s')); free C: $free0 GB; serve=$SERVE"
+
+# Runs one bounded command with cwd on the mount; returns @{Verdict; Sec; Lines}.
+function Run-OnMount([string]$Tag, [int]$Sec, [string]$Exe, [string]$ArgStr, [string]$Wd = 'X:\') {
+    $out = Join-Path $RUN "$name-$Tag.txt"
+    Remove-Item $out, "$out.err" -ErrorAction SilentlyContinue
+    $t = Get-Date
+    try { $v = & $BOUNDED -TimeoutSec $Sec -Out $out -Cmd $Exe -ArgList $ArgStr -WorkDir $Wd }
+    catch { $v = "ERROR $($_.Exception.Message)" }
+    $lines = @(); if (Test-Path $out) { $lines = @(Get-Content $out) }
+    if ((Test-Path "$out.err") -and (Get-Item "$out.err").Length -gt 0) { $lines += @(Get-Content "$out.err" | ForEach-Object { "[stderr] $_" }) }
+    return @{ Verdict = "$v"; Sec = [math]::Round(((Get-Date) - $t).TotalSeconds, 1); Lines = $lines }
+}
+
+function Serve-State { $p = $script:live[$name].Proc; $p.Refresh(); "serve exited=$($p.HasExited)$(if ($p.HasExited) { ' code=' + $p.ExitCode })" }
+try {
+if (-not (Start-Serve $name $Master 'X:')) { Say "RESULT round=$Round serve-did-not-start"; Stop-All; exit 3 }
+
+# ---- 1. winfsp-tests
+# The list first: a run that ends in a failed ASSERT crashes the process (0xC0000409), and a list taken
+# right after it came back empty once.
+$list = Run-OnMount 'wtlist' 60 $WT '--external --resilient --list'
+$tests = @($list.Lines | Where-Object { $_ -match '^[a-z0-9_]+$' })
+Say "winfsp-tests --external --resilient --list: $($list.Verdict), $($tests.Count) tests"
+$whole = Run-OnMount 'wt' $TestsBoundSec $WT '--external --resilient'
+$ok = @($whole.Lines | Where-Object { $_ -match ' OK \d+\.\d+s$' }).Count
+$complete = [bool]($whole.Lines -match '^--- COMPLETE ---')
+Say (Serve-State)
+Say "winfsp-tests whole set: $($whole.Verdict) in $($whole.Sec) s; OK lines=$ok; COMPLETE=$complete"
+if ($whole.Verdict -like 'STUCK*') { Say "STUCK in winfsp-tests: stop and report (D7); serve left running, not killed"; exit 4 }
+$failed = @(); $hung = @()
+if (-not ($whole.Verdict -eq 'EXIT 0' -and $complete)) {
+    Say "--- whole set did not complete cleanly; last 12 lines:"
+    $whole.Lines | Select-Object -Last 12 | ForEach-Object { Say "  | $_" }
+    Say "--- per-test rerun of $($tests.Count) tests, one process each (each <= $PerTestBoundSec s, root cleaned before each)"
+    foreach ($tn in $tests) {
+        # A test that aborts leaves its files behind and the tests assume an empty root: clean it first.
+        $cl = Run-OnMount "clean" 60 'cmd.exe' "/c $PSScriptRoot\clean.cmd X:"
+        if ($cl.Verdict -ne 'EXIT 0' -or @($cl.Lines | Where-Object { $_ }).Count -gt 0) { Say "  clean before $tn -> $($cl.Verdict); left: $($cl.Lines -join ',')" }
+        if ($cl.Verdict -like 'STUCK*') { Say "STUCK cleaning X: ($($cl.Verdict)): stop and report (D7)"; exit 4 }
+        $r = Run-OnMount "wt-$tn" $PerTestBoundSec $WT "--external --resilient $tn"
+        if ($r.Verdict -like 'STUCK*') {
+            # The test process waits on its own (a notification that never comes); the server is alive and
+            # answered the cleaner. Not killed (W1/W3): it ends with the mount at the stop; checked after.
+            $failed += $tn; $hung += $r.Verdict
+            Say ("  FAIL {0}: TIMEOUT after {1} s ({2}); process left running, ends with the mount" -f $tn, $PerTestBoundSec, $r.Verdict)
+            $r.Lines | Select-Object -Last 4 | ForEach-Object { Say "    | $_" }
+            continue
+        }
+        $good = ($r.Verdict -eq 'EXIT 0') -and [bool]($r.Lines -match ' OK \d')
+        if ($good) { Say ("  PASS {0} ({1} s)" -f $tn, $r.Sec) }
+        else {
+            $failed += $tn
+            Say ("  FAIL {0}: {1} ({2} s)" -f $tn, $r.Verdict, $r.Sec)
+            $r.Lines | Select-Object -Last 4 | ForEach-Object { Say "    | $_" }
+        }
+    }
+    Say "RESULT round=$Round winfsp-tests-per-test: tests=$($tests.Count) failed=$($failed.Count): $($failed -join ',')"
+} else {
+    Say "RESULT round=$Round winfsp-tests: whole set passed, OK=$ok"
+}
+
+# ---- 2. fsx
+$fsxRows = @()
+function Run-Fsx([string]$Label, [string]$ArgStr) {
+    $r = Run-OnMount "fsx-$Label" $FsxBoundSec $FSX $ArgStr
+    $last = ($r.Lines | Where-Object { $_ -match 'completed A-OK|All operations|mismatch|BAD|error|Error' } | Select-Object -Last 2) -join ' // '
+    if ($r.Verdict -like 'STUCK*') { Say "STUCK in fsx $Label ($($r.Verdict)): stop and report (D7)"; exit 4 }
+    $pass = ($r.Verdict -eq 'EXIT 0') -and [bool]($r.Lines -match 'completed A-OK')
+    Say ("fsx {0}: args [{1}] -> {2} in {3} s; {4}; {5}" -f $Label, $ArgStr, $r.Verdict, $r.Sec, $(if ($pass) { 'PASS' } else { 'FAIL' }), $last)
+    if (-not $pass) { $r.Lines | Select-Object -Last 8 | ForEach-Object { Say "    | $_" } }
+    $script:fsxRows += "$Label=$(if ($pass) { 'PASS' } else { 'FAIL' })"
+}
+foreach ($i in 1..4) { $seed = $Round * 1000 + $i; Run-Fsx "seed$seed" "-S $seed -N $FsxOps test xxxxxx" }
+Run-Fsx 'winfsp-1' '-N 5000 test xxxxxx'
+Run-Fsx 'winfsp-2-stream' '-f foo -N 5000 test xxxxxx'
+Say "RESULT round=$Round fsx: $($fsxRows -join ' ')"
+
+# ---- 3. peak working set, stop, report
+$p = $script:live[$name].Proc
+$p.Refresh()
+Say ("RESULT round=$Round serve peak working set: {0:N1} MiB (PeakWorkingSet64 via Get-Process, read before the stop); current {1:N1} MiB" -f ($p.PeakWorkingSet64 / 1MB), ($p.WorkingSet64 / 1MB))
+Stop-Serve $name
+$gone = Wait-Gone 'X:'
+foreach ($h in $hung) {
+    $pid2 = [int](($h -split ' ')[1]); $t = Get-Date
+    while ((Get-Process -Id $pid2 -ErrorAction SilentlyContinue) -and ((Get-Date) - $t).TotalSeconds -lt 20) { Start-Sleep -Milliseconds 200 }
+    Say ("hung winfsp-tests pid {0} still running {1:N1} s after the stop: {2}" -f $pid2, ((Get-Date) - $t).TotalSeconds, [bool](Get-Process -Id $pid2 -ErrorAction SilentlyContinue))
+}
+Show-Err $name 8
+$wall = [math]::Round(((Get-Date) - $start).TotalSeconds, 0)
+Say "RESULT round=$Round wall=$wall s; mount gone=$gone; image=$(Join-Path $RUN "$name.chonk"); free C: $([math]::Round((Get-PSDrive C).Free / 1GB, 2)) GB"
+} finally { Stop-All }

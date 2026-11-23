@@ -24,7 +24,7 @@ int32_t rs_open(void *ctx, const uint16_t *path, uint32_t create_options, uint32
                 void **pfile, sh_info *info);
 int32_t rs_create(void *ctx, const uint16_t *path, uint32_t create_options, uint32_t attrs,
                   void **pfile, sh_info *info);
-int32_t rs_overwrite(void *ctx, void *file, sh_info *info);
+int32_t rs_overwrite(void *ctx, void *file, uint32_t attrs, int replace, sh_info *info);
 void rs_cleanup(void *ctx, void *file, const uint16_t *path, uint32_t flags);
 void rs_close(void *ctx, void *file);
 int32_t rs_read(void *ctx, void *file, void *buf, uint64_t offset, uint32_t len, uint32_t *done);
@@ -32,7 +32,7 @@ int32_t rs_write(void *ctx, void *file, const void *buf, uint64_t offset, uint32
                  int to_end, int constrained, uint32_t *done, sh_info *info);
 int32_t rs_flush(void *ctx, void *file /* NULL: whole volume */, sh_info *info);
 int32_t rs_getinfo(void *ctx, void *file, sh_info *info);
-int32_t rs_setbasic(void *ctx, void *file, uint64_t btime, uint64_t atime, uint64_t mtime,
+int32_t rs_setbasic(void *ctx, void *file, uint32_t attrs, uint64_t btime, uint64_t atime, uint64_t mtime,
                     uint64_t ctime, sh_info *info);
 int32_t rs_setsize(void *ctx, void *file, uint64_t size, int set_alloc, sh_info *info);
 int32_t rs_candelete(void *ctx, void *file);

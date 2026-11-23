@@ -148,8 +148,8 @@ static NTSTATUS cb_Overwrite(FSP_FILE_SYSTEM *fs, PVOID ctx, UINT32 attrs, BOOLE
     T("Overwrite", ctx);
     sh_info info;
     NTSTATUS st;
-    (void)attrs; (void)replace; (void)alloc;
-    st = rs_overwrite(RS(fs), FILE_RS(ctx), &info);
+    (void)alloc;
+    st = rs_overwrite(RS(fs), FILE_RS(ctx), attrs, replace, &info);
     if (NT_SUCCESS(st))
         fill_file_info(&info, fi);
     return st;
@@ -220,8 +220,7 @@ static NTSTATUS cb_SetBasicInfo(FSP_FILE_SYSTEM *fs, PVOID ctx, UINT32 attrs, UI
     T("SetBasicInfo", ctx);
     sh_info info;
     NTSTATUS st;
-    (void)attrs; /* READONLY/HIDDEN/... have no place in the core (README, Mapping) */
-    st = rs_setbasic(RS(fs), FILE_RS(ctx), ctime_, atime, mtime, chtime, &info);
+    st = rs_setbasic(RS(fs), FILE_RS(ctx), attrs, ctime_, atime, mtime, chtime, &info);
     if (NT_SUCCESS(st))
         fill_file_info(&info, fi);
     return st;

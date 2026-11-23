@@ -53,7 +53,19 @@ const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 const FILE_WRITE_DATA: u32 = 0x2;
 const FILE_APPEND_DATA: u32 = 0x4;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+/// The core keeps BSD file flags opaque (`Attr::flags`); the three user flags macOS's own SMB mapping
+/// uses for the DOS bits are the home of READONLY, HIDDEN and SYSTEM.
+const UF_SYSTEM: u32 = 0x80;
+const UF_READONLY: u32 = 0x1000;
+const UF_HIDDEN: u32 = 0x8000;
+/// DOS ARCHIVE is the opposite of BSD SF_ARCHIVED ("has been archived"): a new file starts with ARCHIVE set.
+const SF_ARCHIVED: u32 = 0x1_0000;
 const ALLOCATION_UNIT: u64 = 4096;
 /// Seconds between 1601-01-01 (FILETIME) and 1970-01-01 (the core's clock).
 const EPOCH_DIFF: i64 = 11_644_473_600;
@@ -122,12 +134,33 @@ pub struct ShInfo {
     ctime: u64,
 }
 
+/// The flag bits that stand for DOS attributes.
+const DOS_FLAGS: u32 = UF_READONLY | UF_HIDDEN | UF_SYSTEM | SF_ARCHIVED;
+
+/// DOS attribute bits the core can hold, as BSD flags. `explicit`: an attribute set
+/// (SetBasicInfo) without ARCHIVE clears it; a create always starts with ARCHIVE set, as NTFS does.
+fn flags_of(attrs: u32, explicit: bool) -> u32 {
+    (if attrs & FILE_ATTRIBUTE_READONLY != 0 { UF_READONLY } else { 0 })
+        | (if attrs & FILE_ATTRIBUTE_HIDDEN != 0 { UF_HIDDEN } else { 0 })
+        | (if attrs & FILE_ATTRIBUTE_SYSTEM != 0 { UF_SYSTEM } else { 0 })
+        | (if explicit && attrs & FILE_ATTRIBUTE_ARCHIVE == 0 { SF_ARCHIVED } else { 0 })
+}
+
+/// A file reports ARCHIVE until an attribute set drops it, then NORMAL when no other bit is left, as NTFS
+/// does (winfsp-tests create_fileattr_test, setfileinfo_test). READONLY, HIDDEN and SYSTEM come from the
+/// flags; TEMPORARY and the rest have no home.
 fn attr_bits(a: &Attr) -> u32 {
     if a.kind == FileKind::Dir {
-        FILE_ATTRIBUTE_DIRECTORY
-    } else {
-        FILE_ATTRIBUTE_NORMAL
+        return FILE_ATTRIBUTE_DIRECTORY | dos_bits(a.flags);
     }
+    let bits = dos_bits(a.flags) | (if a.flags & SF_ARCHIVED == 0 { FILE_ATTRIBUTE_ARCHIVE } else { 0 });
+    if bits == 0 { FILE_ATTRIBUTE_NORMAL } else { bits }
+}
+
+fn dos_bits(flags: u32) -> u32 {
+    (if flags & UF_READONLY != 0 { FILE_ATTRIBUTE_READONLY } else { 0 })
+        | (if flags & UF_HIDDEN != 0 { FILE_ATTRIBUTE_HIDDEN } else { 0 })
+        | (if flags & UF_SYSTEM != 0 { FILE_ATTRIBUTE_SYSTEM } else { 0 })
 }
 
 fn sh_info(a: &Attr) -> ShInfo {
@@ -257,6 +290,13 @@ impl Mapper {
         same
     }
 
+    /// Whether `name` under `parent` exists and is a directory.
+    fn is_dir_at(&self, parent: Ino, name: &[u8]) -> bool {
+        let Ok(e) = self.lookup(parent, name) else { return false };
+        self.forget(e.attr.ino);
+        e.attr.kind == FileKind::Dir
+    }
+
     fn root(&self) -> St<Node<'_>> {
         let attr = vfs(self.fs.getattr(Ino::ROOT, None))?;
         Ok(Node { m: self, ino: Ino::ROOT, attr, owned: false })
@@ -358,6 +398,9 @@ impl Mapper {
         }
         if !is_dir && options & FILE_DIRECTORY_FILE != 0 {
             return Err(STATUS_NOT_A_DIRECTORY);
+        }
+        if !is_dir && node.attr.flags & UF_READONLY != 0 && granted & (FILE_WRITE_DATA | FILE_APPEND_DATA) != 0 {
+            return Err(STATUS_ACCESS_DENIED);
         }
         let fh = if is_dir {
             vfs(self.fs.opendir(&self.ctx, node.ino))?
@@ -499,14 +542,23 @@ pub unsafe extern "C" fn rs_create(
     ctx: *mut c_void,
     path: *const u16,
     options: u32,
-    _attrs: u32,
+    attrs: u32,
     pfile: *mut *mut c_void,
     info: *mut ShInfo,
 ) -> i32 {
     guard(|| {
         // SAFETY: C contract of the shim.
         let (m, p) = unsafe { (mapper(ctx), wide(path)) };
-        let r = m.create_node(p, options).map(|(f, attr)| {
+        let r = m
+            .create_node(p, options)
+            .and_then(|(f, attr)| match flags_of(attrs, false) {
+                0 => Ok((f, attr)),
+                flags => {
+                    let set = SetAttr { flags: Some(flags), ..SetAttr::default() };
+                    vfs(m.fs.setattr(&m.ctx, f.ino, Some(f.fh), &set)).map(|a| (f, a))
+                }
+            })
+            .map(|(f, attr)| {
             // SAFETY: valid out-pointers.
             unsafe { *pfile = Box::into_raw(Box::new(f)).cast() };
             m.track(unsafe { *pfile }, p);
@@ -519,11 +571,22 @@ pub unsafe extern "C" fn rs_create(
 /// # Safety
 /// Called from `shim.c` with valid pointers.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rs_overwrite(ctx: *mut c_void, f: *mut c_void, info: *mut ShInfo) -> i32 {
+pub unsafe extern "C" fn rs_overwrite(
+    ctx: *mut c_void,
+    f: *mut c_void,
+    attrs: u32,
+    replace: i32,
+    info: *mut ShInfo,
+) -> i32 {
     guard(|| {
         // SAFETY: C contract of the shim.
         let (m, f) = unsafe { (mapper(ctx), file(f)) };
-        let set = SetAttr { size: Some(0), ..SetAttr::default() };
+        // NTFS: a supersede (replace) drops the old DOS bits, an overwrite keeps them; the given bits are
+        // added either way, and ARCHIVE is set again by the write.
+        let cur = vfs(m.fs.getattr(f.ino, Some(f.fh))).map(|a| a.flags).unwrap_or(0);
+        let kept = if replace != 0 { 0 } else { cur & (UF_READONLY | UF_HIDDEN | UF_SYSTEM) };
+        let flags = (cur & !DOS_FLAGS) | kept | flags_of(attrs, false);
+        let set = SetAttr { size: Some(0), flags: Some(flags), ..SetAttr::default() };
         let r = vfs(m.fs.setattr(&m.ctx, f.ino, Some(f.fh), &set)).map(|a| put(info, sh_info(&a)));
         m.log("overwrite", None, r.err().unwrap_or(STATUS_SUCCESS))
     })
@@ -707,6 +770,7 @@ pub unsafe extern "C" fn rs_getinfo(ctx: *mut c_void, f: *mut c_void, info: *mut
 pub unsafe extern "C" fn rs_setbasic(
     ctx: *mut c_void,
     f: *mut c_void,
+    attrs: u32,
     btime: u64,
     atime: u64,
     mtime: u64,
@@ -716,7 +780,13 @@ pub unsafe extern "C" fn rs_setbasic(
     guard(|| {
         // SAFETY: C contract of the shim.
         let (m, f) = unsafe { (mapper(ctx), file(f)) };
+        let flags = (attrs != INVALID_FILE_ATTRIBUTES).then(|| {
+            // The three user flags are replaced, every other BSD flag stays.
+            let cur = vfs(m.fs.getattr(f.ino, Some(f.fh))).map(|a| a.flags).unwrap_or(0);
+            (cur & !DOS_FLAGS) | flags_of(attrs, true)
+        });
         let set = SetAttr {
+            flags,
             atime: time_arg(atime).map(TimeSet::At),
             mtime: time_arg(mtime).map(TimeSet::At),
             btime: time_arg(btime),
@@ -803,6 +873,11 @@ pub unsafe extern "C" fn rs_rename(
             // normalization (`foo` -> `Foo`) and expects success: the destination is the
             // source itself, which the core's `no_replace` would call `Exists`.
             let same = m.same_inode((op.ino, &oname), (np.ino, &nname));
+            // NTFS never replaces a directory, whatever ReplaceIfExists says (winfsp-tests rename_test);
+            // POSIX rename may replace an empty one, so the core would say yes.
+            if replace != 0 && !same && m.is_dir_at(np.ino, &nname) {
+                return Err(STATUS_ACCESS_DENIED);
+            }
             let flags = RenameFlags { no_replace: replace == 0 && !same, exchange: false };
             vfs(m.fs.rename(&m.ctx, op.ino, &oname, np.ino, &nname, flags))
         })();
