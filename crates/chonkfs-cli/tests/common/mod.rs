@@ -10,6 +10,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
+pub mod os;
+
 use std::cell::RefCell;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};

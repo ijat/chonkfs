@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use chonkfs_vfs::MountOptions;
 
@@ -46,6 +47,13 @@ fn safe_volume_name(name: &str) -> String {
             }
         })
         .collect()
+}
+
+/// How long the kernel may cache a name lookup: as asked. FSKit invalidates
+/// by itself after the volume's own mutations (I-COHERENT), whatever the
+/// volume's case rules.
+pub(crate) fn entry_timeout(requested: Duration, _case_insensitive: bool) -> Duration {
+    requested
 }
 
 /// macFUSE 5.4 delivers `removexattr(2)` as a `SETXATTR` with an empty value
@@ -97,6 +105,13 @@ mod tests {
             status: "exit status: 1".into(),
         };
         outcome(run, busy, clean)
+    }
+
+    #[test]
+    fn entry_timeouts_are_as_asked() {
+        let one = Duration::from_secs(1);
+        assert_eq!(entry_timeout(one, true), one);
+        assert_eq!(entry_timeout(one, false), one);
     }
 
     #[test]

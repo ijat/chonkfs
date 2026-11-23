@@ -8,7 +8,7 @@
 //! <dir>`; it is never a workspace dependency) and fails, rather than skips,
 //! without it. Safety rules are in `common/mod.rs`.
 
-#![cfg(target_vendor = "apple")]
+#![cfg(any(target_vendor = "apple", target_os = "linux"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -52,6 +52,38 @@ fn fsx_binary() -> PathBuf {
     });
     PathBuf::from(path)
 }
+
+/// Linux: prints the serving daemon's peak and current resident memory
+/// (`VmHWM`, `VmRSS` from `/proc/<pid>/status`, the pid from its registry
+/// entry) with the seed's wall time, so a run's memory is on record (plan R1,
+/// step 3). The `fsx` run itself is the exposure; macOS prints nothing extra.
+#[cfg(target_os = "linux")]
+fn report_daemon_memory(env: &Env, seed: u64, wall: Duration) {
+    let entries = env.registry_entries();
+    assert_eq!(entries.len(), 1, "one daemon is registered: {entries:?}");
+    // An entry's file name is `<pid>-<nanos>.mount`.
+    let name = entries[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let pid: u32 = name.split('-').next().unwrap().parse().unwrap();
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let field = |key: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(key))
+            .map_or("?".to_owned(), |v| v.trim().to_owned())
+    };
+    eprintln!(
+        "fsx seed {seed}: daemon pid {pid} VmHWM {} VmRSS {} after {wall:?}",
+        field("VmHWM:"),
+        field("VmRSS:")
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+fn report_daemon_memory(_env: &Env, _seed: u64, _wall: Duration) {}
 
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, CHONKFS_FSX=<fsx>, --ignored --test-threads=1"]
@@ -103,6 +135,7 @@ fn fsx_with_mmap_on_a_mounted_volume() {
             started.elapsed(),
             out.lines().last().unwrap_or("")
         );
+        report_daemon_memory(&env, seed, started.elapsed());
         // `-v` logs one line per operation: the mmap operations really ran.
         let count = |op: &str| {
             out.lines()

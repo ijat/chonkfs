@@ -11,7 +11,7 @@
 //! caches attributes except right after its own mutations (I-COHERENT), so
 //! assertions read attributes after the operation that changes them.
 
-#![cfg(target_vendor = "apple")]
+#![cfg(any(target_vendor = "apple", target_os = "linux"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -27,8 +27,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use common::{Env, enabled, guarded, python, text};
-use rustix::fs::{FlockOperation, XattrFlags};
+use common::{Env, enabled, guarded, os, python, text};
+use rustix::fs::FlockOperation;
+#[cfg(target_vendor = "apple")]
+use rustix::fs::XattrFlags;
 use rustix::io::Errno;
 
 /// Bound for a test body made of ordinary file-system calls.
@@ -62,6 +64,8 @@ impl Vol {
     /// Ejects, requires a clean `check`, and mounts the image again at the
     /// same mount point (every file must be closed). FSKit's attribute cache
     /// starts empty, so attributes read afterwards are the volume's own.
+    // Helper of the macOS-only xattr test.
+    #[cfg(target_vendor = "apple")]
     fn remount(&self) {
         let o = self.env.eject(&self.mp);
         assert_eq!(o.status.code(), Some(0), "eject: {o:?}");
@@ -488,17 +492,24 @@ fn rename_matrix() {
         fs::hard_link(mp.join("h1"), mp.join("h2")).unwrap();
         rn("h1", "h2").unwrap();
         assert!(ls(".").contains(&"h1".to_owned()) && ls(".").contains(&"h2".to_owned()));
-        // Case-only rename keeps the new spelling.
+        // Case-only rename: macOS stores the new spelling; on Linux the kernel
+        // skips it (D12), so the old one stays. Either way one entry remains.
         w("lower", b"l");
         rn("lower", "LOWER").unwrap();
-        assert!(ls(".").contains(&"LOWER".to_owned()) && !ls(".").contains(&"lower".to_owned()));
+        let kept = os::case_only_rename_result("lower", "LOWER").to_owned();
+        let spellings: Vec<String> = ls(".")
+            .into_iter()
+            .filter(|n| n.eq_ignore_ascii_case("lower"))
+            .collect();
+        assert_eq!(spellings, [kept], "case-only rename");
         assert_eq!(read_all(&mp.join("lower")), b"l", "case-insensitive lookup");
-        // Normalization-only rename (NFC -> NFD) keeps the new bytes.
+        // Normalization-only rename (NFC -> NFD): the same per OS.
         let nfc = "caf\u{e9}";
         let nfd = "cafe\u{301}";
         w(nfc, b"n");
         rn(nfc, nfd).unwrap();
-        assert!(ls(".").contains(&nfd.to_owned()), "{:?}", ls("."));
+        let kept = os::case_only_rename_result(nfc, nfd);
+        assert!(ls(".").contains(&kept.to_owned()), "{:?}", ls("."));
         // Renaming an open file: the descriptor follows the inode.
         w("open", b"o");
         let h = File::options()
@@ -532,6 +543,8 @@ fn rename_matrix() {
     v.finish();
 }
 
+// Script of the macOS-only renamex test.
+#[cfg(target_vendor = "apple")]
 const RENAMEX: &str = r#"
 import ctypes, os, sys
 libc = ctypes.CDLL(None, use_errno=True)
@@ -555,6 +568,8 @@ put("a", b"A"); put("b", b"B")
 print("swap", rn("a", "b", RENAME_SWAP), get("a"), get("b"))
 "#;
 
+// Script of the macOS-only renamex test.
+#[cfg(target_vendor = "apple")]
 const VOLCAPS: &str = r#"
 import ctypes, struct, sys
 libc = ctypes.CDLL(None, use_errno=True)
@@ -577,6 +592,8 @@ print("rename_excl", bool(itf & 0x80000), "valid", bool(valid[1] & 0x80000))
 print("exchangedata", bool(itf & 0x10), "valid", bool(valid[1] & 0x10))
 "#;
 
+// only-on: macos: renamex_np (RENAME_EXCL/SWAP, D19) exists only on macOS
+#[cfg(target_vendor = "apple")]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn renamex_excl_and_swap_follow_decision_d19() {
@@ -760,6 +777,8 @@ fn symlinks() {
     v.finish();
 }
 
+// Script of the macOS-only O_SYMLINK test.
+#[cfg(target_vendor = "apple")]
 /// What a descriptor from `open(link, O_SYMLINK)` can do, one line per
 /// operation: `name result`. The test runs it on APFS and on the volume and
 /// requires identical output, so APFS is the oracle for every errno.
@@ -817,6 +836,8 @@ os.close(fd)
 show("open dangling without O_SYMLINK", lambda: os.close(os.open(p, os.O_RDONLY)))
 "#;
 
+// only-on: macos: O_SYMLINK exists only on macOS
+#[cfg(target_vendor = "apple")]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn open_o_symlink_gives_a_metadata_only_descriptor_like_apfs() {
@@ -837,6 +858,8 @@ fn open_o_symlink_gives_a_metadata_only_descriptor_like_apfs() {
     v.finish();
 }
 
+// only-on: macos: BSD cp -R with O_SYMLINK and com.apple.test
+#[cfg(target_vendor = "apple")]
 /// `cp -R` opens every symlink with `O_SYMLINK` to copy its extended
 /// attributes; it used to fail with ENOTSUP and exit 1 for each one.
 #[test]
@@ -1017,6 +1040,8 @@ fn chmod_chown_and_times() {
 
 // ---------------------------------------------------------------- (7) xattrs
 
+// Helper of the macOS-only xattr tests.
+#[cfg(target_vendor = "apple")]
 fn xlist(p: &Path, follow: bool) -> Vec<String> {
     let mut buf = vec![0u8; 8192];
     let n = if follow {
@@ -1034,6 +1059,8 @@ fn xlist(p: &Path, follow: bool) -> Vec<String> {
     v
 }
 
+// Helper of the macOS-only xattr tests.
+#[cfg(target_vendor = "apple")]
 fn xget(p: &Path, name: &str) -> rustix::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; 70_000];
     let n = rustix::fs::getxattr(p, name, &mut buf[..])?;
@@ -1041,6 +1068,8 @@ fn xget(p: &Path, name: &str) -> rustix::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+// only-on: macos: FinderInfo and the macOS xattr rules (D18)
+#[cfg(target_vendor = "apple")]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn xattrs() {
@@ -1269,6 +1298,131 @@ fn case_sensitive_image_keeps_case_distinct_but_unicode_equivalent() {
     v.finish();
 }
 
+// ------------------------------------------------- (8b) spellings and caching
+
+/// The entries of `dir` as strings.
+fn listing(dir: &Path) -> Vec<String> {
+    names(dir)
+        .into_iter()
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// A name looked up and missing, then created in another spelling, is found
+/// at once, whatever the kernel caches about the failed lookup (plan R2).
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn spelling_created_after_a_missed_lookup_is_found_at_once() {
+    let Some(v) = Vol::new() else { return };
+    let mp = v.mp.clone();
+    guarded("spelling 1", SHORT, move || {
+        errno(fs::metadata(mp.join("Foo")), Errno::NOENT);
+        fs::write(mp.join("foo"), b"1").unwrap();
+        assert!(
+            fs::metadata(mp.join("Foo")).is_ok(),
+            "Foo after creating foo"
+        );
+        // NFD missed, NFC created, then the reverse.
+        let nfc = "caf\u{e9}";
+        let nfd = "cafe\u{301}";
+        errno(fs::metadata(mp.join(nfd)), Errno::NOENT);
+        fs::write(mp.join(nfc), b"2").unwrap();
+        assert!(fs::metadata(mp.join(nfd)).is_ok(), "NFD after creating NFC");
+        let nfc = "na\u{ef}ve";
+        let nfd = "nai\u{308}ve";
+        errno(fs::metadata(mp.join(nfc)), Errno::NOENT);
+        fs::write(mp.join(nfd), b"3").unwrap();
+        assert!(fs::metadata(mp.join(nfc)).is_ok(), "NFC after creating NFD");
+    });
+    v.finish();
+}
+
+/// A name looked up and found, then deleted under another spelling, is gone
+/// at once for every spelling (plan R2).
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn spelling_deleted_under_another_case_is_gone_at_once() {
+    let Some(v) = Vol::new() else { return };
+    let mp = v.mp.clone();
+    guarded("spelling 2", SHORT, move || {
+        fs::write(mp.join("foo"), b"1").unwrap();
+        assert!(fs::metadata(mp.join("foo")).is_ok());
+        fs::remove_file(mp.join("FOO")).unwrap();
+        errno(fs::metadata(mp.join("foo")), Errno::NOENT);
+        errno(fs::metadata(mp.join("FOO")), Errno::NOENT);
+        assert!(listing(&mp).is_empty(), "{:?}", listing(&mp));
+    });
+    v.finish();
+}
+
+/// A case-only or normalization-only rename: macOS stores the new spelling,
+/// on Linux the kernel skips it and the old one stays (D12). Either way
+/// every spelling still finds the one entry.
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn spelling_case_only_and_normalization_only_renames_follow_the_os() {
+    let Some(v) = Vol::new() else { return };
+    let mp = v.mp.clone();
+    guarded("spelling 3", SHORT, move || {
+        for (from, to) in [("foo", "Foo"), ("caf\u{e9}", "cafe\u{301}")] {
+            fs::write(mp.join(from), b"1").unwrap();
+            assert!(fs::metadata(mp.join(from)).is_ok());
+            fs::rename(mp.join(from), mp.join(to)).unwrap();
+            assert!(fs::metadata(mp.join(from)).is_ok(), "{from:?} after rename");
+            assert!(fs::metadata(mp.join(to)).is_ok(), "{to:?} after rename");
+            assert_eq!(
+                listing(&mp),
+                [os::case_only_rename_result(from, to)],
+                "{from:?} -> {to:?}"
+            );
+            fs::remove_file(mp.join(from)).unwrap();
+            assert!(listing(&mp).is_empty());
+        }
+    });
+    v.finish();
+}
+
+/// Renaming through a temporary name changes the spelling on both OSes: the
+/// documented way to do it on Linux (D12).
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn spelling_changes_through_a_temporary_name() {
+    let Some(v) = Vol::new() else { return };
+    let mp = v.mp.clone();
+    guarded("spelling 4", SHORT, move || {
+        fs::write(mp.join("foo"), b"1").unwrap();
+        assert!(fs::metadata(mp.join("foo")).is_ok());
+        fs::rename(mp.join("foo"), mp.join("tmp-x")).unwrap();
+        fs::rename(mp.join("tmp-x"), mp.join("Foo")).unwrap();
+        assert_eq!(listing(&mp), ["Foo"]);
+        assert_eq!(read_all(&mp.join("foo")), b"1");
+    });
+    v.finish();
+}
+
+/// On a case-sensitive image two spellings of a name are two files, and both
+/// are found and listed at once.
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn spelling_case_sensitive_image_keeps_two_files() {
+    let Some(v) = Vol::with(&["--case-sensitive"], &[]) else {
+        return;
+    };
+    let mp = v.mp.clone();
+    guarded("spelling 5", SHORT, move || {
+        errno(fs::metadata(mp.join("Foo")), Errno::NOENT);
+        fs::write(mp.join("foo"), b"lower").unwrap();
+        errno(fs::metadata(mp.join("Foo")), Errno::NOENT);
+        fs::write(mp.join("Foo"), b"upper").unwrap();
+        assert_eq!(read_all(&mp.join("foo")), b"lower");
+        assert_eq!(read_all(&mp.join("Foo")), b"upper");
+        let mut got = listing(&mp);
+        got.sort();
+        assert_eq!(got, ["Foo", "foo"]);
+    });
+    v.finish();
+}
+
 // ------------------------------------------------------- (9) bulk directories
 
 #[test]
@@ -1361,6 +1515,8 @@ fn hundred_mebibytes_round_trip() {
 
 // --------------------------------------------- (11) fsync, (13) statfs, locks
 
+// only-on: macos: F_FULLFSYNC exists only on macOS
+#[cfg(target_vendor = "apple")]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn fsync_and_fullfsync_return_success() {

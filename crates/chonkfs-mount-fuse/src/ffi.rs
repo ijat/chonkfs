@@ -28,6 +28,7 @@ use crate::abi::{
     self, CkAttrReply, CkCtx, CkEntry, CkSetAttr, CkStatfs, XattrAction, attr_out, entry_out,
 };
 use crate::errno::{errno, unlink_errno};
+use crate::os;
 use crate::session::Session;
 
 /// `ck_dir_add_fn` from the header.
@@ -176,7 +177,11 @@ fn fh(raw: u64) -> Option<Fh> {
 }
 
 fn entry(s: &Session, e: &chonkfs_vfs::Entry, out: *mut CkEntry) -> CkResult {
-    let reply = entry_out(e, s.attr_timeout, s.entry_timeout);
+    let reply = entry_out(
+        e,
+        s.attr_timeout,
+        os::entry_timeout(s.entry_timeout, s.case_insensitive),
+    );
     // SAFETY: `out` is the caller's writable `struct ck_entry` (module contract).
     let put_ok = unsafe { put(out, reply) };
     if put_ok.is_err() {

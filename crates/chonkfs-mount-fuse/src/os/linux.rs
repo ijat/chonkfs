@@ -9,6 +9,7 @@
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use chonkfs_vfs::MountOptions;
 
@@ -40,6 +41,19 @@ pub(crate) const MOUNT_FAILED: (&str, &str) = (
 /// the volume is called (plan D2).
 pub(crate) fn mount_options(_opts: &MountOptions) -> Vec<String> {
     vec![OPTIONS.to_owned()]
+}
+
+/// How long the kernel may cache a name lookup (plan D9). The kernel keeps
+/// one cached name per spelling, so on a case- or normalization-insensitive
+/// volume deleting or replacing `FOO` would leave `foo` visible until the
+/// entry timed out; those volumes ask for no name caching at all. Attributes
+/// keep their timeout, and a case-sensitive volume keeps `requested`.
+pub(crate) fn entry_timeout(requested: Duration, case_insensitive: bool) -> Duration {
+    if case_insensitive {
+        Duration::ZERO
+    } else {
+        requested
+    }
 }
 
 /// Linux has a real `REMOVEXATTR`: an empty value is a value.
@@ -175,6 +189,13 @@ mod tests {
             str::to_owned,
         );
         assert_eq!(got, UnmountOutcome::Failed("exit status: 1".into()));
+    }
+
+    #[test]
+    fn insensitive_volumes_get_no_name_caching() {
+        let one = Duration::from_secs(1);
+        assert_eq!(entry_timeout(one, true), Duration::ZERO);
+        assert_eq!(entry_timeout(one, false), one);
     }
 
     const TABLE: &[u8] = b"\
