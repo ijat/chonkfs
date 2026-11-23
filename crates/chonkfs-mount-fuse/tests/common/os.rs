@@ -1,51 +1,39 @@
-//! What the in-process mount tests expect per OS (plan D10, C3): the unmount
-//! tool, errno values (from rustix, never literals) and xattr behaviour.
+//! What the in-process mount tests expect per OS (plan D10, C3): how to
+//! unmount, errno values (from rustix, never literals) and xattr behaviour.
 //! The tests themselves stay OS-neutral and read these.
 
 use std::path::Path;
+#[cfg(target_vendor = "apple")]
 use std::process::{Command, Stdio};
+#[cfg(target_vendor = "apple")]
 use std::thread;
+#[cfg(target_vendor = "apple")]
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+use chonkfs_mount_fuse::FuseBackend;
+#[cfg(target_os = "linux")]
+use chonkfs_vfs::{ServingBackend, UnmountOutcome};
 use rustix::io::Errno;
 
 /// Longest wait for one run of the unmount tool (the smoke suite's bound,
 /// as before the port).
+#[cfg(target_vendor = "apple")]
 const BOUND: Duration = Duration::from_secs(15);
+#[cfg(target_vendor = "apple")]
 const POLL: Duration = Duration::from_millis(50);
 
-/// The unmount command for `mnt`: macOS `/sbin/umount [-f]`; Linux
-/// `fusermount3 -u [-z]` (a lazy detach when forced, plan D6).
+/// Unmounts `mnt` with `/sbin/umount [-f]` and a bounded wait; whether it
+/// succeeded. On timeout the tool is abandoned (never waited for or killed)
+/// and reported. Never panics (used from `Drop`).
 #[cfg(target_vendor = "apple")]
-fn unmount_command(mnt: &Path, force: bool) -> Command {
+pub fn unmount(mnt: &Path, force: bool) -> bool {
     let mut cmd = Command::new("/sbin/umount");
     if force {
         cmd.arg("-f");
     }
-    cmd.arg(mnt);
-    cmd
-}
-
-#[cfg(target_os = "linux")]
-fn unmount_command(mnt: &Path, force: bool) -> Command {
-    let tool = ["/usr/bin/fusermount3", "/bin/fusermount3"]
-        .into_iter()
-        .find(|p| Path::new(p).exists())
-        .unwrap_or("/usr/bin/fusermount3");
-    let mut cmd = Command::new(tool);
-    cmd.arg("-u");
-    if force {
-        cmd.arg("-z");
-    }
-    cmd.arg("--").arg(mnt);
-    cmd
-}
-
-/// Unmounts `mnt` with a bounded wait; whether it succeeded. On timeout the
-/// tool is abandoned (never waited for or killed) and reported. Never
-/// panics (used from `Drop`).
-pub fn unmount(mnt: &Path, force: bool) -> bool {
-    let Ok(mut child) = unmount_command(mnt, force)
+    let Ok(mut child) = cmd
+        .arg(mnt)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()
@@ -65,6 +53,29 @@ pub fn unmount(mnt: &Path, force: bool) -> bool {
                 );
                 return false;
             }
+        }
+    }
+}
+
+/// Unmounts `mnt` the way `chonkfs eject` does: `fusermount3 -u [-z]` (a
+/// lazy detach when forced, plan D6), bounded by `UNMOUNT_TIMEOUT` and
+/// retried while a desktop's transient path walk keeps it busy (F7), so a
+/// gvfsd-trash scan can't fail a test. Whether it succeeded; a stuck tool
+/// is abandoned and reported. Never panics (used from `Drop`).
+#[cfg(target_os = "linux")]
+pub fn unmount(mnt: &Path, force: bool) -> bool {
+    match FuseBackend.unmount(mnt, force) {
+        UnmountOutcome::Done => true,
+        UnmountOutcome::Stuck { pid } => {
+            eprintln!(
+                "WEDGED? unmount of {} (pid {pid}) didn't return; stop and report",
+                mnt.display()
+            );
+            false
+        }
+        other => {
+            eprintln!("unmount of {}: {other:?}", mnt.display());
+            false
         }
     }
 }
