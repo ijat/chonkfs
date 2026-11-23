@@ -1,0 +1,127 @@
+//! macOS: FUSE through macFUSE's FSKit backend, volumes under `/Volumes`.
+//! Also compiled on other non-Linux Unix targets, which only build the stub
+//! adapter.
+
+use std::fs::Metadata;
+use std::path::Path;
+
+use chonkfs_mount_fuse::FuseBackend;
+use chonkfs_vfs::{MountBackend, MountError, MountOptions, SystemBackend};
+
+/// "No such attribute": `ENOATTR` on the BSDs.
+pub(crate) const NO_ATTRIBUTE: rustix::io::Errno = rustix::io::Errno::NOATTR;
+
+/// Every backend, in the order `--help` lists them.
+pub(crate) const BACKENDS: &[MountBackend] = &[
+    MountBackend::Serving(&FuseBackend),
+    MountBackend::System(&FskitBackend),
+];
+
+/// What `chonkfs mount --help` says about `fsync` (a sentence).
+pub(crate) const MOUNT_FSYNC_HELP: &str = "`fsync` doesn't force a commit (macOS's FSKit backend doesn't pass it on); use `chonkfs eject`, or mount with `--sync`, when data must be on disk now.";
+
+/// Help of the mount point argument.
+pub(crate) const MOUNTPOINT_HELP: &str =
+    "Existing directory to mount on (default: /Volumes/<image name>)";
+
+/// Help of `--log-file`.
+pub(crate) const LOG_FILE_HELP: &str =
+    "Log file of a background mount (default: ~/Library/Logs/chonkfs/<image name>.log)";
+
+/// Whether the system creates a missing mount point directly under `parent`
+/// by itself: macFUSE does under `/Volumes` (plan D14 rev1).
+pub(crate) fn system_creates_mountpoint_in(parent: &Path) -> bool {
+    parent == Path::new("/Volumes")
+}
+
+/// What `eject` adds when a mount's daemon is gone: macOS may keep listing
+/// the mount point.
+pub(crate) fn gone_mount_note(mountpoint: &Path) -> String {
+    format!(
+        "macOS may still list {mp} and hang programs that open it, which chonkfs can't clear \
+         (see the docs on stuck mounts)",
+        mp = mountpoint.display()
+    )
+}
+
+/// `UF_COMPRESSED`: the file's data is in APFS/HFS+ transparent compression
+/// (`decmpfs`). Reading it returns the plain bytes, which is what is
+/// imported, so the flag would claim a compression that isn't there.
+#[cfg(target_os = "macos")]
+const UF_COMPRESSED: u32 = 0x20;
+
+/// The user-settable half of the BSD flags. The system half (`SF_*`) needs
+/// root on the host, so a copy through a mount by the user drops it too.
+#[cfg(target_os = "macos")]
+const USER_FLAGS: u32 = 0x0000_ffff;
+
+/// The BSD flags to carry over: the user half, without `UF_COMPRESSED`.
+#[cfg(target_os = "macos")]
+pub(crate) fn bsd_flags(meta: &Metadata) -> u32 {
+    use std::os::macos::fs::MetadataExt as _;
+    meta.st_flags() & USER_FLAGS & !UF_COMPRESSED
+}
+
+/// The BSD flags to carry over: other systems have none in `stat`.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn bsd_flags(_meta: &Metadata) -> u32 {
+    0
+}
+
+/// An own FSKit extension (DESIGN.md §3 → Native FSKit). Not built: signing
+/// an extension with the FSKit entitlement takes a paid Apple Developer
+/// Program membership, so this entry only says why it can't mount.
+struct FskitBackend;
+
+impl FskitBackend {
+    fn unavailable() -> MountError {
+        MountError::Unavailable {
+            reason: "chonkfs has no FSKit extension yet (signing one needs a paid Apple \
+                     Developer Program membership); use the default backend, fuse"
+                .into(),
+        }
+    }
+}
+
+impl SystemBackend for FskitBackend {
+    fn name(&self) -> &'static str {
+        "fskit"
+    }
+
+    fn check_available(&self) -> Result<(), MountError> {
+        Err(Self::unavailable())
+    }
+
+    fn mount(&self, _image: &Path, _opts: &MountOptions) -> Result<(), MountError> {
+        Err(Self::unavailable())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fskit_explains_why_it_is_unavailable() {
+        let err = FskitBackend.check_available().unwrap_err();
+        assert!(
+            err.to_string().contains("paid Apple Developer Program"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn volumes_creates_its_mount_points() {
+        assert!(system_creates_mountpoint_in(Path::new("/Volumes")));
+        assert!(!system_creates_mountpoint_in(Path::new("/tmp")));
+    }
+
+    #[test]
+    fn the_gone_note_names_the_mount_point() {
+        let note = gone_mount_note(Path::new("/Volumes/x"));
+        assert!(
+            note.starts_with("macOS may still list /Volumes/x"),
+            "{note}"
+        );
+    }
+}

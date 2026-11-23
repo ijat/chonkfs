@@ -46,9 +46,9 @@ pub(crate) fn run(target: &Path, force: bool, timeout: Duration) -> Result<u8> {
             entry.remove()?;
             bail!(
                 "the chonkfs daemon for {mp} is gone (pid {pid}); the image is consistent as of \
-                 its last commit (`chonkfs check {image}`); macOS may still list {mp} and hang \
-                 programs that open it, which chonkfs can't clear (see the docs on stuck mounts)",
+                 its last commit (`chonkfs check {image}`); {note}",
                 mp = entry.mountpoint.display(),
+                note = crate::platform::gone_mount_note(&entry.mountpoint),
                 pid = entry.pid,
                 image = entry.image.display(),
             )

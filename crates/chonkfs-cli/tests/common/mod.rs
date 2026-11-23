@@ -211,7 +211,7 @@ impl Env {
     }
 
     pub fn registry_dir(&self) -> PathBuf {
-        self.home.join("Library/Application Support/chonkfs/mounts")
+        chonkfs_registry::entry::dir_in(&self.home)
     }
 
     pub fn registry_entries(&self) -> Vec<PathBuf> {
@@ -225,14 +225,19 @@ impl Env {
     }
 
     pub fn log(&self, stem: &str) -> String {
-        fs::read_to_string(self.home.join(format!("Library/Logs/chonkfs/{stem}.log")))
-            .unwrap_or_default()
+        fs::read_to_string(
+            chonkfs_registry::entry::logs_dir_in(&self.home).join(format!("{stem}.log")),
+        )
+        .unwrap_or_default()
     }
 
     /// The binary with this env's `HOME`.
     pub fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_chonkfs"));
-        cmd.env("HOME", &self.home).env_remove("CHONKFS_LOG");
+        // `XDG_STATE_HOME` would move the registry out of the temp HOME on Linux.
+        cmd.env("HOME", &self.home)
+            .env_remove("CHONKFS_LOG")
+            .env_remove("XDG_STATE_HOME");
         cmd
     }
 
@@ -398,7 +403,7 @@ impl Drop for Env {
             }
         }
         if thread::panicking() {
-            for entry in fs::read_dir(self.home.join("Library/Logs/chonkfs"))
+            for entry in fs::read_dir(chonkfs_registry::entry::logs_dir_in(&self.home))
                 .into_iter()
                 .flatten()
                 .flatten()

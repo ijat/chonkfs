@@ -1,5 +1,5 @@
-//! The mount registry: one small `key=value` file per running mount in
-//! `~/Library/Application Support/chonkfs/mounts/`, so `eject` can find the
+//! The mount registry: one small `key=value` file per running mount in the
+//! user's chonkfs state directory ([`dir`]), so `eject` can find the
 //! daemon of a mount point or image without asking the system's mount table
 //! (which can hang on a mount whose daemon died, plan C-DEADMOUNT).
 //!
@@ -19,7 +19,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use rustix::io::Errno;
 use rustix::process::{Pid, test_kill_process};
 
-use crate::{Error, kv};
+use crate::{Error, kv, platform};
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -272,26 +272,29 @@ fn wait_released_at(path: &Path, deadline: Instant, poll: std::time::Duration) -
     }
 }
 
-/// `<home>/Library/Application Support/chonkfs/mounts`.
+/// The directory of registered mounts under `home`; where it is depends on
+/// the operating system (`platform`).
 #[must_use]
 pub fn dir_in(home: &Path) -> PathBuf {
-    home.join("Library/Application Support/chonkfs/mounts")
+    platform::mounts_dir_in(home)
 }
 
-/// [`dir_in`] the user's `HOME`.
+/// The directory of registered mounts for the user's `HOME` (on Linux
+/// `XDG_STATE_HOME` too, when it is an absolute path).
 pub fn dir() -> Result<PathBuf> {
-    Ok(dir_in(&home()?))
+    Ok(platform::mounts_dir(&home()?))
 }
 
-/// `<home>/Library/Logs/chonkfs`, where background mounts log.
+/// The directory where background mounts log, under `home`.
 #[must_use]
 pub fn logs_dir_in(home: &Path) -> PathBuf {
-    home.join("Library/Logs/chonkfs")
+    platform::logs_dir_in(home)
 }
 
-/// [`logs_dir_in`] the user's `HOME`.
+/// The directory where background mounts log, for the user's `HOME` (and
+/// `XDG_STATE_HOME`, as [`dir`]).
 pub fn logs_dir() -> Result<PathBuf> {
-    Ok(logs_dir_in(&home()?))
+    Ok(platform::logs_dir(&home()?))
 }
 
 fn home() -> Result<PathBuf> {
@@ -661,11 +664,10 @@ mod tests {
 
     #[test]
     fn directories_hang_off_home() {
+        // The exact places per OS are pinned in `platform`'s tests.
         let home = Path::new("/h");
-        assert_eq!(
-            dir_in(home),
-            Path::new("/h/Library/Application Support/chonkfs/mounts")
-        );
-        assert_eq!(logs_dir_in(home), Path::new("/h/Library/Logs/chonkfs"));
+        assert!(dir_in(home).starts_with(home) && dir_in(home).ends_with("mounts"));
+        assert!(logs_dir_in(home).starts_with(home));
+        assert_ne!(dir_in(home), logs_dir_in(home));
     }
 }
