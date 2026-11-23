@@ -12,7 +12,7 @@
 
 > [!WARNING]
 > **chonkfs is early in development; v0.4.0 is a pre-release, not for data you can't lose.** You can
-> create an image, mount it read-write through macFUSE, use it like a folder (git, builds and `fsx`
+> create an image, mount it read-write through macFUSE (macOS) or libfuse3 (Linux x86_64), use it like a folder (git, builds and `fsx`
 > run inside it) and eject it, with crash-safe commits. Files are compressed, packed and
 > deduplicated by "squeeze" (background while mounted, or `chonkfs squeeze` on an unmounted image).
 > chonkfs is far slower than APFS on metadata-heavy work (see [Performance](#performance-today)). Compression numbers below are measurements only where they
@@ -49,8 +49,9 @@ Rough expectation for a typical 200 GB dev folder: about **half the size**. That
 
 ## Requirements
 
-- macOS 27 or later, Apple Silicon (Linux and Windows adapters come later; the core is OS-neutral).
-- [macFUSE](https://macfuse.github.io/) 5.x with its **FSKit backend** enabled. No kernel extension and no reboot. Enable it in *System Settings → General → Login Items & Extensions → By Category → File System Extensions*.
+- **macOS:** macOS 27 or later, Apple Silicon. [macFUSE](https://macfuse.github.io/) 5.x with its **FSKit backend** enabled (5.5.0 is installed on the development Mac; 5.4.0 was the first tested). No kernel extension and no reboot. Enable it in *System Settings → General → Login Items & Extensions → By Category → File System Extensions*.
+- **Linux:** x86_64 with libfuse3 3.17 or newer (the `fuse3` package, which provides `fusermount3`) and `/dev/fuse`; building also needs `pkg-config` and the libfuse3 headers (`libfuse3-dev`). Built and run on Debian 13 (kernel 6.12, libfuse 3.17.2); other distributions, older libfuse and other CPUs are untested. See *Linux* below.
+- A Windows adapter comes later; the core is OS-neutral.
 
 ## Roadmap
 
@@ -61,7 +62,8 @@ Rough expectation for a typical 200 GB dev folder: about **half the size**. That
 5. Sync-friendly split images: ~512 MB slices so Syncthing/Dropbox only rescan and send what changed (on hold)
 6. ~~Safety: fuzzing and the preflight, recovery data written and checked (0.4.0), repair with `scrub`, read-path self-heal, `rollback`~~ ✅ (the benchmark of the recovery cost is still to do)
 7. ~~`chonkfs.app`: double-click mounting and a menu bar item~~ ✅ (see *Using the App*)
-8. Later: encryption, snapshots, JPEG/zip recompression, NFS add-on, parity across slices, Linux, Windows
+8. ~~Linux x86_64 (libfuse3), from the same sources~~ ✅ (see *Linux*)
+9. Later: encryption, snapshots, JPEG/zip recompression, NFS add-on, parity across slices, Windows
 
 ## Using the App
 
@@ -86,13 +88,13 @@ apps/macos/bundle.sh --uninstall # unregisters and deletes that copy and the log
 ## Building and using
 
 ```sh
-cargo build --release          # binary: target/release/chonkfs (needs macFUSE's headers to build the mount support)
+cargo build --release          # binary: target/release/chonkfs (needs macFUSE's headers, or libfuse3's on Linux, to build the mount support)
 chonkfs create work.chonk      # new empty image
 chonkfs import work.chonk ~/src/app   # unmounted: copy a folder in as /app, without going through a mount (optional DEST folder)
-chonkfs mount work.chonk       # mounts at /Volumes/work; or: chonkfs mount work.chonk ~/some/empty/dir
+chonkfs mount work.chonk       # macOS: mounts at /Volumes/work; or: chonkfs mount work.chonk ~/some/empty/dir (Linux: the directory is required)
 chonkfs status                 # what each mounted volume is doing: size, background squeeze, totals
 chonkfs info work.chonk        # what an image is: uuid, features, versions, and its contents against its size (never mounts it)
-chonkfs eject /Volumes/work    # unmount and wait until the image is closed
+chonkfs eject /Volumes/work    # unmount and wait until the image is closed (Linux: the mount point you gave)
 chonkfs check work.chonk       # verify headers, every metadata copy, allocator, database, file system
 chonkfs squeeze work.chonk     # unmounted: compress, pack and deduplicate everything now (--threads N)
 chonkfs squeeze --compact work.chonk   # ...and shrink the file to its live data; keeps only the newest rollback slot
@@ -102,7 +104,7 @@ chonkfs rollback work.chonk    # list the older commits the image keeps; `rollba
 chonkfs mount work.chonk --rollback 2   # look at the image as it was 2 commits ago, read-only, changing nothing
 ```
 
-`chonkfs mount` runs in the background and prints `mounted …` once the volume is live; `--foreground` serves in the terminal (Ctrl-C unmounts), `--readonly` refuses all changes, `--sync` makes every change durable before it returns (much slower), `--no-squeeze` turns off background squeeze. Logs go to `~/Library/Logs/chonkfs/`. Its exit status is 0 when mounted, 2 when it was refused or failed, and 3 when it couldn't confirm the outcome (the volume wasn't ready in time, or the serving process vanished or reported an error and kept running): the mount may still be starting or stuck, so don't retry it; the message names the log. `chonkfs info IMAGE` shows an unmounted image's uuid, features, the versions that created and last wrote it, the number of files and their total size against the image's size; it opens the image read-only in a child process after the same crash screen as `check` (exit 1 with a PROBLEM line if the metadata crashes it). For a mounted image it reads the daemon's status file instead and never touches the image or the mount point.
+`chonkfs mount` runs in the background and prints `mounted …` once the volume is live; `--foreground` serves in the terminal (Ctrl-C unmounts), `--readonly` refuses all changes, `--sync` makes every change durable before it returns (much slower), `--no-squeeze` turns off background squeeze. Logs go to `~/Library/Logs/chonkfs/` (Linux: `$XDG_STATE_HOME/chonkfs/logs`, by default `~/.local/state/chonkfs/logs`). Its exit status is 0 when mounted, 2 when it was refused or failed, and 3 when it couldn't confirm the outcome (the volume wasn't ready in time, or the serving process vanished or reported an error and kept running): the mount may still be starting or stuck, so don't retry it; the message names the log. `chonkfs info IMAGE` shows an unmounted image's uuid, features, the versions that created and last wrote it, the number of files and their total size against the image's size; it opens the image read-only in a child process after the same crash screen as `check` (exit 1 with a PROBLEM line if the metadata crashes it). For a mounted image it reads the daemon's status file instead and never touches the image or the mount point.
 
 `chonkfs import IMAGE SOURCE [DEST]` copies a file or folder into an unmounted image as `DEST/<name>` (default `/`), like `cp -R` into the mounted volume would, but straight into the image instead of one FSKit round trip at a time: contents (zero blocks stay holes), permissions, owner, times, user flags, extended attributes, symlinks, hard links, fifos and device nodes. The name must be free; a refusal leaves the image untouched. Items it can't copy (unreadable, sockets, a name the image can't hold) are skipped with a warning and exit status 1. It commits every few seconds while it runs, so if it stops on an error, what it copied so far stays. The data lands unsqueezed; run `chonkfs squeeze` afterwards to compress it now.
 
@@ -120,19 +122,34 @@ Space comes back in steps: deleting or squeezing frees the old data only once th
 
 ### When your data reaches the disk
 
-chonkfs commits about 1 s after activity stops, at least every 5 s while busy, and on eject. A crash or power loss rolls the volume back to its last commit: consistent and in order, but later changes are lost. `fsync`/`F_FULLFSYNC` succeed without forcing a commit, because macOS's FSKit backend doesn't pass them to FUSE file systems. Use `chonkfs eject` (or mount with `--sync`, slower) when data must be on disk now.
+chonkfs commits about 1 s after activity stops, at least every 5 s while busy, and on eject. A crash or power loss rolls the volume back to its last commit: consistent and in order, but later changes are lost. **On macOS**, `fsync`/`F_FULLFSYNC` succeed without forcing a commit, because macOS's FSKit backend doesn't pass them to FUSE file systems. Use `chonkfs eject` (or mount with `--sync`, slower) when data must be on disk now. **On Linux**, an application's `fsync`, `fdatasync` and directory `fsync` are delivered and each one commits before it returns, so a program that syncs often is as slow as one commit per call; `chonkfs eject` and `--sync` work as above.
 
 ### Known limits on macOS
 
 - `renamex_np(RENAME_SWAP)` and `exchangedata` act as a plain rename (macFUSE 5.4 doesn't tell the file system which one was asked for).
 - File permission bits are advisory: FSKit doesn't enforce them (even for the owner), so don't rely on them to keep other local users out. Whether other users can reach a mount at all was not tested. Ownership is stored. The mount is `nosuid,nodev`.
-- Extended attribute values above 64 KiB are refused (large resource forks may fail to copy). Setting an xattr to an empty value with plain `setxattr` removes it; removing a missing attribute succeeds.
+- Extended attribute values above 64 KiB are refused (large resource forks may fail to copy). Setting an xattr to an empty value with plain `setxattr` removes it. Removing a missing attribute fails with `ENOATTR` (macFUSE 5.5.0 sends a real remove; 5.4.0 let it succeed).
 - `ctime` right after `setxattr` can look stale until the volume is remounted (FSKit re-reads attributes only after its own changes).
+- Rust's `remove_dir_all` (and so `cargo clean`) can fail with "Directory not empty" on a very large folder: after a `cargo build` of this repository inside a volume, one file was left in a folder of 3,593 entries, while `rm -rf` removed everything. chonkfs serves the whole listing; the loss is between macFUSE's FSKit backend and Rust, and is still to be investigated.
 - `flock`/`fcntl` locks work between processes on the same Mac (the kernel handles them); they aren't visible inside the image.
+
+### Linux
+
+`chonkfs` on Linux is the same program, built from the same sources, with the same images: an image made on a Mac mounts on Linux and the reverse, unchanged (checked in both directions, file names, contents, links and attributes included). What differs:
+
+- **Mount point.** It is required and must be an existing empty directory: `chonkfs mount work.chonk ~/work` (there is no default place like `/Volumes`; without one, `mount` refuses before it starts). The mount belongs to your user: other users, including `sudo`, can't read it (chonkfs never passes `allow_other`), and file permission bits are advisory, as on macOS (`chmod 000` does not stop the owner).
+- **Where chonkfs keeps its state.** The list of running mounts is `$XDG_STATE_HOME/chonkfs/mounts` and the logs `$XDG_STATE_HOME/chonkfs/logs`; `XDG_STATE_HOME` counts only if it is set, not empty and an absolute path, otherwise `~/.local/state` is used.
+- **`fsync` is a commit.** See *When your data reaches the disk*.
+- **`chonkfs eject --force` is a lazy detach** (`fusermount3 -u -z`): the mount point is released at once and files that are still open keep working until they are closed; the daemon exits then. `eject --force` waits for that up to `--timeout`, and if a program keeps a file open it says it couldn't confirm the unmount (exit 2). A plain `chonkfs eject` on a busy mount says so and leaves it.
+- **Case-insensitive volumes** (the default; `create --case-sensitive` for the other kind). A rename that only changes letter case or Unicode normalization (`foo` → `Foo`) does nothing on Linux: the kernel treats both names as the same file and never asks chonkfs, so the command succeeds and the name stays as it was. Rename through a temporary name instead: `mv foo tmp && mv tmp Foo`. To avoid stale names, a case-insensitive volume turns off the kernel's cache of names on Linux (attributes keep their 1 s cache), so every lookup of a name reaches chonkfs again (the cost is not measured).
+- **Birth time.** Files report no creation time (`created()`) on Linux: FUSE has no field for it.
+- **Extended attributes.** Every name stored in an image is listed, `com.apple.*` names from a Mac image included (`getfattr -d` shows only `user.*` unless you pass `-m -`; `cp -a` and `rsync -aX` carry `user.*`). Linux refuses `user.*` attributes on symlinks. Setting an empty value without flags stores an empty value, and removing a missing attribute fails with `ENODATA`.
+- **If a mount gets stuck.** libfuse's `auto_unmount` makes a `fusermount3` watcher remove the mount once the daemon is gone. In the one test of that (the daemon killed with SIGKILL, once, on Debian 13), the mount was gone after 50 ms and `chonkfs eject` said the daemon was gone and cleared its record, the image checked clean and remounted with its last commit. Still, stop a volume with `chonkfs eject` (or SIGTERM / Ctrl-C), never `kill -9`; if a mount is somehow left behind, `fusermount3 -u <mount point>` removes it, and a mount that doesn't answer is not something to retry.
+- **Not covered:** other distributions and older libfuse than 3.17 (untested), ARM Linux, containers without `/dev/fuse`, and running as root.
 
 ### Images from other people
 
-A downloaded image carries macOS's quarantine (`com.apple.quarantine`). chonkfs passes it on: every file and folder in the mounted volume reports the image's quarantine, whatever quarantine the image itself stores for it (the image's author controls those), so Gatekeeper checks apps and scripts from the image just as it would for a quarantined disk image (checked on macOS 27: an unsigned app inside a quarantined image is blocked). A quarantine set on an item through the volume (Gatekeeper does this after "Open Anyway"; browsers and Archive Utility do it for downloads saved there) is what the item reports until the volume is ejected. It is also stored in the image, but ignored there while the image is quarantined; once you trust the image, its items show the quarantine they were given, as on APFS. Removing a quarantine through the volume only lasts until eject and doesn't change what the image stores. `xattr -d com.apple.quarantine` on an item inside can't remove the inherited value; remove it from the image file itself (`xattr -d com.apple.quarantine work.chonk`) and remount if you trust the image. Damaged or hostile images make reads fail with an I/O error instead of hanging the volume: per read, chonkfs never loads much more stored data than was asked for.
+A downloaded image carries macOS's quarantine (`com.apple.quarantine`). chonkfs passes it on: every file and folder in the mounted volume reports the image's quarantine, whatever quarantine the image itself stores for it (the image's author controls those), so Gatekeeper checks apps and scripts from the image just as it would for a quarantined disk image (checked on macOS 27: an unsigned app inside a quarantined image is blocked). A quarantine set on an item through the volume (Gatekeeper does this after "Open Anyway"; browsers and Archive Utility do it for downloads saved there) is what the item reports until the volume is ejected. It is also stored in the image, but ignored there while the image is quarantined; once you trust the image, its items show the quarantine they were given, as on APFS. Removing a quarantine through the volume only lasts until eject and doesn't change what the image stores. `xattr -d com.apple.quarantine` on an item inside can't remove the inherited value (with macFUSE 5.5.0 it fails with `ENOATTR`, and nothing is recorded); remove it from the image file itself (`xattr -d com.apple.quarantine work.chonk`) and remount if you trust the image. On Linux this does not apply: there is no quarantine, and an image's `com.apple.quarantine` attribute is not read. Damaged or hostile images make reads fail with an I/O error instead of hanging the volume: per read, chonkfs never loads much more stored data than was asked for.
 
 ### If a mount gets stuck
 
