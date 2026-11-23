@@ -1,0 +1,35 @@
+# r5-winfsp
+
+Question: can chonkfs serve its core through WinFsp (roadmap D1)? Probe table, one row per
+question: instrument and raw result. Rows are added by the steps of milestone M2; this file
+holds step 1's rows (no mount needed). The WinFsp rows and the verdict follow in steps 2 and 3.
+
+Machine: the Windows test VM, Windows 11 Pro 10.0.26200, NTFS C:, rustc/cargo 1.92.0
+(`x86_64-pc-windows-msvc`). Source: the branch tree synced to `<build dir>\src`
+(`git ls-files` tar, 2026-11-24).
+
+## Probe table
+
+| # | Question | Answer | Evidence |
+|---|---|---|---|
+| C1 | Do `chonkfs-meta` and `chonkfs-core` (lib) compile on Windows as they are? | **Yes, zero errors, no source change.** Only dead-code warnings: `chonkfs-store` `FileBacking.file` never read (`backing.rs:98`) and `platform::durable_sync` unused (`platform.rs:19`), `chonkfs-core` `Memo::len` unused (`squeeze/memo.rs:59`). All of them are because the unix `FileBacking` is `cfg(unix)`. | `cargo check --locked -p chonkfs-meta -p chonkfs-core` in `<build dir>\src`: exit 0, "Finished dev profile in 55.78s". |
+| C2 | Do their tests compile on Windows as they are? | **`chonkfs-meta` tests: yes. `chonkfs-core` tests: all but two integration targets, which use unix-only test code (no product source).** `tests/totals.rs:86,111` and `tests/process_crash.rs:211,292,311,600`: E0277 `FileBacking: Backing` (the file backing is `cfg(unix)`); `process_crash.rs:27`: E0433 `std::os::unix` (`ExitStatusExt`); `process_crash.rs:235` (x3), `:435` (x3): E0433 `rustix::process` missing; `process_crash.rs:361`: E0599 `ExitStatus::signal`. 14 errors in all, class: test harness uses the unix file backing and unix process APIs. Needs a Windows `Backing` (D2) and `cfg`-gated process helpers in M3. | `cargo check --locked --keep-going -p chonkfs-meta -p chonkfs-core --tests`: exit 101; `^error` lines (sort | uniq -c): 6x E0277, 7x E0433 (6 `rustix::process`, 1 `os::unix`), 1x E0599, plus "could not compile chonkfs-core (test totals)" (2 errors) and "(test process_crash)" (12 errors). Without `--keep-going` cargo stops at the first target (`totals`). |
+| L-A | Option A (today's protocol: exclusive `LockFileEx` on the whole entry file): can a reader read a live entry and tell alive from gone? | **No: re-confirms P3.** While the holder lives the reader's read fails with os error 33 (`ERROR_LOCK_VIOLATION`); the shared try-lock is blocked, so liveness is known but the entry is unreadable (`AliveUnreadable`). After a normal exit: Gone. After TerminateProcess: Gone in min 0.859 / median 1.066 / max 2.046 ms (20/20, 0 timeouts). Temp-then-rename into place while holding the lock works. A cleaner's `remove_file` of the entry succeeds while the holder is alive and when dead (the holder keeps its lock on an unlinked file; a probe then sees the entry missing = Gone). | `lockprobe run <scratch>\lp A` (probes in separate processes; case 3 polls in-process). Case 1: `verdict=AliveUnreadable read=err33 lock=blocked` (twice). Case 2: `verdict=Gone read=ok lock=acquired`. Case 3 summary: `trials=20 gone=20 timeouts=0 not-alive-before-kill=0 min=0.859 ms median=1.066 ms max=2.046 ms`. Case 4: `read=err33 lock=blocked`. Case 5a: `remove ok, exists_after=false`, probe `Gone read=missing lock=entry-missing`; 5b: `remove ok`. |
+| L-B | Option B (exclusive lock on one byte at offset 2^62 of the entry file, probed by a shared fail-immediately lock on that byte): same question. | **Yes.** Reader reads the entry equal to what the holder wrote and sees the byte locked: `Alive`. Normal exit: Gone. TerminateProcess: Gone in min 0.810 / median 0.998 / max 1.392 ms (20/20, 0 timeouts). Temp-then-rename while locked works (the lock follows the open handle). A cleaner's `remove_file` succeeds while alive (then the reader sees the entry missing = Gone, same as A) and when dead. | `lockprobe run <scratch>\lp B`. Case 1: `verdict=Alive read=ok lock=blocked` (twice). Case 2: `verdict=Gone read=ok lock=acquired`. Case 3 summary: `trials=20 gone=20 timeouts=0 not-alive-before-kill=0 min=0.810 ms median=0.998 ms max=1.392 ms`. Case 4: `verdict=Alive read=ok lock=blocked`. Case 5a: `remove ok, exists_after=false`, probe `Gone read=missing lock=entry-missing`; 5b: `remove ok`. |
+| L-C | Option C (sidecar `<entry>.lock` locked whole, entry file unlocked): same question. | **Yes.** `Alive` with the entry readable. Normal exit: Gone. TerminateProcess: Gone in min 0.849 / median 1.235 / max 5.193 ms (20/20, 0 timeouts). Temp-then-rename works. A cleaner that removes the entry while the holder lives succeeds and the sidecar then decides (removing both makes the probe say Gone: `lock-file-missing`); two files must be created and removed together, an orphaned sidecar is a stale-entry case of its own. | `lockprobe run <scratch>\lp C`. Case 1: `verdict=Alive read=ok lock=blocked` (twice). Case 2: `verdict=Gone read=ok lock=acquired`. Case 3 summary: `trials=20 gone=20 timeouts=0 not-alive-before-kill=0 min=0.849 ms median=1.235 ms max=5.193 ms`. Case 4: `verdict=Alive read=ok lock=blocked`. Case 5a: entry and sidecar `remove ok`, probe `Gone read=missing lock=lock-file-missing`; 5b: both `remove ok`. |
+
+### Instrument notes
+
+- `lockprobe` (this directory, `lockprobe/`): `hold`, `probe`, `run` roles; holder, probe and driver are separate processes. `LockFileEx` through `windows-sys` 0.59; the TerminateProcess is `std::process::Child::kill`. The holder is a plain lock holder, not a mount server (D7 W1 does not apply).
+- Known-answer check: option A's case 1 result (read error 33 while locked, probe blocked) is P3's Windows measurement, and case 2 (exit releases, lock acquired) is the documented release-on-close behaviour; both reproduced before the B and C numbers were read.
+- The case 3 times are the interval from `Child::kill` returning to the first probe that reports Gone, polled in-process in a tight loop: they bound the OS's release latency at about 1 ms, they are not a CLI's end-to-end time.
+- The two Windows `remove_file` rows say what `std::fs::remove_file` does on this build; it was not checked whether another delete API behaves differently.
+
+## Registry lock placement (answer for M3)
+
+The requirement: "a reader can read a live entry and tell alive from gone, also after TerminateProcess".
+
+- **A fails** (the entry is unreadable while the daemon lives).
+- **B and C satisfy it**, with release after TerminateProcess within about 1 ms (max 5.2 ms over 20 trials each).
+- **Recommend B** for M3's Windows registry: one file, no sidecar to create, remove or orphan, same temp-then-rename flow, and it keeps today's idea (the entry's own lock decides liveness); only the locked range differs (one byte past any entry's end instead of the whole file). A stale-entry cleaner must check the lock before deleting: on Windows a locked file can be unlinked, so the delete itself never signals "alive" (A, B and C alike).
+- The Unix protocol stays as is (roadmap C6): the whole-file lock is readable on Unix because its locks are advisory; B is a `platform` seam in the registry, not a change to the other OSes.
