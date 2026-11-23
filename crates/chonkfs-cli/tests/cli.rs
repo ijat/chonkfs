@@ -1866,6 +1866,7 @@ fn mount_refuses_a_path_with_a_line_break_before_starting_anything() {
 // Linux twin of the macOS test of the default mount point under /Volumes
 // (`mount.rs`): Linux has no default, so a mount without one is refused
 // before anything starts (plan D4).
+// only-on: linux: only Linux has no default mount point (D4); macOS mounts under /Volumes
 #[cfg(target_os = "linux")]
 #[test]
 fn mount_without_a_mount_point_is_refused() {

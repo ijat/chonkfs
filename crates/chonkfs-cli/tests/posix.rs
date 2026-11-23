@@ -663,6 +663,7 @@ fn renamex_excl_and_swap_follow_decision_d19() {
 
 // Linux twin of the macOS `renamex_np` test: `renameat2` NOREPLACE and
 // EXCHANGE reach the volume and follow the kernel's rules.
+// only-on: linux: renameat2 is a Linux system call; macOS has the renamex_np test above
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
@@ -980,6 +981,7 @@ fn cp_r_of_a_tree_with_symlinks_copies_targets_and_xattrs() {
 
 /// Linux twin of the macOS `cp -R` test: GNU `cp -a` copies links as links
 /// and attributes of files and directories.
+// only-on: linux: GNU `cp -a` is the Linux tool; macOS has the `cp -R` test above
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
@@ -1679,6 +1681,7 @@ fn fsync_and_fullfsync_return_success() {
 // gets the durability it asked for. The volume is mounted with a settle time
 // and a commit interval no test outlives, so only `fsync` can explain a
 // commit.
+// only-on: linux: only Linux delivers fsync to the daemon; macOS FSKit never does (D17), see the F_FULLFSYNC test
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]

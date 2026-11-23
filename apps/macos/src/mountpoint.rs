@@ -184,6 +184,7 @@ mod tests {
         assert_eq!(default_target(image, None), Some("/Volumes/Photos".into()));
     }
 
+    // only-on: linux: only Linux has no default mount point (D4); macOS shows /Volumes/<name>
     #[cfg(target_os = "linux")]
     #[test]
     fn with_neither_no_default_is_shown_on_linux() {
