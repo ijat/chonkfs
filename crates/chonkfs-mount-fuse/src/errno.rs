@@ -44,11 +44,19 @@ pub(crate) fn errno(err: &VfsError) -> Errno {
 
 /// `unlink` of a directory: macOS answers `EPERM` (`man 2 unlink`), where
 /// the core says `IsDir`.
+#[cfg(target_vendor = "apple")]
 pub(crate) fn unlink_errno(err: &VfsError) -> Errno {
     match err {
         VfsError::IsDir => Errno::PERM,
         other => errno(other),
     }
+}
+
+/// `unlink` of a directory: Linux answers `EISDIR` (`man 2 unlink`), as the
+/// core says.
+#[cfg(not(target_vendor = "apple"))]
+pub(crate) fn unlink_errno(err: &VfsError) -> Errno {
+    errno(err)
 }
 
 #[cfg(test)]
@@ -94,9 +102,18 @@ mod tests {
         assert_eq!(errno(&VfsError::Unsupported).raw_os_error(), 45);
     }
 
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn unlinking_a_directory_is_eperm() {
         assert_eq!(unlink_errno(&VfsError::IsDir), Errno::PERM);
         assert_eq!(unlink_errno(&VfsError::NotFound), Errno::NOENT);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unlinking_a_directory_is_eisdir_on_linux() {
+        assert_eq!(unlink_errno(&VfsError::IsDir), Errno::ISDIR);
+        assert_eq!(unlink_errno(&VfsError::NotFound), Errno::NOENT);
+        assert_eq!(errno(&VfsError::NoAttribute).raw_os_error(), 61, "ENODATA");
     }
 }

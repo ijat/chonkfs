@@ -1,0 +1,71 @@
+//! Linux: FUSE through libfuse3 and the kernel, no place where volumes
+//! appear on their own.
+
+use std::fs::Metadata;
+use std::path::Path;
+
+use chonkfs_mount_fuse::FuseBackend;
+use chonkfs_vfs::MountBackend;
+
+/// "No such attribute": `ENODATA` on Linux.
+pub(crate) const NO_ATTRIBUTE: rustix::io::Errno = rustix::io::Errno::NODATA;
+
+/// Every backend, in the order `--help` lists them.
+pub(crate) const BACKENDS: &[MountBackend] = &[MountBackend::Serving(&FuseBackend)];
+
+/// What `chonkfs mount --help` says about `fsync` (a sentence).
+pub(crate) const MOUNT_FSYNC_HELP: &str = "An application's `fsync` commits at once, so a program that syncs often is as slow as a commit; `chonkfs eject` also commits, and with `--sync` every change commits before it returns.";
+
+/// Help of the mount point argument.
+pub(crate) const MOUNTPOINT_HELP: &str = "Existing directory to mount on (required)";
+
+/// Help of `--log-file`.
+pub(crate) const LOG_FILE_HELP: &str = "Log file of a background mount (default: <image name>.log in chonkfs's logs folder, ~/.local/state/chonkfs/logs, or under $XDG_STATE_HOME)";
+
+/// Whether the system creates a missing mount point by itself: never on
+/// Linux, the directory must exist.
+pub(crate) fn system_creates_mountpoint_in(_parent: &Path) -> bool {
+    false
+}
+
+/// What `eject` adds when a mount's daemon is gone: libfuse's `auto_unmount`
+/// helper removed the mount within milliseconds of the daemon's death
+/// (killed with SIGKILL on the Linux test machine: cleared in 50 ms,
+/// DECISIONS.md), so there is nothing left to clear by hand.
+pub(crate) fn gone_mount_note(mountpoint: &Path) -> String {
+    format!(
+        "the system removed the mount at {mp} itself (auto_unmount)",
+        mp = mountpoint.display()
+    )
+}
+
+/// The BSD flags to carry over: Linux has none in `stat`.
+pub(crate) fn bsd_flags(_meta: &Metadata) -> u32 {
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_creates_mount_points() {
+        assert!(!system_creates_mountpoint_in(Path::new("/Volumes")));
+    }
+
+    #[test]
+    fn a_gone_daemons_note_says_the_system_removed_the_mount() {
+        let note = gone_mount_note(Path::new("/mnt/x"));
+        assert_eq!(
+            note,
+            "the system removed the mount at /mnt/x itself (auto_unmount)"
+        );
+        assert!(!note.contains("fusermount"), "{note}");
+    }
+
+    #[test]
+    fn only_fuse_is_known() {
+        let names: Vec<_> = BACKENDS.iter().map(MountBackend::name).collect();
+        assert_eq!(names, ["fuse"]);
+    }
+}

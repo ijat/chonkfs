@@ -8,6 +8,7 @@ mod eject;
 mod import;
 mod info;
 mod mount;
+mod platform;
 mod preflight;
 mod profile;
 mod rollback;
@@ -168,25 +169,11 @@ enum Command {
     },
     /// Mount an image as a folder. Runs in the background unless
     /// `--foreground` is given.
-    ///
-    /// Changes are committed about 1 s after activity stops, at least every
-    /// 5 s while busy, and on eject. A crash or power loss rolls the volume
-    /// back to its last commit: consistent and in order, but later changes are
-    /// lost. `fsync` doesn't force a commit (macOS's FSKit backend doesn't
-    /// pass it on); use `chonkfs eject`, or mount with `--sync`, when data
-    /// must be on disk now.
-    ///
-    /// Files unchanged for 5 minutes are squeezed (compressed, packed,
-    /// deduplicated) in the background once the volume has been idle for
-    /// 30 s; each such pass is one commit.
-    ///
-    /// Exit status: 0 mounted; 2 refused or failed; 3 not confirmed: the
-    /// mount may still be starting or stuck, so don't retry it (see the log
-    /// file the message names).
+    #[command(long_about = mount_long_about())]
     Mount {
         /// Image to mount.
         image: PathBuf,
-        /// Existing directory to mount on (default: /Volumes/<image name>).
+        #[arg(help = platform::MOUNTPOINT_HELP)]
         mountpoint: Option<PathBuf>,
         /// Refuse all changes.
         #[arg(long)]
@@ -200,9 +187,7 @@ enum Command {
         /// stderr.
         #[arg(long)]
         foreground: bool,
-        /// Log file of a background mount (default:
-        /// ~/Library/Logs/chonkfs/<image name>.log).
-        #[arg(long, conflicts_with = "foreground")]
+        #[arg(long, conflicts_with = "foreground", help = platform::LOG_FILE_HELP)]
         log_file: Option<PathBuf>,
         /// Commit before every change returns: durable when the call returns,
         /// but much slower.
@@ -305,6 +290,22 @@ impl From<Level> for chonkfs_format::Level {
             Level::Max => Self::Max,
         }
     }
+}
+
+/// The long help of `chonkfs mount`: shared text around what depends on the
+/// operating system (what `fsync` does).
+fn mount_long_about() -> String {
+    format!(
+        "Mount an image as a folder. Runs in the background unless `--foreground` is given.\n\n\
+         Changes are committed about 1 s after activity stops, at least every 5 s while busy, \
+         and on eject. A crash or power loss rolls the volume back to its last commit: \
+         consistent and in order, but later changes are lost. {fsync}\n\n\
+         Files unchanged for 5 minutes are squeezed (compressed, packed, deduplicated) in the \
+         background once the volume has been idle for 30 s; each such pass is one commit.\n\n\
+         Exit status: 0 mounted; 2 refused or failed; 3 not confirmed: the mount may still be \
+         starting or stuck, so don't retry it (see the log file the message names).",
+        fsync = platform::MOUNT_FSYNC_HELP
+    )
 }
 
 fn main() -> ExitCode {

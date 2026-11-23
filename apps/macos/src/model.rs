@@ -1012,10 +1012,14 @@ mod tests {
         let row = w.snapshot(now).rows.remove(0);
         assert_eq!(row.location.as_deref(), Some(Path::new("/mine")));
         assert!(row.mount_at_start);
+        // only-on: macos: the CLI's default mount point is /Volumes/<name> only on macOS
+        #[cfg(target_vendor = "apple")]
         assert_eq!(
             row.default_target.as_deref(),
             Some(Path::new("/Volumes/Photos"))
         );
+        #[cfg(target_os = "linux")]
+        assert_eq!(row.default_target, None);
         w.default_folder = Some("/vols".into());
         let s = w.snapshot(now);
         assert_eq!(

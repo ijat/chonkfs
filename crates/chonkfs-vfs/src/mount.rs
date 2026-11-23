@@ -46,6 +46,28 @@ pub enum MountError {
     },
 }
 
+/// Longest a [`ServingBackend::unmount`] call may take (CLAUDE.md T3).
+pub const UNMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How one [`ServingBackend::unmount`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnmountOutcome {
+    /// The system released the mount point.
+    Done,
+    /// Files on the volume are in use; nothing changed.
+    Busy,
+    /// The unmount failed for another reason (the tool's message, or its
+    /// exit status).
+    Failed(String),
+    /// The unmount tool didn't return within [`UNMOUNT_TIMEOUT`]: the mount
+    /// may be wedged. The tool is left running, never waited for or killed;
+    /// this is its pid. Callers never retry.
+    Stuck {
+        /// Process id of the abandoned tool.
+        pid: u32,
+    },
+}
+
 /// A backend that serves the volume from this process: chonkfs opens the
 /// image and answers every request the system sends. FUSE is one; NFS
 /// loopback and WinFsp would be others.
@@ -77,6 +99,18 @@ pub trait ServingBackend: Send + Sync {
     /// returns). False when it can't right now; the caller must then not stop
     /// the process some other way, or the mount is left wedged.
     fn request_unmount(&self) -> bool;
+
+    /// Unmounts the volume this backend serves at `mountpoint`, from any
+    /// process, the way the system's own unmount tool does; `force` also ends
+    /// a busy mount (how far is up to the OS: a lazy detach on Linux, an
+    /// immediate end on macOS). The one implementation both the serving
+    /// daemon's signal path and `chonkfs eject` use.
+    ///
+    /// Callers call it only while the serving daemon is verifiably alive
+    /// (registry `Liveness::Alive`): an unmount of a dead daemon's mount can
+    /// hang. It waits at most [`UNMOUNT_TIMEOUT`]; [`UnmountOutcome::Stuck`]
+    /// means the tool was abandoned, and the caller must not retry it.
+    fn unmount(&self, mountpoint: &Path, force: bool) -> UnmountOutcome;
 }
 
 /// A backend whose file-system code the operating system runs itself, such
@@ -169,5 +203,10 @@ mod tests {
         assert_send_sync::<dyn Filesystem>();
         assert_send_sync::<dyn ServingBackend>();
         assert_send_sync::<dyn SystemBackend>();
+    }
+
+    #[test]
+    fn the_unmount_bound_is_ten_seconds() {
+        assert_eq!(UNMOUNT_TIMEOUT, Duration::from_secs(10));
     }
 }

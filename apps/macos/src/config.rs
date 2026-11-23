@@ -120,6 +120,8 @@ mod tests {
         assert_eq!(l.ignored, ["f\u{FFFD}"]);
     }
 
+    // only-on: macos: the App keeps its own files under ~/Library, and runs only on macOS
+    #[cfg(target_vendor = "apple")]
     #[test]
     fn the_paths_sit_where_the_plan_says() {
         let p = Paths::in_home(Path::new("/h"));
@@ -133,6 +135,15 @@ mod tests {
         );
         assert_eq!(p.logs_dir, Path::new("/h/Library/Logs/chonkfs"));
         assert_eq!(p.log_file, Path::new("/h/Library/Logs/chonkfs/app.log"));
+    }
+
+    #[test]
+    fn the_app_logs_beside_the_mount_logs() {
+        let home = Path::new("/h");
+        let p = Paths::in_home(home);
+        assert_eq!(p.logs_dir, chonkfs_registry::entry::logs_dir_in(home));
+        assert_eq!(p.log_file, p.logs_dir.join(LOG_FILE_NAME));
+        assert!(p.lock_file.starts_with(&p.state_dir));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! `cargo test -p chonkfs-cli --test mount -- --ignored --test-threads=1`.
 //! Safety rules are in `common/mod.rs`.
 
-#![cfg(target_vendor = "apple")]
+#![cfg(any(target_vendor = "apple", target_os = "linux"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -16,9 +16,12 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use chonkfs_store::FileBacking;
+#[cfg(target_vendor = "apple")]
+use common::unique_name;
+#[cfg(target_os = "linux")]
+use common::wait_child;
 use common::{
-    BOUND, Env, POLL, enabled, header_sequence, run_bounded, text, try_header_sequence,
-    unique_name, within,
+    BOUND, Env, POLL, enabled, header_sequence, os, run_bounded, text, try_header_sequence, within,
 };
 use rustix::process::{Pid, Signal, kill_process};
 
@@ -166,8 +169,22 @@ fn sigterm_to_a_foreground_daemon_closes_cleanly() {
     })
     .unwrap();
     sigterm(pid);
-    assert!(env.wait_exit(pid).success());
-    within("close", move || drop(held));
+    if os::FORCED_UNMOUNT_ENDS_OPEN_FILES {
+        assert!(env.wait_exit(pid).success());
+        within("close", move || drop(held));
+    } else {
+        // Linux (D6): the forced unmount is a lazy detach. The mount point is
+        // released at once, the open file is still served, and the daemon
+        // exits only after it is closed.
+        let unique = mp.file_name().unwrap().to_string_lossy().into_owned();
+        let deadline = Instant::now() + BOUND;
+        while os::mount_table_mentions(&unique) {
+            assert!(Instant::now() < deadline, "the mount point wasn't released");
+            std::thread::sleep(POLL);
+        }
+        within("close", move || drop(held));
+        assert!(env.wait_exit(pid).success());
+    }
     assert!(env.registry_entries().is_empty());
     env.assert_check_clean(&img);
 }
@@ -206,14 +223,6 @@ fn a_locked_image_fails_cleanly_and_leaves_no_process() {
     assert!(env.registry_entries().is_empty());
     drop(lock);
     assert_eq!(fs::read(&img).unwrap(), before, "image untouched");
-}
-
-/// Whether the mount table (bounded) names `needle`, a mount point's unique
-/// directory name.
-fn mount_table_mentions(needle: &str) -> bool {
-    let o = run_bounded(&mut Command::new("/sbin/mount"));
-    assert!(o.status.success(), "mount: {o:?}");
-    text(&o.stdout).contains(needle)
 }
 
 /// M1 preflight: an image that crashes redb is refused before any FUSE
@@ -255,7 +264,10 @@ fn a_crafted_image_is_refused_before_any_mount_session() {
             );
             assert!(text(&o.stdout).is_empty(), "{shown}");
             assert!(!process_mentions(&mp), "no mount process left: {shown}");
-            assert!(!mount_table_mentions(&unique), "mounted anyway: {shown}");
+            assert!(
+                !os::mount_table_mentions(&unique),
+                "mounted anyway: {shown}"
+            );
             assert!(env.registry_entries().is_empty(), "{shown}");
             assert_eq!(
                 fs::read_dir(&mp).unwrap().count(),
@@ -325,6 +337,38 @@ fn eject_with_an_open_file_is_busy_until_it_is_closed() {
     env.assert_check_clean(&img);
 }
 
+// only-on: linux: the busy grace is Linux eject's (F7: a desktop's gvfsd-trash walks new mounts); macOS reports busy at once
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn eject_waits_out_a_use_that_ends_within_the_busy_grace() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.image("grace");
+    let mp = env.mountpoint();
+    env.mount_bg(&img, &mp, &[]);
+    // A process whose working directory is the volume holds the mount
+    // briefly, as gvfsd-trash's walk of a new mount does; `spawn` returns
+    // once it runs there.
+    let mut user = Command::new("/bin/sleep")
+        .arg("0.5")
+        .current_dir(&mp)
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "eject returned before the use ended ({:?}): nothing was busy",
+        started.elapsed()
+    );
+    assert!(wait_child(&mut user).is_some_and(|s| s.success()));
+    env.assert_check_clean(&img);
+}
+
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn read_only_mount_rejects_writes_and_leaves_the_image_identical() {
@@ -369,6 +413,8 @@ fn read_only_mount_rejects_writes_and_leaves_the_image_identical() {
     env.assert_check_clean(&img);
 }
 
+// only-on: macos: macOS mounts a volume under /Volumes by default; Linux has no default mount point (cli.rs mount_without_a_mount_point_is_refused)
+#[cfg(target_vendor = "apple")]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn default_mount_point_is_under_volumes() {
@@ -469,8 +515,12 @@ fn sync_mount_commits_before_the_write_returns() {
     env.assert_check_clean(&img);
 }
 
+// Helper of the macOS-only quarantine tests.
+#[cfg(target_vendor = "apple")]
 const QUARANTINE: &str = "com.apple.quarantine";
 
+// Helper of the macOS-only quarantine tests.
+#[cfg(target_vendor = "apple")]
 /// An item's `com.apple.quarantine`, read through the mount (bounded).
 fn quarantine(path: PathBuf) -> Option<Vec<u8>> {
     within("getxattr", move || {
@@ -481,6 +531,8 @@ fn quarantine(path: PathBuf) -> Option<Vec<u8>> {
     })
 }
 
+// Helper of the macOS-only quarantine tests.
+#[cfg(target_vendor = "apple")]
 fn xattr_names(path: PathBuf) -> Vec<u8> {
     within("listxattr", move || {
         let mut v = Vec::with_capacity(4096);
@@ -489,6 +541,8 @@ fn xattr_names(path: PathBuf) -> Vec<u8> {
     })
 }
 
+// Helper of the macOS-only quarantine tests.
+#[cfg(target_vendor = "apple")]
 /// `setxattr` of the quarantine through the mount (bounded).
 fn set_quarantine(
     path: PathBuf,
@@ -500,6 +554,8 @@ fn set_quarantine(
     })
 }
 
+// Helper of the macOS-only quarantine tests.
+#[cfg(target_vendor = "apple")]
 /// `removexattr` of the quarantine through the mount (bounded).
 fn remove_quarantine(path: PathBuf) -> rustix::io::Result<()> {
     within("removexattr", move || {
@@ -507,6 +563,8 @@ fn remove_quarantine(path: PathBuf) -> rustix::io::Result<()> {
     })
 }
 
+// only-on: macos: the quarantine xattr (com.apple.quarantine, Gatekeeper) is a macOS concept
+#[cfg(target_vendor = "apple")]
 /// S2 + S4 + S6: a quarantined image's contents report its quarantine (so
 /// Gatekeeper checks them, as for a quarantined disk image), whatever the
 /// image stores under that name; values set through the mount are what that
@@ -554,11 +612,16 @@ fn a_quarantined_images_contents_report_its_quarantine() {
         set_quarantine(mp.join("d"), b"x", XattrFlags::CREATE),
         Err(rustix::io::Errno::EXIST)
     );
-    // Removing drops this mount's value; the inherited one can't be removed
-    // (the call succeeds: macFUSE sends it as an empty set, D18).
+    // Removing drops this mount's value; the inherited one can't be removed.
+    // macFUSE 5.5.0 sends a real REMOVEXATTR, so removing a value the mount
+    // only inherits fails with ENOATTR and records nothing (Q8: the error
+    // stays, fail closed; D18 narrowed). The quarantine is still reported.
     remove_quarantine(mp.join("a.txt")).unwrap();
     assert_eq!(quarantine(mp.join("a.txt")), Some(value.clone()));
-    remove_quarantine(mp.join("evil.txt")).unwrap();
+    assert_eq!(
+        remove_quarantine(mp.join("evil.txt")),
+        Err(rustix::io::Errno::NOATTR)
+    );
     assert_eq!(quarantine(mp.join("evil.txt")), Some(value.clone()));
     set_quarantine(mp.join("evil.txt"), b"own", XattrFlags::empty()).unwrap();
     assert_eq!(quarantine(mp.join("evil.txt")), Some(b"own".to_vec()));
@@ -643,6 +706,8 @@ fn create_files_with(img: &Path, files: &[(&str, &[u8])]) -> Vec<u64> {
     inos
 }
 
+// Helper of the macOS-only quarantine tests.
+#[cfg(target_vendor = "apple")]
 /// Writes raw `fs.xattr` rows into a closed image, bypassing the VFS (rows
 /// that fail to decode, as a crafted image would carry).
 fn plant_xattr_rows(img: &Path, rows: &[(Vec<u8>, Vec<u8>)]) {
@@ -664,6 +729,8 @@ fn plant_xattr_rows(img: &Path, rows: &[(Vec<u8>, Vec<u8>)]) {
         .unwrap();
 }
 
+// Helper of the macOS-only quarantine tests.
+#[cfg(target_vendor = "apple")]
 /// The raw answers of getxattr(quarantine) and listxattr through the mount
 /// (bounded): `Err(errno)` instead of a panic, for damaged items.
 fn raw_xattrs(path: PathBuf) -> (rustix::io::Result<Vec<u8>>, rustix::io::Result<Vec<u8>>) {
@@ -677,6 +744,8 @@ fn raw_xattrs(path: PathBuf) -> (rustix::io::Result<Vec<u8>>, rustix::io::Result
     })
 }
 
+// only-on: macos: the quarantine xattr (com.apple.quarantine, Gatekeeper) is a macOS concept
+#[cfg(target_vendor = "apple")]
 /// S5: rows a crafted image stores for an item (a quarantine value that
 /// doesn't decode, an attribute key with no name) can't turn the image's
 /// quarantine into an error on a quarantined image.
@@ -937,7 +1006,7 @@ fn mount_rollback_with_sync_exits_2_and_mounts_nothing() {
     assert!(text(&o.stderr).contains("cannot be used with"), "{o:?}");
     assert!(text(&o.stdout).is_empty(), "{o:?}");
     assert!(!process_mentions(&mp), "no mount process may be left");
-    assert!(!mount_table_mentions(&unique), "mounted anyway");
+    assert!(!os::mount_table_mentions(&unique), "mounted anyway");
     assert!(env.registry_entries().is_empty());
     assert_eq!(fs::read(&img).unwrap(), before, "image untouched");
 }

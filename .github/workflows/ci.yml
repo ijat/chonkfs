@@ -9,6 +9,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # These runners have no macFUSE and no libfuse3 headers of version 3.17 or
+  # newer, so they build and test the stub adapter: everything except the
+  # mount layer. `linux-fuse` below builds the real one.
   check:
     strategy:
       fail-fast: false
@@ -25,4 +28,30 @@ jobs:
       - run: cargo test --workspace
       # A failed flush once panicked in release builds only (DECISIONS.md, "A
       # failed flush keeps its dirty pages"), and release is what ships.
+      - run: cargo test --release -p chonkfs-core --test crash_squeeze
+
+  # The real FUSE adapter on Linux, built against Debian 13's libfuse3 (3.17.2,
+  # the lowest version chonkfs supports). `CHONKFS_REQUIRE_FUSE=1` turns a
+  # missing libfuse3 into a build error instead of a silent stub. No mount
+  # tests: the container has no /dev/fuse; they run on a machine that has it
+  # (see CLAUDE.md).
+  linux-fuse:
+    runs-on: ubuntu-latest
+    container: debian:13
+    env:
+      CHONKFS_REQUIRE_FUSE: "1"
+    steps:
+      - run: >
+          apt-get update && apt-get install -y
+          build-essential pkg-config libfuse3-dev curl ca-certificates git
+      - uses: actions/checkout@v4
+      - run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      # Installs the toolchain pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
       - run: cargo test --release -p chonkfs-core --test crash_squeeze

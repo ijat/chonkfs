@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::platform;
+
 /// The volume name of `image`: its file name without extension (lossy),
 /// `None` when that is empty. Also names the mount's log file.
 #[must_use]
@@ -12,11 +14,13 @@ pub fn mount_name(image: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Where `image` mounts when no mount point is given: `/Volumes/<name>`. Pure
-/// naming, no I/O, so it is safe for any image path.
+/// Where `image` mounts when no mount point is given, for systems that have
+/// such a place (macOS: a folder named after the volume); `None` when the image has no name
+/// or the system has none (Linux). Pure naming, no I/O, so it is safe for any
+/// image path.
 #[must_use]
 pub fn default_mountpoint(image: &Path) -> Option<PathBuf> {
-    mount_name(image).map(|name| Path::new("/Volumes").join(name))
+    mount_name(image).and_then(|name| platform::default_mountpoint(&name))
 }
 
 #[cfg(test)]
@@ -43,12 +47,19 @@ mod tests {
         assert_eq!(mount_name(Path::new("")), None);
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn the_default_mount_point_is_under_volumes() {
         assert_eq!(
             default_mountpoint(Path::new("/a/My Vol.chonk")),
             Some(PathBuf::from("/Volumes/My Vol"))
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_has_no_default_mount_point() {
+        assert_eq!(default_mountpoint(Path::new("/a/My Vol.chonk")), None);
     }
 
     #[cfg(unix)]

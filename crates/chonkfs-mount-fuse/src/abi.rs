@@ -18,6 +18,8 @@ use chonkfs_vfs::{
 };
 use rustix::fs::{FileType, OFlags, XattrFlags};
 
+use crate::os;
+
 /// `struct ck_time`: seconds and nanoseconds, signed as in `timespec`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -302,10 +304,11 @@ pub(crate) enum XattrAction {
     Remove,
 }
 
-/// Decodes `setxattr` (plan D18). macFUSE 5.4 delivers `removexattr(2)` as a
-/// `SETXATTR` with an empty value and no create/replace flag (F-R4), so that
-/// shape means "remove". An empty value with `XATTR_CREATE`/`XATTR_REPLACE`
-/// is a real empty value. Other flag bits (`XATTR_NOFOLLOW`, …) are resolved
+/// Decodes `setxattr` (plan D18). On macOS, macFUSE 5.4 delivers
+/// `removexattr(2)` as a `SETXATTR` with an empty value and no create/replace
+/// flag (F-R4), so that shape means "remove"; on Linux it is an empty value
+/// (plan D7: Linux sends a real `REMOVEXATTR`). An empty value with
+/// `XATTR_CREATE`/`XATTR_REPLACE` is a real empty value everywhere. Other flag bits (`XATTR_NOFOLLOW`, …) are resolved
 /// by the kernel and ignored here. `position != 0` (resource-fork offsets) is
 /// unsupported.
 pub(crate) fn xattr_action(
@@ -323,7 +326,7 @@ pub(crate) fn xattr_action(
         (true, true) => return Err(VfsError::InvalidArgument),
         (true, false) => XattrAction::Set(XattrMode::CreateOnly),
         (false, true) => XattrAction::Set(XattrMode::ReplaceOnly),
-        (false, false) if size == 0 => XattrAction::Remove,
+        (false, false) if size == 0 && os::EMPTY_PLAIN_SETXATTR_REMOVES => XattrAction::Remove,
         (false, false) => XattrAction::Set(XattrMode::Upsert),
     })
 }
@@ -339,7 +342,11 @@ pub(crate) fn fit(data: &[u8], cap: usize) -> Option<(usize, bool)> {
     }
 }
 
-/// `listxattr`'s wire format: every name followed by a NUL.
+/// `listxattr`'s wire format: every name followed by a NUL. Every stored
+/// name is listed on every OS, including names outside Linux's namespaces
+/// such as `com.apple.FinderInfo`: Linux's FUSE passes any name through, and
+/// its tools skip or copy them without failing (A4 checked on Debian 13, see
+/// the task notes; plan D7's filter is therefore not built).
 pub(crate) fn xattr_list(names: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::with_capacity(names.iter().map(|n| n.len() + 1).sum());
     for name in names {
@@ -362,31 +369,14 @@ pub(crate) fn statfs_out(s: &StatFs) -> CkStatfs {
     }
 }
 
-/// A volume name safe to embed in a libfuse `-o` option: `,` separates
-/// options and `\` escapes, so both become `_`, as do NUL bytes.
-pub(crate) fn safe_volume_name(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if matches!(c, ',' | '\\' | '\0') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
-/// The argument vector for `fuse_session_new` (plan D24): FSKit backend,
-/// volume name, `ro` when read-only. No `fsname=` (ignored, P15) and no
-/// `default_permissions` (no effect, P5).
+/// The argument vector for `fuse_session_new`: the OS's options
+/// ([`os::mount_options`]), then `ro` when read-only.
 pub(crate) fn mount_args(opts: &MountOptions) -> Result<Vec<CString>, MountError> {
-    let mut args = vec![
-        "chonkfs".to_owned(),
-        "-o".to_owned(),
-        "backend=fskit".to_owned(),
-        "-o".to_owned(),
-        format!("volname={}", safe_volume_name(&opts.volume_name)),
-    ];
+    let mut args = vec!["chonkfs".to_owned()];
+    for option in os::mount_options(opts) {
+        args.push("-o".to_owned());
+        args.push(option);
+    }
     if opts.read_only {
         args.push("-o".to_owned());
         args.push("ro".to_owned());
@@ -488,6 +478,20 @@ mod tests {
         assert_eq!(c.attr_timeout, 1.5);
         assert_eq!(c.entry_timeout, 2.0);
         assert_eq!(c.attr.ino, 7);
+    }
+
+    /// Plan D9: Linux asks for no name caching on any volume (every volume
+    /// has several spellings per name) and keeps the attribute timeout.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_entry_replies_carry_no_name_caching() {
+        let e = Entry {
+            attr: attr(FileKind::File, 0o644),
+            generation: 0,
+        };
+        let one = Duration::from_secs(1);
+        let reply = entry_out(&e, one, os::entry_timeout(one));
+        assert_eq!((reply.attr_timeout, reply.entry_timeout), (1.0, 0.0));
     }
 
     #[test]
@@ -629,9 +633,19 @@ mod tests {
         assert!(rename_flags(0x2).is_ok_and(|f| f.exchange));
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn xattr_size_zero_without_flags_is_a_removal() {
         assert_eq!(xattr_action(0, 0, 0), Ok(XattrAction::Remove));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xattr_size_zero_without_flags_is_an_empty_value_on_linux() {
+        assert_eq!(
+            xattr_action(0, 0, 0),
+            Ok(XattrAction::Set(XattrMode::Upsert))
+        );
     }
 
     #[test]
@@ -673,8 +687,19 @@ mod tests {
 
     #[test]
     fn xattr_lists_are_nul_terminated_names() {
-        assert_eq!(xattr_list(&[b"a".to_vec(), b"bc".to_vec()]), b"a\0bc\0");
+        assert_eq!(
+            xattr_list(&[b"user.a".to_vec(), b"user.bc".to_vec()]),
+            b"user.a\0user.bc\0"
+        );
         assert!(xattr_list(&[]).is_empty());
+    }
+
+    #[test]
+    fn xattr_lists_carry_names_outside_linux_namespaces() {
+        assert_eq!(
+            xattr_list(&[b"com.apple.FinderInfo".to_vec(), b"user.k".to_vec()]),
+            b"com.apple.FinderInfo\0user.k\0"
+        );
     }
 
     #[test]
@@ -719,6 +744,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn mount_args_select_fskit_and_name_the_volume() {
         let args = mount_args(&opts("Photos", false)).map(strings);
@@ -736,10 +762,44 @@ mod tests {
         assert!(ro.is_ok_and(|a| a.ends_with(&["-o".to_owned(), "ro".to_owned()])));
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn volume_names_cannot_inject_options() {
         let args = mount_args(&opts("a,allow_other\\x\0", false)).map(strings);
         assert!(args.is_ok_and(|a| a[4] == "volname=a_allow_other_x_"));
+    }
+
+    /// Plan D2: nothing about the volume reaches setuid `fusermount3`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_mount_args_are_constant_whatever_the_volume_name() {
+        let names = [
+            "Photos".to_owned(),
+            "a,allow_other".to_owned(),
+            "x\\,y".to_owned(),
+            "-o".to_owned(),
+            "fotos-\u{e9}t\u{e9}-\u{1f4f7}".to_owned(),
+            "n".repeat(255),
+        ];
+        let base = [
+            "chonkfs",
+            "-o",
+            "fsname=chonkfs,subtype=chonkfs,auto_unmount",
+        ];
+        for name in &names {
+            assert_eq!(
+                mount_args(&opts(name, false)).map(strings),
+                Ok(base.map(String::from).to_vec()),
+                "{name:?}"
+            );
+            let mut ro = base.map(String::from).to_vec();
+            ro.extend(["-o".to_owned(), "ro".to_owned()]);
+            assert_eq!(
+                mount_args(&opts(name, true)).map(strings),
+                Ok(ro),
+                "{name:?}"
+            );
+        }
     }
 
     #[test]

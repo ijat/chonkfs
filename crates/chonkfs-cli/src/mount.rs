@@ -39,6 +39,7 @@ use rustix::process::{Pid, Signal, kill_process};
 use tracing::{error, info, warn};
 
 use crate::backend;
+use crate::platform::{self, NO_ATTRIBUTE};
 use crate::preflight;
 use crate::profile::Profile;
 use crate::status::StatusWriter;
@@ -205,7 +206,11 @@ fn resolve(args: &Args) -> Result<Target> {
     let stem = names::mount_name(&image).ok_or_else(no_name)?;
     let mountpoint = match &args.mountpoint {
         Some(mp) => registry::normalize(mp)?,
-        None => names::default_mountpoint(&image).ok_or_else(no_name)?,
+        // The name exists (checked above), so no default means the system
+        // has none (plan D4).
+        None => names::default_mountpoint(&image).ok_or_else(|| {
+            anyhow!("give a mount point: this system has no default place for chonkfs volumes")
+        })?,
     };
     // The registry entry stores both paths as text; one it can't store is
     // refused here, before anything is started or mounted.
@@ -558,13 +563,6 @@ const QUARANTINE: &str = "com.apple.quarantine";
 /// 1 KiB).
 const MAX_QUARANTINE_LEN: usize = 64 * 1024;
 
-/// "No such attribute": `ENOATTR` on the BSDs, `ENODATA` on Linux.
-#[cfg(target_vendor = "apple")]
-pub(crate) const NO_ATTRIBUTE: rustix::io::Errno = rustix::io::Errno::NOATTR;
-/// "No such attribute": `ENOATTR` on the BSDs, `ENODATA` on Linux.
-#[cfg(not(target_vendor = "apple"))]
-pub(crate) const NO_ATTRIBUTE: rustix::io::Errno = rustix::io::Errno::NODATA;
-
 /// The extended attributes every item of `image` reports wherever its
 /// volume is served or written to (mount, import): its quarantine, if any.
 pub(crate) fn inherited_xattrs(image: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -689,8 +687,9 @@ fn refuse_registered(mountpoint: &Path) -> Result<()> {
 /// Checks the mount point before mounting and returns its parent's device,
 /// against which [`announce_when_mounted`] detects the mount.
 ///
-/// Any existing directory works; a missing one only directly under
-/// `/Volumes`, where macFUSE creates it (plan D14 rev1).
+/// Any existing directory works; a missing one only where the system
+/// creates it itself (macOS: directly under its volumes folder, plan D14
+/// rev1).
 fn check_mountpoint(mountpoint: &Path) -> Result<u64> {
     let parent = mountpoint
         .parent()
@@ -704,7 +703,9 @@ fn check_mountpoint(mountpoint: &Path) -> Result<u64> {
             bail!("{} is already a mount point", mountpoint.display())
         }
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && parent == Path::new("/Volumes") => {}
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && platform::system_creates_mountpoint_in(parent) => {}
         Err(e) => return Err(e).with_context(|| format!("can't use {}", mountpoint.display())),
     }
     Ok(parent_dev)

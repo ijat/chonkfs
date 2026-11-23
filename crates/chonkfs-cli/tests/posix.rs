@@ -11,7 +11,7 @@
 //! caches attributes except right after its own mutations (I-COHERENT), so
 //! assertions read attributes after the operation that changes them.
 
-#![cfg(target_vendor = "apple")]
+#![cfg(any(target_vendor = "apple", target_os = "linux"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -27,8 +27,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use common::{Env, enabled, guarded, python, text};
-use rustix::fs::{FlockOperation, XattrFlags};
+#[cfg(target_os = "linux")]
+use common::header_sequence;
+use common::{Env, enabled, guarded, os, python, text};
+use rustix::fs::FlockOperation;
+use rustix::fs::XattrFlags;
 use rustix::io::Errno;
 
 /// Bound for a test body made of ordinary file-system calls.
@@ -488,17 +491,24 @@ fn rename_matrix() {
         fs::hard_link(mp.join("h1"), mp.join("h2")).unwrap();
         rn("h1", "h2").unwrap();
         assert!(ls(".").contains(&"h1".to_owned()) && ls(".").contains(&"h2".to_owned()));
-        // Case-only rename keeps the new spelling.
+        // Case-only rename: macOS stores the new spelling; on Linux the kernel
+        // skips it (D12), so the old one stays. Either way one entry remains.
         w("lower", b"l");
         rn("lower", "LOWER").unwrap();
-        assert!(ls(".").contains(&"LOWER".to_owned()) && !ls(".").contains(&"lower".to_owned()));
+        let kept = os::case_only_rename_result("lower", "LOWER").to_owned();
+        let spellings: Vec<String> = ls(".")
+            .into_iter()
+            .filter(|n| n.eq_ignore_ascii_case("lower"))
+            .collect();
+        assert_eq!(spellings, [kept], "case-only rename");
         assert_eq!(read_all(&mp.join("lower")), b"l", "case-insensitive lookup");
-        // Normalization-only rename (NFC -> NFD) keeps the new bytes.
+        // Normalization-only rename (NFC -> NFD): the same per OS.
         let nfc = "caf\u{e9}";
         let nfd = "cafe\u{301}";
         w(nfc, b"n");
         rn(nfc, nfd).unwrap();
-        assert!(ls(".").contains(&nfd.to_owned()), "{:?}", ls("."));
+        let kept = os::case_only_rename_result(nfc, nfd);
+        assert!(ls(".").contains(&kept.to_owned()), "{:?}", ls("."));
         // Renaming an open file: the descriptor follows the inode.
         w("open", b"o");
         let h = File::options()
@@ -532,6 +542,8 @@ fn rename_matrix() {
     v.finish();
 }
 
+// Script of the macOS-only renamex test.
+#[cfg(target_vendor = "apple")]
 const RENAMEX: &str = r#"
 import ctypes, os, sys
 libc = ctypes.CDLL(None, use_errno=True)
@@ -555,6 +567,8 @@ put("a", b"A"); put("b", b"B")
 print("swap", rn("a", "b", RENAME_SWAP), get("a"), get("b"))
 "#;
 
+// Script of the macOS-only renamex test.
+#[cfg(target_vendor = "apple")]
 const VOLCAPS: &str = r#"
 import ctypes, struct, sys
 libc = ctypes.CDLL(None, use_errno=True)
@@ -577,6 +591,8 @@ print("rename_excl", bool(itf & 0x80000), "valid", bool(valid[1] & 0x80000))
 print("exchangedata", bool(itf & 0x10), "valid", bool(valid[1] & 0x10))
 "#;
 
+// only-on: macos: renamex_np (RENAME_EXCL/SWAP, D19) exists only on macOS
+#[cfg(target_vendor = "apple")]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn renamex_excl_and_swap_follow_decision_d19() {
@@ -642,6 +658,51 @@ fn renamex_excl_and_swap_follow_decision_d19() {
             "is refused (ENOTSUP)"
         }
     );
+    v.finish();
+}
+
+// Linux twin of the macOS `renamex_np` test: `renameat2` NOREPLACE and
+// EXCHANGE reach the volume and follow the kernel's rules.
+// only-on: linux: renameat2 is a Linux system call; macOS has the renamex_np test above
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn renameat2_noreplace_and_exchange_follow_the_kernel_rules() {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    let Some(v) = Vol::new() else { return };
+    let mp = v.mp.clone();
+    guarded("renameat2", SHORT, move || {
+        let put = |n: &str, data: &[u8]| fs::write(mp.join(n), data).unwrap();
+        let get = |n: &str| fs::read(mp.join(n)).map_err(|e| e.raw_os_error().unwrap());
+        let rn = |a: &str, b: &str, flags| {
+            renameat_with(CWD, mp.join(a), CWD, mp.join(b), flags).map_err(Errno::raw_os_error)
+        };
+        // NOREPLACE onto an existing name fails and leaves both.
+        put("x", b"X");
+        put("y", b"Y");
+        assert_eq!(
+            rn("x", "y", RenameFlags::NOREPLACE),
+            Err(Errno::EXIST.raw_os_error())
+        );
+        assert_eq!((get("x"), get("y")), (Ok(b"X".to_vec()), Ok(b"Y".to_vec())));
+        // NOREPLACE onto a missing name renames.
+        assert_eq!(rn("x", "z", RenameFlags::NOREPLACE), Ok(()));
+        assert_eq!(
+            (get("x"), get("z")),
+            (Err(Errno::NOENT.raw_os_error()), Ok(b"X".to_vec()))
+        );
+        // EXCHANGE swaps two existing names.
+        put("a", b"A");
+        put("b", b"B");
+        assert_eq!(rn("a", "b", RenameFlags::EXCHANGE), Ok(()));
+        assert_eq!((get("a"), get("b")), (Ok(b"B".to_vec()), Ok(b"A".to_vec())));
+        // EXCHANGE needs both names.
+        assert_eq!(
+            rn("a", "missing", RenameFlags::EXCHANGE),
+            Err(Errno::NOENT.raw_os_error())
+        );
+        assert_eq!(get("a"), Ok(b"B".to_vec()));
+    });
     v.finish();
 }
 
@@ -760,6 +821,8 @@ fn symlinks() {
     v.finish();
 }
 
+// Script of the macOS-only O_SYMLINK test.
+#[cfg(target_vendor = "apple")]
 /// What a descriptor from `open(link, O_SYMLINK)` can do, one line per
 /// operation: `name result`. The test runs it on APFS and on the volume and
 /// requires identical output, so APFS is the oracle for every errno.
@@ -817,6 +880,8 @@ os.close(fd)
 show("open dangling without O_SYMLINK", lambda: os.close(os.open(p, os.O_RDONLY)))
 "#;
 
+// only-on: macos: O_SYMLINK exists only on macOS
+#[cfg(target_vendor = "apple")]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn open_o_symlink_gives_a_metadata_only_descriptor_like_apfs() {
@@ -837,6 +902,8 @@ fn open_o_symlink_gives_a_metadata_only_descriptor_like_apfs() {
     v.finish();
 }
 
+// only-on: macos: BSD cp -R with O_SYMLINK and com.apple.test
+#[cfg(target_vendor = "apple")]
 /// `cp -R` opens every symlink with `O_SYMLINK` to copy its extended
 /// attributes; it used to fail with ENOTSUP and exit 1 for each one.
 #[test]
@@ -908,6 +975,60 @@ fn cp_r_of_a_tree_with_symlinks_copies_targets_and_xattrs() {
             // The target of a link never gained the link's attributes.
             rx(xget(&dst.join("d/f"), "user.link"), Errno::NOATTR);
         }
+    });
+    v.finish();
+}
+
+/// Linux twin of the macOS `cp -R` test: GNU `cp -a` copies links as links
+/// and attributes of files and directories.
+// only-on: linux: GNU `cp -a` is the Linux tool; macOS has the `cp -R` test above
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn cp_a_of_a_tree_with_symlinks_copies_links_and_xattrs() {
+    let Some(v) = Vol::new() else { return };
+    let mp = v.mp.clone();
+    let src = v.env.dir().join("src");
+    guarded("cp -a", SHORT, move || {
+        fs::create_dir_all(src.join("d/sub")).unwrap();
+        fs::write(src.join("d/f"), b"payload").unwrap();
+        symlink("d/f", src.join("rel")).unwrap();
+        symlink("nowhere/at/all", src.join("dangling")).unwrap();
+        symlink("sub", src.join("d/to-dir")).unwrap();
+        symlink("../d/f", src.join("d/sub/up")).unwrap();
+        symlink(src.join("d/f"), src.join("abs")).unwrap();
+        rustix::fs::setxattr(
+            src.join("d/f"),
+            "user.file",
+            b"on-file",
+            XattrFlags::empty(),
+        )
+        .unwrap();
+        rustix::fs::setxattr(src.join("d"), "user.dir", b"on-dir", XattrFlags::empty()).unwrap();
+        let links = ["rel", "dangling", "d/to-dir", "d/sub/up", "abs"];
+
+        let dst = mp.join("copy");
+        let o = common::run_for(
+            std::process::Command::new("/bin/cp")
+                .arg("-a")
+                .arg(&src)
+                .arg(&dst),
+            Duration::from_secs(60),
+        );
+        assert_eq!(o.status.code(), Some(0), "cp -a: {o:?}");
+        assert_eq!(text(&o.stderr), "", "cp -a printed errors");
+        for l in links {
+            assert_eq!(
+                fs::read_link(dst.join(l)).unwrap(),
+                fs::read_link(src.join(l)).unwrap(),
+                "target of {l}"
+            );
+        }
+        assert_eq!(read_all(&dst.join("d/f")), b"payload");
+        assert_eq!(xget(&dst.join("d/f"), "user.file").unwrap(), b"on-file");
+        assert_eq!(xget(&dst.join("d"), "user.dir").unwrap(), b"on-dir");
+        // The attributes stayed with their own items.
+        rx(xget(&dst.join("d"), "user.file"), os::NO_ATTRIBUTE);
     });
     v.finish();
 }
@@ -996,8 +1117,12 @@ fn chmod_chown_and_times() {
         let _ = read_all(&f);
         assert_eq!((mtime(&f), ctime(&f)), (m1, c1));
         // Directory times: parent mtime on create, rename and unlink are in
-        // the directory and rename tests; here the file's own birth time.
-        assert!(fs::metadata(&f).unwrap().created().is_ok());
+        // the directory and rename tests; here the file's own birth time
+        // (the kernel's FUSE has no field for it, so Linux has none).
+        assert_eq!(
+            fs::metadata(&f).unwrap().created().is_ok(),
+            os::HAS_BIRTH_TIME
+        );
         // Setting times on a symlink without following it.
         symlink("f", mp.join("sl")).unwrap();
         rustix::fs::utimensat(
@@ -1064,16 +1189,20 @@ fn xattrs() {
         );
         rx(
             rustix::fs::setxattr(&f, "user.nope", b"z", XattrFlags::REPLACE),
-            Errno::NOATTR,
+            os::NO_ATTRIBUTE,
         );
         rustix::fs::setxattr(&f, "user.one", b"replaced", XattrFlags::REPLACE).unwrap();
         assert_eq!(xget(&f, "user.one").unwrap(), b"replaced");
-        // Removal (arrives as a size-0 SETXATTR, D18).
+        // Removal (macOS: a size-0 SETXATTR on 5.4, D18; Linux: REMOVEXATTR).
         rustix::fs::removexattr(&f, "user.two").unwrap();
-        rx(xget(&f, "user.two"), Errno::NOATTR);
+        rx(xget(&f, "user.two"), os::NO_ATTRIBUTE);
         assert_eq!(xlist(&f, true), ["user.one"]);
-        // D18: removing a missing name succeeds.
-        rustix::fs::removexattr(&f, "user.never-existed").unwrap();
+        // Removing a missing name is "no such attribute" (macFUSE 5.5.0 and
+        // Linux; Q7 narrows D18, which had it succeed on 5.4).
+        rx(
+            rustix::fs::removexattr(&f, "user.never-existed"),
+            os::NO_ATTRIBUTE,
+        );
         // A25-style empty values (A12): CREATE with no bytes stores an empty
         // attribute; plain flags 0 with no bytes creates nothing.
         rustix::fs::setxattr(&f, "user.empty", b"", XattrFlags::CREATE).unwrap();
@@ -1084,10 +1213,17 @@ fn xattrs() {
         );
         assert!(xlist(&f, true).contains(&"user.empty".to_owned()));
         rustix::fs::setxattr(&f, "user.zero", b"", XattrFlags::empty()).unwrap();
-        rx(xget(&f, "user.zero"), Errno::NOATTR);
+        if os::EMPTY_PLAIN_SETXATTR_STORES {
+            // Linux (D7): an empty value is a value; REMOVEXATTR removes it.
+            assert_eq!(xget(&f, "user.zero").unwrap(), b"", "empty value, no flags");
+            rustix::fs::removexattr(&f, "user.zero").unwrap();
+        }
+        // macOS (D18): an empty flag-less set means "remove", so on a missing
+        // name it creates nothing.
+        rx(xget(&f, "user.zero"), os::NO_ATTRIBUTE);
         // The empty attribute is removable.
         rustix::fs::removexattr(&f, "user.empty").unwrap();
-        rx(xget(&f, "user.empty"), Errno::NOATTR);
+        rx(xget(&f, "user.empty"), os::NO_ATTRIBUTE);
         // Size probes: size 0 returns the length.
         let n = rustix::fs::getxattr(&f, "user.one", &mut [0u8; 0][..]).unwrap();
         assert_eq!(n, "replaced".len());
@@ -1099,32 +1235,37 @@ fn xattrs() {
         let r = rustix::fs::setxattr(&f, "user.huge", &too_big, XattrFlags::empty());
         assert!(r.is_err(), "65,537-byte xattr must be refused");
         eprintln!("65,537-byte xattr: {r:?}");
-        rx(xget(&f, "user.huge"), Errno::NOATTR);
-        // FinderInfo (32 bytes), on a file, a directory and a symlink.
-        let finder = pattern(32, 4);
-        rustix::fs::setxattr(&f, "com.apple.FinderInfo", &finder, XattrFlags::empty()).unwrap();
-        assert_eq!(xget(&f, "com.apple.FinderInfo").unwrap(), finder);
+        rx(xget(&f, "user.huge"), os::NO_ATTRIBUTE);
         fs::create_dir(mp.join("d")).unwrap();
         rustix::fs::setxattr(mp.join("d"), "user.dir", b"on-dir", XattrFlags::empty()).unwrap();
-        rustix::fs::setxattr(
-            mp.join("d"),
-            "com.apple.FinderInfo",
-            &finder,
-            XattrFlags::empty(),
-        )
-        .unwrap();
         assert_eq!(xget(&mp.join("d"), "user.dir").unwrap(), b"on-dir");
-        assert_eq!(xget(&mp.join("d"), "com.apple.FinderInfo").unwrap(), finder);
+        // only-on: macos: FinderInfo is a macOS attribute (32 bytes), set on a file and a directory
+        #[cfg(target_vendor = "apple")]
+        {
+            let finder = pattern(32, 4);
+            rustix::fs::setxattr(&f, "com.apple.FinderInfo", &finder, XattrFlags::empty()).unwrap();
+            assert_eq!(xget(&f, "com.apple.FinderInfo").unwrap(), finder);
+            rustix::fs::setxattr(
+                mp.join("d"),
+                "com.apple.FinderInfo",
+                &finder,
+                XattrFlags::empty(),
+            )
+            .unwrap();
+            assert_eq!(xget(&mp.join("d"), "com.apple.FinderInfo").unwrap(), finder);
+        }
+        // A symlink carries its own attributes, not the target's. (Linux
+        // refuses `user.*` on a symlink in the VFS, so the name is per OS.)
         let l = mp.join("l");
         symlink("f", &l).unwrap();
-        rustix::fs::lsetxattr(&l, "user.link", b"on-link", XattrFlags::empty()).unwrap();
+        rustix::fs::lsetxattr(&l, os::LINK_XATTR, b"on-link", XattrFlags::empty()).unwrap();
         let mut buf = [0u8; 16];
-        let n = rustix::fs::lgetxattr(&l, "user.link", &mut buf[..]).unwrap();
+        let n = rustix::fs::lgetxattr(&l, os::LINK_XATTR, &mut buf[..]).unwrap();
         assert_eq!(&buf[..n], b"on-link");
         // Not visible on the target (no-follow semantics).
-        rx(xget(&f, "user.link"), Errno::NOATTR);
-        assert_eq!(xlist(&l, false), ["user.link"]);
-        rustix::fs::lremovexattr(&l, "user.link").unwrap();
+        rx(xget(&f, os::LINK_XATTR), os::NO_ATTRIBUTE);
+        assert_eq!(xlist(&l, false), [os::LINK_XATTR]);
+        rustix::fs::lremovexattr(&l, os::LINK_XATTR).unwrap();
         assert!(xlist(&l, false).is_empty());
         // Attributes survive a rename.
         fs::rename(&f, mp.join("g")).unwrap();
@@ -1269,6 +1410,157 @@ fn case_sensitive_image_keeps_case_distinct_but_unicode_equivalent() {
     v.finish();
 }
 
+// ------------------------------------------------- (8b) spellings and caching
+
+/// The entries of `dir` as strings.
+fn listing(dir: &Path) -> Vec<String> {
+    names(dir)
+        .into_iter()
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// A name looked up and missing, then created in another spelling, is found
+/// at once, whatever the kernel caches about the failed lookup (plan R2).
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn spelling_created_after_a_missed_lookup_is_found_at_once() {
+    let Some(v) = Vol::new() else { return };
+    let mp = v.mp.clone();
+    guarded("spelling 1", SHORT, move || {
+        errno(fs::metadata(mp.join("Foo")), Errno::NOENT);
+        fs::write(mp.join("foo"), b"1").unwrap();
+        assert!(
+            fs::metadata(mp.join("Foo")).is_ok(),
+            "Foo after creating foo"
+        );
+        // NFD missed, NFC created, then the reverse.
+        let nfc = "caf\u{e9}";
+        let nfd = "cafe\u{301}";
+        errno(fs::metadata(mp.join(nfd)), Errno::NOENT);
+        fs::write(mp.join(nfc), b"2").unwrap();
+        assert!(fs::metadata(mp.join(nfd)).is_ok(), "NFD after creating NFC");
+        let nfc = "na\u{ef}ve";
+        let nfd = "nai\u{308}ve";
+        errno(fs::metadata(mp.join(nfc)), Errno::NOENT);
+        fs::write(mp.join(nfd), b"3").unwrap();
+        assert!(fs::metadata(mp.join(nfc)).is_ok(), "NFC after creating NFD");
+    });
+    v.finish();
+}
+
+/// A name looked up and found, then deleted under another spelling, is gone
+/// at once for every spelling (plan R2).
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn spelling_deleted_under_another_case_is_gone_at_once() {
+    let Some(v) = Vol::new() else { return };
+    let mp = v.mp.clone();
+    guarded("spelling 2", SHORT, move || {
+        fs::write(mp.join("foo"), b"1").unwrap();
+        assert!(fs::metadata(mp.join("foo")).is_ok());
+        fs::remove_file(mp.join("FOO")).unwrap();
+        errno(fs::metadata(mp.join("foo")), Errno::NOENT);
+        errno(fs::metadata(mp.join("FOO")), Errno::NOENT);
+        assert!(listing(&mp).is_empty(), "{:?}", listing(&mp));
+    });
+    v.finish();
+}
+
+/// A case-only or normalization-only rename: macOS stores the new spelling,
+/// on Linux the kernel skips it and the old one stays (D12). Either way
+/// every spelling still finds the one entry.
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn spelling_case_only_and_normalization_only_renames_follow_the_os() {
+    let Some(v) = Vol::new() else { return };
+    let mp = v.mp.clone();
+    guarded("spelling 3", SHORT, move || {
+        for (from, to) in [("foo", "Foo"), ("caf\u{e9}", "cafe\u{301}")] {
+            fs::write(mp.join(from), b"1").unwrap();
+            assert!(fs::metadata(mp.join(from)).is_ok());
+            fs::rename(mp.join(from), mp.join(to)).unwrap();
+            assert!(fs::metadata(mp.join(from)).is_ok(), "{from:?} after rename");
+            assert!(fs::metadata(mp.join(to)).is_ok(), "{to:?} after rename");
+            assert_eq!(
+                listing(&mp),
+                [os::case_only_rename_result(from, to)],
+                "{from:?} -> {to:?}"
+            );
+            fs::remove_file(mp.join(from)).unwrap();
+            assert!(listing(&mp).is_empty());
+        }
+    });
+    v.finish();
+}
+
+/// Renaming through a temporary name changes the spelling on both OSes: the
+/// documented way to do it on Linux (D12).
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn spelling_changes_through_a_temporary_name() {
+    let Some(v) = Vol::new() else { return };
+    let mp = v.mp.clone();
+    guarded("spelling 4", SHORT, move || {
+        fs::write(mp.join("foo"), b"1").unwrap();
+        assert!(fs::metadata(mp.join("foo")).is_ok());
+        fs::rename(mp.join("foo"), mp.join("tmp-x")).unwrap();
+        fs::rename(mp.join("tmp-x"), mp.join("Foo")).unwrap();
+        assert_eq!(listing(&mp), ["Foo"]);
+        assert_eq!(read_all(&mp.join("foo")), b"1");
+    });
+    v.finish();
+}
+
+/// On a case-sensitive image two spellings of a name are two files, and both
+/// are found and listed at once.
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn spelling_case_sensitive_image_keeps_two_files() {
+    let Some(v) = Vol::with(&["--case-sensitive"], &[]) else {
+        return;
+    };
+    let mp = v.mp.clone();
+    guarded("spelling 5", SHORT, move || {
+        errno(fs::metadata(mp.join("Foo")), Errno::NOENT);
+        fs::write(mp.join("foo"), b"lower").unwrap();
+        errno(fs::metadata(mp.join("Foo")), Errno::NOENT);
+        fs::write(mp.join("Foo"), b"upper").unwrap();
+        assert_eq!(read_all(&mp.join("foo")), b"lower");
+        assert_eq!(read_all(&mp.join("Foo")), b"upper");
+        let mut got = listing(&mp);
+        got.sort();
+        assert_eq!(got, ["Foo", "foo"]);
+    });
+    v.finish();
+}
+
+/// A `--case-sensitive` image still folds Unicode normalization (D6), so a
+/// file created and looked up as NFC and deleted as NFD is gone at once for
+/// both spellings, and the NFD spelling can create a new file straight away
+/// (plan D9: no volume keeps a name cache).
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn spelling_case_sensitive_image_deleted_under_another_normalization_is_gone_at_once() {
+    let Some(v) = Vol::with(&["--case-sensitive"], &[]) else {
+        return;
+    };
+    let mp = v.mp.clone();
+    guarded("spelling 6", SHORT, move || {
+        let (nfc, nfd) = ("caf\u{e9}", "cafe\u{301}");
+        fs::write(mp.join(nfc), b"1").unwrap();
+        assert!(fs::metadata(mp.join(nfc)).is_ok());
+        fs::remove_file(mp.join(nfd)).unwrap();
+        errno(fs::metadata(mp.join(nfc)), Errno::NOENT);
+        errno(fs::metadata(mp.join(nfd)), Errno::NOENT);
+        assert!(listing(&mp).is_empty(), "{:?}", listing(&mp));
+        // A new file under the other spelling is a new file, not the deleted one.
+        fs::write(mp.join(nfd), b"22").unwrap();
+        assert_eq!(read_all(&mp.join(nfc)), b"22");
+    });
+    v.finish();
+}
+
 // ------------------------------------------------------- (9) bulk directories
 
 #[test]
@@ -1361,6 +1653,8 @@ fn hundred_mebibytes_round_trip() {
 
 // --------------------------------------------- (11) fsync, (13) statfs, locks
 
+// only-on: macos: F_FULLFSYNC exists only on macOS
+#[cfg(target_vendor = "apple")]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn fsync_and_fullfsync_return_success() {
@@ -1379,6 +1673,47 @@ fn fsync_and_fullfsync_return_success() {
         rustix::fs::fcntl_fullfsync(File::open(&mp).unwrap()).unwrap();
         // D17: success and nothing more; the data is there.
         assert_eq!(read_all(&f), b"durable?");
+    });
+    v.finish();
+}
+
+// Linux: `fsync` commits before it returns (D6), so a program that syncs
+// gets the durability it asked for. The volume is mounted with a settle time
+// and a commit interval no test outlives, so only `fsync` can explain a
+// commit.
+// only-on: linux: only Linux delivers fsync to the daemon; macOS FSKit never does (D17), see the F_FULLFSYNC test
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn fsync_commits_before_it_returns() {
+    let Some(v) = Vol::with(&[], &["--settle-ms=600000", "--commit-interval-ms=600000"]) else {
+        return;
+    };
+    let (mp, img) = (v.mp.clone(), v.img.clone());
+    guarded("fsync commit", SHORT, move || {
+        let mut seq = header_sequence(&img);
+        let mut committed = |what: &str| {
+            let now = header_sequence(&img);
+            assert!(
+                now > seq,
+                "{what} returned without a commit ({seq} -> {now})"
+            );
+            seq = now;
+        };
+        let f = mp.join("f");
+        let mut h = File::create(&f).unwrap();
+        h.write_all(b"durable").unwrap();
+        h.sync_all().unwrap();
+        committed("fsync");
+        h.write_all(b" more").unwrap();
+        h.sync_data().unwrap();
+        committed("fdatasync");
+        drop(h);
+        // A directory fsync commits the changes of the directory too.
+        fs::write(mp.join("g"), b"g").unwrap();
+        File::open(&mp).unwrap().sync_all().unwrap();
+        committed("directory fsync");
+        assert_eq!(read_all(&f), b"durable more");
     });
     v.finish();
 }

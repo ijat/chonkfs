@@ -28,22 +28,11 @@ use chonkfs_vfs::{
     Ctx, FileKind, Filesystem, Ino, OpenFlags, SetAttr, TimeSet, Timestamp, VfsError, XattrMode,
 };
 
-use crate::{mount, preflight, ui};
+use crate::{mount, platform, preflight, ui};
 
 /// Largest extended-attribute value the volume stores; larger ones are
 /// skipped with a warning.
 const MAX_XATTR_VALUE: usize = 64 * 1024;
-
-#[cfg(target_os = "macos")]
-/// `UF_COMPRESSED`: the file's data is in APFS/HFS+ transparent compression
-/// (`decmpfs`). Reading it returns the plain bytes, which is what is
-/// imported, so the flag would claim a compression that isn't there.
-const UF_COMPRESSED: u32 = 0x20;
-
-#[cfg(target_os = "macos")]
-/// The user-settable half of the BSD flags. The system half (`SF_*`) needs
-/// root on the host, so a copy through a mount by the user drops it too.
-const USER_FLAGS: u32 = 0x0000_ffff;
 
 pub(crate) fn run(image: &Path, source: &Path, dest: &str) -> Result<u8> {
     let name = entry_name(source)?;
@@ -513,7 +502,7 @@ impl<'a> Importer<'a> {
             mtime: Some(TimeSet::At(ts(meta.mtime(), meta.mtime_nsec()))),
             ctime: None,
             btime: meta.created().ok().and_then(system_ts),
-            flags: Some(flags(meta)),
+            flags: Some(platform::bsd_flags(meta)),
         };
         self.fs
             .setattr(&self.ctx, ino, None, &set)
@@ -601,7 +590,7 @@ fn xattr_value(path: &Path, name: &[u8]) -> io::Result<Option<Vec<u8>>> {
     let mut value = Vec::with_capacity(MAX_XATTR_VALUE);
     match rustix::fs::lgetxattr(path, name, rustix::buffer::spare_capacity(&mut value)) {
         Ok(_) => Ok(Some(value)),
-        Err(e) if e == mount::NO_ATTRIBUTE => Ok(None),
+        Err(e) if e == platform::NO_ATTRIBUTE => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
@@ -649,19 +638,6 @@ fn system_ts(t: SystemTime) -> Option<Timestamp> {
             })
         }
     }
-}
-
-/// The BSD flags to carry over: the user half, without `UF_COMPRESSED`.
-#[cfg(target_os = "macos")]
-fn flags(meta: &Metadata) -> u32 {
-    use std::os::macos::fs::MetadataExt as _;
-    meta.st_flags() & USER_FLAGS & !UF_COMPRESSED
-}
-
-/// The BSD flags to carry over: other systems have none in `stat`.
-#[cfg(not(target_os = "macos"))]
-fn flags(_meta: &Metadata) -> u32 {
-    0
 }
 
 fn print(r: &Report) {

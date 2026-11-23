@@ -9,6 +9,7 @@
 use std::time::Duration;
 
 mod error;
+mod platform;
 
 pub mod entry;
 pub mod figures;

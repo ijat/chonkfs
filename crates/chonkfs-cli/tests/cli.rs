@@ -483,11 +483,13 @@ fn unavailable_and_unknown_backends_are_refused_before_mounting() {
 
     let o = chonkfs(&["mount", "--backend", "fskit"], &img);
     assert_eq!(o.status.code(), Some(2), "{}", both(&o));
-    assert!(
-        stderr(&o).contains("paid Apple Developer Program"),
-        "{}",
-        both(&o)
-    );
+    // Linux has no FSKit backend to refuse: it doesn't know the name.
+    let refusal = if cfg!(target_os = "linux") {
+        "unknown mount backend 'fskit' (known: fuse)"
+    } else {
+        "paid Apple Developer Program"
+    };
+    assert!(stderr(&o).contains(refusal), "{}", both(&o));
 
     let o = chonkfs(&["mount", "--backend", "nfs"], &img);
     assert_eq!(o.status.code(), Some(2), "{}", both(&o));
@@ -1006,6 +1008,7 @@ fn mount_refuses_an_image_without_a_file_system_without_writing_to_it() {
         let before = std::fs::read(image).unwrap();
         let o = run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
             .env("HOME", &home)
+            .env_remove("XDG_STATE_HOME")
             .env_remove("CHONKFS_LOG")
             .args(["mount", "--foreground"])
             .arg(image)
@@ -1179,7 +1182,9 @@ fn status_without_mounts() {
     std::fs::create_dir(&home).unwrap();
     let status = |target: Option<&Path>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_chonkfs"));
-        cmd.arg("status").env("HOME", &home);
+        cmd.arg("status")
+            .env("HOME", &home)
+            .env_remove("XDG_STATE_HOME");
         if let Some(t) = target {
             cmd.arg(t);
         }
@@ -1815,6 +1820,7 @@ fn mount_rollback_refuses_sync_at_parse_time_and_mounts_nothing() {
     std::fs::create_dir(&mp).unwrap();
     let o = run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
         .env("HOME", dir.path())
+        .env_remove("XDG_STATE_HOME")
         .arg("mount")
         .arg(&img)
         .arg(&mp)
@@ -1823,7 +1829,7 @@ fn mount_rollback_refuses_sync_at_parse_time_and_mounts_nothing() {
     assert!(stderr(&o).contains("cannot be used with"), "{}", both(&o));
     assert!(std::fs::read(&img).unwrap() == before);
     assert!(
-        !dir.path().join("Library").exists(),
+        !registry_or_logs_exist(dir.path()),
         "no registry or log: nothing started"
     );
 }
@@ -1842,6 +1848,7 @@ fn mount_refuses_a_path_with_a_line_break_before_starting_anything() {
     for (image, mountpoint) in [(&img, &mp), (&plain, &bad_mp)] {
         let o = run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
             .env("HOME", dir.path())
+            .env_remove("XDG_STATE_HOME")
             .arg("mount")
             .arg("--")
             .arg(image)
@@ -1849,11 +1856,37 @@ fn mount_refuses_a_path_with_a_line_break_before_starting_anything() {
         assert_eq!(o.status.code(), Some(2), "{}", both(&o));
         assert!(stderr(&o).contains("line break"), "{}", both(&o));
         assert!(
-            !dir.path().join("Library").exists(),
+            !registry_or_logs_exist(dir.path()),
             "nothing registered or logged: {}",
             both(&o)
         );
     }
+}
+
+// Linux twin of the macOS test of the default mount point under /Volumes
+// (`mount.rs`): Linux has no default, so a mount without one is refused
+// before anything starts (plan D4).
+// only-on: linux: only Linux has no default mount point (D4); macOS mounts under /Volumes
+#[cfg(target_os = "linux")]
+#[test]
+fn mount_without_a_mount_point_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    created(&img);
+    let before = std::fs::read(&img).unwrap();
+    let o = chonkfs_in(dir.path(), &["mount".as_ref(), img.as_os_str()]);
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    assert!(
+        stderr(&o)
+            .contains("give a mount point: this system has no default place for chonkfs volumes"),
+        "{}",
+        both(&o)
+    );
+    assert!(std::fs::read(&img).unwrap() == before, "image untouched");
+    assert!(
+        !registry_or_logs_exist(dir.path()),
+        "no process, entry or log: nothing started"
+    );
 }
 
 /// `chonkfs <args>` with HOME set to `home`, so no registry or log of the
@@ -1861,6 +1894,7 @@ fn mount_refuses_a_path_with_a_line_break_before_starting_anything() {
 fn chonkfs_in(home: &Path, args: &[&std::ffi::OsStr]) -> Output {
     run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
         .env("HOME", home)
+        .env_remove("XDG_STATE_HOME")
         .args(args))
 }
 
@@ -1891,7 +1925,7 @@ fn info_of_a_fresh_image_counts_no_files() {
         both(&o)
     );
     assert!(
-        !dir.path().join("Library").exists(),
+        !registry_or_logs_exist(dir.path()),
         "info registers nothing"
     );
 }
@@ -2000,6 +2034,12 @@ fn info_refuses_an_image_open_for_writing_and_reads_it_after() {
 /// Writes the registry entry of a mount of `image` at `mp` into `home`'s
 /// registry (the text the daemon writes) and returns where its status file
 /// belongs. A file nobody holds locked is a daemon that is gone.
+/// Whether chonkfs created its registry or log directory under `home`.
+fn registry_or_logs_exist(home: &Path) -> bool {
+    chonkfs_registry::entry::dir_in(home).exists()
+        || chonkfs_registry::entry::logs_dir_in(home).exists()
+}
+
 fn entry_file(home: &Path, id: &str, image: &Path, mp: &str) -> std::path::PathBuf {
     let dir = chonkfs_registry::entry::dir_in(home);
     std::fs::create_dir_all(&dir).unwrap();

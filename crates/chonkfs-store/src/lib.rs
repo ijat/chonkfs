@@ -9,6 +9,7 @@ mod alloc;
 mod backing;
 mod error;
 mod overlay;
+mod platform;
 mod store;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

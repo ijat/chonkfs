@@ -622,20 +622,37 @@ mod tests {
     }
 
     #[test]
-    fn merge_adds_a_record_with_the_mount_point_unless_it_is_the_default() {
+    fn merge_adds_a_record_with_the_mount_point() {
         let now = unix_now();
         let mut images = Images::new();
-        let live = [
-            entry("/i/Own.chonk", "/somewhere/else"),
-            entry("/i/Std.chonk", "/Volumes/Std"),
-        ];
+        let live = [entry("/i/Own.chonk", "/somewhere/else")];
         assert!(images.merge_registry(&live, None, None, now));
         let own = images.get(Path::new("/i/Own.chonk")).expect("own");
         assert_eq!(own.location.as_deref(), Some(Path::new("/somewhere/else")));
         assert!(!own.mount_at_start);
         assert_eq!(own.last_used, now);
+        // Nothing new the second time.
+        assert!(!images.merge_registry(&live, None, None, now + 5));
+        assert_eq!(
+            images
+                .get(Path::new("/i/Own.chonk"))
+                .expect("own")
+                .last_used,
+            now
+        );
+    }
+
+    // only-on: macos: the CLI's default mount point is /Volumes/<name> only on macOS
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn merge_records_no_location_when_the_mount_is_the_default() {
+        let now = unix_now();
+        let mut images = Images::new();
+        let live = [entry("/i/Std.chonk", "/Volumes/Std")];
+        assert!(images.merge_registry(&live, None, None, now));
         let std = images.get(Path::new("/i/Std.chonk")).expect("std");
         assert_eq!(std.location, None, "that is where it mounts anyway");
+        assert_eq!(std.last_used, now);
         // Nothing new the second time.
         assert!(!images.merge_registry(&live, None, None, now + 5));
         assert_eq!(

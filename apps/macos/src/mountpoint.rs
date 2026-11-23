@@ -71,7 +71,8 @@ pub fn resolve(
 }
 
 /// Where `image` mounts when it has no location of its own: the default
-/// folder's `<name>`, else `/Volumes/<name>`. `None` when it has no name.
+/// folder's `<name>`, else the CLI's default (macOS: under `/Volumes`; Linux
+/// has none, so `None`). `None` too when it has no name.
 #[must_use]
 pub fn default_target(image: &Path, default_folder: Option<&Path>) -> Option<PathBuf> {
     resolve(image, None, default_folder)
@@ -163,16 +164,34 @@ mod tests {
     }
 
     #[test]
-    fn with_neither_the_cli_decides_and_the_default_is_shown() {
+    fn with_neither_the_cli_decides_and_a_default_folder_wins() {
         let image = Path::new("/a/Photos.chonk");
         let t = resolve(image, None, None).expect("resolve");
         assert_eq!(t, Target::CliDefault);
-        assert_eq!(t.shown(image), Some(PathBuf::from("/Volumes/Photos")));
-        assert_eq!(default_target(image, None), Some("/Volumes/Photos".into()));
         assert_eq!(
             default_target(image, Some(Path::new("/vols"))),
             Some("/vols/Photos".into())
         );
+    }
+
+    // only-on: macos: the CLI's default mount point is /Volumes/<name> only on macOS
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn with_neither_the_default_is_shown() {
+        let image = Path::new("/a/Photos.chonk");
+        let t = resolve(image, None, None).expect("resolve");
+        assert_eq!(t.shown(image), Some(PathBuf::from("/Volumes/Photos")));
+        assert_eq!(default_target(image, None), Some("/Volumes/Photos".into()));
+    }
+
+    // only-on: linux: only Linux has no default mount point (D4); macOS shows /Volumes/<name>
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn with_neither_no_default_is_shown_on_linux() {
+        let image = Path::new("/a/Photos.chonk");
+        let t = resolve(image, None, None).expect("resolve");
+        assert_eq!(t.shown(image), None);
+        assert_eq!(default_target(image, None), None);
     }
 
     #[test]
