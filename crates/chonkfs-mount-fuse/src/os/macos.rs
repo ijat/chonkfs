@@ -98,6 +98,12 @@ pub(crate) fn kernel_released(got_destroy: bool, _mount_path: &Path) -> Result<b
     Ok(got_destroy)
 }
 
+/// Whether libfuse's loop result `rc` is one an unmount produces: only 0
+/// on macOS, where the loop ends on DESTROY.
+pub(crate) fn loop_ended_by_unmount(rc: i32) -> bool {
+    rc == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::Run;
@@ -116,6 +122,14 @@ mod tests {
     fn entry_timeouts_are_as_asked() {
         let one = Duration::from_secs(1);
         assert_eq!(entry_timeout(one), one);
+    }
+
+    #[test]
+    fn only_a_zero_loop_result_is_an_unmount() {
+        assert!(loop_ended_by_unmount(0));
+        for rc in [-103, -19, -5, 1] {
+            assert!(!loop_ended_by_unmount(rc), "{rc}");
+        }
     }
 
     #[test]

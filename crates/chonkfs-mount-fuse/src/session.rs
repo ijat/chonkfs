@@ -15,7 +15,9 @@
 //! (F5).
 //!
 //! "The kernel let go" is per OS ([`os::kernel_released`]): macOS sends
-//! DESTROY; Linux sends none (F3) and the mount table decides.
+//! DESTROY; Linux sends none (F3) and the mount table decides. Which loop
+//! results an unmount can produce is per OS too ([`os::loop_ended_by_unmount`]:
+//! on Linux a read racing the teardown, F8).
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::io::{ErrorKind, Read, Write};
@@ -243,7 +245,7 @@ fn serve(
     if let Some(why) = session.failure() {
         return Err(MountError::Serve { detail: why });
     }
-    if rc != 0 {
+    if !os::loop_ended_by_unmount(rc) {
         return Err(MountError::Serve {
             detail: format!("the FUSE loop ended with error {rc}"),
         });

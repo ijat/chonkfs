@@ -181,6 +181,21 @@ pub(crate) fn kernel_released(_got_destroy: bool, mount_path: &Path) -> Result<b
     Ok(!mountinfo_lists(&table, mount_path))
 }
 
+/// Whether libfuse's loop result `rc` is one an unmount produces: 0, or
+/// `-ECONNABORTED` (F8). When the kernel tears the connection down
+/// (`fuse_abort_conn`, as the superblock goes), a worker that already took a
+/// request off the queue gets `ECONNABORTED` from its read instead of
+/// `ENODEV` (kernel `fs/fuse/dev.c`, `fuse_dev_do_read`), and libfuse 3.17
+/// treats only `ENODEV` as "unmounted". After a lazy detach the last close
+/// queues a RELEASE and drops the last mount reference in one go, so a
+/// worker woken by that RELEASE races the teardown. The mount table keeps
+/// the last word ([`kernel_released`]): a connection aborted by hand
+/// (`/sys/fs/fuse/connections/<n>/abort`) gives the same code but leaves the
+/// mount listed, which is still an error.
+pub(crate) fn loop_ended_by_unmount(rc: i32) -> bool {
+    rc == 0 || rc == -rustix::io::Errno::CONNABORTED.raw_os_error()
+}
+
 /// Whether `mountinfo` (the text of `/proc/<pid>/mountinfo`) has a chonkfs
 /// mount at `mount_path`.
 fn mountinfo_lists(mountinfo: &[u8], mount_path: &Path) -> bool {
@@ -413,6 +428,15 @@ mod tests {
             ),
             UnmountOutcome::Busy
         );
+    }
+
+    #[test]
+    fn a_read_racing_the_teardown_ends_the_loop_by_unmount() {
+        assert!(loop_ended_by_unmount(0));
+        assert!(loop_ended_by_unmount(-103));
+        for rc in [-5, -12, -19, 103] {
+            assert!(!loop_ended_by_unmount(rc), "{rc}");
+        }
     }
 
     #[test]
