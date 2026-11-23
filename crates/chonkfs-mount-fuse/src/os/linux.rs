@@ -81,7 +81,28 @@ pub(crate) fn unmount(mnt: &Path, force: bool) -> UnmountOutcome {
         cmd.arg("-z");
     }
     cmd.arg("--").arg(mnt).env("LC_ALL", "C");
-    outcome(run_bounded(&mut cmd, UNMOUNT_TIMEOUT), busy, str::to_owned)
+    let result = outcome(run_bounded(&mut cmd, UNMOUNT_TIMEOUT), busy, str::to_owned);
+    already_detached(result, || {
+        std::fs::read(MOUNTINFO)
+            .map(|table| !mountinfo_lists(&table, &mount_table_path(mnt)))
+            .unwrap_or(false)
+    })
+}
+
+/// A second unmount after a lazy detach (`eject --force` that timed out while
+/// files stayed open, D6): `fusermount3` finds no mount table entry and fails
+/// with "entry for <mnt> not found in /etc/mtab", but the mount point is
+/// already released, which is what `Done` means. Only that text counts, and
+/// only when `released()` confirms from the mount table that nothing is
+/// mounted there; the daemon still has to close the image, which the caller
+/// then waits for.
+fn already_detached(result: UnmountOutcome, released: impl FnOnce() -> bool) -> UnmountOutcome {
+    match result {
+        UnmountOutcome::Failed(why) if why.contains("not found in") && released() => {
+            UnmountOutcome::Done
+        }
+        other => other,
+    }
 }
 
 /// `fusermount3`'s busy error under `LC_ALL=C` (`failed to unmount <mnt>:
@@ -188,6 +209,27 @@ mod tests {
             str::to_owned,
         );
         assert_eq!(got, UnmountOutcome::Failed("exit status: 1".into()));
+    }
+
+    #[test]
+    fn a_mount_the_table_no_longer_lists_counts_as_unmounted() {
+        let not_found = || {
+            UnmountOutcome::Failed("fusermount3: entry for /mnt/x not found in /etc/mtab".into())
+        };
+        assert_eq!(already_detached(not_found(), || true), UnmountOutcome::Done);
+        // Still listed (or the table is unreadable): the failure stands.
+        assert_eq!(already_detached(not_found(), || false), not_found());
+        // Other failures and other outcomes are never rewritten, and the
+        // table isn't even read for them.
+        let other = UnmountOutcome::Failed("fusermount3: failed to unmount /mnt/x: x".into());
+        assert_eq!(
+            already_detached(other.clone(), || panic!("read")),
+            other.clone()
+        );
+        assert_eq!(
+            already_detached(UnmountOutcome::Busy, || panic!("read")),
+            UnmountOutcome::Busy
+        );
     }
 
     #[test]
