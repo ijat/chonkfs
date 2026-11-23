@@ -480,26 +480,18 @@ mod tests {
         assert_eq!(c.attr.ino, 7);
     }
 
-    /// Plan D9: Linux asks for no name caching on insensitive volumes, and
-    /// keeps the attribute timeout; case-sensitive volumes keep both.
+    /// Plan D9: Linux asks for no name caching on any volume (every volume
+    /// has several spellings per name) and keeps the attribute timeout.
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_entry_replies_follow_the_volume_s_case_rules() {
+    fn linux_entry_replies_carry_no_name_caching() {
         let e = Entry {
             attr: attr(FileKind::File, 0o644),
             generation: 0,
         };
         let one = Duration::from_secs(1);
-        let reply = |case_insensitive| entry_out(&e, one, os::entry_timeout(one, case_insensitive));
-        let (insensitive, sensitive) = (reply(true), reply(false));
-        assert_eq!(
-            (insensitive.attr_timeout, insensitive.entry_timeout),
-            (1.0, 0.0)
-        );
-        assert_eq!(
-            (sensitive.attr_timeout, sensitive.entry_timeout),
-            (1.0, 1.0)
-        );
+        let reply = entry_out(&e, one, os::entry_timeout(one));
+        assert_eq!((reply.attr_timeout, reply.entry_timeout), (1.0, 0.0));
     }
 
     #[test]

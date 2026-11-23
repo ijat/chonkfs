@@ -43,17 +43,16 @@ pub(crate) fn mount_options(_opts: &MountOptions) -> Vec<String> {
     vec![OPTIONS.to_owned()]
 }
 
-/// How long the kernel may cache a name lookup (plan D9). The kernel keeps
-/// one cached name per spelling, so on a case- or normalization-insensitive
-/// volume deleting or replacing `FOO` would leave `foo` visible until the
-/// entry timed out; those volumes ask for no name caching at all. Attributes
-/// keep their timeout, and a case-sensitive volume keeps `requested`.
-pub(crate) fn entry_timeout(requested: Duration, case_insensitive: bool) -> Duration {
-    if case_insensitive {
-        Duration::ZERO
-    } else {
-        requested
-    }
+/// How long the kernel may cache a name lookup (plan D9): never. The kernel
+/// keeps one cached name per spelling, so deleting or replacing `FOO` would
+/// leave `foo` visible until the entry timed out. Every chonkfs volume has
+/// several spellings per name: a default volume folds case and Unicode
+/// normalization, and a `--case-sensitive` one still folds normalization
+/// (`café` as NFC and NFD is one file), so no volume may keep the requested
+/// timeout. Attributes keep theirs. A volume that compared names byte for
+/// byte could keep `requested`; none exists.
+pub(crate) fn entry_timeout(_requested: Duration) -> Duration {
+    Duration::ZERO
 }
 
 /// Linux has a real `REMOVEXATTR`: an empty value is a value.
@@ -192,10 +191,8 @@ mod tests {
     }
 
     #[test]
-    fn insensitive_volumes_get_no_name_caching() {
-        let one = Duration::from_secs(1);
-        assert_eq!(entry_timeout(one, true), Duration::ZERO);
-        assert_eq!(entry_timeout(one, false), one);
+    fn names_are_never_cached() {
+        assert_eq!(entry_timeout(Duration::from_secs(1)), Duration::ZERO);
     }
 
     const TABLE: &[u8] = b"\

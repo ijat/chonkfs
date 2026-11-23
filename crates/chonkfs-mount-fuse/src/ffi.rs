@@ -177,11 +177,7 @@ fn fh(raw: u64) -> Option<Fh> {
 }
 
 fn entry(s: &Session, e: &chonkfs_vfs::Entry, out: *mut CkEntry) -> CkResult {
-    let reply = entry_out(
-        e,
-        s.attr_timeout,
-        os::entry_timeout(s.entry_timeout, s.case_insensitive),
-    );
+    let reply = entry_out(e, s.attr_timeout, os::entry_timeout(s.entry_timeout));
     // SAFETY: `out` is the caller's writable `struct ck_entry` (module contract).
     let put_ok = unsafe { put(out, reply) };
     if put_ok.is_err() {

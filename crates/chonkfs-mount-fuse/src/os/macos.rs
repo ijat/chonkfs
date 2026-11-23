@@ -51,8 +51,8 @@ fn safe_volume_name(name: &str) -> String {
 
 /// How long the kernel may cache a name lookup: as asked. FSKit invalidates
 /// by itself after the volume's own mutations (I-COHERENT), whatever the
-/// volume's case rules.
-pub(crate) fn entry_timeout(requested: Duration, _case_insensitive: bool) -> Duration {
+/// volume's name rules.
+pub(crate) fn entry_timeout(requested: Duration) -> Duration {
     requested
 }
 
@@ -110,8 +110,7 @@ mod tests {
     #[test]
     fn entry_timeouts_are_as_asked() {
         let one = Duration::from_secs(1);
-        assert_eq!(entry_timeout(one, true), one);
-        assert_eq!(entry_timeout(one, false), one);
+        assert_eq!(entry_timeout(one), one);
     }
 
     #[test]

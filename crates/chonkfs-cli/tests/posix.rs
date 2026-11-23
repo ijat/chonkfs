@@ -1533,6 +1533,32 @@ fn spelling_case_sensitive_image_keeps_two_files() {
     v.finish();
 }
 
+/// A `--case-sensitive` image still folds Unicode normalization (D6), so a
+/// file created and looked up as NFC and deleted as NFD is gone at once for
+/// both spellings, and the NFD spelling can create a new file straight away
+/// (plan D9: no volume keeps a name cache).
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn spelling_case_sensitive_image_deleted_under_another_normalization_is_gone_at_once() {
+    let Some(v) = Vol::with(&["--case-sensitive"], &[]) else {
+        return;
+    };
+    let mp = v.mp.clone();
+    guarded("spelling 6", SHORT, move || {
+        let (nfc, nfd) = ("caf\u{e9}", "cafe\u{301}");
+        fs::write(mp.join(nfc), b"1").unwrap();
+        assert!(fs::metadata(mp.join(nfc)).is_ok());
+        fs::remove_file(mp.join(nfd)).unwrap();
+        errno(fs::metadata(mp.join(nfc)), Errno::NOENT);
+        errno(fs::metadata(mp.join(nfd)), Errno::NOENT);
+        assert!(listing(&mp).is_empty(), "{:?}", listing(&mp));
+        // A new file under the other spelling is a new file, not the deleted one.
+        fs::write(mp.join(nfd), b"22").unwrap();
+        assert_eq!(read_all(&mp.join(nfc)), b"22");
+    });
+    v.finish();
+}
+
 // ------------------------------------------------------- (9) bulk directories
 
 #[test]
