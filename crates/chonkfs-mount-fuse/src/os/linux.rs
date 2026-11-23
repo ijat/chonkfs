@@ -9,7 +9,8 @@
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use chonkfs_vfs::MountOptions;
 
@@ -23,6 +24,14 @@ const FUSERMOUNT: [&str; 2] = ["/usr/bin/fusermount3", "/bin/fusermount3"];
 /// dies. Never `allow_other`, `allow_root`, `default_permissions` (D8),
 /// `suid` or `dev`.
 const OPTIONS: &str = "fsname=chonkfs,subtype=chonkfs,auto_unmount";
+/// How long eject keeps retrying a busy unmount (F7). A desktop's GIO
+/// services (gvfsd-trash) walk every mount whenever the mount table changes;
+/// a walk in flight holds the mount, so the kernel refuses the unmount with
+/// EBUSY for a moment although no file is open. A file that really is open
+/// stays open past this and is reported busy.
+const BUSY_GRACE: Duration = Duration::from_secs(2);
+/// Pause between the busy retries.
+const BUSY_RETRY: Duration = Duration::from_millis(100);
 /// The file-system type `subtype=chonkfs` gives in the mount table.
 const FSTYPE: &[u8] = b"fuse.chonkfs";
 const MOUNTINFO: &str = "/proc/self/mountinfo";
@@ -71,34 +80,74 @@ pub(crate) fn mount_table_path(mnt: &Path) -> PathBuf {
 /// closes. The daemon's signal watcher uses this raw reading: a "not found"
 /// while the daemon is still mounting is a `Failed` it retries (F5).
 pub(crate) fn unmount(mnt: &Path, force: bool) -> UnmountOutcome {
+    unmount_within(mnt, force, UNMOUNT_TIMEOUT)
+}
+
+/// [`unmount`] with the tool bounded by `bound` instead.
+fn unmount_within(mnt: &Path, force: bool, bound: Duration) -> UnmountOutcome {
     match FUSERMOUNT.iter().find(|p| Path::new(p).exists()) {
-        Some(tool) => unmount_with(Path::new(tool), mnt, force),
+        Some(tool) => unmount_with(Path::new(tool), mnt, force, bound),
         None => {
             UnmountOutcome::Failed(format!("fusermount3 not found (looked for {FUSERMOUNT:?})"))
         }
     }
 }
 
-/// `chonkfs eject`'s unmount: [`unmount`], plus [`already_detached`]'s
-/// reading of a "not found" from a mount an earlier lazy detach released.
-/// Eject's only: the signal watcher must keep retrying a mount that isn't
-/// attached yet (F5).
+/// `chonkfs eject`'s unmount: [`unmount`], retried while busy for
+/// [`BUSY_GRACE`] (F7), plus [`already_detached`]'s reading of a "not found"
+/// from a mount an earlier lazy detach released. All attempts together stay
+/// within [`UNMOUNT_TIMEOUT`] (T3). Eject's only: the signal watcher must keep
+/// retrying a mount that isn't attached yet (F5), and forces a busy one.
+///
+/// The mount table check compares the mount point as given (the registry's
+/// spelling, parent resolved) and never `stat`s it: its daemon may be gone.
 pub(crate) fn eject_unmount(mnt: &Path, force: bool) -> UnmountOutcome {
-    already_detached(unmount(mnt, force), || {
+    let started = Instant::now();
+    let result = retry_while_busy(
+        |bound| unmount_within(mnt, force, bound),
+        started + UNMOUNT_TIMEOUT,
+        started + BUSY_GRACE,
+        BUSY_RETRY,
+    );
+    already_detached(result, || {
         std::fs::read(MOUNTINFO)
-            .map(|table| !mountinfo_lists(&table, &mount_table_path(mnt)))
+            .map(|table| !mountinfo_lists(&table, mnt))
             .unwrap_or(false)
     })
 }
 
-fn unmount_with(tool: &Path, mnt: &Path, force: bool) -> UnmountOutcome {
+/// Runs `attempt(bound)` and runs it again after `every` while it is `Busy`
+/// and a retry can start before `grace_end`. `bound` is what is left until
+/// `deadline`, so all attempts together end by `deadline`; with nothing
+/// left, the last `Busy` stands. Any other outcome, `Stuck` included, is
+/// returned at once.
+fn retry_while_busy(
+    mut attempt: impl FnMut(Duration) -> UnmountOutcome,
+    deadline: Instant,
+    grace_end: Instant,
+    every: Duration,
+) -> UnmountOutcome {
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return UnmountOutcome::Busy;
+        }
+        let result = attempt(left);
+        if result != UnmountOutcome::Busy || Instant::now() + every >= grace_end {
+            return result;
+        }
+        thread::sleep(every);
+    }
+}
+
+fn unmount_with(tool: &Path, mnt: &Path, force: bool, bound: Duration) -> UnmountOutcome {
     let mut cmd = Command::new(tool);
     cmd.arg("-u");
     if force {
         cmd.arg("-z");
     }
     cmd.arg("--").arg(mnt).env("LC_ALL", "C");
-    outcome(run_bounded(&mut cmd, UNMOUNT_TIMEOUT), busy, str::to_owned)
+    outcome(run_bounded(&mut cmd, bound), busy, str::to_owned)
 }
 
 /// A second unmount after a lazy detach (`eject --force` that timed out while
@@ -258,7 +307,7 @@ mod tests {
         )?;
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))?;
         let mnt = dir.path().join("mnt");
-        let got = unmount_with(&tool, &mnt, false);
+        let got = unmount_with(&tool, &mnt, false, UNMOUNT_TIMEOUT);
         assert!(
             matches!(&got, UnmountOutcome::Failed(why) if why.contains("not found in")),
             "{got:?}"
@@ -271,6 +320,99 @@ mod tests {
         let got = unmount(dir.path(), false);
         assert!(matches!(got, UnmountOutcome::Failed(_)), "{got:?}");
         Ok(())
+    }
+
+    /// F7: a busy that clears within the grace is waited out; one that
+    /// lasts is reported once the grace is over, without overrunning it by
+    /// more than one retry.
+    #[test]
+    fn a_busy_unmount_is_retried_through_the_grace_only() {
+        let every = Duration::from_millis(10);
+        let mut calls = 0;
+        let got = retry_while_busy(
+            |_| {
+                calls += 1;
+                if calls < 3 {
+                    UnmountOutcome::Busy
+                } else {
+                    UnmountOutcome::Done
+                }
+            },
+            Instant::now() + UNMOUNT_TIMEOUT,
+            Instant::now() + Duration::from_secs(5),
+            every,
+        );
+        assert_eq!((got, calls), (UnmountOutcome::Done, 3));
+
+        let started = Instant::now();
+        let grace = Duration::from_millis(200);
+        let mut calls = 0;
+        let got = retry_while_busy(
+            |_| {
+                calls += 1;
+                UnmountOutcome::Busy
+            },
+            started + UNMOUNT_TIMEOUT,
+            started + grace,
+            every,
+        );
+        assert_eq!(got, UnmountOutcome::Busy);
+        assert!(calls > 1, "retried: {calls}");
+        assert!(started.elapsed() < grace + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn only_busy_is_retried() {
+        for outcome in [
+            UnmountOutcome::Done,
+            UnmountOutcome::Failed("x".into()),
+            UnmountOutcome::Stuck { pid: 7 },
+        ] {
+            let mut calls = 0;
+            let got = retry_while_busy(
+                |_| {
+                    calls += 1;
+                    outcome.clone()
+                },
+                Instant::now() + UNMOUNT_TIMEOUT,
+                Instant::now() + Duration::from_secs(5),
+                Duration::from_millis(10),
+            );
+            assert_eq!((got, calls), (outcome, 1));
+        }
+    }
+
+    /// T3: every attempt is bounded by what is left of the one deadline, and
+    /// nothing runs once it has passed.
+    #[test]
+    fn the_retries_share_one_unmount_bound() {
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(300);
+        let mut bounds = Vec::new();
+        let got = retry_while_busy(
+            |bound| {
+                bounds.push(bound);
+                // An attempt that uses up its whole bound, as a slow tool would.
+                thread::sleep(bound.min(Duration::from_millis(120)));
+                UnmountOutcome::Busy
+            },
+            deadline,
+            started + Duration::from_secs(5),
+            Duration::from_millis(10),
+        );
+        assert_eq!(got, UnmountOutcome::Busy);
+        assert!(bounds.windows(2).all(|w| w[1] < w[0]), "{bounds:?}");
+        assert!(bounds.iter().all(|b| *b <= Duration::from_millis(300)));
+        assert!(started.elapsed() < Duration::from_millis(300) + Duration::from_millis(200));
+        assert_eq!(
+            retry_while_busy(
+                |_| panic!("ran past the deadline"),
+                Instant::now(),
+                Instant::now() + Duration::from_secs(5),
+                Duration::from_millis(10),
+            ),
+            UnmountOutcome::Busy
+        );
     }
 
     #[test]

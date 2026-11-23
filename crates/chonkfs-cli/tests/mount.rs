@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 use chonkfs_store::FileBacking;
 #[cfg(target_vendor = "apple")]
 use common::unique_name;
+#[cfg(target_os = "linux")]
+use common::wait_child;
 use common::{
     BOUND, Env, POLL, enabled, header_sequence, os, run_bounded, text, try_header_sequence, within,
 };
@@ -332,6 +334,38 @@ fn eject_with_an_open_file_is_busy_until_it_is_closed() {
     within("close", move || drop(held));
     let o = env.eject(&mp);
     assert_eq!(o.status.code(), Some(0), "{o:?}");
+    env.assert_check_clean(&img);
+}
+
+// only-on: linux: the busy grace is Linux eject's (F7: a desktop's gvfsd-trash walks new mounts); macOS reports busy at once
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn eject_waits_out_a_use_that_ends_within_the_busy_grace() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.image("grace");
+    let mp = env.mountpoint();
+    env.mount_bg(&img, &mp, &[]);
+    // A process whose working directory is the volume holds the mount
+    // briefly, as gvfsd-trash's walk of a new mount does; `spawn` returns
+    // once it runs there.
+    let mut user = Command::new("/bin/sleep")
+        .arg("0.5")
+        .current_dir(&mp)
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "eject returned before the use ended ({:?}): nothing was busy",
+        started.elapsed()
+    );
+    assert!(wait_child(&mut user).is_some_and(|s| s.success()));
     env.assert_check_clean(&img);
 }
 
