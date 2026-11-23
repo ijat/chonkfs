@@ -93,12 +93,10 @@ pub fn remove_xattr(path: &Path, name: &str) -> Result<(), String> {
     rustix::fs::removexattr(path, name).map_err(|e| e.to_string())
 }
 
-/// Removing a missing xattr: succeeds on macOS (it arrives as a SETXATTR,
-/// D18); `ENODATA` on Linux, as `removexattr(2)` says.
-#[cfg(target_vendor = "apple")]
-pub const REMOVE_MISSING_XATTR: Result<(), Errno> = Ok(());
-#[cfg(target_os = "linux")]
-pub const REMOVE_MISSING_XATTR: Result<(), Errno> = Err(Errno::NODATA);
+/// Removing a missing xattr is "no such attribute" on both OSes: `ENODATA`
+/// on Linux, as `removexattr(2)` says, and `ENOATTR` on macOS since macFUSE
+/// 5.5.0 (5.4.0 answered success, D18; decision Q7).
+pub const REMOVE_MISSING_XATTR: Result<(), Errno> = Err(NO_ATTRIBUTE);
 
 /// Whether an empty value set without flags is stored (Linux, D7) rather
 /// than read as a removal (macOS, D18).

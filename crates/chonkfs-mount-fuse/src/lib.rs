@@ -23,9 +23,10 @@ mod session;
 #[cfg(not(chonkfs_fuse))]
 mod stub;
 
+use std::path::Path;
 use std::sync::Arc;
 
-use chonkfs_vfs::{Filesystem, MountError, MountOptions, ServingBackend};
+use chonkfs_vfs::{Filesystem, MountError, MountOptions, ServingBackend, UnmountOutcome};
 
 /// libfuse3: macFUSE's FSKit backend on macOS, the kernel's FUSE on Linux.
 ///
@@ -70,6 +71,19 @@ impl ServingBackend for FuseBackend {
         rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TERM)
             .is_ok()
     }
+
+    /// The OS's unmount tool (`/sbin/umount`, `fusermount3 -u`), the helper
+    /// the daemon's own signal path uses too. In the stub build there is
+    /// nothing to unmount: `Failed` with the build's reason.
+    fn unmount(&self, mountpoint: &Path, force: bool) -> UnmountOutcome {
+        #[cfg(chonkfs_fuse)]
+        return os::unmount(mountpoint, force);
+        #[cfg(not(chonkfs_fuse))]
+        {
+            let _ = (mountpoint, force);
+            UnmountOutcome::Failed(stub::unavailable().to_string())
+        }
+    }
 }
 
 /// Whether chonkfs's signal handler is the current SIGTERM disposition, i.e.
@@ -102,6 +116,10 @@ mod tests {
         ));
         assert!(!signal_handlers_active());
         assert!(!FuseBackend.request_unmount(), "nothing to unmount");
+        assert!(matches!(
+            FuseBackend.unmount(std::path::Path::new("/nonexistent"), false),
+            chonkfs_vfs::UnmountOutcome::Failed(_)
+        ));
     }
 
     #[cfg(chonkfs_fuse)]

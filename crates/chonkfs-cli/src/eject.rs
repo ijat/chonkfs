@@ -11,29 +11,23 @@
 //! neither liveness nor the close check needs the image at its registered
 //! path: a mount whose image was moved or deleted ejects by mount point.
 //!
-//! The only thing ever done to a mount point is `/sbin/umount` while its
-//! daemon is verifiably alive, with a bounded wait (plan C-DEADMOUNT, T3):
-//! no mount-table queries, no `stat`, no `diskutil`.
+//! The only thing ever done to a mount point is the serving backend's
+//! `unmount` while its daemon is verifiably alive, with a bounded wait (plan
+//! C-DEADMOUNT, T3): no mount-table queries, no `stat`.
 
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use chonkfs_registry::EJECT_EXIT_BUSY;
 use chonkfs_registry::entry::{self as registry, Entry, Liveness, Release};
+use chonkfs_vfs::{UNMOUNT_TIMEOUT, UnmountOutcome};
 
 /// Seconds `--timeout` waits for the image to close, unless given. With
-/// [`UMOUNT_TIMEOUT`] it makes the longest an eject takes, which
+/// [`UNMOUNT_TIMEOUT`] it makes the longest an eject takes, which
 /// `chonkfs_registry::CLI_EJECT_LONGEST` tells the apps (a test pins it).
 pub(crate) const DEFAULT_WAIT_SECS: u64 = 60;
-/// Longest wait for `umount` to return (T3).
-const UMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(50);
-/// What macOS's `umount` appends to a busy error; never follow it (T2).
-const DISKUTIL_HINT: &str = " -- try 'diskutil unmount'";
 
 pub(crate) fn run(target: &Path, force: bool, timeout: Duration) -> Result<u8> {
     let wanted = registry::normalize(target)?;
@@ -69,19 +63,19 @@ fn eject_live(entry: &Entry, force: bool, timeout: Duration) -> Result<u8> {
         mp.display(),
         if force { " (forced)" } else { "" }
     );
-    match umount(mp, force)? {
-        Umount::Done => {}
-        Umount::Busy => {
+    match crate::backend::serving_default().unmount(mp, force) {
+        UnmountOutcome::Done => {}
+        UnmountOutcome::Busy => {
             eprintln!(
                 "chonkfs: {} is busy: files on it are open (close them, or eject with --force)",
                 mp.display()
             );
             return Ok(EJECT_EXIT_BUSY);
         }
-        Umount::Failed(why) => bail!("umount {} failed: {why}", mp.display()),
-        Umount::Stuck(pid) => bail!(
+        UnmountOutcome::Failed(why) => bail!("umount {} failed: {why}", mp.display()),
+        UnmountOutcome::Stuck { pid } => bail!(
             "umount didn't return within {} s; the mount may be stuck (umount pid {pid})",
-            UMOUNT_TIMEOUT.as_secs()
+            UNMOUNT_TIMEOUT.as_secs()
         ),
     }
 
@@ -120,56 +114,6 @@ fn eject_live(entry: &Entry, force: bool, timeout: Duration) -> Result<u8> {
     }
 }
 
-enum Umount {
-    Done,
-    Busy,
-    Failed(String),
-    /// Didn't return in time; the pid of the `umount` left running.
-    Stuck(u32),
-}
-
-/// `/sbin/umount [-f] <mp>` with a bounded wait.
-fn umount(mp: &Path, force: bool) -> Result<Umount> {
-    let mut cmd = Command::new("/sbin/umount");
-    if force {
-        cmd.arg("-f");
-    }
-    let mut child = cmd
-        .arg(mp)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("can't run /sbin/umount")?;
-    let deadline = Instant::now() + UMOUNT_TIMEOUT;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            return Ok(Umount::Stuck(child.id()));
-        }
-        thread::sleep(POLL);
-    };
-    if status.success() {
-        return Ok(Umount::Done);
-    }
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = pipe.read_to_string(&mut stderr);
-    }
-    let why = stderr.trim().replace(DISKUTIL_HINT, "");
-    if why.contains("Resource busy") {
-        Ok(Umount::Busy)
-    } else {
-        Ok(Umount::Failed(if why.is_empty() {
-            status.to_string()
-        } else {
-            why
-        }))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,7 +121,7 @@ mod tests {
 
     #[test]
     fn the_longest_eject_fits_the_bound_the_apps_wait_for() {
-        let longest = UMOUNT_TIMEOUT + Duration::from_secs(DEFAULT_WAIT_SECS);
+        let longest = UNMOUNT_TIMEOUT + Duration::from_secs(DEFAULT_WAIT_SECS);
         assert!(
             longest <= CLI_EJECT_LONGEST,
             "an eject can take {longest:?}, more than CLI_EJECT_LONGEST {CLI_EJECT_LONGEST:?}"

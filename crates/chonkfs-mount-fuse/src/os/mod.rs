@@ -26,26 +26,10 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use chonkfs_vfs::{UNMOUNT_TIMEOUT, UnmountOutcome};
 use rustix::fs::OFlags;
 
-/// Longest wait for one run of the unmount tool (CLAUDE.md T3).
-pub(crate) const UNMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(20);
-
-/// How one unmount attempt ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum UnmountOutcome {
-    /// The kernel released the mount point.
-    Done,
-    /// Files on the volume are in use; nothing changed.
-    Busy,
-    /// The tool failed for another reason (its message, or its exit status).
-    Failed(String),
-    /// The tool didn't return within the bound: the mount may be wedged.
-    /// The tool is left running (never waited for or killed again); this
-    /// is its pid. Never retried.
-    Stuck { pid: u32 },
-}
 
 /// How a bounded run of a tool ended.
 #[derive(Debug)]

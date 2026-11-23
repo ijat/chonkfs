@@ -15,7 +15,10 @@ mod types;
 
 pub use error::{Result, VfsError};
 pub use fs::Filesystem;
-pub use mount::{MountBackend, MountError, MountOptions, ServingBackend, SystemBackend};
+pub use mount::{
+    MountBackend, MountError, MountOptions, ServingBackend, SystemBackend, UNMOUNT_TIMEOUT,
+    UnmountOutcome,
+};
 pub use types::{
     Attr, Ctx, DirEntry, Entry, Fh, FileKind, FsProperties, Ino, OpenFlags, RenameFlags, SetAttr,
     StatFs, TimeSet, Timestamp, XattrMode,

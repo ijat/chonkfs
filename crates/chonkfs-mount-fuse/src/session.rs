@@ -8,7 +8,8 @@
 //! The process never leaves `run` while the kernel still has the volume
 //! mounted through a clean path: every way out (SIGINT/SIGTERM/SIGHUP, a
 //! volume that fails to start) becomes an unmount of our own mount point
-//! through the OS's tool ([`os::unmount`]), which ends the loop.
+//! through the OS's tool ([`os::unmount`], the same helper
+//! [`FuseBackend::unmount`](crate::FuseBackend) gives `chonkfs eject`), which ends the loop.
 //!
 //! "The kernel let go" is per OS ([`os::kernel_released`]): macOS sends
 //! DESTROY; Linux sends none (F3) and the mount table decides.
@@ -23,11 +24,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use chonkfs_vfs::{Filesystem, MountError, MountOptions};
+use chonkfs_vfs::{Filesystem, MountError, MountOptions, UNMOUNT_TIMEOUT, UnmountOutcome};
 use tracing::{error, info, warn};
 
-use crate::os::{self, UnmountOutcome};
-use crate::{abi, ffi};
+use crate::{abi, ffi, os};
 
 /// Request threads for `fuse_session_loop_mt` (as probed, P3).
 const MAX_THREADS: c_uint = 16;
@@ -356,7 +356,7 @@ impl Drop for Signals {
 
 /// The watcher's unmount: a plain one, then a forced one if that didn't
 /// succeed (macOS: FSKit then sends DESTROY without RELEASE, P11; Linux: a
-/// lazy detach, D6), each bounded by [`os::UNMOUNT_TIMEOUT`].
+/// lazy detach, D6), each bounded by [`UNMOUNT_TIMEOUT`].
 fn unmount_for_signal(mnt: &Path) -> UnmountOutcome {
     match os::unmount(mnt, false) {
         UnmountOutcome::Done => return UnmountOutcome::Done,
@@ -381,7 +381,7 @@ fn stuck(mnt: &Path, pid: u32) -> UnmountOutcome {
         mountpoint = %mnt.display(),
         pid,
         "the unmount tool didn't return within {:?}; the mount may be stuck",
-        os::UNMOUNT_TIMEOUT
+        UNMOUNT_TIMEOUT
     );
     UnmountOutcome::Stuck { pid }
 }

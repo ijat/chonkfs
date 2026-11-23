@@ -9,7 +9,7 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 use chonkfs_mount_fuse::FuseBackend;
-use chonkfs_vfs::{MountBackend, MountError, MountOptions, SystemBackend};
+use chonkfs_vfs::{MountBackend, MountError, MountOptions, ServingBackend, SystemBackend};
 
 /// The backend used when none is named.
 pub(crate) const DEFAULT: &str = "fuse";
@@ -19,6 +19,13 @@ const ALL: [MountBackend; 2] = [
     MountBackend::Serving(&FuseBackend),
     MountBackend::System(&FskitBackend),
 ];
+
+/// The serving backend that ends mounts here: `chonkfs eject` unmounts through
+/// it, since registry entries record no backend and each OS has one serving
+/// backend (an OS with two would have to record it in the entry).
+pub(crate) fn serving_default() -> &'static dyn ServingBackend {
+    &FuseBackend
+}
 
 /// The backend called `name`.
 pub(crate) fn by_name(name: &str) -> Result<MountBackend> {
@@ -74,6 +81,11 @@ mod tests {
         assert!(by_name(DEFAULT).is_ok());
         let err = by_name("nfs").unwrap_err().to_string();
         assert!(err.contains("known: fuse, fskit"), "{err}");
+    }
+
+    #[test]
+    fn the_serving_default_is_the_default_backend() {
+        assert_eq!(serving_default().name(), DEFAULT);
     }
 
     #[test]
