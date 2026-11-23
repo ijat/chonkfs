@@ -1863,6 +1863,31 @@ fn mount_refuses_a_path_with_a_line_break_before_starting_anything() {
     }
 }
 
+// Linux twin of the macOS test of the default mount point under /Volumes
+// (`mount.rs`): Linux has no default, so a mount without one is refused
+// before anything starts (plan D4).
+#[cfg(target_os = "linux")]
+#[test]
+fn mount_without_a_mount_point_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    created(&img);
+    let before = std::fs::read(&img).unwrap();
+    let o = chonkfs_in(dir.path(), &["mount".as_ref(), img.as_os_str()]);
+    assert_eq!(o.status.code(), Some(2), "{}", both(&o));
+    assert!(
+        stderr(&o)
+            .contains("give a mount point: this system has no default place for chonkfs volumes"),
+        "{}",
+        both(&o)
+    );
+    assert!(std::fs::read(&img).unwrap() == before, "image untouched");
+    assert!(
+        !registry_or_logs_exist(dir.path()),
+        "no process, entry or log: nothing started"
+    );
+}
+
 /// `chonkfs <args>` with HOME set to `home`, so no registry or log of the
 /// user's is read or written.
 fn chonkfs_in(home: &Path, args: &[&std::ffi::OsStr]) -> Output {
