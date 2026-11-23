@@ -112,7 +112,7 @@ Stop-Serve $name
 $gone = Wait-Gone 'X:'
 foreach ($h in $hung) {
     $pid2 = [int](($h -split ' ')[1]); $t = Get-Date
-    while ((Get-Process -Id $pid2 -ErrorAction SilentlyContinue) -and ((Get-Date) - $t).TotalSeconds -lt 20) { Start-Sleep -Milliseconds 200 }
+    while ((Get-Process -Id $pid2 -ErrorAction SilentlyContinue) -and ((Get-Date) - $t).TotalSeconds -lt 180) { Start-Sleep -Milliseconds 200 }
     Say ("hung winfsp-tests pid {0} still running {1:N1} s after the stop: {2}" -f $pid2, ((Get-Date) - $t).TotalSeconds, [bool](Get-Process -Id $pid2 -ErrorAction SilentlyContinue))
 }
 Show-Err $name 8
