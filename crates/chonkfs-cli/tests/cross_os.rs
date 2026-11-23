@@ -346,7 +346,7 @@ fn cross_os_verify() {
         fs::copy(&image, &copy).unwrap();
         env.assert_check_clean(&copy);
         let mp = env.mountpoint();
-        env.mount_bg(&copy, &mp, &["--read-only"]);
+        env.mount_bg(&copy, &mp, &["--readonly"]);
         let root = mp.join(TREE);
         guarded("read the tree through the mount", TREE_BOUND, move || {
             assert_tree(root)
