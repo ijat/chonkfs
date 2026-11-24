@@ -4,7 +4,11 @@
  Prints raw output (the README rows quote it). Probes: m1 (mount, I/O, clean stop), n1 (name zoo), n2 (case, ci and cs),
  s1 (security, copy tools, git), x1 (links, symlinks, xattrs), f1 (FlushFileBuffers -> commit), r1 (open handle at the stop:
  lookup/forget and leftover closes), u1 (volume removed from outside), d1 (K8: dokan2.dll from System32 only, decoy),
- vol (GetVolumeInformationW read-back at the cap). Run `preflight.ps1 -Letters X` first (D12).
+ vol (GetVolumeInformationW read-back at the cap). Step 5 (both layers): e1hold / e1stop (K5: serve on X: with the
+ stop event -Arg, a second SSH connection sets it; -Arg ctl holds a serve for `dokanctl /u X` from `u2stop`), e2 (the
+ holder at the stop, as r1), k7hold / k7peek (K7: -Arg letter|mm|session|dir-absent|dir-empty|dir-nonempty; peek from
+ a second SSH connection, `-Arg <case>@<mount>` aims it at another mount point), k9 (listing and spelling cost on the
+ layer's volume) and k9ntfs, p4 (C7 loop on the layer's volume). Run `preflight.ps1 -Letters X` first (D12).
 #>
 param(
     [ValidateSet('winfsp', 'dokany')][string]$Layer = 'dokany',
@@ -103,27 +107,29 @@ switch ($Probe) {
     Remove-Item $src -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-'r1' {
+{ $_ -in 'r1', 'e2' } {
     # Lookup references with a file still open at the stop (r5 E2/R1): what the holder sees, what the counters say.
-    $go = Join-Path $RUN 'r1.go'
+    # `e2` is the same probe for step 5's K5 rows on either layer (own image and logs per layer).
+    $nm = if ($Probe -eq 'e2') { "e2-$Layer" } else { 'r1' }
+    $go = Join-Path $RUN "$nm.go"
     Remove-Item $go -ErrorAction SilentlyContinue
-    if (Start-Serve 'r1' 'plain.chonk' 'X:') {
-        $hout = Join-Path $RUN 'r1-holder.txt'; $herr = Join-Path $RUN 'r1-holder.err'
+    if (Start-Serve $nm 'plain.chonk' 'X:') {
+        $hout = Join-Path $RUN "$nm-holder.txt"; $herr = Join-Path $RUN "$nm-holder.err"
         $h = Start-Process $PSF -ArgumentList "$PSARGS `"$(Join-Path $PSScriptRoot 'holder.ps1')`" -Path X:\hold.bin -Go `"$go`" -WaitSec 40" `
             -RedirectStandardOutput $hout -RedirectStandardError $herr -PassThru -WindowStyle Hidden
         $null = $h.Handle
         for ($i = 0; $i -lt 100 -and -not ((Get-Content $hout -ErrorAction SilentlyContinue) -match 'HOLDING'); $i++) { Start-Sleep -Milliseconds 200 }
         Get-Content $hout | ForEach-Object { Say "  holder| $_" }
         Say 'stopping serve while the holder has X:\hold.bin open'
-        Stop-Serve 'r1'
+        Stop-Serve $nm
         Wait-Gone 'X:' 10 | Out-Null
         New-Item -ItemType File -Force $go | Out-Null
         if ($h.WaitForExit(30000)) { Say "holder exited, code $($h.ExitCode)" } else { Say "STUCK $($h.Id): holder did not exit in 30 s; not killed (D7)" }
         Get-Content $hout | ForEach-Object { Say "  holder| $_" }
         Get-Content $herr -ErrorAction SilentlyContinue | Select-Object -First 5 | ForEach-Object { Say "  holder!| $_" }
-        Bnd 'r1-after' 10 'cmd.exe' '/c dir X:\' | Out-Null
+        Bnd "$nm-after" 10 'cmd.exe' '/c dir X:\' | Out-Null
     }
-    Show-Err 'r1' 4
+    Show-Err $nm 4
 }
 
 'e1ctrl' {
@@ -195,6 +201,150 @@ switch ($Probe) {
         Say ("loaded module: " + ($ready -replace '.*dll=(.*) dll_modules=.*', '$1'))
     }
     Stop-Serve 'd1c'; Wait-Gone 'X:' | Out-Null
+}
+
+'e1hold' {
+    # K5 session A: serve on X: with the stop event $Arg (`Local\...` or `Global\...`), or `ctl` (a Local\ event no one sets: the
+    # stop comes from `dokanctl /u X` in u2stop). Ends when serve ends by itself, the release file shows, or after 100 s.
+    $tag = if ($Arg -eq 'ctl') { 'ctl' } elseif ($Arg -like 'Global\*') { 'global' } else { 'local' }
+    $nm = "k5-$Layer-$tag"
+    $evt = if ($Arg -eq 'ctl') { 'Local\r6-k5ctl' } else { $Arg }
+    Remove-Item (Join-Path $RUN 'k5.release') -ErrorAction SilentlyContinue
+    if (Start-Serve $nm 'plain.chonk' 'X:' "--stop-event $evt") {
+        BndPs "$nm-io" 60 'mountio.ps1' '-Drive X:' | Out-Null
+        Say "HOLDING with event $evt (session id $((Get-Process -Id $PID).SessionId)); waiting for stop or $RUN\k5.release"
+        $p = $script:live[$nm].Proc
+        $t = Get-Date
+        while (-not $p.HasExited -and -not (Test-Path (Join-Path $RUN 'k5.release')) -and ((Get-Date) - $t).TotalSeconds -lt 100) { Start-Sleep -Milliseconds 20 }
+        if ($p.HasExited) { Say ("serve exited on its own, code {0}, {1:N2} s after HOLDING" -f $p.ExitCode, ((Get-Date) - $t).TotalSeconds) }
+    }
+    Stop-Serve $nm
+    Wait-Gone 'X:' | Out-Null
+    Show-Err $nm 4
+}
+
+'e1stop' {
+    # K5 session B: opens and sets the event $Arg; times how long the mount takes to go.
+    $evt = $null
+    try { $evt = [System.Threading.EventWaitHandle]::OpenExisting($Arg); Say "OpenExisting($Arg): ok (session id $((Get-Process -Id $PID).SessionId))" }
+    catch { Say "OpenExisting($Arg): $($_.Exception.GetType().Name): $($_.Exception.Message.Split([char]10)[0].Trim())" }
+    if ($evt) {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $evt.Set() | Out-Null
+        Say 'event set'
+        Wait-Gone 'X:' 10 | Out-Null
+        Say ('elapsed from Set() to mount gone: {0:N0} ms' -f $sw.Elapsed.TotalMilliseconds)
+    }
+    New-Item -ItemType File -Force (Join-Path $RUN 'k5.release') | Out-Null
+}
+
+'u2stop' {
+    # K5 session B, Dokany: `dokanctl /u X` against the serve held by `e1hold -Arg ctl` in another SSH connection.
+    $ctl = Join-Path ([Environment]::GetEnvironmentVariable('DokanLibrary2', 'Machine')) 'dokanctl.exe'
+    Say "session id $((Get-Process -Id $PID).SessionId); dokanctl /l:"
+    Bnd 'u2-list' 20 $ctl '/l' | Out-Null
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $v = Bnd 'u2-unmount' 20 $ctl '/u X'
+    Say ('dokanctl /u X returned after {0:N0} ms ({1})' -f $sw.Elapsed.TotalMilliseconds, $v)
+    Wait-Gone 'X:' 10 | Out-Null
+    Say ('elapsed from the command start to mount gone: {0:N0} ms' -f $sw.Elapsed.TotalMilliseconds)
+    New-Item -ItemType File -Force (Join-Path $RUN 'k5.release') | Out-Null
+}
+
+'k7hold' {
+    # K7 session A: one mount form -Arg letter|mm|session|dir-absent|dir-empty|dir-nonempty; mounts, uses it here, holds until k7.release.
+    $form = ($Arg -split '-')[0]
+    $state = if ($Arg -like 'dir-*') { ($Arg -split '-')[1] } else { '' }
+    $nm = "k7-$Arg"
+    $d = Join-Path $R6 'scratch\k7\d'
+    $mp = 'X:'
+    Remove-Item (Join-Path $RUN 'k7.release') -ErrorAction SilentlyContinue
+    $ctl = Join-Path ([Environment]::GetEnvironmentVariable('DokanLibrary2', 'Machine')) 'dokanctl.exe'
+    if ($form -eq 'dir') {
+        $mp = $d
+        New-Item -ItemType Directory -Force (Split-Path $d) | Out-Null
+        Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue
+        if ($state -ne 'absent') { New-Item -ItemType Directory $d | Out-Null }
+        if ($state -eq 'nonempty') { Set-Content (Join-Path $d 'inside.txt') 'x' }
+        Say "=== mount point $d, state before: $state; exists=$(Test-Path $d); entries=$((Get-ChildItem $d -Force -ErrorAction SilentlyContinue | ForEach-Object Name) -join ',')"
+    }
+    $before = ([IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name }) -join ' '
+    Say "session id $((Get-Process -Id $PID).SessionId); drives before: $before"
+    $ok = Start-Serve $nm 'plain.chonk' $mp "--mount-form $form"
+    $after = ([IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name }) -join ' '
+    Say "drives after: $after"
+    Bnd "$nm-dokanctl-l" 20 $ctl '/l' | Out-Null
+    if ($ok) {
+        Bnd "$nm-dir" 10 'cmd.exe' "/c dir `"$mp\`"" | Out-Null
+        BndPs "$nm-io" 60 'mountio.ps1' "-Drive $mp" | Out-Null
+        if ($form -eq 'dir') { Bnd "$nm-attr" 10 'cmd.exe' "/c dir /al `"$(Split-Path $d)`"" | Out-Null }
+        Say "HOLDING $Arg at $mp (session id $((Get-Process -Id $PID).SessionId)); waiting for $RUN\k7.release"
+        $t = Get-Date
+        while (-not (Test-Path (Join-Path $RUN 'k7.release')) -and ((Get-Date) - $t).TotalSeconds -lt 120) { Start-Sleep -Milliseconds 200 }
+    } else { Say "NOHOLD ${Arg}: not mounted" }
+    Stop-Serve $nm
+    if ($form -eq 'dir') {
+        Start-Sleep -Milliseconds 500
+        $v = & $BOUNDED -TimeoutSec 10 -Out (Join-Path $RUN 'k7-after.txt') -Cmd $PSF -ArgList "$PSARGS `"$(Join-Path $PSScriptRoot 'testpath.ps1')`" -Drive $d" -WorkDir $R5
+        Say "after stop: Test-Path $d -> $(Get-Content (Join-Path $RUN 'k7-after.txt') -ErrorAction SilentlyContinue) ($v)"
+        Bnd "$nm-after-attr" 10 'cmd.exe' "/c dir /al `"$(Split-Path $d)`"" | Out-Null
+        Bnd "$nm-after-dir" 10 'cmd.exe' "/c dir /a `"$d`"" | Out-Null
+        Bnd "$nm-after-reparse" 10 'fsutil.exe' "reparsepoint query `"$d`"" | Out-Null
+        Bnd 'k7-dokanctl-l-after' 20 $ctl '/l' | Out-Null
+    } else {
+        Wait-Gone $mp | Out-Null
+        Say "drives after the stop: $(([IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name }) -join ' ')"
+        Bnd 'k7-dokanctl-l-after' 20 $ctl '/l' | Out-Null
+    }
+    Show-Err $nm 6
+}
+
+'k7peek' {
+    # K7 session B: what another SSH logon session sees of the mount k7hold made; then releases A.
+    $case = ($Arg -split '@')[0]
+    $form = ($case -split '-')[0]
+    $mp = if ($Arg -like '*@*') { ($Arg -split '@', 2)[1] } elseif ($form -eq 'dir') { Join-Path $R6 'scratch\k7\d' } else { 'X:' }
+    $ctl = Join-Path ([Environment]::GetEnvironmentVariable('DokanLibrary2', 'Machine')) 'dokanctl.exe'
+    Say "this session id: $((Get-Process -Id $PID).SessionId); case=$case mount=$mp"
+    Say "drives seen from B: $(([IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name }) -join ' ')"
+    Bnd 'k7-peek-dokanctl-l' 20 $ctl '/l' | Out-Null
+    BndPs 'k7-peek-tp' 10 'testpath.ps1' "-Drive $mp" | Out-Null
+    Bnd 'k7-peek-dir' 10 'cmd.exe' "/c dir `"$mp\`"" | Out-Null
+    BndPs 'k7-peek-io' 60 'mountio.ps1' "-Drive $mp" | Out-Null
+    New-Item -ItemType File -Force (Join-Path $RUN 'k7.release') | Out-Null
+    Say 'released session A'
+}
+
+{ $_ -in 'k9', 'k9ntfs' } {
+    # K9: 2,000 empty files made on the volume, GetFiles x3, opens in stored and in random case (spelling cost). Not a benchmark.
+    if ($Probe -eq 'k9ntfs') {
+        $dir = Join-Path $R6 'scratch\k9ntfs'
+        Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        BndPs 'k9ntfs-out' 300 'listing.ps1' "-Dir `"$dir`" -Label ntfs" | Out-Null
+        Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+    } else {
+        $nm = "k9-$Layer-$Mapping"
+        if (Start-Serve $nm 'plain.chonk' 'X:') {
+            Test-VolumeCap 'X:' '' | Out-Null
+            BndPs "$nm-out" 600 'listing.ps1' "-Dir X:\k9 -Label $Layer-$Mapping" | Out-Null
+        }
+        Stop-Serve $nm; Wait-Gone 'X:' | Out-Null; Show-Err $nm 4
+    }
+}
+
+'p4' {
+    # C7 loop (D6 a): a 1 MiB file rewritten in place in 64 KiB writes for 45 s, no Flush(true); image size at the stop.
+    $nm = "p4-$Layer"
+    $imgFile = Join-Path $RUN "$nm.chonk"   # not $img: PowerShell names are case-insensitive and lib.ps1 has $IMG
+    if (Start-Serve $nm 'plain.chonk' 'X:') {
+        Test-VolumeCap 'X:' '' | Out-Null
+        BndPs "$nm-out" 150 'p4loop.ps1' "-Drive X: -Image `"$imgFile`" -Seconds 45" | Out-Null
+    }
+    Stop-Serve $nm; Wait-Gone 'X:' | Out-Null
+    $len = (Get-Item $imgFile).Length
+    Say ("IMAGE {0} bytes = {1:N2} MiB; limit 14680064; within={2}" -f $len, ($len / 1MB), ($len -le 14680064))
+    Show-Err $nm 4
 }
 
 default { Say "unknown probe $Probe" }
