@@ -287,7 +287,12 @@ fn explore(sc: &Scenario, op: &OpFn, points: u64) -> Sweep {
 }
 
 fn assert_survives(sc: &Scenario, op: &OpFn) -> Sweep {
-    let sweep = explore(sc, op, SAMPLED_POINTS);
+    assert_survives_at(sc, op, SAMPLED_POINTS)
+}
+
+/// [`assert_survives`] over `points` crash points (`sc.total` is every one).
+fn assert_survives_at(sc: &Scenario, op: &OpFn, points: u64) -> Sweep {
+    let sweep = explore(sc, op, points);
     assert!(
         sweep.failures.is_empty(),
         "{} of {} crash images failed; the first few:\n{:#?}",
@@ -669,6 +674,62 @@ fn drop_round(v: &Volume, round: usize) -> Result<(), VfsError> {
         drop_history(v).map_err(|e| VfsError::Io(e.to_string()))?;
     }
     Ok(())
+}
+
+/// Rewrites of the whole churned file per window of the overwrite scenario.
+const CHURN_REWRITES: u64 = 3;
+/// Blocks of the churned file (one 64 KiB file block each).
+const CHURN_BLOCKS: u64 = 4;
+
+/// One full rewrite of `ino`, every block different from every earlier one;
+/// an error once power is cut.
+fn churn_rewrite(v: &Volume, ino: Ino, seed: u64) -> Result<(), VfsError> {
+    for i in 0..CHURN_BLOCKS {
+        v.write(
+            ino,
+            None,
+            i * 65_536,
+            &noise(seed * CHURN_BLOCKS + i, 65_536),
+        )?;
+    }
+    Ok(())
+}
+
+/// A file rewritten in place between commits hands the space of its own
+/// uncommitted copies back at once (M3). No root ever referenced those
+/// copies, so every root of the ring must still open and show a committed
+/// tree, whenever power goes: the ring is full (9 commits of one rewrite each)
+/// and the two windows below each rewrite the file three times before their
+/// commit, so most of what they free is reused within the window.
+#[test]
+fn overwrite_churn_between_commits_survives_power_loss_at_every_write() {
+    let setup = |v: &Volume, known: &mut Vec<Tree>| {
+        let ino = touch(v, ROOT, "churned");
+        for seed in 0..=ROOT_RING_LEN as u64 {
+            churn_rewrite(v, ino, seed).unwrap();
+            commit(v, known);
+        }
+    };
+    let op = |vol: Volume, ctx: &mut Ctx<'_>| {
+        let ino = find(&vol, ROOT, "churned").unwrap().ino;
+        let mut done = 0;
+        for window in 0..2u64 {
+            for r in 0..CHURN_REWRITES {
+                if churn_rewrite(&vol, ino, 100 + window * CHURN_REWRITES + r).is_err() {
+                    return done;
+                }
+            }
+            if vol.commit_now().is_err() {
+                return done;
+            }
+            done += 1;
+            ctx.round(&vol);
+        }
+        done
+    };
+    let sc = Scenario::new("overwrite_churn", true, setup, &op);
+    // Every write of the two windows, not a sample.
+    assert_survives_at(&sc, &op, sc.total);
 }
 
 /// Golden tree, forty small files and a big one, squeezed, then half of it
