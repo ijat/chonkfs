@@ -14,8 +14,9 @@
 //! Relocation only lowers offsets (`write_extent_below`, never an append) and
 //! drops no history, so it is safe on a volume in use.
 //!
-//! Freed space waits for the rollback ring (8 roots) before it is reused or
-//! trimmed. **Compaction** (`Volume::compact`, offline only) doesn't wait: it
+//! Space a root once referenced waits for the rollback ring (8 roots) before
+//! it is reused or trimmed; space written and replaced between two commits
+//! (no root saw it) is reused at once, unless a reader's pin holds it. **Compaction** (`Volume::compact`, offline only) doesn't wait: it
 //! drops every root but the newest (D6), relocates, commits, and moves
 //! metadata blocks down at a commit (`Meta::commit_relocating`), pass after
 //! pass until nothing moves and the end stops falling, then closes the image

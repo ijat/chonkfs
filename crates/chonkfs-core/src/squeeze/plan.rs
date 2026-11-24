@@ -498,12 +498,15 @@ impl<'a> Planner<'a> {
 
     /// The existing chunk `id`, if there is one: `Ok` once its `len` bytes
     /// were decoded and hash to `id` (I-DEDUP-TRUST), `Err` if they don't (or
-    /// can't be read, or the row doesn't decode). One short snapshot.
+    /// can't be read, or the row doesn't decode). One short snapshot, pinned until
+    /// the extent read is done.
     fn existing(&self, id: &ChunkId, len: usize) -> Option<std::result::Result<ChunkRecord, ()>> {
-        let view = match self
+        // `_snapshot` (and its read pin) lives until `verify` has read the pack
+        // extent: the view's tables hold redb's snapshot alive, but not the pin.
+        let (view, _snapshot) = match self
             .shared
             .read_txn()
-            .and_then(|txn| PackedView::open(&txn))
+            .and_then(|txn| Ok((PackedView::open(&txn)?, txn)))
         {
             Ok(v) => v,
             Err(e) => {
@@ -544,9 +547,16 @@ impl<'a> Planner<'a> {
     /// Reads unit `a` of `ino`, once more on a fresh snapshot if an extent
     /// was reused under an old one (as `Shared::read_retrying`).
     fn read_unit(&self, ino: u64, a: u64) -> Result<Read> {
-        match self.read_unit_in(&self.shared.read_txn()?, ino, a) {
+        let first = self.shared.read_txn()?;
+        match self.read_unit_in(&first, ino, a) {
             Err(CoreError::Store(StoreError::CorruptExtent { .. })) => {
-                self.read_unit_in(&self.shared.read_txn()?, ino, a)
+                drop(first);
+                #[cfg(any(test, feature = "testing"))]
+                self.shared
+                    .stale_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let second = self.shared.read_txn()?;
+                self.read_unit_in(&second, ino, a)
             }
             done => done,
         }

@@ -10,6 +10,7 @@ use chonkfs_format::{
     Timestamp, inode_key,
 };
 use chonkfs_meta::Meta;
+use chonkfs_store::ReadPin;
 use chonkfs_vfs::{StatFs, VfsError};
 use redb::{ReadTransaction, ReadableDatabase, ReadableTableMetadata, TableError};
 
@@ -145,6 +146,26 @@ pub(crate) struct Shared {
     pub locks: InodeLocks,
     #[cfg(any(test, feature = "testing"))]
     pub race_hook: Mutex<Option<crate::commit::RaceHook>>,
+    /// Second read attempts (a stale snapshot met a reused extent), counted
+    /// so tests can show the read pin keeps them at zero.
+    #[cfg(any(test, feature = "testing"))]
+    pub stale_reads: AtomicU64,
+}
+
+/// A redb read snapshot together with the store read pin taken before it
+/// opened. It dereferences to [`ReadTransaction`]; fields drop in order, so
+/// the transaction closes before the pin releases what it held.
+pub struct ReadSnapshot {
+    txn: ReadTransaction,
+    _pin: ReadPin,
+}
+
+impl std::ops::Deref for ReadSnapshot {
+    type Target = ReadTransaction;
+
+    fn deref(&self) -> &ReadTransaction {
+        &self.txn
+    }
 }
 
 impl Shared {
@@ -152,9 +173,18 @@ impl Shared {
         ts_in(self.clock.now())
     }
 
-    pub fn read_txn(&self) -> Result<ReadTransaction> {
+    /// Opens a lock-free metadata snapshot that holds a store read pin.
+    ///
+    /// The pin is taken first, so every extent the snapshot maps was either
+    /// live when the pin opened or freed after it, and a fresh range freed
+    /// meanwhile stays in the store's limbo until the snapshot drops. This is
+    /// the only way core opens a snapshot that can map extents (`fsck` opens
+    /// its own on `&mut Meta`, with no writer beside it).
+    pub fn read_txn(&self) -> Result<ReadSnapshot> {
         let _span = tracing::trace_span!("redb.begin_read").entered();
-        Ok(self.meta.db()?.begin_read()?)
+        let pin = self.meta.store().pin();
+        let txn = self.meta.db()?.begin_read()?;
+        Ok(ReadSnapshot { txn, _pin: pin })
     }
 
     /// Runs `op` as one mutation: the epoch read lock, then exactly one redb
@@ -346,6 +376,8 @@ impl Volume {
     /// deleted when the image was last open, committing if there were any.
     /// Starts no threads.
     pub fn open(meta: Meta, opts: VolumeOptions) -> Result<Self> {
+        // No read pin: the volume is not built yet, so nothing runs beside
+        // this read of one table, and no extent is mapped.
         match meta.db()?.begin_read()?.open_table(SUPER) {
             Ok(_) => {}
             Err(TableError::TableDoesNotExist(_)) => return Err(CoreError::NoFileSystem),
@@ -392,6 +424,8 @@ impl Volume {
             locks: InodeLocks::default(),
             #[cfg(any(test, feature = "testing"))]
             race_hook: Mutex::new(None),
+            #[cfg(any(test, feature = "testing"))]
+            stale_reads: AtomicU64::new(0),
         });
         if !read_only && shared.purge_orphans()? > 0 {
             shared.meta.commit()?;
