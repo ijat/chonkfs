@@ -250,6 +250,8 @@ pub fn fsck_with(meta: &mut Meta, progress: Option<&Progress>) -> Result<FsckRep
         meta.store().clone(),
     );
     {
+        // No `Shared::read_txn` pin: `meta` is `&mut`, so no writer runs
+        // beside this snapshot and nothing is freed while it is open.
         let txn = meta.db()?.begin_read()?;
         scan.run(&txn);
     }
@@ -1413,6 +1415,7 @@ pub fn files_of(meta: &Meta, damage: &[FsDamage]) -> Result<AffectedFiles> {
     if kind1.is_empty() && packs.is_empty() {
         return Ok(AffectedFiles::default());
     }
+    // No read pin: `meta` is `&mut`, so no writer runs beside this snapshot.
     let txn = meta.db()?.begin_read()?;
     let mut chunks: BTreeSet<ChunkId> = BTreeSet::new();
     if !packs.is_empty()

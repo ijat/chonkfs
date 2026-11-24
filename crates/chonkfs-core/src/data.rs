@@ -67,7 +67,7 @@ use crate::schema::{
     CHUNK, EXTMAP, INODE, PACK, RECOVERY, Rows, Tables, find_chunk, find_pack, find_recovery,
     get_inode, open_optional,
 };
-use crate::volume::{Outcome, Shared};
+use crate::volume::{Outcome, ReadSnapshot, Shared};
 
 /// Bytes of file data per stored block: the size writes are cut into. A
 /// placeholder policy until the benchmark says otherwise; it is not on disk
@@ -371,15 +371,19 @@ impl Shared {
     /// Reads on `first`, and once more on a fresh snapshot if an extent
     /// `first` maps fails its check (H4).
     ///
-    /// Reads take no lock, so a read whose snapshot stays open across a full
-    /// rollback ring of commits (8; a few hundred milliseconds under `sync`)
-    /// can meet an extent that was replaced, freed and reused meanwhile. The
-    /// blake3 checksum in the mapping catches that, so the bytes are never
-    /// wrong, and a fresh snapshot maps only live extents. A second failure
-    /// is real damage and reaches the caller.
+    /// Reads take no lock. What keeps a reader off a reused extent is the
+    /// read pin every snapshot holds ([`Shared::read_txn`]): an extent
+    /// written and replaced between two commits is reused at once, but not
+    /// while a pin from before its free is open. A committed extent waits for
+    /// the rollback ring (8 commits) as before, so a snapshot open across a
+    /// whole ring (a few hundred milliseconds under `sync`) can still meet
+    /// one that was replaced, freed and reused. The blake3 checksum in the
+    /// mapping catches that, so the bytes are never wrong, and a fresh
+    /// snapshot maps only live extents. A second failure is real damage and
+    /// reaches the caller.
     pub(crate) fn read_retrying(
         &self,
-        first: ReadTransaction,
+        first: ReadSnapshot,
         ino: Ino,
         offset: u64,
         size: u32,
@@ -387,12 +391,15 @@ impl Shared {
         match self.read_in(&first, ino, offset, size) {
             Err(CoreError::Store(StoreError::CorruptExtent { .. })) => {
                 drop(first);
+                #[cfg(any(test, feature = "testing"))]
+                self.stale_reads.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(
                     ino = ino.0,
                     offset,
                     "stale extent; reading a fresh snapshot"
                 );
-                self.read_in(&self.read_txn()?, ino, offset, size)
+                let second = self.read_txn()?;
+                self.read_in(&second, ino, offset, size)
             }
             done => done,
         }

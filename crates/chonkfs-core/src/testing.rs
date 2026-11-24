@@ -442,6 +442,14 @@ pub fn drop_history(vol: &Volume) -> chonkfs_store::Result<usize> {
     vol.shared.meta.store().drop_history()
 }
 
+/// How many reads and squeeze unit reads had to retry on a fresh snapshot
+/// because the first one mapped an extent that was reused under it.
+pub fn stale_read_attempts(vol: &Volume) -> u64 {
+    vol.shared
+        .stale_reads
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A read pin on the volume's store: fresh extents freed while it is held
 /// wait in limbo, then go to the next commit's pending list.
 pub fn read_pin(vol: &Volume) -> chonkfs_store::ReadPin {
@@ -1316,6 +1324,7 @@ pub fn image_space(image: Vec<u8>) -> ImageSpace {
         .chain(meta.block_mirrors().expect("blocks").into_iter().flatten())
         .map(|m| mirrored(&m))
         .sum::<u64>();
+    // No read pin: `meta` is owned here and nothing writes beside it.
     let txn = meta.db().expect("meta").begin_read().expect("read txn");
     let mut data = 0;
     for row in txn

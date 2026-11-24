@@ -543,5 +543,6 @@ fn move_chunks(
 /// The pack id the next pack of this pass gets: packs below it existed
 /// before the pass.
 pub(super) fn first_new_pack(shared: &Shared) -> Result<u64> {
-    next_pack(&shared.read_txn()?)
+    let txn = shared.read_txn()?;
+    next_pack(&txn)
 }

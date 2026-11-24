@@ -44,6 +44,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
 
 use chonkfs_codec::{Class, detect};
 use chonkfs_format::{
@@ -544,9 +545,14 @@ impl<'a> Planner<'a> {
     /// Reads unit `a` of `ino`, once more on a fresh snapshot if an extent
     /// was reused under an old one (as `Shared::read_retrying`).
     fn read_unit(&self, ino: u64, a: u64) -> Result<Read> {
-        match self.read_unit_in(&self.shared.read_txn()?, ino, a) {
+        let first = self.shared.read_txn()?;
+        match self.read_unit_in(&first, ino, a) {
             Err(CoreError::Store(StoreError::CorruptExtent { .. })) => {
-                self.read_unit_in(&self.shared.read_txn()?, ino, a)
+                drop(first);
+                #[cfg(any(test, feature = "testing"))]
+                self.shared.stale_reads.fetch_add(1, Ordering::Relaxed);
+                let second = self.shared.read_txn()?;
+                self.read_unit_in(&second, ino, a)
             }
             done => done,
         }
