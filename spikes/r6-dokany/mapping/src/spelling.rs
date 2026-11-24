@@ -34,8 +34,8 @@ impl Mapper {
     }
 
     /// [`stored_path`](Self::stored_path), or `None` when it is not wanted or must not be used: a
-    /// layer with room for `cap_units` UTF-16 units asks for it on `Open`. WinFsp's driver accepts a
-    /// normalized name only when it differs from the requested one in case (`create.c`: a different
+    /// layer with room for `cap_units` UTF-16 units asks for it on `Open`. A driver may accept a
+    /// normalized name only when it differs from the requested one in case (one driver's `create.c`: a different
     /// length, as an NFD spelling of an NFC name has, fails the open with `STATUS_OBJECT_NAME_INVALID`),
     /// so a stored path of another length than `path`, one that does not fit, or a failed walk is
     /// logged and leaves the layer's own answer.

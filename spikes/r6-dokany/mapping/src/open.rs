@@ -95,7 +95,7 @@ impl Options {
     }
 
     /// The `MaximumComponentLength` the layer advertises: the cap under v2; under v1 what r5's
-    /// shim advertised (`v1_advert`, a layer's own number: 510 on WinFsp, 255 on Dokany).
+    /// shim advertised (`v1_advert`, a layer's own number).
     pub fn advertised_cap(&self, v1_advert: u32) -> u32 {
         match self.mapping {
             Mapping::V2 => self.name_cap_or_default(),

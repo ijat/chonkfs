@@ -624,8 +624,8 @@ impl Mapper {
         self.logged("rename", Some(from), r)
     }
 
-    /// [`readdir`](Self::readdir) for a layer that cannot show a name longer than the cap (WinFsp:
-    /// its driver ends an enumeration whose marker is too long). Under v2 the entries longer than the
+    /// [`readdir`](Self::readdir) for a layer that cannot show a name longer than the cap (its
+    /// driver ends an enumeration whose marker is too long). Under v2 the entries longer than the
     /// cap are left out and counted; under v1 it is `readdir` unchanged.
     pub fn readdir_capped(&self, f: &OpenFile) -> St<Vec<ListedEntry>> {
         let all = self.readdir(f)?;
