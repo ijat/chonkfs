@@ -7,7 +7,9 @@
       ends a whole run, so a single process cannot list the failures);
    2. fsx.exe: 4 seeds x -N <FsxOps> ops, then WinFsp's own two invocations;
  reads serve's peak working set, stops serve through its stop event (never a kill, D7 W1), and prints the
- raw results; every RESULT line names layer, mapping and round. The image copy stays in
+ raw results; every RESULT line names layer, mapping and round. serve runs with --sample-live-ms (D6 b): its
+ `live peak=... image peak=...` line at the stop gives L_peak, and the RESULT line `image bound` judges the image
+ file against 10 x L_peak + 4 MiB ("within 10 x peak L + 4 MiB", weaker than C7: L_peak >= the live L at any moment). The image copy stays in
  <R6>\run\<layer>-<mapping>-r<n>.chonk for the Mac's `chonkfs check`.
 #>
 param(
@@ -19,6 +21,7 @@ param(
     [int]$TestsBoundSec = 900,
     [int]$FsxBoundSec = 600,
     [int]$PerTestBoundSec = 60,
+    [int]$SampleLiveMs = 1000,
     [string]$Master = 'plain.chonk'
 )
 . (Join-Path $PSScriptRoot 'lib.ps1')
@@ -49,7 +52,10 @@ function Run-OnMount([string]$Tag, [int]$Sec, [string]$Exe, [string]$ArgStr, [st
 
 function Serve-State { $p = $script:live[$name].Proc; $p.Refresh(); "serve exited=$($p.HasExited)$(if ($p.HasExited) { ' code=' + $p.ExitCode })" }
 try {
-if (-not (Start-Serve $name $Master $MP)) { Say "RESULT $RTAG serve-did-not-start"; Stop-All; exit 3 }
+$extra = "--sample-live-ms $SampleLiveMs"
+if (-not (Start-Serve $name $Master $MP $extra)) { Say "RESULT $RTAG serve-did-not-start"; Stop-All; exit 3 }
+# D3: the advertised name cap, read back before any test.
+if (-not (Test-VolumeCap $MP $extra)) { Say "RESULT $RTAG volume-cap-mismatch"; Stop-All; exit 3 }
 
 # ---- 1. winfsp-tests
 # The list first: a run that ends in a failed ASSERT crashes the process (0xC0000409), and a list taken
@@ -115,14 +121,29 @@ Say "RESULT $RTAG fsx: $($fsxRows -join ' ')"
 $p = $script:live[$name].Proc
 $p.Refresh()
 Say ("RESULT $RTAG serve peak working set: {0:N1} MiB (PeakWorkingSet64 via Get-Process, read before the stop); current {1:N1} MiB" -f ($p.PeakWorkingSet64 / 1MB), ($p.WorkingSet64 / 1MB))
+$tStop = Get-Date
 Stop-Serve $name
+$stopSec = [math]::Round(((Get-Date) - $tStop).TotalSeconds, 2)
+if ($script:live.ContainsKey($name)) { Say "RESULT $RTAG STUCK serve stop (pid $($p.Id)); not killed (D7); stop and report"; exit 4 }
 $gone = Wait-Gone $MP
+$stuckAlive = @()
 foreach ($h in $hung) {
     $pid2 = [int](($h -split ' ')[1]); $t = Get-Date
     while ((Get-Process -Id $pid2 -ErrorAction SilentlyContinue) -and ((Get-Date) - $t).TotalSeconds -lt 180) { Start-Sleep -Milliseconds 200 }
-    Say ("hung winfsp-tests pid {0} still running {1:N1} s after the stop: {2}" -f $pid2, ((Get-Date) - $t).TotalSeconds, [bool](Get-Process -Id $pid2 -ErrorAction SilentlyContinue))
+    $alive = [bool](Get-Process -Id $pid2 -ErrorAction SilentlyContinue)
+    if ($alive) { $stuckAlive += $pid2 }
+    Say ("hung winfsp-tests pid {0} still running {1:N1} s after the stop: {2}" -f $pid2, ((Get-Date) - $t).TotalSeconds, $alive)
 }
+Say "RESULT $RTAG stuck test clients: hung=$($hung.Count) still-alive-after-wait=$($stuckAlive.Count) $($stuckAlive -join ',')"
+$imgFile = Join-Path $RUN "$name.chonk"
+$imgLen = (Get-Item $imgFile).Length
+$sampleLine = (Get-Content (Join-Path $RUN "$name.out") | Where-Object { $_ -match 'live peak=' } | Select-Object -Last 1)
+if ($sampleLine -match 'live peak=(\d+) image peak=(\d+) samples=(\d+)') {
+    $lp = [int64]$Matches[1]; $ip = [int64]$Matches[2]; $ns = [int64]$Matches[3]
+    $bound = 10 * $lp + 4MB
+    Say ("RESULT $RTAG image bound: image file {0:N0} B ({1:N2} GiB); sampled image peak {2:N0} B; L_peak {3:N0} B ({4:N1} KiB) over {5} samples; 10 x L_peak + 4 MiB = {6:N0} B; within 10 x peak L + 4 MiB: {7}" -f $imgLen, ($imgLen / 1GB), $ip, $lp, ($lp / 1KB), $ns, $bound, ($imgLen -le $bound))
+} else { Say "RESULT $RTAG image bound: NO live peak line in $name.out (sampler off?) image file $imgLen B" }
 Show-Err $name 8
 $wall = [math]::Round(((Get-Date) - $start).TotalSeconds, 0)
-Say "RESULT $RTAG wall=$wall s; mount gone=$gone; image=$(Join-Path $RUN "$name.chonk"); free C: $([math]::Round((Get-PSDrive C).Free / 1GB, 2)) GB"
+Say "RESULT $RTAG wall=$wall s; stop=$stopSec s; mount gone=$gone; image=$(Join-Path $RUN "$name.chonk"); free C: $([math]::Round((Get-PSDrive C).Free / 1GB, 2)) GB"
 } finally { Stop-All }
