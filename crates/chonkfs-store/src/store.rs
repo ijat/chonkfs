@@ -1218,6 +1218,8 @@ mod tests {
         assert_eq!(store.host_space().unwrap(), None);
     }
 
+    // only-on: unix: Windows has no host-space query yet (the next test pins that)
+    #[cfg(unix)]
     #[test]
     fn file_backing_reports_host_space() {
         let dir = tempfile::tempdir().unwrap();
@@ -1230,6 +1232,16 @@ mod tests {
             space.avail <= space.free && space.free <= space.total,
             "{space:?}"
         );
+    }
+
+    // only-on: windows: the Unix counterpart asks fstatvfs; Windows reports no host space
+    #[cfg(windows)]
+    #[test]
+    fn file_backing_reports_no_host_space_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let backing = FileBacking::create(&dir.path().join("a.chonk")).unwrap();
+        let store = Store::create(backing, CreateOptions::default()).unwrap();
+        assert_eq!(store.host_space().unwrap(), None);
     }
 
     #[test]
@@ -2484,7 +2496,10 @@ mod tests {
             ro.header_copies().unwrap();
             assert!(locked());
             let backing = ro.into_backing();
-            assert_eq!(std::fs::read(&path).unwrap(), before, "read-only wrote");
+            // Through the holder: Windows' lock forbids a second handle's read.
+            let mut now = vec![0u8; backing.len().unwrap() as usize];
+            backing.read_at(0, &mut now).unwrap();
+            assert_eq!(now, before, "read-only wrote");
             assert!(locked());
             let (rw, _) = Store::open(
                 backing,

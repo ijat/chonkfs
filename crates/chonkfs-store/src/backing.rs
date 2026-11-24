@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::error::{Result, StoreError};
+use crate::platform;
 
 /// Space on the host volume that holds an image, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,8 +92,9 @@ impl<B: Backing + ?Sized> Backing for Box<B> {
     }
 }
 
-/// An image in a regular file, held under an advisory lock (`flock`) for as
-/// long as this value lives: exclusive when writable, shared when read-only.
+/// An image in a regular file, held under a lock (std's `File::try_lock`:
+/// `flock` on Unix, `LockFileEx` on Windows) for as long as this value lives:
+/// exclusive when writable, shared when read-only.
 #[derive(Debug)]
 pub struct FileBacking {
     file: File,
@@ -129,14 +131,13 @@ impl FileBacking {
     }
 }
 
-#[cfg(unix)]
 impl Backing for FileBacking {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        std::os::unix::fs::FileExt::read_exact_at(&self.file, buf, offset)
+        platform::read_exact_at(&self.file, buf, offset)
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        std::os::unix::fs::FileExt::write_all_at(&self.file, data, offset)
+        platform::write_all_at(&self.file, data, offset)
     }
 
     fn len(&self) -> io::Result<u64> {
@@ -149,17 +150,67 @@ impl Backing for FileBacking {
 
     fn sync(&self) -> io::Result<()> {
         let _span = tracing::trace_span!("store.full_fsync").entered();
-        crate::platform::durable_sync(&self.file)
+        platform::durable_sync(&self.file)
     }
 
     fn host_space(&self) -> io::Result<Option<HostSpace>> {
-        let v = rustix::fs::fstatvfs(&self.file)?;
-        // Block counts are in units of `f_frsize`.
-        let bytes = |blocks: u64| blocks.saturating_mul(v.f_frsize);
-        Ok(Some(HostSpace {
-            total: bytes(v.f_blocks),
-            free: bytes(v.f_bfree),
-            avail: bytes(v.f_bavail),
-        }))
+        platform::host_space(&self.file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn backing() -> (tempfile::TempDir, FileBacking) {
+        let dir = tempfile::tempdir().unwrap();
+        let backing = FileBacking::create(&dir.path().join("a.chonk")).unwrap();
+        (dir, backing)
+    }
+
+    #[test]
+    fn reading_across_the_end_of_the_file_is_unexpected_eof() {
+        let (_dir, b) = backing();
+        b.write_at(0, &[7u8; 100]).unwrap();
+        let mut buf = [0u8; 50];
+        let err = b.read_at(75, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        let err = b.read_at(1000, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn a_write_past_the_end_reads_back_equal_with_a_zero_gap() {
+        let (_dir, b) = backing();
+        let data: Vec<u8> = (0..=255u8).cycle().take(70_000).collect();
+        b.write_at(4096, &data).unwrap();
+        assert_eq!(b.len().unwrap(), 4096 + 70_000);
+        let mut back = vec![0u8; data.len()];
+        b.read_at(4096, &mut back).unwrap();
+        assert_eq!(back, data);
+        let mut gap = [0xFFu8; 4096];
+        b.read_at(0, &mut gap).unwrap();
+        assert_eq!(gap, [0u8; 4096]);
+    }
+
+    #[test]
+    fn shrinking_then_reading_past_the_new_end_is_unexpected_eof() {
+        let (_dir, b) = backing();
+        b.write_at(0, &[1u8; 8192]).unwrap();
+        b.set_len(4096).unwrap();
+        let mut buf = [0u8; 16];
+        let err = b.read_at(4090, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        b.read_at(4080, &mut buf).unwrap();
+        assert_eq!(buf, [1u8; 16]);
+    }
+
+    #[test]
+    fn host_space_is_reported_on_unix_and_unknown_on_windows() {
+        let (_dir, b) = backing();
+        let space = b.host_space().unwrap();
+        assert_eq!(space.is_some(), cfg!(unix));
     }
 }

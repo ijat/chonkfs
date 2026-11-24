@@ -20,6 +20,8 @@
 //! If (2) isn't clearly slower than (3), the volume doesn't honour
 //! `F_FULLFSYNC` as a stronger barrier and the numbers mean nothing.
 
+// only-on: unix: it compares F_FULLFSYNC with fsync and writes with pwrite (rustix, FileExt); Windows has one flush, FlushFileBuffers
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::fs::OpenOptions;
