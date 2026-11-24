@@ -128,18 +128,19 @@ switch ($Phase) {
 }
 'a2' {
     # Read-only: OpenDatabase mode 0 = msiOpenDatabaseModeReadOnly.
+    # InvokeMember with a PowerShell-wrapped string fails (DISP_E_TYPEMISMATCH): pass plain [string]/[int].
     $inst = New-Object -ComObject WindowsInstaller.Installer
-    $db = $inst.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $inst, @($MSI, 0))
+    $db = $inst.OpenDatabase([string]$MSI, [int]0)
     function Rows([string]$Sql, [int]$Cols) {
-        $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @($Sql))
-        $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null) | Out-Null
-        $out = @()
-        while ($true) {
-            $rec = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
-            if ($null -eq $rec) { break }
-            $out += ,@(1..$Cols | ForEach-Object { $rec.GetType().InvokeMember('StringData', 'GetProperty', $null, $rec, @($_)) })
+        $view = $db.OpenView([string]$Sql)
+        [void]$view.Execute()
+        $out = New-Object 'System.Collections.Generic.List[string[]]'
+        while ($null -ne ($rec = $view.Fetch())) {
+            $row = New-Object string[] $Cols
+            for ($i = 0; $i -lt $Cols; $i++) { $row[$i] = [string]$rec.StringData([int]($i + 1)) }
+            $out.Add($row)
         }
-        $view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null) | Out-Null
+        [void]$view.Close()
         [System.Runtime.InteropServices.Marshal]::ReleaseComObject($view) | Out-Null
         return ,$out
     }
@@ -151,6 +152,7 @@ switch ($Phase) {
     foreach ($r in $cond) { Say "  $($r -join ' | ')" }
     [System.Runtime.InteropServices.Marshal]::ReleaseComObject($db) | Out-Null
     [System.Runtime.InteropServices.Marshal]::ReleaseComObject($inst) | Out-Null
+    if ($feat.Count -eq 0) { Say 'STOP: Feature table read as empty (instrument failure?)'; exit 1 }
     $ok = $true
     foreach ($f in 'DokanDevFeature', 'DokanLibBFeature') {
         $hit = @($cond | Where-Object { $_[0] -eq $f -and $_[1] -eq '1' -and ($_[2] -replace '\s', '') -match '^INSTALLDEVFILES=1$' })
