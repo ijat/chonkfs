@@ -1,0 +1,13 @@
+[package]
+name = "tcprobe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# M4 preflight toolchain probe (D12): proves cargo, rustc and the MSVC C compiler and linker
+# work together by building one `cc`-compiled C file, the way r5's `serve` builds its shim.
+# Its own one-member workspace, never part of the r6 workspace.
+[workspace]
+
+[build-dependencies]
+cc = "1.2"
