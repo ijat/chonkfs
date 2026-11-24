@@ -442,6 +442,12 @@ pub fn drop_history(vol: &Volume) -> chonkfs_store::Result<usize> {
     vol.shared.meta.store().drop_history()
 }
 
+/// A read pin on the volume's store: fresh extents freed while it is held
+/// wait in limbo, then go to the next commit's pending list.
+pub fn read_pin(vol: &Volume) -> chonkfs_store::ReadPin {
+    vol.shared.meta.store().pin()
+}
+
 /// Holds the volume's squeeze lock while `body` runs, as a running pass
 /// would (so a pass started inside sees `Busy`).
 pub fn while_squeezing<T>(vol: &Volume, body: impl FnOnce() -> T) -> T {

@@ -14,7 +14,7 @@
 //! an extent's exact checksummed bytes back over itself, which every root
 //! referencing those blocks agrees on.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use chonkfs_format::{
     Access, AllocState, BLOCK_SIZE, Checksum, DATA_START, ExtentRef, FeatureSet, HEADER_SIZE,
@@ -89,7 +89,51 @@ pub struct Store {
     /// The state the image had when this store opened it, for
     /// [`close_keeping_state`](Self::close_keeping_state).
     opened_state: VolumeState,
-    inner: Mutex<Inner>,
+    /// Shared with the [`ReadPin`]s, which may outlive a borrow of the store.
+    inner: Arc<Mutex<Inner>>,
+}
+
+/// A read pin: while it is open, no fresh extent freed after it was taken
+/// is reused. Lock-free readers take one before they open a metadata
+/// snapshot, because the snapshot can map extents written since the last
+/// commit, which a free gives back at once (see the allocator). Committed
+/// space is not held: it waits for the root ring anyway, so a pin held
+/// across [`ROOT_RING_LEN`] commits sees today's guarantee for that space
+/// and no more.
+///
+/// Dropping it closes the pin and makes reusable what only it held. On a
+/// poisoned store both ends do nothing.
+#[must_use = "a pin protects reads only while it is held"]
+pub struct ReadPin {
+    inner: Arc<Mutex<Inner>>,
+    /// `None`: the store was poisoned when the pin was taken.
+    generation: Option<u64>,
+}
+
+impl std::fmt::Debug for ReadPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadPin")
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+impl Drop for ReadPin {
+    fn drop(&mut self) {
+        let Some(generation) = self.generation else {
+            return;
+        };
+        // Never panic in drop: a poisoned store is finished, its pins moot.
+        let Ok(mut g) = self.inner.lock() else {
+            return;
+        };
+        if g.poisoned {
+            return;
+        }
+        if let Err(e) = g.alloc.unpin(generation) {
+            warn!(error = %e, "couldn't release the limbo a read pin held");
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -150,12 +194,12 @@ impl Store {
             backing: Box::new(backing),
             writable: true,
             opened_state: VolumeState::Open,
-            inner: Mutex::new(Inner {
+            inner: Arc::new(Mutex::new(Inner {
                 header,
                 alloc: Allocator::empty(),
                 poisoned: false,
                 degraded_reads: 0,
-            }),
+            })),
         };
         store.commit(None)?;
         Ok(store)
@@ -226,15 +270,17 @@ impl Store {
             // The newest root must lie inside the file: anything else is a
             // truncated image. A rollback root may legitimately end past the
             // file, because commits trim the tail: the allocator only trims
-            // space in its free list, space enters the free list only once
-            // every root in the ring is newer than the commit that freed it,
-            // so no root still retained references anything the trim cut
-            // off, and such a root's own `data_end` is just a stale upper
-            // bound. It opens if everything it points at directly (its
-            // allocator state and metadata root, both copies) lies inside
-            // the file; what they point at in turn is checked when it is
-            // read (`read_extent` refuses extents past the end) and by
-            // `verify`. Failing that, the image really is truncated.
+            // space in its free list, and space enters the free list only
+            // when no durable root references it: either every root in the
+            // ring is newer than the commit that freed it, or it was
+            // allocated and freed between two commits and no root ever
+            // referenced it. So no root still retained references anything
+            // the trim cut off, and such a root's own `data_end` is just a
+            // stale upper bound. It opens if everything it points at
+            // directly (its allocator state and metadata root, both copies)
+            // lies inside the file; what they point at in turn is checked
+            // when it is read (`read_extent` refuses extents past the end)
+            // and by `verify`. Failing that, the image really is truncated.
             let root = &header.roots[0];
             let outside = if opts.rollback == 0 || area_end < DATA_START {
                 Some(root.data_end)
@@ -265,12 +311,12 @@ impl Store {
             backing: Box::new(backing),
             writable: opts.writable,
             opened_state,
-            inner: Mutex::new(Inner {
+            inner: Arc::new(Mutex::new(Inner {
                 header,
                 alloc: Allocator::empty(),
                 poisoned: false,
                 degraded_reads: 0,
-            }),
+            })),
         };
         let mut state = AllocState::decode(&store.read_mirrored(&root.alloc)?)?;
         if clamped {
@@ -360,9 +406,25 @@ impl Store {
         Ok(self.lock()?.header.current_root().and_then(|r| r.meta))
     }
 
-    /// The allocator state as it would be committed now.
+    /// The allocator state as it would be committed now: fresh extents freed
+    /// while a read pin held them count as pending frees of the next commit.
     pub fn alloc_state(&self) -> Result<AllocState> {
-        Ok(self.lock()?.alloc.to_state())
+        let g = self.lock()?;
+        Ok(g.alloc.state_as_of(g.header.sequence + 1))
+    }
+
+    /// Opens a [`ReadPin`]. Takes the store's lock briefly, so it is cheap
+    /// enough for every snapshot. Works on a read-only store, where nothing
+    /// is ever freed, so it holds nothing there.
+    pub fn pin(&self) -> ReadPin {
+        let generation = match self.inner.lock() {
+            Ok(mut g) if !g.poisoned => Some(g.alloc.pin()),
+            _ => None,
+        };
+        ReadPin {
+            inner: Arc::clone(&self.inner),
+            generation,
+        }
     }
 
     /// How many bytes the image occupies on the host: the length of its
@@ -628,8 +690,11 @@ impl Store {
         }
     }
 
-    /// Releases an extent. Its space is reused only after every root that
-    /// may still reference it has left the rollback ring.
+    /// Releases an extent. Committed space (written before the last full
+    /// commit) is reused only after every root that may still reference it
+    /// has left the rollback ring. An extent written since that commit is in
+    /// no root, so its space is reusable at once, or as soon as the
+    /// [`ReadPin`]s opened before this free are closed.
     ///
     /// An extent over space that is free or waiting for the ring is refused
     /// with [`StoreError::AllocatorCorrupt`], changing nothing: only a crafted
@@ -840,6 +905,8 @@ impl Store {
 
     fn commit_locked(&self, g: &mut Inner, meta: Option<MirrorRef>) -> Result<u64> {
         let seq = g.header.sequence + 1;
+        // Before anything reads the state: limbo is written as pending.
+        g.alloc.retire_limbo(seq);
         if let Some(old) = g.header.current_root().map(|r| r.alloc) {
             for c in &old.copies {
                 g.alloc.free(c.offset, u64::from(c.len), seq)?;
@@ -894,6 +961,8 @@ impl Store {
             .write_at(slot_offset(header.slot), &header.encode()?)?;
         self.backing.sync()?;
         debug!(seq, data_end, "committed");
+        // Only now does a durable root reference what was fresh.
+        g.alloc.forget_fresh();
 
         // Shrinking is safe only now: the space past the new tail was free,
         // and the old header that still pointed there has been superseded.
@@ -1290,6 +1359,158 @@ mod tests {
         )
         .unwrap()
         .0
+    }
+
+    /// Commits until the root ring is full, so a free of committed space
+    /// waits the whole ring from here on.
+    fn fill_ring(store: &Store) {
+        for _ in 0..ROOT_RING_LEN {
+            store.write_extent(&[9; 10]).unwrap();
+            store.commit(None).unwrap();
+        }
+    }
+
+    fn pending_at(store: &Store, offset: u64) -> Option<u64> {
+        let state = store.alloc_state().unwrap();
+        state
+            .pending
+            .iter()
+            .find(|p| p.range.offset == offset)
+            .map(|p| p.freed_in)
+    }
+
+    /// No root references an extent written since the last commit, so its
+    /// space is written again by the very next extent.
+    #[test]
+    fn a_fresh_extent_freed_with_no_pin_is_reused_at_once() {
+        let (_disk, store) = new_store();
+        fill_ring(&store);
+        let e = store.write_extent(&[1; 5000]).unwrap();
+        store.write_extent(&[2; 10]).unwrap();
+        store.free(&e).unwrap();
+        assert_eq!(pending_at(&store, e.offset), None);
+        assert_eq!(store.write_extent(&[3; 5000]).unwrap().offset, e.offset);
+    }
+
+    /// Committed space keeps today's rule: it waits until every root in the
+    /// ring is at least the freeing commit, `ROOT_RING_LEN` commits.
+    #[test]
+    fn a_committed_extent_freed_waits_for_the_ring() {
+        let (_disk, store) = new_store();
+        fill_ring(&store);
+        let e = store.write_extent(&[1; 5000]).unwrap();
+        store.write_extent(&[2; 10]).unwrap();
+        store.commit(None).unwrap();
+        store.free(&e).unwrap();
+        let freed_in = store.header().unwrap().sequence + 1;
+        for k in 0..ROOT_RING_LEN {
+            assert_eq!(pending_at(&store, e.offset), Some(freed_in), "commit {k}");
+            assert_ne!(store.write_extent(&[3; 5000]).unwrap().offset, e.offset);
+            store.commit(None).unwrap();
+        }
+        assert_eq!(pending_at(&store, e.offset), None);
+        assert_eq!(store.write_extent(&[3; 5000]).unwrap().offset, e.offset);
+    }
+
+    /// A header-only commit adds no root, so what was fresh stays fresh.
+    #[test]
+    fn a_header_only_commit_leaves_fresh_extents_fresh() {
+        let (_disk, store) = new_store();
+        fill_ring(&store);
+        let e = store.write_extent(&[1; 5000]).unwrap();
+        store.write_extent(&[2; 10]).unwrap();
+        assert_eq!(store.drop_history().unwrap(), ROOT_RING_LEN - 1);
+        store.free(&e).unwrap();
+        assert_eq!(pending_at(&store, e.offset), None);
+        assert_eq!(store.write_extent(&[3; 5000]).unwrap().offset, e.offset);
+    }
+
+    #[test]
+    fn a_pin_holds_a_fresh_free_until_it_is_dropped() {
+        let (_disk, store) = new_store();
+        let pin = store.pin();
+        let e = store.write_extent(&[1; 5000]).unwrap();
+        store.write_extent(&[2; 10]).unwrap();
+        store.free(&e).unwrap();
+        assert_ne!(store.write_extent(&[3; 5000]).unwrap().offset, e.offset);
+        drop(pin);
+        assert_eq!(store.write_extent(&[3; 5000]).unwrap().offset, e.offset);
+    }
+
+    #[test]
+    fn a_pin_taken_after_the_free_does_not_hold_it() {
+        let (_disk, store) = new_store();
+        let early = store.pin();
+        let e = store.write_extent(&[1; 5000]).unwrap();
+        store.write_extent(&[2; 10]).unwrap();
+        store.free(&e).unwrap();
+        let late = store.pin();
+        drop(early);
+        assert_eq!(store.write_extent(&[3; 5000]).unwrap().offset, e.offset);
+        drop(late);
+    }
+
+    /// Limbo at a commit is written as that commit's pending frees, read back
+    /// by an open; the pin closing afterwards frees nothing early.
+    #[test]
+    fn limbo_at_a_commit_is_written_as_pending_of_that_commit() {
+        let (disk, store) = new_store();
+        let pin = store.pin();
+        let e = store.write_extent(&[1; 5000]).unwrap();
+        store.write_extent(&[2; 10]).unwrap();
+        store.free(&e).unwrap();
+        let seq = store.header().unwrap().sequence + 1;
+        assert_eq!(pending_at(&store, e.offset), Some(seq));
+        assert_eq!(store.commit(None).unwrap(), seq);
+        assert_eq!(pending_at(&reopen(&disk, false), e.offset), Some(seq));
+        let before = snapshot(&store);
+        drop(pin);
+        assert_eq!(snapshot(&store), before);
+        assert_eq!(pending_at(&store, e.offset), Some(seq));
+    }
+
+    #[test]
+    fn a_double_free_against_limbo_is_refused_and_changes_nothing() {
+        let (_disk, store) = new_store();
+        let _pin = store.pin();
+        let e = store.write_extent(&[1; 5000]).unwrap();
+        store.write_extent(&[2; 10]).unwrap();
+        store.free(&e).unwrap();
+        let before = snapshot(&store);
+        let err = store.free(&e).unwrap_err();
+        assert!(
+            matches!(&err, StoreError::AllocatorCorrupt(m) if m.contains("limbo")),
+            "{err}"
+        );
+        assert_eq!(snapshot(&store), before);
+    }
+
+    /// Pins outlive borrows and threads; on a read-only or poisoned store
+    /// they do nothing, and dropping one never panics.
+    #[test]
+    fn pins_on_read_only_and_poisoned_stores_are_harmless() {
+        fn send<T: Send>(_: &T) {}
+        let (disk, store) = new_store();
+        let ro = reopen(&disk, false);
+        let pin = ro.pin();
+        send(&pin);
+        assert!(
+            ro.read_mirrored(&ro.header().unwrap().roots[0].alloc)
+                .is_ok()
+        );
+        drop(pin);
+
+        let held = store.pin();
+        store.write_extent(&[1; 10]).unwrap();
+        disk.fail_write(0, ErrorKind::Other);
+        store.commit(None).unwrap_err();
+        assert!(matches!(store.free_bytes(), Err(StoreError::Poisoned)));
+        let late = store.pin();
+        drop(held);
+        drop(late);
+        // A pin may outlive its store.
+        let orphan = reopen(&disk, false).pin();
+        drop(orphan);
     }
 
     #[test]

@@ -10,7 +10,7 @@
 mod common;
 
 use chonkfs_core::Volume;
-use chonkfs_core::testing::{committed_sequence, fixture_with};
+use chonkfs_core::testing::{committed_sequence, fixture_with, read_pin};
 use chonkfs_format::{AllocState, BLOCK_SIZE};
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{OpenOptions, Store};
@@ -126,6 +126,14 @@ struct Run {
 
 /// `windows` windows of `rewrites` rewrites, each closed by `commit_now`.
 fn churn(windows: usize, rewrites: usize) -> Run {
+    churn_pinned(windows, rewrites, false)
+}
+
+/// [`churn`], optionally with a read pin held across each window: taken
+/// after the commit that opens it, dropped after the commit that closes it.
+/// Every fresh free then waits in limbo and is written as pending of the
+/// closing commit, as today's allocator queued every free.
+fn churn_pinned(windows: usize, rewrites: usize, pinned: bool) -> Run {
     let f = fixture_with(false, |o| o.pack_cache_bytes = 0);
     let v = &f.vol;
     let ino = touch(v, ROOT, "churned");
@@ -139,11 +147,13 @@ fn churn(windows: usize, rewrites: usize) -> Run {
         freed: Vec::new(),
     };
     for _ in 0..windows {
+        let pin = pinned.then(|| read_pin(v));
         for _ in 0..rewrites {
             rewrite(v, ino, seed);
             seed += 1;
         }
         v.commit_now().unwrap();
+        drop(pin);
         let now = snap(&f.disk);
         assert_eq!(now.seq, prev.seq + 1, "one commit per window");
         run.freed.push(classify(&prev, &now));
@@ -176,15 +186,30 @@ fn a_commit_after_every_rewrite_frees_nothing_fresh() {
     }
 }
 
-/// Known answer on today's allocator, where every free is queued as pending:
-/// of 3 rewrites, the first frees committed blocks and the next two free the
-/// blocks the window itself wrote. Once fresh frees go straight back to the
-/// free map (step 1) they leave `pending`, and this test's expectation moves
-/// with that change.
+/// The fix at the instrument's level: of 3 rewrites per window, the second
+/// and third free blocks the window itself wrote, which go straight back to
+/// the free map. Only the first rewrite's frees, of the committed copy, wait
+/// for the ring.
 #[test]
-fn three_rewrites_per_window_free_two_thirds_fresh() {
+fn three_rewrites_per_window_queue_only_the_committed_copy() {
     let run = churn(6, 3);
     report("R=3", &run);
+    for (i, fr) in run.freed.iter().enumerate() {
+        let blocks = (F / BLOCK_SIZE as usize) as u64;
+        assert_eq!(fr.total(), blocks, "window {i}: {fr:?}");
+        assert_eq!(fr.fresh, 0, "window {i}: {fr:?}");
+    }
+}
+
+/// Known answer that keeps the classifier checked: with a read pin held
+/// across each window, the fresh frees wait in limbo and are written as
+/// pending of the commit that closes the window, so the window's pending
+/// list is what today's allocator queued, and exactly 2/3 of it is
+/// fresh-born. This is also the limbo-to-pending path at core level.
+#[test]
+fn three_rewrites_under_a_pin_free_two_thirds_fresh() {
+    let run = churn_pinned(6, 3, true);
+    report("R=3 pinned", &run);
     for (i, fr) in run.freed.iter().enumerate() {
         let blocks = (F / BLOCK_SIZE as usize) as u64;
         assert_eq!(fr.total(), 3 * blocks, "window {i}: {fr:?}");
