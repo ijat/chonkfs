@@ -452,7 +452,7 @@ fn serve(backend: &'static dyn ServingBackend, args: &Args, detached: bool) -> R
         uuid,
         args.read_only,
         args.rollback,
-    );
+    )?;
     let status = StatusWriter::start(volume.clone(), &entry);
     let phase = Arc::new(Mutex::new(Phase::Mounting));
     // A background mount's parent describes the mount; in the foreground the

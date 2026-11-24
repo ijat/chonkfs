@@ -47,7 +47,8 @@ mod tests {
         assert_eq!(mount_name(Path::new("")), None);
     }
 
-    #[cfg(not(target_os = "linux"))]
+    // only-on: macos: the only system with a place where volumes appear
+    #[cfg(all(unix, not(target_os = "linux")))]
     #[test]
     fn the_default_mount_point_is_under_volumes() {
         assert_eq!(
@@ -60,6 +61,13 @@ mod tests {
     #[test]
     fn linux_has_no_default_mount_point() {
         assert_eq!(default_mountpoint(Path::new("/a/My Vol.chonk")), None);
+    }
+
+    // only-on: windows: no mount point form is fixed before a mount layer exists (C5)
+    #[cfg(windows)]
+    #[test]
+    fn windows_has_no_default_mount_point() {
+        assert_eq!(default_mountpoint(Path::new("C:\\a\\My Vol.chonk")), None);
     }
 
     #[cfg(unix)]
