@@ -1415,7 +1415,8 @@ pub fn files_of(meta: &Meta, damage: &[FsDamage]) -> Result<AffectedFiles> {
     if kind1.is_empty() && packs.is_empty() {
         return Ok(AffectedFiles::default());
     }
-    // No read pin: `meta` is `&mut`, so no writer runs beside this snapshot.
+    // No read pin: this reads rows only and maps no extent, and a bare `Meta`
+    // (offline scrub, tests) has no core writer beside it.
     let txn = meta.db()?.begin_read()?;
     let mut chunks: BTreeSet<ChunkId> = BTreeSet::new();
     if !packs.is_empty()
