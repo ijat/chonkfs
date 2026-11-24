@@ -846,4 +846,17 @@ mod tests {
             unsafe { m.retire(h) };
         }
     }
+
+    /// v1 is step 2's behaviour: no name check (even when a cap is given), no spelling scan, the whole listing.
+    #[test]
+    fn v1_checks_no_name_and_scans_nothing() {
+        let fx = fixture(false);
+        let m = Mapper::new(Arc::new(fx.vol), false, Mapping::V1).with_name_cap(85);
+        assert_eq!(m.name_cap(), None);
+        create_ok(&m, &"a".repeat(86));
+        create_ok(&m, "Mixed");
+        assert_eq!(m.stored_path(&w("\\MIXED")).unwrap(), w("\\MIXED"));
+        assert_eq!(m.counts.spelling_scanned.load(Relaxed), 0);
+        balanced(&m);
+    }
 }
