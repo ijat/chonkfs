@@ -1,5 +1,7 @@
 # r5-winfsp
 
+> **Note, 2026-11-24 (roadmap revision 1):** Windows CLI = M5, Windows mount = M6, M3 = image growth (done: ST4's cause was found on macOS and Linux and fixed, DECISIONS.md D70 and P43; Windows is not claimed here: M4's rounds on the fixed core re-measure it, and M6 waits for that), M4 = Dokany spike. Milestone directories: `m03-growth`, `m04-dokany`, `m05-wincli`, `m06-winmount`. Where the text below says M3 (Windows CLI) or M4 (WinFsp adapter), read M5 and M6; it stays as written as the record of this spike.
+
 Question: can chonkfs serve its core through WinFsp (roadmap D1)? A **Verdict** first, then the probe table (one row per
 question: instrument and raw result). Rows come from the steps of milestone M2: step 0's (S0a-S0i: install and
 controls), step 1's (C1, C2, L-A..L-C; no mount needed), step 2's (M1-M3, E1, E2, N1, N2, S1, D1, F1, X1, P1, R1,

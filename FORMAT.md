@@ -352,7 +352,7 @@ Why that is sound for every root in the ring: rule 1 says nothing a ring root re
 
 **Tail copy and file length.** `chonkfs scrub` rewrites a tail copy that does not decode with the current header, at the newest root's `data_end` (it refuses when uncommitted extents lie there). `chonkfs rollback IMAGE N` is a writable open at ring entry N followed by a header-only commit, a tail copy written at that root's `data_end` and a trim of the file to `data_end + 4096`, so the dropped commits' tail cannot bring their roots back if both start slots are lost later. The space of the dropped commits is reused by later writes. The newest commit's header is not recovered if its start slot is lost: that looks exactly like a torn commit, and every open already uses the older slot. Scrub rewrites a bad start slot with the current header (its open and close are header-only commits).
 
-**Deferred frees:** a range freed while building commit `S` is recorded as pending with `freed_in = S` and becomes reusable only once every root in the on-disk ring has `seq ≥ S`, so every root kept for rollback stays intact.
+**Deferred frees:** a range freed while building commit `S` is recorded as pending with `freed_in = S` and becomes reusable only once every root in the on-disk ring has `seq ≥ S`, so every root kept for rollback stays intact. This describes space a commit's roots referenced. Space allocated and freed between two commits was never referenced by any root, so a writer may reuse it at once and never records it (DESIGN.md §4.1); it changes nothing a reader sees on disk.
 
 ## Opening
 1. Decode slots A and B; take the valid copy with the highest sequence number. Only if neither is valid, try the tail copy at `file length − 4096`.
