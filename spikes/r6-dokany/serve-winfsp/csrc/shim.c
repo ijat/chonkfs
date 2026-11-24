@@ -107,6 +107,22 @@ static NTSTATUS wrap_file(void *rsfile, PVOID *pctx)
     return STATUS_SUCCESS;
 }
 
+/* v2 (D4): on a case-insensitive volume, hands WinFsp the spelling the volume stores (memfs's
+ * MEMFS_NAME_NORMALIZATION). `fi` is the head of an FSP_FSCTL_OPEN_FILE_INFO whose
+ * NormalizedNameSize arrives as the room in bytes; left untouched it means "no normalized name".
+ * The driver only sends back up to FSP_FSCTL_TRANSACT_PATH_SIZEMAX bytes. */
+static void set_normalized(FSP_FILE_SYSTEM *fs, PWSTR name, FSP_FSCTL_FILE_INFO *fi)
+{
+    FSP_FSCTL_OPEN_FILE_INFO *oi = FspFileSystemGetOpenFileInfo(fi);
+    uint32_t cap = (uint32_t)(oi->NormalizedNameSize / sizeof(WCHAR));
+    uint32_t units = 0;
+    if (cap > FSP_FSCTL_TRANSACT_PATH_SIZEMAX / sizeof(WCHAR))
+        cap = FSP_FSCTL_TRANSACT_PATH_SIZEMAX / sizeof(WCHAR);
+    if (oi->NormalizedName != NULL &&
+        rs_normalized(RS(fs), name, (uint16_t *)oi->NormalizedName, cap, &units) == 1)
+        oi->NormalizedNameSize = (UINT16)(units * sizeof(WCHAR));
+}
+
 static NTSTATUS cb_Create(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT32 granted,
                           UINT32 attrs, PSECURITY_DESCRIPTOR sd, UINT64 alloc, PVOID *pctx,
                           FSP_FSCTL_FILE_INFO *fi)
@@ -124,23 +140,10 @@ static NTSTATUS cb_Create(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT3
         return st;
     }
     fill_file_info(&info, fi);
+    /* Without a normalized name the driver upper-cases a case-insensitive volume's file name
+     * (create.c "handle normalized names"), so a new file would report \FILE0 for file0. */
+    set_normalized(fs, name, fi);
     return STATUS_SUCCESS;
-}
-
-/* v2 (D4): on a case-insensitive volume, hands WinFsp the spelling the volume stores (memfs's
- * MEMFS_NAME_NORMALIZATION). `fi` is the head of an FSP_FSCTL_OPEN_FILE_INFO whose
- * NormalizedNameSize arrives as the room in bytes; left untouched it means "no normalized name".
- * The driver only sends back up to FSP_FSCTL_TRANSACT_PATH_SIZEMAX bytes. */
-static void set_normalized(FSP_FILE_SYSTEM *fs, PWSTR name, FSP_FSCTL_FILE_INFO *fi)
-{
-    FSP_FSCTL_OPEN_FILE_INFO *oi = FspFileSystemGetOpenFileInfo(fi);
-    uint32_t cap = (uint32_t)(oi->NormalizedNameSize / sizeof(WCHAR));
-    uint32_t units = 0;
-    if (cap > FSP_FSCTL_TRANSACT_PATH_SIZEMAX / sizeof(WCHAR))
-        cap = FSP_FSCTL_TRANSACT_PATH_SIZEMAX / sizeof(WCHAR);
-    if (oi->NormalizedName != NULL &&
-        rs_normalized(RS(fs), name, (uint16_t *)oi->NormalizedName, cap, &units) == 1)
-        oi->NormalizedNameSize = (UINT16)(units * sizeof(WCHAR));
 }
 
 static NTSTATUS cb_Open(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT32 granted,
