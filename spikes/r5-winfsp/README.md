@@ -11,9 +11,9 @@ stress rounds; DD: the daemon-death test).
 ## Verdict
 
 **Recommendation: go with conditions. The user decides at the M2 stop (user decision: pending).** Read against D5 as
-written: G1, G3, G4, G6 are met; **G2 is not met as written** (10 of winfsp-tests' 29 failures are outside D5's
-"left out on purpose" list); **G5 is only partly shown** (the daemon-death test killed the server, but with no client
-holding a handle at that moment, see DD). Nothing here is a WinFsp-side failure: no test fails on the memfs control
+written: G1, G3, G4, G5, G6 are met; **G2 is not met as written** (10 of winfsp-tests' 29 failures are outside D5's
+"left out on purpose" list). G5 was only partly shown at the M2 stop (Q4's kill had no client holding a handle); Q15's
+second kill (M4 step 0) had a writer and a reader live and met it, see DD and the G5 row. Nothing here is a WinFsp-side failure: no test fails on the memfs control
 (S0f: 78 of 78 pass), no crash, wedge or corruption was seen, and nothing needed a format change.
 
 | Criterion (D5) | Result | Rows |
