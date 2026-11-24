@@ -1,0 +1,5 @@
+# r6 spike workspace: outside the product workspace (the root Cargo.toml excludes
+# `spikes`) and with its own lockfile. Throwaway. `serve-dokany` joins in step 4.
+[workspace]
+members = ["mapping", "serve-winfsp"]
+resolver = "3"
