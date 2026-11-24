@@ -8,6 +8,8 @@ question: instrument and raw result) and the per-test table. Rows are named as t
 
 ## Verdict
 
+**User decision: "Dokany" (Q25, answered 2026-11-24T17:52Z; the option read: "M6 builds the Windows mount on Dokany 2.3.1.")**
+
 **Planner's reading, for the user to decide at the stop (roadmap D1): both layers serve the core; Dokany is at least as
 good as WinFsp on the layer rows the roadmap named (K1, K4 to K8), better on K7 and K5's tooling, and worse on the one
 row the roadmap did not name as a layer row but that counts for a file system: K3, where 11 more of winfsp-tests'
