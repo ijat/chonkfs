@@ -10,6 +10,7 @@ publish = false
 # path only; nothing under crates/ changes.
 [dependencies]
 chonkfs-core = { path = "../../../crates/chonkfs-core" }
+chonkfs-format = { path = "../../../crates/chonkfs-format" }
 chonkfs-meta = { path = "../../../crates/chonkfs-meta" }
 chonkfs-store = { path = "../../../crates/chonkfs-store" }
 chonkfs-vfs = { path = "../../../crates/chonkfs-vfs" }

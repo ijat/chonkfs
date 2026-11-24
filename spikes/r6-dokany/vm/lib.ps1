@@ -106,8 +106,27 @@ function Stop-Serve([string]$Name) {
         Say "serve ${Name}: had already exited, code=$($p.ExitCode)"
     }
     $out = Join-Path $RUN "$Name.out"
-    Get-Content $out | Where-Object { $_ -match 'STOPPING|counters|CLOSED|serve:' } | ForEach-Object { Say "  | $_" }
+    Get-Content $out | Where-Object { $_ -match 'STOPPING|counters|live peak|CLOSED|serve:' } | ForEach-Object { Say "  | $_" }
     $script:live.Remove($Name)
+}
+
+# The cap a serve was started with, as a unit count: `--name-cap N` in $Extra, else the mapping's default
+# (v2: 255; v1: 510 on winfsp as r5 advertised, 255 on dokany).
+function Expected-Cap([string]$Extra) {
+    if ($Extra -match '--name-cap\s+(\d+)') { return [int]$Matches[1] }
+    if ($script:CurMapping -eq 'v2') { return 255 }
+    return $(if ($script:CurLayer -eq 'winfsp') { 510 } else { 255 })
+}
+
+# GetVolumeInformationW read-back (volinfo.ps1, bounded) of MaximumComponentLength; true when it equals the cap the
+# serve was started with. Nothing runs on a mount whose advertised cap is not the one under test.
+function Test-VolumeCap([string]$Mount, [string]$Extra) {
+    $want = Expected-Cap $Extra
+    $v = Bnd 'volinfo' 30 $PSF "$PSARGS `"$(Join-Path $PSScriptRoot 'volinfo.ps1')`" -Drive $Mount"
+    $line = (Get-Content (Join-Path $RUN 'volinfo.txt') -ErrorAction SilentlyContinue | Where-Object { $_ -match '^VOLINFO' } | Select-Object -First 1)
+    $got = if ($line -match 'maxcomp=(\d+)') { [int]$Matches[1] } else { -1 }
+    Say "READBACK $Mount MaximumComponentLength=$got expected=$want $(if ($got -eq $want) { 'MATCH' } else { 'MISMATCH' })"
+    return ($got -eq $want)
 }
 
 function Stop-All { foreach ($n in @($script:live.Keys)) { Stop-Serve $n } }

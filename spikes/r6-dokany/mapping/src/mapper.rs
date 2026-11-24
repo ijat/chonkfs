@@ -22,6 +22,7 @@ use crate::attrs::{
     DOS_FLAGS, FILE_APPEND_DATA, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_WRITE_DATA, FileInfo,
     INVALID_FILE_ATTRIBUTES, UF_HIDDEN, UF_READONLY, UF_SYSTEM, attr_bits, file_info, flags_of, time_arg,
 };
+use crate::names::{self, DEFAULT_NAME_CAP};
 use crate::open::Mapping;
 use crate::status::{
     STATUS_ACCESS_DENIED, STATUS_DIRECTORY_NOT_EMPTY, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
@@ -40,6 +41,10 @@ pub struct Counts {
     pub handles: AtomicI64,
     pub fsyncs: AtomicU64,
     pub volume_flushes: AtomicU64,
+    /// Directory entries `stored_path` read to find stored spellings (v2, case-insensitive volumes).
+    pub spelling_scanned: AtomicU64,
+    /// Names a capped listing left out for being longer than the cap (v2).
+    pub skipped_long: AtomicU64,
 }
 
 /// One open instance: what a layer's per-open context stands for.
@@ -68,21 +73,25 @@ pub struct ListedEntry {
 }
 
 pub struct Mapper {
-    fs: Arc<Volume>,
+    pub(crate) fs: Arc<Volume>,
     ctx: Ctx,
     trace: bool,
     mapping: Mapping,
+    /// Whether the volume compares names case-sensitively (decides whether a spelling can differ).
+    pub(crate) case_sensitive: bool,
+    /// v2's name cap in UTF-16 units; `None` under v1 (no check).
+    name_cap: Option<u32>,
     pub counts: Counts,
     /// Open handles by box address, with the path they were opened by (leftovers print at exit).
     live: Mutex<HashMap<usize, String>>,
 }
 
 /// An inode with one lookup reference taken (unless it is the root), given back on drop.
-struct Node<'a> {
-    m: &'a Mapper,
-    ino: Ino,
-    attr: Attr,
-    owned: bool,
+pub(crate) struct Node<'a> {
+    pub(crate) m: &'a Mapper,
+    pub(crate) ino: Ino,
+    pub(crate) attr: Attr,
+    pub(crate) owned: bool,
 }
 
 impl Drop for Node<'_> {
@@ -102,7 +111,7 @@ impl Node<'_> {
     }
 }
 
-fn components(path: &[u16]) -> St<Vec<Vec<u8>>> {
+pub(crate) fn components(path: &[u16]) -> St<Vec<Vec<u8>>> {
     path.split(|&c| c == u16::from(b'\\'))
         .filter(|c| !c.is_empty())
         .map(|c| String::from_utf16(c).map(String::into_bytes).map_err(|_| STATUS_OBJECT_NAME_INVALID))
@@ -124,7 +133,31 @@ pub unsafe fn wide<'a>(p: *const u16) -> &'a [u16] {
 
 impl Mapper {
     pub fn new(fs: Arc<Volume>, trace: bool, mapping: Mapping) -> Self {
-        Self { fs, ctx: Ctx::default(), trace, mapping, counts: Counts::default(), live: Mutex::default() }
+        let case_sensitive = fs.properties().case_sensitive;
+        let name_cap = (mapping == Mapping::V2).then_some(DEFAULT_NAME_CAP);
+        Self {
+            fs,
+            ctx: Ctx::default(),
+            trace,
+            mapping,
+            case_sensitive,
+            name_cap,
+            counts: Counts::default(),
+            live: Mutex::default(),
+        }
+    }
+
+    /// Sets v2's name cap (UTF-16 units; default [`DEFAULT_NAME_CAP`]). Under v1 it changes nothing:
+    /// v1 never checks a name.
+    #[must_use]
+    pub fn with_name_cap(mut self, cap: u32) -> Self {
+        self.name_cap = (self.mapping == Mapping::V2).then_some(cap);
+        self
+    }
+
+    /// The cap a new name is checked against; `None` under v1.
+    pub fn name_cap(&self) -> Option<u32> {
+        self.name_cap
     }
 
     /// Which mapping this run serves.
@@ -137,7 +170,7 @@ impl Mapper {
         self.trace
     }
 
-    fn lookup(&self, parent: Ino, name: &[u8]) -> chonkfs_vfs::Result<chonkfs_vfs::Entry> {
+    pub(crate) fn lookup(&self, parent: Ino, name: &[u8]) -> chonkfs_vfs::Result<chonkfs_vfs::Entry> {
         let e = self.fs.lookup(parent, name)?;
         self.counted();
         Ok(e)
@@ -149,7 +182,7 @@ impl Mapper {
         self.counts.held.fetch_add(1, Relaxed);
     }
 
-    fn forget(&self, ino: Ino) {
+    pub(crate) fn forget(&self, ino: Ino) {
         self.fs.forget(ino, 1);
         self.counts.forgets.fetch_add(1, Relaxed);
         self.counts.held.fetch_sub(1, Relaxed);
@@ -174,7 +207,7 @@ impl Mapper {
         e.attr.kind == FileKind::Dir
     }
 
-    fn root(&self) -> St<Node<'_>> {
+    pub(crate) fn root(&self) -> St<Node<'_>> {
         let attr = vfs(self.fs.getattr(Ino::ROOT, None))?;
         Ok(Node { m: self, ino: Ino::ROOT, attr, owned: false })
     }
@@ -244,7 +277,7 @@ impl Mapper {
     }
 
     /// Logs a finished operation (a failure always, a success with `--trace`) and passes it on.
-    fn logged<T>(&self, op: &str, path: Option<&[u16]>, r: St<T>) -> St<T> {
+    pub(crate) fn logged<T>(&self, op: &str, path: Option<&[u16]>, r: St<T>) -> St<T> {
         self.log(op, path, r.as_ref().err().copied().unwrap_or(STATUS_SUCCESS));
         r
     }
@@ -333,6 +366,7 @@ impl Mapper {
 
     fn create_node(&self, path: &[u16], options: u32) -> St<(OpenFile, Attr)> {
         let (parent, name) = self.resolve_parent(path)?;
+        self.check_new_name(&name)?;
         let (entry, fh, dir) = if options & FILE_DIRECTORY_FILE != 0 {
             let e = vfs(self.fs.mkdir(&self.ctx, parent.ino, &name, 0o755))?;
             self.counted();
@@ -351,6 +385,14 @@ impl Mapper {
         };
         self.counts.handles.fetch_add(1, Relaxed);
         Ok((OpenFile { ino: entry.attr.ino, fh, dir, owned: true }, entry.attr))
+    }
+
+    /// v2: a new name longer than the cap is refused before the core is asked (D3).
+    fn check_new_name(&self, name: &[u8]) -> St<()> {
+        match self.name_cap {
+            Some(cap) if names::exceeds(name, cap) => Err(STATUS_OBJECT_NAME_INVALID),
+            _ => Ok(()),
+        }
     }
 
     fn size_of(&self, f: &OpenFile) -> St<u64> {
@@ -566,6 +608,7 @@ impl Mapper {
         let r = (|| -> St<()> {
             let (op, oname) = self.resolve_parent(from)?;
             let (np, nname) = self.resolve_parent(to)?;
+            self.check_new_name(&nname)?;
             // Windows asks for ReplaceIfExists = FALSE when a name only changes case or
             // normalization (`foo` -> `Foo`) and expects success: the destination is the
             // source itself, which the core's `no_replace` would call `Exists`.
@@ -579,6 +622,22 @@ impl Mapper {
             vfs(self.fs.rename(&self.ctx, op.ino, &oname, np.ino, &nname, flags))
         })();
         self.logged("rename", Some(from), r)
+    }
+
+    /// [`readdir`](Self::readdir) for a layer that cannot show a name longer than the cap (WinFsp:
+    /// its driver ends an enumeration whose marker is too long). Under v2 the entries longer than the
+    /// cap are left out and counted; under v1 it is `readdir` unchanged.
+    pub fn readdir_capped(&self, f: &OpenFile) -> St<Vec<ListedEntry>> {
+        let all = self.readdir(f)?;
+        let Some(cap) = self.name_cap else { return Ok(all) };
+        let (kept, skipped) = names::within_cap(all, cap);
+        if skipped > 0 {
+            self.counts.skipped_long.fetch_add(skipped, Relaxed);
+            if self.trace {
+                eprintln!("cb readdir: {skipped} name(s) longer than {cap} units left out");
+            }
+        }
+        Ok(kept)
     }
 
     /// Lists a directory with every entry's metadata. Only a non-root directory lists "." and ".."
@@ -698,5 +757,93 @@ mod tests {
         unsafe { m.retire(h) };
         assert!(m.open(&w("\\f"), 0, 0).is_err());
         balanced(&m);
+    }
+
+    fn v2(cap: u32) -> Mapper {
+        let fx = fixture(false);
+        Mapper::new(Arc::new(fx.vol), false, Mapping::V2).with_name_cap(cap)
+    }
+
+    fn create_ok(m: &Mapper, name: &str) {
+        let (f, _) = m.create(&w(&format!("\\{name}")), 0, 0).unwrap();
+        let h = m.publish(f, &w(name));
+        // SAFETY: just published, retired once.
+        unsafe { m.retire(h) };
+    }
+
+    const INVALID: i32 = 0xC000_0033_u32 as i32;
+
+    /// Cap 85: 85 kana (255 B) create, 86 are refused by the mapping, so are 86 ASCII.
+    #[test]
+    fn cap_85_refuses_the_86th_unit() {
+        let m = v2(85);
+        assert_eq!(m.name_cap(), Some(85));
+        create_ok(&m, &"\u{3041}".repeat(85));
+        assert_eq!(m.create(&w(&format!("\\{}", "\u{3041}".repeat(86))), 0, 0).err(), Some(INVALID));
+        assert_eq!(m.create(&w(&format!("\\{}", "a".repeat(86))), 0, FILE_DIRECTORY_FILE).err(), Some(INVALID));
+        assert_eq!(m.counts.lookups.load(Relaxed), m.counts.forgets.load(Relaxed) + m.counts.held.load(Relaxed) as u64);
+    }
+
+    /// Cap 255: 255 ASCII create; 256 ASCII is the mapping's refusal; 86 kana (258 B) pass the
+    /// mapping and are refused by the core's 255-byte format limit.
+    #[test]
+    fn cap_255_leaves_the_byte_limit_to_the_core() {
+        let m = v2(255);
+        create_ok(&m, &"a".repeat(255));
+        assert_eq!(m.create(&w(&format!("\\{}", "a".repeat(256))), 0, 0).err(), Some(INVALID));
+        let kana86 = "\u{3041}".repeat(86);
+        assert!(!names::exceeds(kana86.as_bytes(), 255), "the mapping lets it through");
+        assert_eq!(m.create(&w(&format!("\\{kana86}")), 0, 0).err(), Some(INVALID), "the core's NameTooLong");
+    }
+
+    /// The mapping never blocks an existing long name: found, opened, renamed away and deleted
+    /// under cap 85 (the driver may, the mapping does not). Renaming onto a long name is refused.
+    #[test]
+    fn existing_long_names_stay_reachable_and_rename_onto_one_is_refused() {
+        let m = v2(85);
+        let long = "a".repeat(255);
+        let ctx = Ctx::default();
+        let flags = OpenFlags { read: true, write: true, ..OpenFlags::default() };
+        let (e, fh) = m.fs.create(&ctx, Ino::ROOT, long.as_bytes(), 0o644, flags, true).unwrap();
+        m.fs.release(e.attr.ino, fh);
+        m.fs.forget(e.attr.ino, 1);
+        let (f, info) = m.open(&w(&format!("\\{long}")), 0, 0).unwrap();
+        assert_eq!(info.size, 0);
+        let h = m.publish(f, &w("\\long"));
+        // SAFETY: as above.
+        unsafe { m.retire(h) };
+        create_ok(&m, "short");
+        assert_eq!(m.rename(&w("\\short"), &w(&format!("\\{}", "b".repeat(86))), false).err(), Some(INVALID));
+        m.rename(&w(&format!("\\{long}")), &w("\\tiny"), false).unwrap();
+        let (f, _) = m.open(&w("\\tiny"), 0, 0).unwrap();
+        m.cleanup_delete(&f, &w("\\tiny"));
+        let h = m.publish(f, &w("\\tiny"));
+        // SAFETY: as above.
+        unsafe { m.retire(h) };
+        assert!(m.open(&w("\\tiny"), 0, 0).is_err());
+        balanced(&m);
+    }
+
+    /// The capped listing drops exactly the names longer than the cap and counts them; v1 lists all.
+    #[test]
+    fn capped_listing_counts_what_it_leaves_out() {
+        let ctx = Ctx::default();
+        let flags = OpenFlags { read: true, write: true, ..OpenFlags::default() };
+        for (mapping, cap, want, skipped) in [(Mapping::V2, 85, 2, 2), (Mapping::V2, 255, 4, 0), (Mapping::V1, 85, 4, 0)] {
+            let fx = fixture(false);
+            let m = Mapper::new(Arc::new(fx.vol), false, mapping).with_name_cap(cap);
+            for n in ["a".repeat(84), "b".repeat(85), "c".repeat(86), "d".repeat(255)] {
+                let (e, fh) = m.fs.create(&ctx, Ino::ROOT, n.as_bytes(), 0o644, flags, true).unwrap();
+                m.fs.release(e.attr.ino, fh);
+                m.fs.forget(e.attr.ino, 1);
+            }
+            let (d, _) = m.open(&w("\\"), 0, 0).unwrap();
+            let listed = m.readdir_capped(&d).unwrap();
+            assert_eq!((listed.len(), m.counts.skipped_long.load(Relaxed)), (want, skipped), "{mapping:?} cap {cap}");
+            assert_eq!(m.readdir(&d).unwrap().len(), 4, "the plain listing stays whole");
+            let h = m.publish(d, &w("\\"));
+            // SAFETY: as above.
+            unsafe { m.retire(h) };
+        }
     }
 }

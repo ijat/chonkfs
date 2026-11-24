@@ -1,6 +1,6 @@
 //! r6 spike, the WinFsp column: serve a chonkfs image through WinFsp.
 //!
-//! `serve-winfsp <image> <mountpoint> [--mapping v1|v2] [--ro] [--stop-event <name>] [--regkey <hklm-subkey>] [--trace]`
+//! `serve-winfsp <image> <mountpoint> [--mapping v1|v2] [--name-cap <units>] [--sample-live-ms <n>] [--ro] [--stop-event <name>] [--regkey <hklm-subkey>] [--trace]`
 //!
 //! `<mountpoint>` is handed to `FspFileSystemSetMountPoint` as is (`X:`, a directory, or
 //! `*` for the first free letter). Prints `READY ...` once mounted; ends on the stop event
@@ -31,7 +31,12 @@ mod win {
     use std::sync::atomic::Ordering::Relaxed;
 
     use chonkfs_vfs::Filesystem;
-    use mapping::{Mapper, Options};
+    use std::time::Duration;
+
+    use mapping::{Mapper, Options, Sampler};
+
+    /// r5's shim advertised 510 (its comment said bytes, the driver counts UTF-16 units); v1 keeps it.
+    const V1_MAX_COMPONENT: u32 = 510;
 
     #[repr(C)]
     struct Shim {
@@ -46,6 +51,7 @@ mod win {
             mountpoint: *const u16,
             case_sensitive: i32,
             read_only: i32,
+            max_component: u32,
             stop_event: *const u16,
             out: *mut *mut Shim,
         ) -> i32;
@@ -75,6 +81,7 @@ mod win {
                 _ => return None,
             }
         }
+        a.opts.validate().map_err(|e| eprintln!("serve-winfsp: {e}")).ok()?;
         Some(a)
     }
 
@@ -90,7 +97,7 @@ mod win {
     pub fn main() -> ExitCode {
         let Some(args) = parse() else {
             eprintln!(
-                "usage: serve-winfsp <image> <mountpoint|*> [--mapping v1|v2] [--ro] [--stop-event <name>] [--regkey <subkey>] [--trace]"
+                "usage: serve-winfsp <image> <mountpoint|*> [--mapping v1|v2] [--name-cap <units>] [--sample-live-ms <n>] [--ro] [--stop-event <name>] [--regkey <subkey>] [--trace]"
             );
             return ExitCode::from(2);
         };
@@ -119,7 +126,10 @@ mod win {
         let volume = mapping::open_image(&args.image, !args.opts.ro).map_err(|e| (e.code, e.message))?;
         let props = volume.properties();
 
-        let mapper = Box::into_raw(Box::new(Mapper::new(volume.clone(), args.opts.trace, args.opts.mapping)));
+        let name_cap = args.opts.advertised_cap(V1_MAX_COMPONENT);
+        let mapper = Box::into_raw(Box::new(
+            Mapper::new(volume.clone(), args.opts.trace, args.opts.mapping).with_name_cap(args.opts.name_cap_or_default()),
+        ));
         let mp = (args.mountpoint != "*").then(|| wide(&args.mountpoint));
         let ev = args.opts.stop_event.as_deref().map(wide);
         let mut shim: *mut Shim = std::ptr::null_mut();
@@ -130,6 +140,7 @@ mod win {
                 mp.as_ref().map_or(std::ptr::null(), |m| m.as_ptr()),
                 i32::from(props.case_sensitive),
                 i32::from(props.read_only),
+                name_cap,
                 ev.as_ref().map_or(std::ptr::null(), |e| e.as_ptr()),
                 &mut shim,
             )
@@ -152,9 +163,13 @@ mod win {
             sh_mountpoint(shim, mount.as_mut_ptr(), mount.len() as u32);
             sh_module(modpath.as_mut_ptr(), modpath.len() as u32, &mut count);
         }
+        // D6: the live-bytes sampler runs from here to the stop; it is joined before the volume is destroyed.
+        let sampler = (args.opts.sample_live_ms > 0)
+            .then(|| Sampler::start(volume.clone(), Duration::from_millis(args.opts.sample_live_ms)));
         println!(
-            "READY layer=winfsp mapping={} mount={} case_sensitive={} read_only={} dll={} dll_modules={}",
+            "READY layer=winfsp mapping={} name_cap={} mount={} case_sensitive={} read_only={} dll={} dll_modules={}",
             args.opts.mapping.as_str(),
+            name_cap,
             from_wide(&mount),
             props.case_sensitive,
             props.read_only,
@@ -168,6 +183,8 @@ mod win {
         println!("STOPPING ({})", match why { 1 => "stop event", 2 => "console", _ => "wait error" });
         let _ = std::io::stdout().flush();
 
+        let sampled = sampler.map(Sampler::stop);
+
         // The order the contract fixes: dispatcher, file system, then the core's destroy.
         // SAFETY: the shim is used no more after this call.
         unsafe { sh_stop(shim) };
@@ -176,13 +193,15 @@ mod win {
         let c = &mapper.counts;
         let counters = |when: &str| {
             println!(
-                "counters {when}: lookups={} forgets={} held={} open_handles={} file_fsyncs={} volume_flushes={}",
+                "counters {when}: lookups={} forgets={} held={} open_handles={} file_fsyncs={} volume_flushes={} spelling_scanned={} skipped_long={}",
                 c.lookups.load(Relaxed),
                 c.forgets.load(Relaxed),
                 c.held.load(Relaxed),
                 c.handles.load(Relaxed),
                 c.fsyncs.load(Relaxed),
-                c.volume_flushes.load(Relaxed)
+                c.volume_flushes.load(Relaxed),
+                c.spelling_scanned.load(Relaxed),
+                c.skipped_long.load(Relaxed)
             );
         };
         counters("at stop");
@@ -196,6 +215,9 @@ mod win {
         drop(mapper);
         let volume = Arc::try_unwrap(volume).map_err(|_| (5, "the volume is still in use after the stop".to_owned()))?;
         volume.close().map_err(|e| (5, format!("closing the image failed: {e}")))?;
+        if let Some(report) = sampled {
+            println!("{report}");
+        }
         println!("CLOSED CLEAN");
         Ok(())
     }

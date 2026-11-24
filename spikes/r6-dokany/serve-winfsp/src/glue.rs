@@ -335,7 +335,7 @@ pub unsafe extern "C" fn rs_readdir(
     guard(|| {
         // SAFETY: C contract of the shim.
         let (m, f) = unsafe { (mapper(ctx), file(f)) };
-        let entries = match m.readdir(f) {
+        let entries = match m.readdir_capped(f) {
             Ok(entries) => entries,
             Err(st) => return st,
         };
@@ -349,4 +349,35 @@ pub unsafe extern "C" fn rs_readdir(
         }
         STATUS_SUCCESS
     })
+}
+
+/// v2's stored spelling for `Open` (see `shim.h`): 1 when `out` holds the stored path (`*units` long, no
+/// terminating zero), 0 when WinFsp's own answer stands.
+///
+/// # Safety
+/// Called from `shim.c`; `out` has room for `cap_units` UTF-16 units and `units` is valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rs_normalized(
+    ctx: *mut c_void,
+    path: *const u16,
+    out: *mut u16,
+    cap_units: u32,
+    units: *mut u32,
+) -> i32 {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: C contract of the shim.
+        let (m, p) = unsafe { (mapper(ctx), wide(path)) };
+        m.stored_path_fitting(p, cap_units as usize)
+    }));
+    match r {
+        Ok(Some(stored)) => {
+            // SAFETY: `stored.len() <= cap_units`, the room `out` has; `units` is valid.
+            unsafe {
+                std::ptr::copy_nonoverlapping(stored.as_ptr(), out, stored.len());
+                *units = stored.len() as u32;
+            }
+            1
+        }
+        _ => 0,
+    }
 }

@@ -39,6 +39,11 @@ int32_t rs_candelete(void *ctx, void *file);
 int32_t rs_rename(void *ctx, void *file, const uint16_t *path, const uint16_t *newpath,
                   int replace);
 int32_t rs_readdir(void *ctx, void *file, sh_add_fn add, void *add_ctx);
+/* Stored spelling (D4, v2 on a case-insensitive volume): writes the path as the volume stores it into
+ * `out` (room for `cap_units` UTF-16 units, no terminating zero) and sets *units. Returns 1 when
+ * written; 0 when the layer's own answer stands (v1, case-sensitive, another length, no room, error). */
+int32_t rs_normalized(void *ctx, const uint16_t *path, uint16_t *out, uint32_t cap_units,
+                      uint32_t *units);
 
 /* ---- implemented in C (shim.c), called by Rust ---- */
 
@@ -52,10 +57,11 @@ uint32_t sh_module(uint16_t *out, uint32_t cap, uint32_t *count);
 
 typedef struct Shim Shim;
 /* Creates the file system, sets the mount point (NULL: first free letter), starts the
- * dispatcher. Returns an NTSTATUS; `*out` is set on success. `stop_event` (UTF-16, may be NULL)
- * names the event sh_wait also waits on. */
+ * dispatcher. Returns an NTSTATUS; `*out` is set on success. `max_component` is advertised as
+ * MaxComponentLength, a count of UTF-16 units (the driver counts units, not bytes). `stop_event`
+ * (UTF-16, may be NULL) names the event sh_wait also waits on. */
 int32_t sh_mount(void *rs_ctx, const uint16_t *mountpoint, int case_sensitive, int read_only,
-                 const uint16_t *stop_event, Shim **out);
+                 uint32_t max_component, const uint16_t *stop_event, Shim **out);
 /* The mount point WinFsp ended up with, UTF-16 (for the log). */
 void sh_mountpoint(Shim *s, uint16_t *out, uint32_t cap);
 /* Blocks until the stop event is set or Ctrl+C / Ctrl+Break / close arrives:

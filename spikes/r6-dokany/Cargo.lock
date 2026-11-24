@@ -262,6 +262,7 @@ name = "mapping"
 version = "0.1.0"
 dependencies = [
  "chonkfs-core",
+ "chonkfs-format",
  "chonkfs-meta",
  "chonkfs-store",
  "chonkfs-vfs",

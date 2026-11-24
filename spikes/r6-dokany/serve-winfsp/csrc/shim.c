@@ -1,4 +1,5 @@
-/* r6 spike: the WinFsp side of `serve-winfsp` (r5's shim, unchanged but for names). It only
+/* r6 spike: the WinFsp side of `serve-winfsp` (r5's shim; step 3 adds the advertised name length
+ * and the normalized name on Open). It only
  * translates WinFsp's callback types into the plain calls declared in shim.h; every chonkfs
  * decision lives in Rust (src/glue.rs and the mapping crate). */
 #include <winfsp/winfsp.h>
@@ -126,6 +127,22 @@ static NTSTATUS cb_Create(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT3
     return STATUS_SUCCESS;
 }
 
+/* v2 (D4): on a case-insensitive volume, hands WinFsp the spelling the volume stores (memfs's
+ * MEMFS_NAME_NORMALIZATION). `fi` is the head of an FSP_FSCTL_OPEN_FILE_INFO whose
+ * NormalizedNameSize arrives as the room in bytes; left untouched it means "no normalized name".
+ * The driver only sends back up to FSP_FSCTL_TRANSACT_PATH_SIZEMAX bytes. */
+static void set_normalized(FSP_FILE_SYSTEM *fs, PWSTR name, FSP_FSCTL_FILE_INFO *fi)
+{
+    FSP_FSCTL_OPEN_FILE_INFO *oi = FspFileSystemGetOpenFileInfo(fi);
+    uint32_t cap = (uint32_t)(oi->NormalizedNameSize / sizeof(WCHAR));
+    uint32_t units = 0;
+    if (cap > FSP_FSCTL_TRANSACT_PATH_SIZEMAX / sizeof(WCHAR))
+        cap = FSP_FSCTL_TRANSACT_PATH_SIZEMAX / sizeof(WCHAR);
+    if (oi->NormalizedName != NULL &&
+        rs_normalized(RS(fs), name, (uint16_t *)oi->NormalizedName, cap, &units) == 1)
+        oi->NormalizedNameSize = (UINT16)(units * sizeof(WCHAR));
+}
+
 static NTSTATUS cb_Open(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT32 granted,
                         PVOID *pctx, FSP_FSCTL_FILE_INFO *fi)
 {
@@ -140,6 +157,7 @@ static NTSTATUS cb_Open(FSP_FILE_SYSTEM *fs, PWSTR name, UINT32 options, UINT32 
         return st;
     }
     fill_file_info(&info, fi);
+    set_normalized(fs, name, fi);
     return STATUS_SUCCESS;
 }
 
@@ -418,7 +436,7 @@ static BOOL WINAPI console_handler(DWORD type)
 }
 
 int32_t sh_mount(void *rs_ctx, const uint16_t *mountpoint, int case_sensitive, int read_only,
-                 const uint16_t *stop_event, Shim **out)
+                 uint32_t max_component, const uint16_t *stop_event, Shim **out)
 {
     FSP_FSCTL_VOLUME_PARAMS vp;
     Shim *s;
@@ -450,7 +468,7 @@ int32_t sh_mount(void *rs_ctx, const uint16_t *mountpoint, int case_sensitive, i
     vp.Version = sizeof vp;
     vp.SectorSize = ALLOCATION_UNIT;
     vp.SectorsPerAllocationUnit = 1;
-    vp.MaxComponentLength = 510; /* bytes: 255 UTF-16 units */
+    vp.MaxComponentLength = max_component; /* UTF-16 units: the driver counts units (create.c:483), not bytes */
     vp.VolumeCreationTime = 0;
     vp.VolumeSerialNumber = 0x43484f4e; /* "CHON" */
     vp.FileInfoTimeout = 1000;
