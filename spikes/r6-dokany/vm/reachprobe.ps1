@@ -20,12 +20,35 @@ $cases = [ordered]@{
     'nfc' = @('nfc', "$e.txt"); 'nfd' = @('nfd', "$nfd.txt")
     'ascii255' = @('', ('a' * 255)); 'euro85(255B)' = @('', ($euro * 85))
 }
+# .NET's enumerators refuse names with characters Windows forbids; FindFirstFileW lists whatever the volume returns.
+Add-Type -Namespace R6 -Name Find -MemberDefinition @'
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+public struct WIN32_FIND_DATA {
+    public uint attrs; public System.Runtime.InteropServices.ComTypes.FILETIME c, a, w; public uint hi, lo, r0, r1;
+    [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 260)] public string name;
+    [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 14)] public string alt;
+}
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+public static extern System.IntPtr FindFirstFileW(string p, out WIN32_FIND_DATA d);
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+public static extern bool FindNextFileW(System.IntPtr h, out WIN32_FIND_DATA d);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern bool FindClose(System.IntPtr h);
+public static string[] List(string dir) {
+    var names = new System.Collections.Generic.List<string>();
+    WIN32_FIND_DATA d;
+    var h = FindFirstFileW(dir + "\\*", out d);
+    if (h == new System.IntPtr(-1)) throw new System.Exception("FindFirstFileW win32=" + System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+    do { if (d.name != "." && d.name != "..") names.Add(d.name); } while (FindNextFileW(h, out d));
+    FindClose(h);
+    return names.ToArray();
+}
+'@
 function Try-It([scriptblock]$b) { try { & $b } catch { "ERR " + $_.Exception.GetType().Name + ": " + $_.Exception.Message.Split("`n")[0].Trim() } }
 
 $listing = @{}
 foreach ($sub in '', 'nfc', 'nfd') {
     $dir = if ($sub) { "$root\$sub" } else { $root }
-    $listing[$sub] = Try-It { @((New-Object IO.DirectoryInfo $dir).EnumerateFileSystemInfos() | ForEach-Object { $_.Name }) }
+    $listing[$sub] = Try-It { [R6.Find]::List($dir) }
     "WN1-LIST|$Cfg|$(if ($sub) { $sub } else { '(names)' })|count=$(@($listing[$sub]).Count)|$(if ($listing[$sub] -is [string]) { $listing[$sub] } else { 'enumerated' })"
 }
 $rows = @()
