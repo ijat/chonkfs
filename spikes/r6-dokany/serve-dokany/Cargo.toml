@@ -1,0 +1,16 @@
+[package]
+name = "serve-dokany"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# r6 spike, the Dokany column: an own C shim over `dokan.h` and a thin glue over the shared `mapping`
+# crate, the one `serve-winfsp` also runs. Depends on the product crates by path only; nothing under
+# crates/ changes.
+[dependencies]
+mapping = { path = "../mapping" }
+chonkfs-core = { path = "../../../crates/chonkfs-core" }
+chonkfs-vfs = { path = "../../../crates/chonkfs-vfs" }
+
+[build-dependencies]
+cc = "1.2"

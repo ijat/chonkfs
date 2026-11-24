@@ -1,0 +1,19 @@
+[package]
+name = "mapping"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# r6 spike: the layer-neutral mapping from Windows file-system calls (full paths, NTSTATUS,
+# FILETIME, DOS attribute bits) onto `chonkfs_vfs::Filesystem`, shared by `serve-winfsp` and
+# `serve-dokany`. No layer type, constant or name lives here. Depends on the product crates by
+# path only; nothing under crates/ changes.
+[dependencies]
+chonkfs-core = { path = "../../../crates/chonkfs-core" }
+chonkfs-format = { path = "../../../crates/chonkfs-format" }
+chonkfs-meta = { path = "../../../crates/chonkfs-meta" }
+chonkfs-store = { path = "../../../crates/chonkfs-store" }
+chonkfs-vfs = { path = "../../../crates/chonkfs-vfs" }
+
+[dev-dependencies]
+chonkfs-core = { path = "../../../crates/chonkfs-core", features = ["testing"] }

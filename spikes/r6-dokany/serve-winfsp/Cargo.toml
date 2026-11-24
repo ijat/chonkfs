@@ -1,0 +1,15 @@
+[package]
+name = "serve-winfsp"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# r6 spike, the WinFsp column: r5's `serve` (shim.c, glue, main) over the shared `mapping` crate.
+# Depends on the product crates by path only; nothing under crates/ changes.
+[dependencies]
+mapping = { path = "../mapping" }
+chonkfs-core = { path = "../../../crates/chonkfs-core" }
+chonkfs-vfs = { path = "../../../crates/chonkfs-vfs" }
+
+[build-dependencies]
+cc = "1.2"
