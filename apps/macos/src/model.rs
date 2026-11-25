@@ -1018,6 +1018,7 @@ mod tests {
             row.default_target.as_deref(),
             Some(Path::new("/Volumes/Photos"))
         );
+        // only-on: linux: only Linux has no default mount point (D4)
         #[cfg(target_os = "linux")]
         assert_eq!(row.default_target, None);
         w.default_folder = Some("/vols".into());

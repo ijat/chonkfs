@@ -38,8 +38,7 @@ pub fn enabled() -> bool {
         eprintln!("skipped: set CHONKFS_MOUNT_TESTS=1 to run mount tests");
         return false;
     }
-    chonkfs_vfs::ServingBackend::check_available(&chonkfs_mount_fuse::FuseBackend)
-        .expect("CHONKFS_MOUNT_TESTS=1 needs a build with libfuse3");
+    os::mount_layer().expect("CHONKFS_MOUNT_TESTS=1 needs a build with a mount layer (libfuse3)");
     true
 }
 
@@ -210,6 +209,12 @@ impl Env {
         }
     }
 
+    /// The env's `HOME` (and, on Windows, `LOCALAPPDATA`): the root the
+    /// registry and the logs live under.
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     pub fn registry_dir(&self) -> PathBuf {
         chonkfs_registry::entry::dir_in(&self.home)
     }
@@ -231,11 +236,13 @@ impl Env {
         .unwrap_or_default()
     }
 
-    /// The binary with this env's `HOME`.
+    /// The binary with this env's `HOME` and `LOCALAPPDATA` (Windows keeps its
+    /// registry under the latter).
     pub fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_chonkfs"));
         // `XDG_STATE_HOME` would move the registry out of the temp HOME on Linux.
         cmd.env("HOME", &self.home)
+            .env("LOCALAPPDATA", &self.home)
             .env_remove("CHONKFS_LOG")
             .env_remove("XDG_STATE_HOME");
         cmd

@@ -25,7 +25,9 @@ const LOCK_SUFFIX: &str = "lock";
 pub(crate) fn local_app_data_from(value: Option<&OsStr>) -> Result<PathBuf, Error> {
     match value.map(Path::new) {
         Some(dir) if dir.is_absolute() => Ok(dir.to_path_buf()),
-        _ => Err(Error::LocalAppDataNotSet),
+        _ => Err(Error::StateRootNotSet {
+            variable: "LOCALAPPDATA",
+        }),
     }
 }
 
@@ -212,7 +214,15 @@ mod tests {
     fn local_app_data_must_be_set_non_empty_and_absolute() {
         for value in [None, Some(""), Some("rel\\dir"), Some("\\no-drive")] {
             let err = local_app_data_from(value.map(OsStr::new)).unwrap_err();
-            assert!(matches!(err, Error::LocalAppDataNotSet), "{value:?}: {err}");
+            assert!(
+                matches!(
+                    err,
+                    Error::StateRootNotSet {
+                        variable: "LOCALAPPDATA"
+                    }
+                ),
+                "{value:?}: {err}"
+            );
             assert!(err.to_string().contains("LOCALAPPDATA"), "{err}");
         }
         assert_eq!(

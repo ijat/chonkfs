@@ -4,6 +4,7 @@
 //! `cargo test -p chonkfs-cli --test mount -- --ignored --test-threads=1`.
 //! Safety rules are in `common/mod.rs`.
 
+// only-on: macos, linux: needs a mount; the Windows mount is M6
 #![cfg(any(target_vendor = "apple", target_os = "linux"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

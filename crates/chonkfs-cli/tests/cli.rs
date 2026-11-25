@@ -2,6 +2,8 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod common;
+
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Condvar, Mutex, PoisonError};
@@ -124,6 +126,16 @@ fn open_backing(path: &Path, writable: bool) -> Guarded {
     }
 }
 
+/// The whole image, read through the backing that holds it. A second handle
+/// can't read an image this one has locked on Windows (the lock is mandatory),
+/// so a test that looks at the bytes while a store is open reads them this
+/// way: it keeps a clone of the `Arc` it handed to the store.
+fn bytes_through(holder: &Guarded) -> Vec<u8> {
+    let mut bytes = vec![0; usize::try_from(holder.len().unwrap()).unwrap()];
+    holder.read_at(0, &mut bytes).unwrap();
+    bytes
+}
+
 fn create_backing(path: &Path) -> Guarded {
     let hold = EXCL.hold();
     Guarded {
@@ -136,6 +148,22 @@ fn chonkfs(args: &[&str], path: &Path) -> Output {
     run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
         .args(args)
         .arg(path))
+}
+
+/// Points a command's registry and logs into `home`, so none of the user's is
+/// read or written: `HOME` on macOS and Linux (`XDG_STATE_HOME` would move
+/// them out again on Linux), `LOCALAPPDATA` on Windows. The variable of
+/// another system is ignored there.
+trait Isolated {
+    fn isolated(&mut self, home: &Path) -> &mut Self;
+}
+
+impl Isolated for Command {
+    fn isolated(&mut self, home: &Path) -> &mut Self {
+        self.env("HOME", home)
+            .env("LOCALAPPDATA", home)
+            .env_remove("XDG_STATE_HOME")
+    }
 }
 
 fn stdout(o: &Output) -> String {
@@ -273,8 +301,9 @@ fn create_formats_an_empty_file_system_owned_by_the_caller() {
     let (store, _) = Store::open(open_backing(&img, false), OpenOptions::default()).unwrap();
     let volume = Volume::open(Meta::open(Arc::new(store)).unwrap(), Default::default()).unwrap();
     let root = volume.getattr(Ino::ROOT, None).unwrap();
-    assert_eq!(root.uid, rustix::process::getuid().as_raw());
-    assert_eq!(root.gid, rustix::process::getgid().as_raw());
+    let (uid, gid) = common::os::expected_owner();
+    assert_eq!(root.uid, uid);
+    assert_eq!(root.gid, gid);
     assert_eq!((root.perm, root.nlink, root.size), (0o755, 2, 0));
     assert!(
         volume.properties().read_only,
@@ -483,13 +512,11 @@ fn unavailable_and_unknown_backends_are_refused_before_mounting() {
 
     let o = chonkfs(&["mount", "--backend", "fskit"], &img);
     assert_eq!(o.status.code(), Some(2), "{}", both(&o));
-    // Linux has no FSKit backend to refuse: it doesn't know the name.
-    let refusal = if cfg!(target_os = "linux") {
-        "unknown mount backend 'fskit' (known: fuse)"
-    } else {
-        "paid Apple Developer Program"
-    };
-    assert!(stderr(&o).contains(refusal), "{}", both(&o));
+    assert!(
+        stderr(&o).contains(common::os::FSKIT_REFUSAL),
+        "{}",
+        both(&o)
+    );
 
     let o = chonkfs(&["mount", "--backend", "nfs"], &img);
     assert_eq!(o.status.code(), Some(2), "{}", both(&o));
@@ -801,15 +828,16 @@ fn upgrade_refuses_an_image_in_use_and_things_that_are_not_images() {
     let dir = tempfile::tempdir().unwrap();
     let img = dir.path().join("v1.chonk");
     make_v1_image(&img);
+    let holder = std::sync::Arc::new(open_backing(&img, true));
     let (writer, _) = Store::open(
-        open_backing(&img, true),
+        std::sync::Arc::clone(&holder),
         OpenOptions {
             writable: true,
             rollback: 0,
         },
     )
     .unwrap();
-    let before = std::fs::read(&img).unwrap();
+    let before = bytes_through(&holder);
     for args in [&["upgrade"][..], &["upgrade", "--dry-run"]] {
         let o = chonkfs(args, &img);
         assert_eq!(o.status.code(), Some(2), "{}", both(&o));
@@ -819,8 +847,9 @@ fn upgrade_refuses_an_image_in_use_and_things_that_are_not_images() {
             both(&o)
         );
     }
-    assert!(std::fs::read(&img).unwrap() == before);
+    assert!(bytes_through(&holder) == before);
     writer.close().unwrap();
+    drop(holder);
     assert!(features_of(&img).is_empty());
 
     let junk = dir.path().join("junk.chonk");
@@ -908,8 +937,9 @@ fn crashed_copy(img: &Path) -> std::path::PathBuf {
     use chonkfs_meta::Meta;
 
     let copy = img.with_extension("crashed");
+    let holder = Arc::new(open_backing(img, true));
     let (store, _) = Store::open(
-        open_backing(img, true),
+        Arc::clone(&holder),
         OpenOptions {
             writable: true,
             rollback: 0,
@@ -918,8 +948,9 @@ fn crashed_copy(img: &Path) -> std::path::PathBuf {
     .unwrap();
     let volume = Volume::open(Meta::open(Arc::new(store)).unwrap(), Default::default()).unwrap();
     force_commit(&volume);
-    std::fs::copy(img, &copy).unwrap();
+    std::fs::write(&copy, bytes_through(&holder)).unwrap();
     volume.close().unwrap();
+    drop(holder);
     assert!(!was_clean(&copy), "the copy must look crashed");
     copy
 }
@@ -975,15 +1006,16 @@ fn squeeze_works_on_an_image_that_was_not_closed_cleanly() {
 /// Nothing is mounted: the refusal comes before any mount point is touched.
 /// Skipped in a stub build (no libfuse3): `mount` then exits before it opens
 /// the image, so the test could not tell a refusal from a missing backend.
+// only-on: macos, linux: the refusal needs a mount layer to get past `check_available`; Windows has none until M6 (windows.rs pins what it does instead)
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn mount_refuses_an_image_without_a_file_system_without_writing_to_it() {
     use std::sync::Arc;
 
     use chonkfs_meta::Meta;
     use chonkfs_store::CreateOptions;
-    use chonkfs_vfs::ServingBackend;
 
-    if chonkfs_mount_fuse::FuseBackend.check_available().is_err() {
+    if common::os::mount_layer().is_err() {
         eprintln!("skipped: this build has no FUSE backend (stub build)");
         return;
     }
@@ -1007,8 +1039,7 @@ fn mount_refuses_an_image_without_a_file_system_without_writing_to_it() {
     for (image, clean) in [(&img, true), (&crashed, false)] {
         let before = std::fs::read(image).unwrap();
         let o = run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
-            .env("HOME", &home)
-            .env_remove("XDG_STATE_HOME")
+            .isolated(&home)
             .env_remove("CHONKFS_LOG")
             .args(["mount", "--foreground"])
             .arg(image)
@@ -1182,9 +1213,7 @@ fn status_without_mounts() {
     std::fs::create_dir(&home).unwrap();
     let status = |target: Option<&Path>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_chonkfs"));
-        cmd.arg("status")
-            .env("HOME", &home)
-            .env_remove("XDG_STATE_HOME");
+        cmd.arg("status").isolated(&home);
         if let Some(t) = target {
             cmd.arg(t);
         }
@@ -1487,15 +1516,16 @@ fn scrub_refuses_an_image_in_use_and_things_that_are_not_images() {
     let dir = tempfile::tempdir().unwrap();
     let img = dir.path().join("a.chonk");
     created(&img);
+    let holder = std::sync::Arc::new(open_backing(&img, true));
     let (writer, _) = Store::open(
-        open_backing(&img, true),
+        std::sync::Arc::clone(&holder),
         OpenOptions {
             writable: true,
             rollback: 0,
         },
     )
     .unwrap();
-    let before = std::fs::read(&img).unwrap();
+    let before = bytes_through(&holder);
     for args in [&["scrub"][..], &["scrub", "--dry-run"]] {
         let o = chonkfs(args, &img);
         assert_eq!(o.status.code(), Some(2), "{args:?}: {}", both(&o));
@@ -1506,10 +1536,11 @@ fn scrub_refuses_an_image_in_use_and_things_that_are_not_images() {
         );
     }
     assert!(
-        std::fs::read(&img).unwrap() == before,
+        bytes_through(&holder) == before,
         "a refused scrub changed the image"
     );
     writer.close().unwrap();
+    drop(holder);
 
     let o = chonkfs(&["scrub"], &dir.path().join("missing"));
     assert_eq!(o.status.code(), Some(2), "{}", both(&o));
@@ -1819,8 +1850,7 @@ fn mount_rollback_refuses_sync_at_parse_time_and_mounts_nothing() {
     let mp = dir.path().join("mp");
     std::fs::create_dir(&mp).unwrap();
     let o = run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
-        .env("HOME", dir.path())
-        .env_remove("XDG_STATE_HOME")
+        .isolated(dir.path())
         .arg("mount")
         .arg(&img)
         .arg(&mp)
@@ -1834,6 +1864,8 @@ fn mount_rollback_refuses_sync_at_parse_time_and_mounts_nothing() {
     );
 }
 
+// only-on: macos, linux: Windows can't create the files with a line break in the name; windows.rs checks the refusal on paths that don't exist
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn mount_refuses_a_path_with_a_line_break_before_starting_anything() {
     let dir = tempfile::tempdir().unwrap();
@@ -1847,8 +1879,7 @@ fn mount_refuses_a_path_with_a_line_break_before_starting_anything() {
     std::fs::create_dir(&bad_mp).unwrap();
     for (image, mountpoint) in [(&img, &mp), (&plain, &bad_mp)] {
         let o = run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
-            .env("HOME", dir.path())
-            .env_remove("XDG_STATE_HOME")
+            .isolated(dir.path())
             .arg("mount")
             .arg("--")
             .arg(image)
@@ -1893,8 +1924,7 @@ fn mount_without_a_mount_point_is_refused() {
 /// user's is read or written.
 fn chonkfs_in(home: &Path, args: &[&std::ffi::OsStr]) -> Output {
     run(Command::new(env!("CARGO_BIN_EXE_chonkfs"))
-        .env("HOME", home)
-        .env_remove("XDG_STATE_HOME")
+        .isolated(home)
         .args(args))
 }
 
@@ -2061,12 +2091,11 @@ fn entry_file(home: &Path, id: &str, image: &Path, mp: &str) -> std::path::PathB
 fn info_of_a_mounted_image_reads_the_status_file_and_never_the_image() {
     let dir = tempfile::tempdir().unwrap();
     // The image doesn't exist: a mounted image is never opened.
-    let img = dir.path().canonicalize().unwrap().join("gone.chonk");
+    let img = chonkfs_registry::entry::normalize(&dir.path().join("gone.chonk")).unwrap();
     let status = entry_file(dir.path(), "1-1", &img, "/Volumes/gone");
     let entry = status.with_extension("mount");
-    // The daemon holds the entry locked while it lives.
-    let lock = std::fs::File::open(&entry).unwrap();
-    lock.try_lock().unwrap();
+    // The daemon holds its lock while it lives.
+    let lock = common::os::hold_alive(&entry);
 
     let o = info(dir.path(), &img);
     assert_eq!(o.status.code(), Some(0), "{}", both(&o));
@@ -2108,7 +2137,7 @@ fn info_of_a_mounted_image_reads_the_status_file_and_never_the_image() {
 #[test]
 fn info_of_an_image_whose_daemon_is_gone_reads_the_image_and_says_so() {
     let dir = tempfile::tempdir().unwrap();
-    let img = dir.path().canonicalize().unwrap().join("a.chonk");
+    let img = chonkfs_registry::entry::normalize(&dir.path().join("a.chonk")).unwrap();
     created(&img);
     entry_file(dir.path(), "2-2", &img, "/Volumes/a");
     let o = info(dir.path(), &img);

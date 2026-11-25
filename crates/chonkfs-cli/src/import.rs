@@ -743,6 +743,7 @@ mod tests {
 
     /// What only a Unix host has: modes, owners, nanosecond times, xattrs,
     /// symlinks, sockets.
+    // only-on: macos, linux: a Unix host's modes, owners, xattrs, symlinks and sockets; Windows has its own tests in platform/windows.rs
     #[cfg(unix)]
     mod unix_host {
         use std::fs::FileTimes;
@@ -830,8 +831,7 @@ mod tests {
             }
         }
 
-        // macOS only: Linux caps every xattr value at 64 KiB (`XATTR_SIZE_MAX`),
-        // so the oversized source value can't be created there.
+        // only-on: macos: Linux caps every xattr value at 64 KiB (`XATTR_SIZE_MAX`), so the oversized source value can't be created there
         #[cfg(target_os = "macos")]
         #[test]
         fn values_larger_than_the_volume_stores_are_skipped() {

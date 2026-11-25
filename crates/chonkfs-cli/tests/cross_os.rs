@@ -15,6 +15,7 @@
 //!     --test cross_os -- --ignored --test-threads=1 cross_os_write
 //! ```
 
+// only-on: macos, linux: needs a mount; the Windows mount is M6
 #![cfg(any(target_vendor = "apple", target_os = "linux"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

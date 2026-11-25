@@ -11,10 +11,15 @@ pub enum Error {
     /// `HOME` is unset or empty, so the per-user directories can't be named.
     #[error("HOME is not set")]
     HomeNotSet,
-    /// Windows: `LOCALAPPDATA` is unset, empty or not an absolute path, so
-    /// the per-user directories can't be named (no fallback, plan D4).
-    #[error("LOCALAPPDATA is not set to an absolute path")]
-    LocalAppDataNotSet,
+    /// Windows: the variable naming the per-user local data folder is unset,
+    /// empty or not an absolute path, so the per-user directories can't be
+    /// named (no fallback, plan D4). `variable` is its name, which only the
+    /// `platform` module knows.
+    #[error("{variable} is not set to an absolute path")]
+    StateRootNotSet {
+        /// The variable.
+        variable: &'static str,
+    },
     /// This process's id doesn't fit an entry's `pid` field; it is never
     /// truncated or wrapped.
     #[error("process id {pid} doesn't fit in the mount registry")]

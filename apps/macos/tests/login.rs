@@ -1,6 +1,7 @@
 //! The login plist, written into a temp home and read back with macOS's own
 //! `plutil` (never the real `~/Library/LaunchAgents`, never `launchctl`).
 
+// only-on: macos: reads the plist with macOS's plutil
 #![cfg(target_os = "macos")]
 #![allow(missing_docs)]
 // Test helpers (not `#[test]` functions) report failures with `expect`.

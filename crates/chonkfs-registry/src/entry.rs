@@ -237,17 +237,17 @@ fn wait_released_at(path: &Path, deadline: Instant, poll: std::time::Duration) -
     }
 }
 
-/// The directory of registered mounts under `home` (on Windows the
-/// `%LOCALAPPDATA%`-like root); where it is depends on the operating system
+/// The directory of registered mounts under `home` (on Windows the root of the
+/// per-user local data folder); where it is depends on the operating system
 /// (`platform`).
 #[must_use]
 pub fn dir_in(home: &Path) -> PathBuf {
     platform::mounts_dir_in(home)
 }
 
-/// The directory of registered mounts for the user: under `HOME` on Unix (on
-/// Linux `XDG_STATE_HOME` too, when it is an absolute path), under
-/// `LOCALAPPDATA` on Windows.
+/// The directory of registered mounts for the user: under the user's home on
+/// Unix (on Linux `XDG_STATE_HOME` too, when it is an absolute path), under
+/// the local data folder on Windows (`platform` names the variables).
 pub fn dir() -> Result<PathBuf> {
     Ok(platform::mounts_dir(&platform::state_root()?))
 }
@@ -760,6 +760,7 @@ mod tests {
         Ok(())
     }
 
+    // only-on: macos, linux: a non-UTF-8 path can only be built from bytes on Unix
     #[cfg(unix)]
     #[test]
     fn a_non_utf8_path_cannot_be_stored() {

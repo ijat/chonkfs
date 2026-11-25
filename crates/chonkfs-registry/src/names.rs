@@ -57,6 +57,7 @@ mod tests {
         );
     }
 
+    // only-on: linux: only Linux has no default mount point (D4); macOS has /Volumes
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_has_no_default_mount_point() {
@@ -70,6 +71,7 @@ mod tests {
         assert_eq!(default_mountpoint(Path::new("C:\\a\\My Vol.chonk")), None);
     }
 
+    // only-on: macos, linux: a non-UTF-8 path can only be built from bytes on Unix
     #[cfg(unix)]
     #[test]
     fn a_non_utf8_name_is_read_lossily() {

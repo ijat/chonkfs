@@ -20,8 +20,11 @@ const CRATES: [&str; 4] = [
     "chonkfs-core",
 ];
 
-/// Text that marks an OS specific outside a `platform` module.
-const FORBIDDEN: [&str; 7] = [
+/// Text that marks an OS specific outside a `platform` module: OS names,
+/// OS paths and tools, the OS-only APIs (`rustix`, `std::os::unix`/`windows`,
+/// the Win32 crates) and the environment variable a system keeps its state
+/// under. A `cfg` on `unix` or `windows` is an OS test like `target_os`.
+const FORBIDDEN: [&str; 17] = [
     "target_os",
     "target_vendor",
     "/sbin/",
@@ -29,11 +32,21 @@ const FORBIDDEN: [&str; 7] = [
     "Library/",
     "fusermount",
     "diskutil",
+    "rustix",
+    "std::os::unix",
+    "std::os::windows",
+    "cfg(unix)",
+    "cfg(windows)",
+    "cfg(not(unix))",
+    "cfg(not(windows))",
+    "windows_sys",
+    "chonkfs_win32",
+    "LOCALAPPDATA",
 ];
 
 /// The patterns a `platform` file is known to contain somewhere: proof that
 /// the scan below can see them.
-const KNOWN_POSITIVES: [&str; 2] = ["target_os", "target_vendor"];
+const KNOWN_POSITIVES: [&str; 3] = ["target_os", "target_vendor", "cfg(windows)"];
 
 fn workspace_crates() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -103,6 +116,25 @@ fn the_scan_finds_what_it_looks_for() {
     // The instrument, on text whose answer is known.
     let source = "fn a() {}\n#[cfg(test)]\nfn helper() {}\n// /Volumes\n#[cfg(test)]\nmod tests {\n    // target_os\n}\n";
     assert_eq!(hits(source), [(4, "// /Volumes".to_owned())]);
+    // Each token this scan was widened with, in the form it takes in code.
+    for (line, token) in [
+        ("use rustix::fs;", "rustix"),
+        ("use std::os::unix::fs::MetadataExt;", "std::os::unix"),
+        (
+            "use std::os::windows::process::CommandExt;",
+            "std::os::windows",
+        ),
+        ("#[cfg(unix)]", "cfg(unix)"),
+        ("#[cfg(windows)]", "cfg(windows)"),
+        ("#[cfg(not(unix))]", "cfg(not(unix))"),
+        ("#[cfg(not(windows))]", "cfg(not(windows))"),
+        ("use windows_sys::Win32::Foundation;", "windows_sys"),
+        ("chonkfs_win32::StopEvent::create(1)", "chonkfs_win32"),
+        ("std::env::var_os(\"LOCALAPPDATA\")", "LOCALAPPDATA"),
+    ] {
+        assert!(FORBIDDEN.contains(&token), "{token} is not scanned for");
+        assert_eq!(hits(line).len(), 1, "{line} was not found");
+    }
     assert_eq!(production_lines("x\ny\n").len(), 2);
     assert!(is_platform(Path::new("src/platform.rs")));
     assert!(is_platform(Path::new("src/platform/linux.rs")));
@@ -146,12 +178,22 @@ fn only_platform_modules_know_the_operating_system() {
 }
 
 #[test]
-fn the_crates_with_os_specifics_have_a_platform_module() {
+fn the_crates_with_os_specifics_have_a_platform_module_with_a_windows_arm() {
     for name in ["chonkfs-cli", "chonkfs-registry", "chonkfs-store"] {
         let src = workspace_crates().join(name).join("src");
+        let platform: Vec<_> = rust_files(&src)
+            .into_iter()
+            .filter(|p| is_platform(p))
+            .collect();
+        assert!(!platform.is_empty(), "{name} has no platform module");
+        let text: String = platform
+            .iter()
+            .map(|p| fs::read_to_string(p).unwrap())
+            .collect();
         assert!(
-            rust_files(&src).iter().any(|p| is_platform(p)),
-            "{name} has no platform module"
+            text.contains("cfg(windows)") || text.contains("target_os = \"windows\""),
+            "{name}: its platform module names no Windows arm, so Windows would fall into \
+             another system's"
         );
     }
 }
