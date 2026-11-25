@@ -21,7 +21,7 @@
 use std::fs::{self, OpenOptions as FileOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -303,11 +303,8 @@ fn background(args: &Args) -> Result<u8> {
         target.mountpoint.display(),
         log.display()
     );
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(log_file);
     let (mut child, spawn_warning) =
-        platform::spawn_detached(&mut cmd).context("can't start the mount process")?;
+        platform::spawn_detached(&mut cmd, log_file).context("can't start the mount process")?;
     if let Some(warning) = spawn_warning {
         crate::ui::ui().warning(format_args!("{warning}"));
     }
@@ -377,7 +374,7 @@ fn background(args: &Args) -> Result<u8> {
 
 /// Waits (bounded) for a child that reported failure to exit; `false` if it
 /// is still running.
-fn reap(child: &mut Child) -> bool {
+fn reap(child: &mut platform::Detached) -> bool {
     let exited = wait_exit(child, EXIT_TIMEOUT);
     if !exited {
         warn!(
@@ -391,8 +388,8 @@ fn reap(child: &mut Child) -> bool {
 /// Asks the child to stop, never kills it (plan D11 rev1, T1): if the child
 /// mounted in the meantime, it unmounts first. A child that outlives the wait
 /// is left alone. Returns a note for the error message.
-fn terminate(child: &mut Child) -> String {
-    platform::ask_child_to_stop(child);
+fn terminate(child: &mut platform::Detached) -> String {
+    platform::ask_child_to_stop(child.id());
     if wait_exit(child, EXIT_TIMEOUT) {
         String::new()
     } else {
@@ -403,7 +400,7 @@ fn terminate(child: &mut Child) -> String {
     }
 }
 
-fn wait_exit(child: &mut Child, timeout: Duration) -> bool {
+fn wait_exit(child: &mut platform::Detached, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {

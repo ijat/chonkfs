@@ -6,12 +6,11 @@
 //! outlives the starting session, the quarantine of an image, and what import
 //! reads of the host.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
-use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -20,7 +19,7 @@ use chonkfs_mount_dokany::DokanyBackend;
 use chonkfs_registry::entry::{self as registry, Entry};
 use chonkfs_vfs::{FileKind, MountBackend, ServingBackend, Timestamp, UnmountOutcome};
 use chonkfs_win32::{
-    StopRequest, drive_letter_in_use, make_std_handles_private, request_stop,
+    DetachedChild, StopRequest, drive_letter_in_use, request_stop, spawn_with_own_handles,
     supports_named_streams,
 };
 use winapi_util::{Handle, file::information};
@@ -171,28 +170,31 @@ const ERROR_ACCESS_DENIED: i32 = 5;
 const NO_BREAKAWAY: &str = "this session's job object forbids leaving it, so the mount ends when \
      this session ends (or when the job does)";
 
+/// The serving child of a background mount, as the starter sees it.
+pub(crate) type Detached = DetachedChild;
+
 /// Starts the serving child of a background mount, detached: no console, its
 /// own process group, and out of the starter's job so that it outlives the
 /// session (D8). A job that forbids breakaway (`ERROR_ACCESS_DENIED` from the
 /// spawn, and only that) gets a second spawn without the flag, and the
 /// returned warning says the mount then ends with the session.
 ///
-/// The starter's own standard handles are made non-inheritable first: the
-/// child inherits every inheritable handle of this process, and a caller that
-/// captured this process's output (a script, a test, an app) would otherwise
-/// see that output stay open until the mount ends, as if `mount` hung.
-pub(crate) fn spawn_detached(cmd: &mut Command) -> io::Result<(Child, Option<String>)> {
-    if let Err(e) = make_std_handles_private() {
-        tracing::warn!(
-            error = %e,
-            "can't keep this process's output handles from the mount process; a caller that \
-             captures this output may wait for the mount to end"
-        );
-    }
-    let (child, breakaway) = spawn_with_fallback(|flags| {
-        cmd.creation_flags(flags);
-        cmd.spawn()
-    })?;
+/// The child gets exactly three handles: stdin from `NUL`, stdout into a pipe
+/// the starter reads (`READY` or `ERROR: ...`), stderr into `log`. It does not
+/// inherit anything else the starter holds. Handle inheritance of a plain
+/// spawn would hand it every inheritable handle, and a caller that captured
+/// this process's output (an SSH session, a script, a test, an app) would see
+/// that output stay open until the mount ends, as if `mount` hung (F1 of M6
+/// step 8). Only `cmd`'s program and arguments are used; the signature is
+/// Unix's, which sets the standard handles on `cmd`.
+pub(crate) fn spawn_detached(
+    cmd: &mut Command,
+    log: File,
+) -> io::Result<(Detached, Option<String>)> {
+    let program = Path::new(cmd.get_program());
+    let args: Vec<OsString> = cmd.get_args().map(OsStr::to_owned).collect();
+    let (child, breakaway) =
+        spawn_with_fallback(|flags| spawn_with_own_handles(program, &args, &log, flags))?;
     Ok((child, (!breakaway).then(|| NO_BREAKAWAY.to_owned())))
 }
 
@@ -218,8 +220,8 @@ pub(crate) fn detach_self() -> Result<(), String> {
 /// Asks a child that never became ready to end: sets its stop event, if it
 /// has made one. Never terminates it (T1); a child with no event is left
 /// alone.
-pub(crate) fn ask_child_to_stop(child: &Child) {
-    let _ = request_stop(child.id());
+pub(crate) fn ask_child_to_stop(pid: u32) {
+    let _ = request_stop(pid);
 }
 
 /// A supervised child gets no grace: Windows has no SIGTERM for a child

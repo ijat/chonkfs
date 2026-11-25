@@ -2,13 +2,13 @@
 //! POSIX signals and sessions, `getuid`, extended attributes, `st_dev`.
 
 use std::ffi::OsStr;
-use std::fs::{self, Metadata};
+use std::fs::{self, File, Metadata};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -41,11 +41,22 @@ pub(crate) fn end_mount(entry: &Entry, force: bool) -> UnmountOutcome {
 pub(crate) const EJECT_FORCE_HELP: &str =
     "Unmount even if files are open (their programs lose access)";
 
-/// Starts the serving child of a background mount: a plain spawn on Unix, the
-/// child detaches itself ([`detach_self`]). The second value is a warning for
-/// the user, never set here.
-pub(crate) fn spawn_detached(cmd: &mut Command) -> io::Result<(Child, Option<String>)> {
-    cmd.spawn().map(|child| (child, None))
+/// The serving child of a background mount, as the starter sees it.
+pub(crate) type Detached = Child;
+
+/// Starts the serving child of a background mount: a plain spawn on Unix, with
+/// stdin closed, stdout piped to the starter and stderr into `log`; the child
+/// detaches itself ([`detach_self`]). The second value is a warning for the
+/// user, never set here.
+pub(crate) fn spawn_detached(
+    cmd: &mut Command,
+    log: File,
+) -> io::Result<(Detached, Option<String>)> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(log)
+        .spawn()
+        .map(|child| (child, None))
 }
 
 /// Detaches the serving child from its starting terminal, from inside the
@@ -58,8 +69,8 @@ pub(crate) fn detach_self() -> Result<(), String> {
 
 /// Asks a child process to end, the polite way (SIGTERM): if it mounted in
 /// the meantime, it unmounts first (T1). Never SIGKILL.
-pub(crate) fn ask_child_to_stop(child: &Child) {
-    if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+pub(crate) fn ask_child_to_stop(pid: u32) {
+    if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
         let _ = kill_process(pid, Signal::TERM);
     }
 }
