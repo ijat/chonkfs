@@ -120,4 +120,6 @@ unsafe extern "C" {
     pub(crate) fn cds_console_requested() -> i32;
     #[cfg(test)]
     pub(crate) fn cds_requester_decision_for_test(requester: *const u16, owner: *const u16) -> i32;
+    #[cfg(test)]
+    pub(crate) fn cds_token_decision_for_test(kind: i32) -> i32;
 }

@@ -132,20 +132,71 @@ static int token_user(HANDLE token, token_user_buf *out)
     return GetTokenInformation(token, TokenUser, out, (DWORD)sizeof *out, &len) ? 1 : 0;
 }
 
+/* Whether `token` is one whose user alone may decide (1), or a confined one (0). Dokany makes
+ * no access check of its own (security review S1), so the confinements Windows applies through a
+ * file system's access check are applied here: a token that only identifies (impersonation below
+ * SecurityImpersonation), an AppContainer, a restricted or write-restricted token, and an
+ * integrity level below medium are refused whatever their user. Any query that fails is 0. */
+static int token_unconfined(HANDLE token)
+{
+    TOKEN_TYPE type;
+    SECURITY_IMPERSONATION_LEVEL level;
+    DWORD app = 1;
+    DWORD len = 0;
+    /* Room for an empty list only: a token with any restricting SID doesn't fit and is refused. */
+    TOKEN_GROUPS restricting;
+    union {
+        TOKEN_MANDATORY_LABEL label;
+        BYTE raw[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
+    } il;
+    PSID sid;
+    PUCHAR count;
+
+    if (!GetTokenInformation(token, TokenType, &type, (DWORD)sizeof type, &len))
+        return 0;
+    if (type == TokenImpersonation) {
+        if (!GetTokenInformation(token, TokenImpersonationLevel, &level, (DWORD)sizeof level, &len)
+            || level < SecurityImpersonation)
+            return 0;
+    } else if (type != TokenPrimary) {
+        return 0;
+    }
+    if (!GetTokenInformation(token, TokenIsAppContainer, &app, (DWORD)sizeof app, &len) || app != 0)
+        return 0;
+    if (!GetTokenInformation(token, TokenRestrictedSids, &restricting, (DWORD)sizeof restricting,
+                             &len)
+        || restricting.GroupCount != 0)
+        return 0;
+    if (!GetTokenInformation(token, TokenIntegrityLevel, &il, (DWORD)sizeof il, &len))
+        return 0;
+    sid = il.label.Label.Sid;
+    if (sid == NULL || !IsValidSid(sid))
+        return 0;
+    count = GetSidSubAuthorityCount(sid);
+    if (count == NULL || *count == 0)
+        return 0;
+    return *GetSidSubAuthority(sid, (DWORD)*count - 1) >= SECURITY_MANDATORY_MEDIUM_RID ? 1 : 0;
+}
+
+/* The whole decision on a requester's token: unconfined, and its user allowed. */
+static int token_allowed(HANDLE token, PSID owner)
+{
+    token_user_buf buf;
+    if (!token_unconfined(token) || !token_user(token, &buf))
+        return 0;
+    return requester_allowed(buf.user.User.Sid, owner);
+}
+
 /* Fails closed: a token that can't be opened or read is a denial. The token is always closed. */
 static NTSTATUS check_requester(cds_session *s, PDOKAN_FILE_INFO fi)
 {
-    token_user_buf buf;
     int ok;
     HANDLE token = g_dk.requestor_token(fi);
     if (token == NULL || token == INVALID_HANDLE_VALUE)
         return STATUS_ACCESS_DENIED;
-    ok = token_user(token, &buf);
+    ok = token_allowed(token, &s->owner.sid);
     CloseHandle(token);
-    if (!ok)
-        return STATUS_ACCESS_DENIED;
-    return requester_allowed(buf.user.User.Sid, &s->owner.sid) ? STATUS_SUCCESS
-                                                                : STATUS_ACCESS_DENIED;
+    return ok ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
 }
 
 int32_t cds_requester_decision_for_test(const uint16_t *requester, const uint16_t *owner)
@@ -158,6 +209,81 @@ int32_t cds_requester_decision_for_test(const uint16_t *requester, const uint16_
         LocalFree(r);
     if (o != NULL)
         LocalFree(o);
+    return decision;
+}
+
+/* Sets `token`'s integrity level to the label SID `label` ("S-1-16-4096"); 1 on success. */
+static int set_integrity(HANDLE token, LPCWSTR label)
+{
+    TOKEN_MANDATORY_LABEL tml;
+    PSID sid = NULL;
+    BOOL ok;
+    if (!ConvertStringSidToSidW(label, &sid))
+        return 0;
+    tml.Label.Sid = sid;
+    tml.Label.Attributes = SE_GROUP_INTEGRITY;
+    ok = SetTokenInformation(token, TokenIntegrityLevel, &tml,
+                             (DWORD)(sizeof tml + GetLengthSid(sid)));
+    LocalFree(sid);
+    return ok ? 1 : 0;
+}
+
+int32_t cds_token_decision_for_test(int32_t kind)
+{
+    HANDLE own = NULL, made = NULL;
+    token_user_buf me;
+    SID_AND_ATTRIBUTES restrict_to;
+    int32_t decision = -1;
+    int built = 0;
+
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &own))
+        return -1;
+    if (!token_user(own, &me)) {
+        CloseHandle(own);
+        return -1;
+    }
+    restrict_to.Sid = me.user.User.Sid;
+    restrict_to.Attributes = 0;
+    switch (kind) {
+    case CDS_TOKEN_PRIMARY:
+        built = DuplicateTokenEx(own, MAXIMUM_ALLOWED, NULL, SecurityImpersonation, TokenPrimary,
+                                 &made);
+        break;
+    case CDS_TOKEN_IMPERSONATION:
+    case CDS_TOKEN_IMPERSONATION_DELEGATION:
+    case CDS_TOKEN_IDENTIFICATION:
+    case CDS_TOKEN_ANONYMOUS:
+        built = DuplicateTokenEx(own, MAXIMUM_ALLOWED, NULL,
+                                 kind == CDS_TOKEN_IMPERSONATION      ? SecurityImpersonation
+                                 : kind == CDS_TOKEN_IMPERSONATION_DELEGATION ? SecurityDelegation
+                                 : kind == CDS_TOKEN_IDENTIFICATION   ? SecurityIdentification
+                                                                      : SecurityAnonymous,
+                                 TokenImpersonation, &made);
+        break;
+    case CDS_TOKEN_RESTRICTED:
+        built = CreateRestrictedToken(own, 0, 0, NULL, 0, NULL, 1, &restrict_to, &made);
+        break;
+    case CDS_TOKEN_WRITE_RESTRICTED:
+        built = CreateRestrictedToken(own, WRITE_RESTRICTED, 0, NULL, 0, NULL, 1, &restrict_to,
+                                      &made);
+        break;
+    case CDS_TOKEN_MEDIUM:
+    case CDS_TOKEN_LOW:
+    case CDS_TOKEN_UNTRUSTED:
+        built = DuplicateTokenEx(own, MAXIMUM_ALLOWED, NULL, SecurityImpersonation, TokenPrimary,
+                                 &made)
+                && set_integrity(made, kind == CDS_TOKEN_MEDIUM ? L"S-1-16-8192"
+                                       : kind == CDS_TOKEN_LOW  ? L"S-1-16-4096"
+                                                                : L"S-1-16-0");
+        break;
+    default:
+        break;
+    }
+    if (built)
+        decision = token_allowed(made, me.user.User.Sid);
+    if (made != NULL)
+        CloseHandle(made);
+    CloseHandle(own);
     return decision;
 }
 

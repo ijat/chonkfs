@@ -476,6 +476,32 @@ mod tests {
         assert_eq!(decision("S-1-5-18", "S-1-5-18"), 1);
     }
 
+    /// The whole D5 decision on a token of this process's own user (so its SID is the owner's),
+    /// built by the shim in one of the forms `dokany_shim.h` lists.
+    fn token_decision(kind: i32) -> i32 {
+        // SAFETY: takes an integer, builds and closes its own tokens.
+        unsafe { ffi::cds_token_decision_for_test(kind) }
+    }
+
+    #[test]
+    fn a_confined_token_of_the_mounting_user_is_refused() {
+        // The numbers are dokany_shim.h's CDS_TOKEN_* kinds.
+        for (kind, name, want) in [
+            (0, "primary", 1),
+            (1, "impersonation at SecurityImpersonation", 1),
+            (2, "impersonation at SecurityDelegation", 1),
+            (3, "impersonation at SecurityIdentification", 0),
+            (4, "impersonation at SecurityAnonymous", 0),
+            (5, "restricted", 0),
+            (6, "write-restricted", 0),
+            (7, "medium integrity", 1),
+            (8, "low integrity", 0),
+            (9, "untrusted integrity", 0),
+        ] {
+            assert_eq!(token_decision(kind), want, "{name}");
+        }
+    }
+
     #[test]
     fn a_sid_that_does_not_parse_is_not_a_decision() {
         assert_eq!(decision("not a sid", "S-1-5-18"), -1);

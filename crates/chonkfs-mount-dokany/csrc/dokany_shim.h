@@ -113,3 +113,20 @@ int32_t cds_console_requested(void);
 /* Test hook for the requester decision (D5): the same function ZwCreateFile uses, on two SIDs
  * in string form ("S-1-5-18"). 1 allowed, 0 denied, -1 a SID that does not parse. */
 int32_t cds_requester_decision_for_test(const uint16_t *requester, const uint16_t *owner);
+
+/* Test hook for the token half of D5: builds a token of `kind` from this process's own token (so
+ * its user is the owner) and returns the whole decision on it: 1 allowed, 0 denied, -1 the token
+ * could not be built. */
+enum {
+    CDS_TOKEN_PRIMARY = 0,
+    CDS_TOKEN_IMPERSONATION = 1,
+    CDS_TOKEN_IMPERSONATION_DELEGATION = 2,
+    CDS_TOKEN_IDENTIFICATION = 3,
+    CDS_TOKEN_ANONYMOUS = 4,
+    CDS_TOKEN_RESTRICTED = 5,
+    CDS_TOKEN_WRITE_RESTRICTED = 6,
+    CDS_TOKEN_MEDIUM = 7,
+    CDS_TOKEN_LOW = 8,
+    CDS_TOKEN_UNTRUSTED = 9
+};
+int32_t cds_token_decision_for_test(int32_t kind);
