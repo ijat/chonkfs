@@ -11,8 +11,14 @@
 //! caches attributes except right after its own mutations (I-COHERENT), so
 //! assertions read attributes after the operation that changes them.
 
-// only-on: macos, linux: needs a mount; the Windows mount is M6
-#![cfg(any(target_vendor = "apple", target_os = "linux"))]
+//! On Windows (M6 step 7, D14) the tests that read and write ordinary files
+//! run through the Dokany mount; each test that needs a Unix-only call (errno
+//! values, link counts, inode numbers, hard links, symlinks, xattrs, modes,
+//! `flock`, `mmap`, `statvfs`) carries its own `cfg` and an `only-on:` line.
+//! An errno assertion is an `ErrorKind` assertion where std maps that errno to
+//! that kind one-to-one (`ENOENT`, `EEXIST`, `ENOTEMPTY`, `EISDIR`,
+//! `ENOTDIR`, `EROFS`); every other errno stays an errno assertion on Unix.
+
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -20,19 +26,28 @@ mod common;
 use std::ffi::OsString;
 use std::fmt::Debug;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-#[cfg(target_os = "linux")]
-use common::header_sequence;
-use common::{Env, enabled, guarded, os, python, text};
+#[cfg(any(target_os = "linux", windows))]
+use common::commit_marker;
+#[cfg(windows)]
+use common::os::FileExt;
+#[cfg(unix)]
+use common::python;
+use common::{Env, enabled, guarded, os, text};
+#[cfg(unix)]
 use rustix::fs::FlockOperation;
+#[cfg(unix)]
 use rustix::fs::XattrFlags;
+#[cfg(unix)]
 use rustix::io::Errno;
 
 /// Bound for a test body made of ordinary file-system calls.
@@ -66,6 +81,7 @@ impl Vol {
     /// Ejects, requires a clean `check`, and mounts the image again at the
     /// same mount point (every file must be closed). FSKit's attribute cache
     /// starts empty, so attributes read afterwards are the volume's own.
+    #[cfg(unix)]
     fn remount(&self) {
         let o = self.env.eject(&self.mp);
         assert_eq!(o.status.code(), Some(0), "eject: {o:?}");
@@ -101,6 +117,17 @@ fn chunk(index: u64, len: usize) -> Vec<u8> {
     v
 }
 
+/// The error `r` failed with must be of kind `want`: for the errnos std maps
+/// to one `ErrorKind` and back (D14), on every OS.
+#[track_caller]
+fn kind<T: Debug>(r: io::Result<T>, want: ErrorKind) {
+    match r {
+        Err(e) => assert_eq!(e.kind(), want, "wanted {want}, got {e}"),
+        Ok(v) => panic!("wanted {want}, got Ok({v:?})"),
+    }
+}
+
+#[cfg(unix)]
 #[track_caller]
 fn errno<T: Debug>(r: io::Result<T>, want: Errno) {
     match r {
@@ -113,6 +140,7 @@ fn errno<T: Debug>(r: io::Result<T>, want: Errno) {
     }
 }
 
+#[cfg(unix)]
 #[track_caller]
 fn rx<T: Debug>(r: rustix::io::Result<T>, want: Errno) {
     match r {
@@ -121,11 +149,24 @@ fn rx<T: Debug>(r: rustix::io::Result<T>, want: Errno) {
     }
 }
 
+#[cfg(unix)]
 fn mtime(p: &Path) -> (i64, i64) {
     let m = fs::symlink_metadata(p).unwrap();
     (m.mtime(), m.mtime_nsec())
 }
 
+#[cfg(windows)]
+fn mtime(p: &Path) -> (i64, i64) {
+    let since = fs::symlink_metadata(p)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    (since.as_secs() as i64, i64::from(since.subsec_nanos()))
+}
+
+#[cfg(unix)]
 fn ctime(p: &Path) -> (i64, i64) {
     let m = fs::symlink_metadata(p).unwrap();
     (m.ctime(), m.ctime_nsec())
@@ -163,9 +204,9 @@ fn open_flags_and_positioned_io() {
             .create_new(true)
             .open(&f)
             .unwrap();
-        errno(
+        kind(
             File::options().write(true).create_new(true).open(&f),
-            Errno::EXIST,
+            ErrorKind::AlreadyExists,
         );
         // Plain O_CREAT on an existing file opens it, content intact.
         fs::write(&f, pattern(1000, 1)).unwrap();
@@ -181,7 +222,7 @@ fn open_flags_and_positioned_io() {
         File::options().write(true).truncate(true).open(&f).unwrap();
         assert_eq!(fs::metadata(&f).unwrap().len(), 0);
         // Opening a missing file without O_CREAT.
-        errno(File::open(mp.join("nope")), Errno::NOENT);
+        kind(File::open(mp.join("nope")), ErrorKind::NotFound);
         // pread / pwrite, a sparse tail, reads past EOF.
         let rw = File::options().read(true).write(true).open(&f).unwrap();
         rw.write_all_at(b"hello", 100_000).unwrap();
@@ -257,6 +298,8 @@ fn append_with_two_descriptors_keeps_both_writes() {
     v.finish();
 }
 
+// only-on: macos, linux: a path truncate through Python's os.truncate and reads and writes through a descriptor after its name is unlinked (POSIX unlink-while-open); not run on Windows in M6
+#[cfg(unix)]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn truncate_leaves_no_stale_bytes_and_unlinked_fds_work() {
@@ -337,6 +380,8 @@ fn truncate_leaves_no_stale_bytes_and_unlinked_fds_work() {
 
 // ----------------------------------------------------------- (2) directories
 
+// only-on: macos, linux: asserts Unix errnos (EPERM/ISDIR of unlinking a directory), directory link counts (nlink) and inode numbers (ino)
+#[cfg(unix)]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn directory_errors_nesting_and_nlink() {
@@ -442,10 +487,10 @@ fn rename_matrix() {
         // file -> new name; the source is gone.
         w("a", b"A");
         rn("a", "b").unwrap();
-        errno(fs::metadata(mp.join("a")), Errno::NOENT);
+        kind(fs::metadata(mp.join("a")), ErrorKind::NotFound);
         assert_eq!(read_all(&mp.join("b")), b"A");
         // Missing source.
-        errno(rn("nothing", "x"), Errno::NOENT);
+        kind(rn("nothing", "x"), ErrorKind::NotFound);
         // file -> existing file replaces it.
         w("c", b"C");
         rn("b", "c").unwrap();
@@ -454,44 +499,77 @@ fn rename_matrix() {
         // file -> existing directory, directory -> existing file.
         d("dir1");
         w("f1", b"1");
-        errno(rn("f1", "dir1"), Errno::ISDIR);
-        errno(rn("dir1", "f1"), Errno::NOTDIR);
         // directory -> non-empty directory; -> empty directory replaces.
         d("dir2");
         w("dir2/x", b"x");
-        errno(rn("dir1", "dir2"), Errno::NOTEMPTY);
         d("dir3");
-        let parent_links = fs::metadata(&mp).unwrap().nlink();
-        rn("dir1", "dir3").unwrap();
-        assert!(ls(".").contains(&"dir3".to_owned()) && !ls(".").contains(&"dir1".to_owned()));
-        assert_eq!(fs::metadata(&mp).unwrap().nlink(), parent_links - 1);
+        // Windows' rename never replaces a directory (the mapping's P40, as
+        // NTFS): "access denied", or "not a directory" for a directory onto
+        // a file; the source stays.
+        // only-on: windows: the rename-over-a-directory answers of Windows; macOS and Linux have the ones below
+        #[cfg(windows)]
+        for (from, to, want) in [
+            ("f1", "dir1", ErrorKind::PermissionDenied),
+            ("dir1", "f1", ErrorKind::NotADirectory),
+            ("dir1", "dir2", ErrorKind::PermissionDenied),
+            ("dir1", "dir3", ErrorKind::PermissionDenied),
+        ] {
+            kind(rn(from, to), want);
+            assert!(ls(".").contains(&from.to_owned()), "{from} after refusal");
+        }
+        // only-on: macos, linux: ISDIR, NOTDIR and NOTEMPTY of renames over a directory, and replacing an empty one, with its link counts
+        #[cfg(unix)]
+        {
+            kind(rn("f1", "dir1"), ErrorKind::IsADirectory);
+            kind(rn("dir1", "f1"), ErrorKind::NotADirectory);
+            kind(rn("dir1", "dir2"), ErrorKind::DirectoryNotEmpty);
+            let parent_links = fs::metadata(&mp).unwrap().nlink();
+            rn("dir1", "dir3").unwrap();
+            assert!(ls(".").contains(&"dir3".to_owned()) && !ls(".").contains(&"dir1".to_owned()));
+            assert_eq!(fs::metadata(&mp).unwrap().nlink(), parent_links - 1);
+        }
         // directory into its own subtree.
         d("top");
         d("top/mid");
-        errno(rn("top", "top/mid/inner"), Errno::INVAL);
-        errno(rn("top", "top/self"), Errno::INVAL);
+        // only-on: macos, linux: EINVAL has no `ErrorKind` of its own (D14); Windows' answer is not pinned here
+        #[cfg(unix)]
+        {
+            errno(rn("top", "top/mid/inner"), Errno::INVAL);
+            errno(rn("top", "top/self"), Errno::INVAL);
+        }
         // A directory moves to another parent: link counts follow.
         d("dst");
+        // only-on: macos, linux: directory link counts (nlink) and inode numbers (ino) have no Windows counterpart in std
+        #[cfg(unix)]
         let (src_links, dst_links) = (
             fs::metadata(mp.join("top")).unwrap().nlink(),
             fs::metadata(mp.join("dst")).unwrap().nlink(),
         );
         rn("top/mid", "dst/mid").unwrap();
-        assert_eq!(fs::metadata(mp.join("top")).unwrap().nlink(), src_links - 1);
-        assert_eq!(fs::metadata(mp.join("dst")).unwrap().nlink(), dst_links + 1);
-        assert_eq!(
-            fs::metadata(mp.join("dst/mid/..")).unwrap().ino(),
-            fs::metadata(mp.join("dst")).unwrap().ino()
-        );
+        assert!(ls("dst").contains(&"mid".to_owned()) && ls("top").is_empty());
+        // only-on: macos, linux: directory link counts (nlink) and inode numbers (ino) have no Windows counterpart in std
+        #[cfg(unix)]
+        {
+            assert_eq!(fs::metadata(mp.join("top")).unwrap().nlink(), src_links - 1);
+            assert_eq!(fs::metadata(mp.join("dst")).unwrap().nlink(), dst_links + 1);
+            assert_eq!(
+                fs::metadata(mp.join("dst/mid/..")).unwrap().ino(),
+                fs::metadata(mp.join("dst")).unwrap().ino()
+            );
+        }
         // The same name: a no-op.
         w("same", b"s");
         rn("same", "same").unwrap();
         assert_eq!(read_all(&mp.join("same")), b"s");
         // Two names of one inode: renaming one onto the other changes nothing.
-        w("h1", b"h");
-        fs::hard_link(mp.join("h1"), mp.join("h2")).unwrap();
-        rn("h1", "h2").unwrap();
-        assert!(ls(".").contains(&"h1".to_owned()) && ls(".").contains(&"h2".to_owned()));
+        // only-on: macos, linux: hard links; Dokany's mapping has no hard-link operation (r6 DK-X1)
+        #[cfg(unix)]
+        {
+            w("h1", b"h");
+            fs::hard_link(mp.join("h1"), mp.join("h2")).unwrap();
+            rn("h1", "h2").unwrap();
+            assert!(ls(".").contains(&"h1".to_owned()) && ls(".").contains(&"h2".to_owned()));
+        }
         // Case-only rename: macOS stores the new spelling; on Linux the kernel
         // skips it (D12), so the old one stays. Either way one entry remains.
         w("lower", b"l");
@@ -522,15 +600,19 @@ fn rename_matrix() {
         drop(h);
         assert_eq!(read_all(&mp.join("renamed")), b"OO");
         // Renaming over an open file orphans it; the open handle still reads.
-        w("victim", b"victim-data");
-        w("winner", b"w");
-        let h = File::open(mp.join("victim")).unwrap();
-        rn("winner", "victim").unwrap();
-        let mut got = [0u8; 11];
-        h.read_exact_at(&mut got, 0).unwrap();
-        assert_eq!(&got, b"victim-data");
-        assert_eq!(read_all(&mp.join("victim")), b"w");
-        drop(h);
+        // only-on: macos, linux: POSIX replace-while-open; Windows refuses to replace a file that is open
+        #[cfg(unix)]
+        {
+            w("victim", b"victim-data");
+            w("winner", b"w");
+            let h = File::open(mp.join("victim")).unwrap();
+            rn("winner", "victim").unwrap();
+            let mut got = [0u8; 11];
+            h.read_exact_at(&mut got, 0).unwrap();
+            assert_eq!(&got, b"victim-data");
+            assert_eq!(read_all(&mp.join("victim")), b"w");
+            drop(h);
+        }
         // Rename updates both parents' mtime.
         d("p1");
         d("p2");
@@ -709,6 +791,8 @@ fn renameat2_noreplace_and_exchange_follow_the_kernel_rules() {
 
 // ---------------------------------------------------- (4) links and symlinks
 
+// only-on: macos, linux: hard links: Dokany's mapping has no hard-link operation (r6 DK-X1)
+#[cfg(unix)]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn hard_links() {
@@ -763,6 +847,8 @@ fn hard_links() {
     v.finish();
 }
 
+// only-on: macos, linux: symlinks: Dokany's mapping has no symlink operation (r6 DK-X1)
+#[cfg(unix)]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn symlinks() {
@@ -1036,6 +1122,8 @@ fn cp_a_of_a_tree_with_symlinks_copies_links_and_xattrs() {
 
 // ---------------------------------------------- (6) attributes and timestamps
 
+// only-on: macos, linux: modes, owners and ctime: Windows has no chmod/chown, and Dokany's mapping has no mode operation
+#[cfg(unix)]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn chmod_chown_and_times() {
@@ -1143,6 +1231,7 @@ fn chmod_chown_and_times() {
 
 // ---------------------------------------------------------------- (7) xattrs
 
+#[cfg(unix)]
 fn xlist(p: &Path, follow: bool) -> Vec<String> {
     let mut buf = vec![0u8; 8192];
     let n = if follow {
@@ -1160,6 +1249,7 @@ fn xlist(p: &Path, follow: bool) -> Vec<String> {
     v
 }
 
+#[cfg(unix)]
 fn xget(p: &Path, name: &str) -> rustix::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; 70_000];
     let n = rustix::fs::getxattr(p, name, &mut buf[..])?;
@@ -1167,6 +1257,8 @@ fn xget(p: &Path, name: &str) -> rustix::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+// only-on: macos, linux: extended attributes: Dokany's mapping has no xattr operation (r6 DK-X1)
+#[cfg(unix)]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn xattrs() {
@@ -1304,7 +1396,7 @@ fn names_case_unicode_and_lengths() {
     let mp = v.mp.clone();
     guarded("names", SHORT, move || {
         // FSKit's negative cache: a failed lookup of `Foo` must not hide `foo`.
-        errno(fs::metadata(mp.join("Foo")), Errno::NOENT);
+        kind(fs::metadata(mp.join("Foo")), ErrorKind::NotFound);
         fs::write(mp.join("foo"), b"1").unwrap();
         assert_eq!(read_all(&mp.join("Foo")), b"1");
         assert_eq!(read_all(&mp.join("FOO")), b"1");
@@ -1312,37 +1404,42 @@ fn names_case_unicode_and_lengths() {
         fs::write(mp.join("MixedCase"), b"m").unwrap();
         assert!(names(&mp).contains(&OsString::from("MixedCase")));
         assert_eq!(read_all(&mp.join("mixedcase")), b"m");
-        errno(
+        kind(
             File::options()
                 .write(true)
                 .create_new(true)
                 .open(mp.join("MIXEDCASE")),
-            Errno::EXIST,
+            ErrorKind::AlreadyExists,
         );
         // NFC and NFD spellings are one name.
         let nfc = "caf\u{e9}.txt";
         let nfd = "cafe\u{301}.txt";
         fs::write(mp.join(nfc), b"c").unwrap();
         assert_eq!(read_all(&mp.join(nfd)), b"c");
-        errno(
+        kind(
             File::options()
                 .write(true)
                 .create_new(true)
                 .open(mp.join(nfd)),
-            Errno::EXIST,
+            ErrorKind::AlreadyExists,
         );
         // The listing returns the original bytes.
         assert!(names(&mp).contains(&OsString::from(nfc)));
         // Non-ASCII case folding.
         fs::write(mp.join("\u{c9}COLE"), b"e").unwrap();
         assert_eq!(read_all(&mp.join("\u{e9}cole")), b"e");
-        // Lengths: 255 bytes fine, 256 refused.
+        // Lengths: 255 bytes (Windows: 255 UTF-16 units, D10) fine, 256 refused.
         let n255 = "n".repeat(255);
         fs::write(mp.join(&n255), b"long").unwrap();
         assert_eq!(read_all(&mp.join(&n255)), b"long");
-        errno(
-            fs::write(mp.join("n".repeat(256)), b"x"),
-            Errno::NAMETOOLONG,
+        let too_long = fs::write(mp.join("n".repeat(256)), b"x");
+        #[cfg(unix)]
+        errno(too_long, Errno::NAMETOOLONG);
+        #[cfg(windows)]
+        assert_eq!(
+            too_long.unwrap_err().raw_os_error(),
+            Some(os::NAME_TOO_LONG_CODE),
+            "a 256-unit name"
         );
         // 255 bytes of multi-byte characters (63 x 4 bytes = 252).
         let emoji = "\u{1F600}".repeat(63);
@@ -1350,18 +1447,20 @@ fn names_case_unicode_and_lengths() {
         fs::write(mp.join(&emoji), b"smile").unwrap();
         assert_eq!(read_all(&mp.join(&emoji)), b"smile");
         // Spaces, dots, leading dot, punctuation.
-        for name in [
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut plain = vec![
             "with space",
             " leading",
-            "trailing ",
             ".hidden",
             "a.b.c",
-            "...",
             "semi;colon",
             "quo'te",
             "\u{1F4C1} folder \u{1F4C2}",
-            "tab\tname",
-        ] {
+        ];
+        // only-on: macos, linux: Windows drops a trailing space or dot and refuses a control character in a name
+        #[cfg(unix)]
+        plain.extend(["trailing ", "...", "tab\tname"]);
+        for name in plain {
             fs::write(mp.join(name), name.as_bytes()).unwrap();
             assert_eq!(read_all(&mp.join(name)), name.as_bytes(), "{name:?}");
             assert!(
@@ -1369,19 +1468,22 @@ fn names_case_unicode_and_lengths() {
                 "{name:?} not listed"
             );
         }
-        // Invalid UTF-8 (APFS answers EILSEQ).
-        let bad = OsString::from_vec(vec![b'b', b'a', b'd', 0xFF, 0xFE]);
-        let r = File::create(mp.join(&bad));
-        eprintln!("invalid UTF-8 name: {r:?}");
-        errno(r, Errno::ILSEQ);
-        // Name validation: '/' and NUL can't be expressed through std; empty
-        // and over-long final components are kernel-checked.
-        errno(File::create(mp.join("")), Errno::ISDIR);
+        // only-on: macos, linux: a name that is not UTF-8 (APFS answers EILSEQ) can't be built from Windows' UTF-16 names
+        #[cfg(unix)]
+        {
+            let bad = OsString::from_vec(vec![b'b', b'a', b'd', 0xFF, 0xFE]);
+            let r = File::create(mp.join(&bad));
+            eprintln!("invalid UTF-8 name: {r:?}");
+            errno(r, Errno::ILSEQ);
+            // Name validation: '/' and NUL can't be expressed through std; empty
+            // and over-long final components are kernel-checked.
+            errno(File::create(mp.join("")), Errno::ISDIR);
+        }
         // Deleting by a different case works.
         fs::remove_file(mp.join("FOO")).unwrap();
-        errno(fs::metadata(mp.join("foo")), Errno::NOENT);
+        kind(fs::metadata(mp.join("foo")), ErrorKind::NotFound);
         // A name that was looked up and missing, then created in another case.
-        errno(fs::metadata(mp.join("Later")), Errno::NOENT);
+        kind(fs::metadata(mp.join("Later")), ErrorKind::NotFound);
         fs::write(mp.join("later"), b"l").unwrap();
         assert_eq!(read_all(&mp.join("Later")), b"l");
         // Names with a ._ prefix (AppleDouble) are ordinary names.
@@ -1429,7 +1531,7 @@ fn spelling_created_after_a_missed_lookup_is_found_at_once() {
     let Some(v) = Vol::new() else { return };
     let mp = v.mp.clone();
     guarded("spelling 1", SHORT, move || {
-        errno(fs::metadata(mp.join("Foo")), Errno::NOENT);
+        kind(fs::metadata(mp.join("Foo")), ErrorKind::NotFound);
         fs::write(mp.join("foo"), b"1").unwrap();
         assert!(
             fs::metadata(mp.join("Foo")).is_ok(),
@@ -1438,12 +1540,12 @@ fn spelling_created_after_a_missed_lookup_is_found_at_once() {
         // NFD missed, NFC created, then the reverse.
         let nfc = "caf\u{e9}";
         let nfd = "cafe\u{301}";
-        errno(fs::metadata(mp.join(nfd)), Errno::NOENT);
+        kind(fs::metadata(mp.join(nfd)), ErrorKind::NotFound);
         fs::write(mp.join(nfc), b"2").unwrap();
         assert!(fs::metadata(mp.join(nfd)).is_ok(), "NFD after creating NFC");
         let nfc = "na\u{ef}ve";
         let nfd = "nai\u{308}ve";
-        errno(fs::metadata(mp.join(nfc)), Errno::NOENT);
+        kind(fs::metadata(mp.join(nfc)), ErrorKind::NotFound);
         fs::write(mp.join(nfd), b"3").unwrap();
         assert!(fs::metadata(mp.join(nfc)).is_ok(), "NFC after creating NFD");
     });
@@ -1461,8 +1563,8 @@ fn spelling_deleted_under_another_case_is_gone_at_once() {
         fs::write(mp.join("foo"), b"1").unwrap();
         assert!(fs::metadata(mp.join("foo")).is_ok());
         fs::remove_file(mp.join("FOO")).unwrap();
-        errno(fs::metadata(mp.join("foo")), Errno::NOENT);
-        errno(fs::metadata(mp.join("FOO")), Errno::NOENT);
+        kind(fs::metadata(mp.join("foo")), ErrorKind::NotFound);
+        kind(fs::metadata(mp.join("FOO")), ErrorKind::NotFound);
         assert!(listing(&mp).is_empty(), "{:?}", listing(&mp));
     });
     v.finish();
@@ -1523,9 +1625,9 @@ fn spelling_case_sensitive_image_keeps_two_files() {
     };
     let mp = v.mp.clone();
     guarded("spelling 5", SHORT, move || {
-        errno(fs::metadata(mp.join("Foo")), Errno::NOENT);
+        kind(fs::metadata(mp.join("Foo")), ErrorKind::NotFound);
         fs::write(mp.join("foo"), b"lower").unwrap();
-        errno(fs::metadata(mp.join("Foo")), Errno::NOENT);
+        kind(fs::metadata(mp.join("Foo")), ErrorKind::NotFound);
         fs::write(mp.join("Foo"), b"upper").unwrap();
         assert_eq!(read_all(&mp.join("foo")), b"lower");
         assert_eq!(read_all(&mp.join("Foo")), b"upper");
@@ -1552,8 +1654,8 @@ fn spelling_case_sensitive_image_deleted_under_another_normalization_is_gone_at_
         fs::write(mp.join(nfc), b"1").unwrap();
         assert!(fs::metadata(mp.join(nfc)).is_ok());
         fs::remove_file(mp.join(nfd)).unwrap();
-        errno(fs::metadata(mp.join(nfc)), Errno::NOENT);
-        errno(fs::metadata(mp.join(nfd)), Errno::NOENT);
+        kind(fs::metadata(mp.join(nfc)), ErrorKind::NotFound);
+        kind(fs::metadata(mp.join(nfd)), ErrorKind::NotFound);
         assert!(listing(&mp).is_empty(), "{:?}", listing(&mp));
         // A new file under the other spelling is a new file, not the deleted one.
         fs::write(mp.join(nfd), b"22").unwrap();
@@ -1585,6 +1687,8 @@ fn ten_thousand_entries_are_listed_exactly_once_and_deleting_while_listing() {
         let unique: std::collections::BTreeSet<_> = listed.iter().cloned().collect();
         assert_eq!(unique.len(), 10_000, "duplicates in the listing");
         assert!(unique.contains("entry-00000") && unique.contains("entry-09999"));
+        // only-on: macos, linux: directory link counts (nlink) have no Windows counterpart in std
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&big).unwrap().nlink(), 2);
 
         // Deleting every entry while the listing is in progress: no entry
@@ -1682,8 +1786,9 @@ fn fsync_and_fullfsync_return_success() {
 // gets the durability it asked for. The volume is mounted with a settle time
 // and a commit interval no test outlives, so only `fsync` can explain a
 // commit.
-// only-on: linux: only Linux delivers fsync to the daemon; macOS FSKit never does (D17), see the F_FULLFSYNC test
-#[cfg(target_os = "linux")]
+// Windows: `FlushFileBuffers` is delivered to the daemon and commits too (r6 DK-F1).
+// only-on: linux, windows: only Linux and Windows deliver fsync to the daemon; macOS FSKit never does (D17), see the F_FULLFSYNC test
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn fsync_commits_before_it_returns() {
@@ -1692,9 +1797,9 @@ fn fsync_commits_before_it_returns() {
     };
     let (mp, img) = (v.mp.clone(), v.img.clone());
     guarded("fsync commit", SHORT, move || {
-        let mut seq = header_sequence(&img);
+        let mut seq = commit_marker(&img);
         let mut committed = |what: &str| {
-            let now = header_sequence(&img);
+            let now = commit_marker(&img);
             assert!(
                 now > seq,
                 "{what} returned without a commit ({seq} -> {now})"
@@ -1711,14 +1816,20 @@ fn fsync_commits_before_it_returns() {
         committed("fdatasync");
         drop(h);
         // A directory fsync commits the changes of the directory too.
-        fs::write(mp.join("g"), b"g").unwrap();
-        File::open(&mp).unwrap().sync_all().unwrap();
-        committed("directory fsync");
+        // only-on: linux: std can't open a directory on Windows (no FILE_FLAG_BACKUP_SEMANTICS), so there is no directory fsync to call
+        #[cfg(target_os = "linux")]
+        {
+            fs::write(mp.join("g"), b"g").unwrap();
+            File::open(&mp).unwrap().sync_all().unwrap();
+            committed("directory fsync");
+        }
         assert_eq!(read_all(&f), b"durable more");
     });
     v.finish();
 }
 
+// only-on: macos, linux: statvfs; Windows answers free space through GetDiskFreeSpaceEx, which this test does not call
+#[cfg(unix)]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn statfs_matches_the_host_volume() {
@@ -1749,6 +1860,8 @@ fn statfs_matches_the_host_volume() {
     v.finish();
 }
 
+// only-on: macos, linux: flock and fcntl record locks
+#[cfg(unix)]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn flock_and_fcntl_locks_are_kernel_local() {
@@ -1787,6 +1900,7 @@ fn flock_and_fcntl_locks_are_kernel_local() {
 
 // ------------------------------------------------------------------ (12) mmap
 
+#[cfg(unix)]
 const MMAP: &str = r#"
 import mmap, os, sys
 p = sys.argv[1]
@@ -1823,6 +1937,8 @@ with open(q, "r+b") as f:
 print("ok")
 "#;
 
+// only-on: macos, linux: mmap and os.ftruncate through Python on the volume; not run on Windows in M6
+#[cfg(unix)]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn mmap_write_msync_and_read() {

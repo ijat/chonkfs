@@ -13,7 +13,7 @@
 //! guard unmounts on panic, and SIGTERM is raised only after checking that
 //! chonkfs's handler (not the default, fatal one) is installed.
 
-// only-on: macos, linux: needs a FUSE mount; the Windows mount is M6
+// only-on: macos, linux: needs a FUSE mount; the Windows mount is Dokany's, tested by chonkfs-mount-dokany
 // macFUSE and Linux FUSE; what differs between them is in `common/os.rs`.
 #![cfg(any(target_vendor = "apple", target_os = "linux"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

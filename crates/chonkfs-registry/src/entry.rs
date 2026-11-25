@@ -333,8 +333,12 @@ pub fn list_in(dir: &Path) -> Result<Vec<(Entry, Liveness)>> {
 /// (`/tmp/x` and `/private/tmp/x`): the parent directory is resolved, the
 /// last component is kept as is. The path itself is never `stat`ed, since it
 /// may be a mount point whose daemon died. On Windows a resolved `\\?\X:\`
-/// prefix is written `X:\`.
+/// prefix is written `X:\`, and a drive letter alone (`X:`, `x:`, `X:\`) is
+/// `X:\` without asking the file system anything ([`drive_root`]).
 pub fn normalize(path: &Path) -> Result<PathBuf> {
+    if let Some(root) = drive_root(path) {
+        return Ok(root);
+    }
     let abs = std::path::absolute(path).map_err(|e| Error::io("resolve", path, e))?;
     match (abs.parent(), abs.file_name()) {
         (Some(parent), Some(name)) => Ok(platform::plain(
@@ -345,6 +349,25 @@ pub fn normalize(path: &Path) -> Result<PathBuf> {
         )),
         _ => Ok(abs),
     }
+}
+
+/// The mount point `X:\` that a drive letter alone names (`X:`, `x:`, `X:\`,
+/// `X:/`; one ASCII letter and nothing else), upper case, or `None` for any
+/// other text. It is a spelling rule only: no file system is asked, since a
+/// letter served by a dead daemon can block any call that reaches it. Always
+/// `None` where mount points are not drive letters.
+#[must_use]
+pub fn drive_root(path: &Path) -> Option<PathBuf> {
+    platform::drive_root(path)
+}
+
+/// Whether `a` and `b` (both [`normalize`]d) name the same place: equal text,
+/// except where the file system ignores case (Windows), where they are equal
+/// after Unicode upper-casing of both. Used wherever a path the user typed is
+/// looked up among registered paths.
+#[must_use]
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    platform::same_path(a, b)
 }
 
 #[cfg(test)]
@@ -407,6 +430,50 @@ mod tests {
         );
         let e = Entry::decode("x", "pid=1\nimage=/a\nmountpoint=/b\nrollback=oops\n");
         assert_eq!(e.map(|e| e.rollback), Some(0), "a bad value reads as 0");
+    }
+
+    // only-on: macos, linux: Unix paths compare as written and have no drive letters
+    #[cfg(unix)]
+    #[test]
+    fn unix_paths_are_compared_as_written() {
+        assert!(same_path(Path::new("/a/B"), Path::new("/a/B")));
+        assert!(!same_path(Path::new("/a/B"), Path::new("/a/b")));
+        assert_eq!(drive_root(Path::new("x:")), None);
+        assert_eq!(drive_root(Path::new("X:\\")), None);
+    }
+
+    // only-on: windows: drive letters and case-insensitive paths are a Windows rule
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_letter_alone_normalizes_to_its_root_whatever_the_drive_is() -> TestResult {
+        // Free, in use or not even a drive: only the spelling matters.
+        for text in ["x:", "X:", "X:\\", "x:/", "q:", "C:", "c:\\"] {
+            let want = format!("{}:\\", text[..1].to_ascii_uppercase());
+            assert_eq!(normalize(Path::new(text))?, Path::new(&want), "{text}");
+            assert_eq!(
+                drive_root(Path::new(text)).as_deref(),
+                Some(Path::new(&want))
+            );
+        }
+        // A longer path is a path, not a letter.
+        let dir = tempfile::tempdir()?;
+        assert_eq!(drive_root(dir.path()), None);
+        Ok(())
+    }
+
+    // only-on: windows: the case rule of path lookups
+    #[cfg(windows)]
+    #[test]
+    fn registered_paths_match_whatever_their_case() {
+        assert!(same_path(Path::new("X:\\"), Path::new("x:\\")));
+        assert!(same_path(
+            Path::new("C:\\Data\\Disk.chonk"),
+            Path::new("c:\\data\\disk.CHONK")
+        ));
+        assert!(!same_path(
+            Path::new("C:\\Data\\a"),
+            Path::new("C:\\Data\\b")
+        ));
     }
 
     #[test]

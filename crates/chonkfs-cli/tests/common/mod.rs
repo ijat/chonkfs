@@ -1,12 +1,14 @@
 //! Harness for tests that mount real volumes through the `chonkfs` binary.
 //!
 //! Safety rules (plan D21): mount points are unique temp dirs
-//! (`$TMPDIR/chonkfs-t-<pid>-<n>`, plus one `/Volumes/<stem>` case); every
-//! command and every file-system access that could reach a mount runs with a
-//! bounded wait; cleanup is `chonkfs eject` (which unmounts only a verifiably
-//! live daemon) with `--force` as the fallback. Nothing here kills a serving
-//! process, runs `diskutil` or lists the mount table. Each [`Env`] has its
-//! own `HOME`, so registry entries and logs stay inside the test's temp dir.
+//! (`$TMPDIR/chonkfs-t-<pid>-<n>`, plus one `/Volumes/<stem>` case), on
+//! Windows a free drive letter from `Z:` down; every command and every
+//! file-system access that could reach a mount runs with a bounded wait;
+//! cleanup is `chonkfs eject` (which unmounts only a verifiably live daemon)
+//! with `--force` as the fallback. Nothing here kills a serving process, runs
+//! `diskutil` or lists the mount table. Each [`Env`] has its own `HOME` (on
+//! Windows `LOCALAPPDATA`), so registry entries and logs stay inside the
+//! test's temp dir.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
@@ -130,11 +132,31 @@ pub fn run_for(cmd: &mut Command, limit: Duration) -> Output {
             child.id()
         );
     };
+    // The pipes end when every holder of their write ends is gone. A command
+    // that started a daemon (a background mount) must not leave it holding
+    // them: its caller would wait for the daemon's end, not the command's.
+    // Bounded, so such a leak is a failure and not a hang.
+    let (out, err) = (finished(out, cmd, limit), finished(err, cmd, limit));
     Output {
         status,
-        stdout: out.join().unwrap(),
-        stderr: err.join().unwrap(),
+        stdout: out,
+        stderr: err,
     }
+}
+
+/// The bytes a [`drain`] thread read, once its pipe ended: panics if a process
+/// the command started still holds the pipe `limit` after the command exited.
+fn finished(reader: thread::JoinHandle<Vec<u8>>, cmd: &Command, limit: Duration) -> Vec<u8> {
+    let deadline = Instant::now() + limit;
+    while !reader.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "command {cmd:?} exited, but a process it started still holds its output pipe \
+             open ({limit:?} later): its caller would hang until that process ends"
+        );
+        thread::sleep(POLL);
+    }
+    reader.join().unwrap()
 }
 
 fn drain(mut r: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
@@ -145,13 +167,13 @@ fn drain(mut r: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
     })
 }
 
-/// Runs a Python 3 snippet (`python3 -I -c`, arguments as `sys.argv[1..]`)
+/// Runs a Python 3 snippet (`python -I -c`, arguments as `sys.argv[1..]`)
 /// with a bounded wait. Used for the few syscalls Rust's std and `rustix`
 /// reach only through `unsafe` (mmap, `renamex_np`, `getattrlist`), which the
 /// workspace forbids.
 pub fn python(script: &str, args: &[&std::ffi::OsStr]) -> Output {
     run_bounded(
-        Command::new("/usr/bin/python3")
+        Command::new(os::PYTHON)
             .arg("-I")
             .arg("-c")
             .arg(script)
@@ -179,6 +201,20 @@ pub fn try_header_sequence(image: &Path) -> Option<u64> {
         .filter_map(|slot| Header::decode(slot).ok())
         .map(|h| h.sequence)
         .max()
+}
+
+/// A number that never goes down and goes up when the image is committed,
+/// read without taking the image lock (the daemon holds it): the commit
+/// sequence of the newest start header on macOS and Linux, the image's
+/// last-write time on Windows (see [`os::try_commit_marker`]).
+pub fn commit_marker(image: &Path) -> u64 {
+    try_commit_marker(image).expect("no commit marker")
+}
+
+/// [`commit_marker`], or `None` if it can't be read just now (a header slot
+/// torn by a write racing the read: read again).
+pub fn try_commit_marker(image: &Path) -> Option<u64> {
+    os::try_commit_marker(image)
 }
 
 /// The parked `volume` repros: one file per redb finding, never replayed
@@ -294,10 +330,10 @@ impl Env {
         self.dir.path()
     }
 
-    /// A new, unique, empty mount point directory under `$TMPDIR`.
+    /// A new, unique, empty mount point: a directory under `$TMPDIR`, on
+    /// Windows a free drive letter (`Z:\`, from `Z:` down).
     pub fn mountpoint(&self) -> PathBuf {
-        let mp = std::env::temp_dir().join(unique_name());
-        fs::create_dir(&mp).unwrap();
+        let mp = os::new_mountpoint(&self.mountpoints.borrow());
         self.track(&mp);
         mp
     }
@@ -390,16 +426,9 @@ pub fn stem(image: &Path) -> String {
 
 impl Drop for Env {
     fn drop(&mut self) {
+        let mut left: Vec<String> = Vec::new();
         for mp in self.mountpoints.borrow().iter() {
-            // `eject` checks the daemon is alive before unmounting and says
-            // "no chonkfs mount registered" if it's gone already.
-            let o = self.eject(mp);
-            if o.status.code() == Some(1) {
-                let o = self.chonkfs(&[Path::new("eject"), Path::new("--force"), mp]);
-                if !o.status.success() {
-                    eprintln!("cleanup: forced eject of {} failed: {o:?}", mp.display());
-                }
-            }
+            left.extend(os::release_mount(self, mp));
         }
         for child in self.children.borrow_mut().iter_mut() {
             if wait_child(child).is_none() {
@@ -407,6 +436,7 @@ impl Drop for Env {
                     "WEDGED? foreground daemon pid {} still running after eject; stop and report",
                     child.id()
                 );
+                left.push(format!("foreground daemon pid {}", child.id()));
             }
         }
         if thread::panicking() {
@@ -426,6 +456,15 @@ impl Drop for Env {
             if mp.starts_with(std::env::temp_dir()) {
                 let mp = mp.clone();
                 let _ = try_within(move || fs::remove_dir(mp));
+            }
+        }
+        // A test that leaves a mount or a daemon behind fails, naming it
+        // (never while another panic is unwinding: that would abort).
+        if !left.is_empty() {
+            if thread::panicking() {
+                eprintln!("left behind by the test, stop and report: {left:?}");
+            } else {
+                panic!("left behind by the test, stop and report: {left:?}");
             }
         }
     }

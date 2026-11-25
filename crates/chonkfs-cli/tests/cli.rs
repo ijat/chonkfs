@@ -955,6 +955,61 @@ fn crashed_copy(img: &Path) -> std::path::PathBuf {
     copy
 }
 
+/// Overwrites the tail header copy of `img` with data, as extents written
+/// after the last commit and never committed do in a crash (the allocator
+/// places them at the last root's `data_end`, where the tail copy sits).
+fn overwrite_tail_copy(img: &Path) {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let (store, _) = Store::open(open_backing(img, false), OpenOptions::default()).unwrap();
+    let at = store.header().unwrap().current_root().unwrap().data_end;
+    drop(store);
+    let mut f = std::fs::OpenOptions::new().write(true).open(img).unwrap();
+    f.seek(SeekFrom::Start(at)).unwrap();
+    f.write_all(&[0xA5; 4096]).unwrap();
+}
+
+/// M4-TAIL: an image not closed cleanly whose tail copy was overwritten by
+/// uncommitted extents is sound (A or B opened it), so `check` says so as a
+/// note; the same damage on a cleanly closed image stays a problem.
+#[test]
+fn check_notes_an_overwritten_tail_of_an_unclean_image_but_not_of_a_clean_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    created(&img);
+    write_a_file(&img);
+
+    let crashed = crashed_copy(&img);
+    let sound = chonkfs(&["check"], &crashed);
+    assert_eq!(sound.status.code(), Some(0), "{}", both(&sound));
+    assert!(!stdout(&sound).contains("overwritten"), "{}", both(&sound));
+    overwrite_tail_copy(&crashed);
+    let o = chonkfs(&["check"], &crashed);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(
+        stdout(&o).contains(
+            "header    Tail: overwritten after the last commit (expected: not closed cleanly)"
+        ),
+        "{}",
+        both(&o)
+    );
+    assert!(!stdout(&o).contains("PROBLEM"), "{}", both(&o));
+    assert!(!was_clean(&crashed));
+
+    let closed = dir.path().join("closed.chonk");
+    std::fs::copy(&img, &closed).unwrap();
+    assert!(was_clean(&closed));
+    overwrite_tail_copy(&closed);
+    let o = chonkfs(&["check"], &closed);
+    assert_eq!(o.status.code(), Some(1), "{}", both(&o));
+    assert!(
+        stdout(&o).contains("PROBLEM   header copy Tail"),
+        "{}",
+        both(&o)
+    );
+    assert!(!stdout(&o).contains("overwritten"), "{}", both(&o));
+}
+
 /// A refusal must not write: the bytes stay as they were, and an image that
 /// was not closed cleanly stays that way (the marker is what `check` reports
 /// after a crash).
@@ -1004,10 +1059,9 @@ fn squeeze_works_on_an_image_that_was_not_closed_cleanly() {
 /// `mount` reads the image first, so an image it can't serve is refused
 /// without a write (here: metadata but no file system, closed or crashed).
 /// Nothing is mounted: the refusal comes before any mount point is touched.
-/// Skipped in a stub build (no libfuse3): `mount` then exits before it opens
-/// the image, so the test could not tell a refusal from a missing backend.
-// only-on: macos, linux: the refusal needs a mount layer to get past `check_available`; Windows has none until M6 (windows.rs pins what it does instead)
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+/// Skipped in a stub build (no libfuse3, no Dokany headers): `mount` then
+/// exits before it opens the image, so the test could not tell a refusal from
+/// a missing backend.
 #[test]
 fn mount_refuses_an_image_without_a_file_system_without_writing_to_it() {
     use std::sync::Arc;
@@ -1022,17 +1076,20 @@ fn mount_refuses_an_image_without_a_file_system_without_writing_to_it() {
 
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let mountpoint = dir.path().join("mnt");
     std::fs::create_dir(&home).unwrap();
-    std::fs::create_dir(&mountpoint).unwrap();
+    let mountpoint = common::os::mountpoint_in(dir.path());
     let img = dir.path().join("nofs.chonk");
     let crashed = img.with_extension("crashed");
-    let store = Store::create(create_backing(&img), CreateOptions::default()).unwrap();
+    // The copy is read through the backing that holds the image: a second
+    // handle can't read it on Windows (the lock is mandatory).
+    let holder = Arc::new(create_backing(&img));
+    let store = Store::create(Arc::clone(&holder), CreateOptions::default()).unwrap();
     let meta = Meta::create(Arc::new(store)).unwrap();
     meta.commit().unwrap();
-    std::fs::copy(&img, &crashed).unwrap();
+    std::fs::write(&crashed, bytes_through(&holder)).unwrap();
     let store = meta.close().unwrap();
     Arc::into_inner(store).unwrap().close().unwrap();
+    drop(holder);
     assert!(was_clean(&img));
     assert!(!was_clean(&crashed), "the copy must look crashed");
 

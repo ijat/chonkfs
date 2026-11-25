@@ -35,7 +35,10 @@ pub(crate) fn run(target: &Path, force: bool, timeout: Duration) -> Result<u8> {
     let wanted = registry::normalize(target)?;
     let mut found: Vec<_> = registry::list()?
         .into_iter()
-        .filter(|(entry, _)| entry.mountpoint == wanted || entry.image == wanted)
+        .filter(|(entry, _)| {
+            registry::same_path(&entry.mountpoint, &wanted)
+                || registry::same_path(&entry.image, &wanted)
+        })
         .collect();
     // A live daemon wins over stale entries for the same path.
     found.sort_by_key(|(_, l)| *l != Liveness::Alive);

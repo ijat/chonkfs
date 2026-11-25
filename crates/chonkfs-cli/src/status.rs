@@ -367,10 +367,9 @@ pub(crate) fn run(target: Option<&Path>) -> Result<u8> {
     let mut live: Vec<Entry> = Vec::new();
     let mut gone = 0;
     for (entry, liveness) in registry::list()? {
-        if wanted
-            .as_ref()
-            .is_some_and(|w| entry.mountpoint != *w && entry.image != *w)
-        {
+        if wanted.as_ref().is_some_and(|w| {
+            !registry::same_path(&entry.mountpoint, w) && !registry::same_path(&entry.image, w)
+        }) {
             continue;
         }
         match liveness {

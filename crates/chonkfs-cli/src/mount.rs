@@ -1,4 +1,5 @@
-//! `chonkfs mount`: serve an image through the FUSE backend.
+//! `chonkfs mount`: serve an image through the system's serving backend (FUSE
+//! on macOS and Linux, Dokany on Windows).
 //!
 //! Background mounts (the default) never fork (plan D11, I-NOFORK): this
 //! process re-executes itself as `chonkfs mount --foreground --detached-child`
@@ -20,7 +21,7 @@
 use std::fs::{self, OpenOptions as FileOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -203,7 +204,13 @@ fn resolve(args: &Args) -> Result<Target> {
     let no_name = || anyhow!("can't derive a name from {}", image.display());
     let stem = names::mount_name(&image).ok_or_else(no_name)?;
     let mountpoint = match &args.mountpoint {
-        Some(mp) => registry::normalize(mp)?,
+        Some(mp) => {
+            // The form first, from the text alone: a form this system can't
+            // mount on is refused before any path is resolved (resolving a
+            // network path would ask the network).
+            platform::mountpoint_form(mp)?;
+            registry::normalize(mp)?
+        }
         // The name exists (checked above), so no default means the system
         // has none (plan D4).
         None => names::default_mountpoint(&image).ok_or_else(|| {
@@ -296,13 +303,11 @@ fn background(args: &Args) -> Result<u8> {
         target.mountpoint.display(),
         log.display()
     );
-    platform::detach(&mut cmd);
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(log_file)
-        .spawn()
-        .context("can't start the mount process")?;
+    let (mut child, spawn_warning) =
+        platform::spawn_detached(&mut cmd, log_file).context("can't start the mount process")?;
+    if let Some(warning) = spawn_warning {
+        crate::ui::ui().warning(format_args!("{warning}"));
+    }
     let stdout = child
         .stdout
         .take()
@@ -369,7 +374,7 @@ fn background(args: &Args) -> Result<u8> {
 
 /// Waits (bounded) for a child that reported failure to exit; `false` if it
 /// is still running.
-fn reap(child: &mut Child) -> bool {
+fn reap(child: &mut platform::Detached) -> bool {
     let exited = wait_exit(child, EXIT_TIMEOUT);
     if !exited {
         warn!(
@@ -383,8 +388,8 @@ fn reap(child: &mut Child) -> bool {
 /// Asks the child to stop, never kills it (plan D11 rev1, T1): if the child
 /// mounted in the meantime, it unmounts first. A child that outlives the wait
 /// is left alone. Returns a note for the error message.
-fn terminate(child: &mut Child) -> String {
-    platform::ask_child_to_stop(child);
+fn terminate(child: &mut platform::Detached) -> String {
+    platform::ask_child_to_stop(child.id());
     if wait_exit(child, EXIT_TIMEOUT) {
         String::new()
     } else {
@@ -395,7 +400,7 @@ fn terminate(child: &mut Child) -> String {
     }
 }
 
-fn wait_exit(child: &mut Child, timeout: Duration) -> bool {
+fn wait_exit(child: &mut platform::Detached, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -425,7 +430,7 @@ fn serve(backend: &'static dyn ServingBackend, args: &Args, detached: bool) -> R
     let target = resolve(args)?;
     refuse_registered(&target.mountpoint)?;
 
-    let parent_dev = check_mountpoint(&target.mountpoint)?;
+    let watch = platform::check_mountpoint(&target.mountpoint)?;
     let inherited = inherited_xattrs(&target.image)?;
     // An older root is screened as itself: the newest root passing says
     // nothing about it. Either way a failed integrity check still allows a
@@ -463,15 +468,7 @@ fn serve(backend: &'static dyn ServingBackend, args: &Args, detached: bool) -> R
         let mountpoint = target.mountpoint.clone();
         let image = target.image.clone();
         thread::spawn(move || {
-            announce_when_mounted(
-                backend,
-                &mountpoint,
-                parent_dev,
-                &image,
-                entry,
-                &phase,
-                &report,
-            )
+            announce_when_mounted(backend, &mountpoint, &watch, &image, entry, &phase, &report)
         })
     };
 
@@ -528,6 +525,8 @@ fn serve(backend: &'static dyn ServingBackend, args: &Args, detached: bool) -> R
     };
 
     write_profile(args);
+    // Last: a closing console may end the process from here on.
+    platform::finished_serving();
 
     match served {
         Err(e) if was_ready => {
@@ -577,7 +576,8 @@ pub(crate) fn inherited_xattrs(image: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> 
 /// this value on every item in place of any quarantine stored in the image
 /// (S4; probed: FSKit passes it to Gatekeeper, DECISIONS.md → S2). Fails closed: if the image's
 /// attributes can't be read, nothing is mounted. Reading it is per OS
-/// (`platform::quarantine_of`; Windows has none).
+/// (`platform::quarantine_of`); on Windows it is the Mark-of-the-Web check,
+/// which refuses a marked image and hands nothing on.
 fn quarantine_of(image: &Path) -> Result<Option<Vec<u8>>> {
     platform::quarantine_of(image, QUARANTINE)
 }
@@ -644,7 +644,7 @@ fn open_volume(image: &Path, args: &Args) -> Result<(Volume, String)> {
 /// without touching the path (plan D22).
 fn refuse_registered(mountpoint: &Path) -> Result<()> {
     for (entry, liveness) in registry::list()? {
-        if entry.mountpoint != mountpoint {
+        if !registry::same_path(&entry.mountpoint, mountpoint) {
             continue;
         }
         match liveness {
@@ -664,51 +664,21 @@ fn refuse_registered(mountpoint: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Checks the mount point before mounting and returns its parent's device,
-/// against which [`announce_when_mounted`] detects the mount.
-///
-/// Any existing directory works; a missing one only where the system
-/// creates it itself (macOS: directly under its volumes folder, plan D14
-/// rev1).
-fn check_mountpoint(mountpoint: &Path) -> Result<u64> {
-    let parent = mountpoint
-        .parent()
-        .ok_or_else(|| anyhow!("can't mount on {}", mountpoint.display()))?;
-    let parent_dev = platform::device(
-        &fs::metadata(parent).with_context(|| format!("can't use {}", parent.display()))?,
-    )
-    .with_context(|| format!("can't use {}", parent.display()))?;
-    match fs::metadata(mountpoint) {
-        Ok(m) if !m.is_dir() => bail!("{} is not a directory", mountpoint.display()),
-        Ok(m) if platform::device(&m)? != parent_dev => {
-            bail!("{} is already a mount point", mountpoint.display())
-        }
-        Ok(_) => {}
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
-                && platform::system_creates_mountpoint_in(parent) => {}
-        Err(e) => return Err(e).with_context(|| format!("can't use {}", mountpoint.display())),
-    }
-    Ok(parent_dev)
-}
-
-/// Waits until the mount point is on its own device (the kernel finished
-/// mounting, which happens only after FUSE `init` was answered), then
-/// registers the mount and reports it. Stops once `mount()` has returned.
+/// Waits until the system shows the volume mounted (`platform::is_mounted`),
+/// then registers the mount and reports it: the entry exists only for a live
+/// mount, and by then the backend's stop listener exists too. Stops once
+/// `mount()` has returned.
 fn announce_when_mounted(
     backend: &dyn ServingBackend,
     mountpoint: &Path,
-    parent_dev: u64,
+    watch: &platform::MountWatch,
     image: &Path,
     entry: Entry,
     phase: &Mutex<Phase>,
     report: &Report,
 ) {
     loop {
-        let mounted = fs::metadata(mountpoint)
-            .ok()
-            .and_then(|m| platform::device(&m).ok())
-            .is_some_and(|dev| dev != parent_dev);
+        let mounted = platform::is_mounted(mountpoint, watch);
         let mut phase = phase.lock().unwrap_or_else(PoisonError::into_inner);
         if !matches!(*phase, Phase::Mounting) {
             return;

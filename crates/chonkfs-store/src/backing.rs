@@ -208,9 +208,8 @@ mod tests {
     }
 
     #[test]
-    fn host_space_is_reported_on_unix_and_unknown_on_windows() {
+    fn host_space_is_reported_for_a_file_on_every_os() {
         let (_dir, b) = backing();
-        let space = b.host_space().unwrap();
-        assert_eq!(space.is_some(), cfg!(unix));
+        assert!(b.host_space().unwrap().is_some());
     }
 }

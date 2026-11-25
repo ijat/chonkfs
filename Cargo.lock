@@ -716,6 +716,7 @@ dependencies = [
  "chonkfs-format",
  "chonkfs-fuzz",
  "chonkfs-meta",
+ "chonkfs-mount-dokany",
  "chonkfs-mount-fuse",
  "chonkfs-registry",
  "chonkfs-store",
@@ -804,6 +805,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "chonkfs-mount-dokany"
+version = "0.4.0"
+dependencies = [
+ "cc",
+ "chonkfs-core",
+ "chonkfs-format",
+ "chonkfs-meta",
+ "chonkfs-store",
+ "chonkfs-vfs",
+ "chonkfs-win32",
+ "proptest",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "chonkfs-mount-fuse"
 version = "0.4.0"
 dependencies = [
@@ -837,6 +855,7 @@ version = "0.4.0"
 dependencies = [
  "chonkfs-format",
  "chonkfs-store",
+ "chonkfs-win32",
  "proptest",
  "rustix 1.1.5",
  "tempfile",

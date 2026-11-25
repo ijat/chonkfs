@@ -1,16 +1,17 @@
 //! What differs between the operating systems in the command layer, behind
 //! one set of names, so the commands themselves stay OS-neutral
 //! (`tests/platform_seams.rs` keeps it that way): which mount backends exist,
-//! how a mount is ended and a process detached or stopped, the text that
-//! describes OS behaviour, how errors and flags are spelt, and whether the
-//! system makes a missing mount point.
+//! how a mount point is checked and a mount seen to appear, how a mount is
+//! ended and a process detached or stopped, the text that describes OS
+//! behaviour, how errors and flags are spelt, and whether the system makes a
+//! missing mount point.
 //!
 //! One file per OS: `macos.rs` (macFUSE's FSKit backend, `/Volumes`; also the
 //! fallback for other Unix targets), `linux.rs` (kernel FUSE through
-//! libfuse3, no default mount point) and `windows.rs` (no mount layer yet,
-//! the other commands work). `unix.rs` holds what macOS and Linux share:
-//! signals, `rustix`, the FUSE adapter. No target falls into another OS's
-//! file.
+//! libfuse3, no default mount point) and `windows.rs` (Dokany, a drive letter
+//! as the mount point). `unix.rs` holds what macOS and Linux share: signals,
+//! `rustix`, the FUSE adapter, the device rule of a mount point. No target
+//! falls into another OS's file.
 //!
 //! Each OS file also answers what `import` asks of the host: names, file
 //! identity, owner, mode, times, symlink targets, special files and extended
@@ -69,6 +70,11 @@ pub(crate) use linux::*;
 mod macos;
 #[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) use macos::*;
+
+// Only the pure verdict on a `Zone.Identifier` stream: tested on every OS,
+// read and used by `windows.rs`.
+#[cfg(any(windows, test))]
+mod motw;
 
 #[cfg(windows)]
 mod windows;

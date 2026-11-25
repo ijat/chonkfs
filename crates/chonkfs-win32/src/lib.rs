@@ -5,13 +5,28 @@
 //! `chonkfs-cli` is not an FFI crate (DECISIONS.md D3 of the Windows port).
 //! Apart from the mount adapters, this is the only crate with `unsafe`.
 //!
-//! Today it holds the named stop event ([`stop`]): the way `chonkfs eject`
-//! asks a serving process on Windows to end, without killing it (T1).
+//! It holds the named stop event ([`stop`]): the way `chonkfs eject` asks a
+//! serving process on Windows to end, without killing it (T1); and which
+//! drive letters are in use ([`drives`]), asked without touching any volume.
+//!
+//! Whether the volume under a path can hold named streams ([`volume`]): only
+//! on one that can does a file carry a `Zone.Identifier` mark; and how much
+//! space the volume holding an open file has left.
+//!
+//! It also starts a background mount's serving child with exactly the handles
+//! it needs ([`spawn`]): it must not carry its starter's captured output
+//! pipe (an SSH session's, a script's) along.
 //!
 //! The crate is empty on every other OS.
 
 #![cfg(windows)]
 
+pub mod drives;
+pub mod spawn;
 pub mod stop;
+pub mod volume;
 
+pub use drives::drive_letter_in_use;
+pub use spawn::{DetachedChild, spawn_with_own_handles};
 pub use stop::{StopEvent, StopRequest, request_stop};
+pub use volume::{VolumeSpace, space_of_file, supports_named_streams};

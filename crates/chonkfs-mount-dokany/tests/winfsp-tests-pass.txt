@@ -1,0 +1,49 @@
+# The winfsp-tests that pass through Dokany with the chonkfs mapping: the 41 of 78 that passed in
+# the r6 spike's five v2 rounds (spikes/r6-dokany/README.md, rows DK-ST1 and K3; the per-test
+# table lists the other 37). One name per line; `#` starts a comment.
+#
+# A test named here that fails fails the stand-in run (a regression against r6). A test not named
+# here that passes is printed as `NEWLY PASSING <name>` and is not a failure. This file is never
+# edited to make a run green: a name leaves it only with the evidence that the test source, not
+# the adapter, was wrong, and a name joins it only after a clean multi-round run.
+create_curdir_test
+create_fileattr_test
+create_readonlydir_test
+create_related_test
+create_sd_test
+delete_access_test
+delete_ex_test
+delete_pending_test
+delete_standby_test
+delete_test
+dirnotify_test
+exec_delete_test
+exec_rename_dir_test
+exec_test
+flush_test
+flush_volume_test
+getfileinfo_test
+lock_cached_test
+lock_noncached_test
+querydir_expire_cache_test
+querydir_test
+rdwr_cached_append_test
+rdwr_cached_overlapped_test
+rdwr_cached_test
+rdwr_mixed_test
+rdwr_mmap_test
+rdwr_noncached_overlapped_test
+rdwr_noncached_test
+rdwr_writethru_append_test
+rdwr_writethru_overlapped_test
+rdwr_writethru_test
+rename_backslash_test
+rename_caseins_test
+rename_ex_test
+rename_flipflop_test
+rename_mmap_test
+rename_open_test
+rename_standby_test
+setfileinfo_test
+setvolinfo_test
+stream_getstreaminfo_expire_cache_test

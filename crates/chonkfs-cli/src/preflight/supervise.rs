@@ -152,7 +152,7 @@ pub(crate) fn run(mut cmd: Command, deadline: Option<Duration>, capture: bool) -
 /// in uninterruptible sleep survives both and is left behind.
 fn abandon(child: &mut Child) {
     if !TERM_GRACE.is_zero() {
-        platform::ask_child_to_stop(child);
+        platform::ask_child_to_stop(child.id());
     }
     if exited_within(child, TERM_GRACE) {
         return;

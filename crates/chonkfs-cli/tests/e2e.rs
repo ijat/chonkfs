@@ -6,10 +6,10 @@
 //! The `fsx` test also needs `CHONKFS_FSX=<path to fsx 0.3.2>` (installed
 //! outside the repo with `cargo install fsx --version =0.3.2 --locked --root
 //! <dir>`; it is never a workspace dependency) and fails, rather than skips,
-//! without it. Safety rules are in `common/mod.rs`.
+//! without it. On Windows `CHONKFS_FSX` names `fsx.exe` (the secfs.test tool
+//! the r6 spike ran; the Rust `fsx` doesn't build there): `common/os.rs`
+//! builds each invocation. Safety rules are in `common/mod.rs`.
 
-// only-on: macos, linux: needs a mount; the Windows mount is M6
-#![cfg(any(target_vendor = "apple", target_os = "linux"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{Env, enabled, guarded, run_for, text};
+use common::{Env, enabled, guarded, os, run_for, text};
 
 /// Seeds of the `fsx` runs: recorded in DECISIONS.md → Milestone 3 — POSIX
 /// findings, so a failure can be replayed with `fsx -S <seed> -N <ops>`.
@@ -59,7 +59,7 @@ fn fsx_binary() -> PathBuf {
 /// entry) with the seed's wall time, so a run's memory is on record (plan R1,
 /// step 3). The `fsx` run itself is the exposure; macOS prints nothing extra.
 #[cfg(target_os = "linux")]
-fn report_daemon_memory(env: &Env, seed: u64, wall: Duration) {
+fn report_daemon_memory(env: &Env, label: &str, wall: Duration) {
     let entries = env.registry_entries();
     assert_eq!(entries.len(), 1, "one daemon is registered: {entries:?}");
     // An entry's file name is `<pid>-<nanos>.mount`.
@@ -77,14 +77,14 @@ fn report_daemon_memory(env: &Env, seed: u64, wall: Duration) {
             .map_or("?".to_owned(), |v| v.trim().to_owned())
     };
     eprintln!(
-        "fsx seed {seed}: daemon pid {pid} VmHWM {} VmRSS {} after {wall:?}",
+        "fsx {label}: daemon pid {pid} VmHWM {} VmRSS {} after {wall:?}",
         field("VmHWM:"),
         field("VmRSS:")
     );
 }
 
 #[cfg(not(target_os = "linux"))]
-fn report_daemon_memory(_env: &Env, _seed: u64, _wall: Duration) {}
+fn report_daemon_memory(_env: &Env, _label: &str, _wall: Duration) {}
 
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, CHONKFS_FSX=<fsx>, --ignored --test-threads=1"]
@@ -93,12 +93,7 @@ fn fsx_with_mmap_on_a_mounted_volume() {
         return;
     }
     let fsx = fsx_binary();
-    let version = run_for(Command::new(&fsx).arg("--version"), Duration::from_secs(20));
-    assert_eq!(
-        text(&version.stdout).trim(),
-        "fsx 0.3.2",
-        "unexpected fsx: {version:?}"
-    );
+    os::check_fsx(&fsx);
     let env = Env::new();
     let img = env.image("fsx");
     let mp = env.mountpoint();
@@ -108,54 +103,53 @@ fn fsx_with_mmap_on_a_mounted_volume() {
     let config = work.join("fsx.toml");
     fs::write(&config, FSX_CONFIG).unwrap();
 
-    for seed in FSX_SEEDS {
+    let runs = os::fsx_runs(&fsx, &mp, &work, &config, &FSX_SEEDS, FSX_OPS);
+    let kept: Vec<PathBuf> = runs.iter().filter_map(|r| r.kept.clone()).collect();
+    for run in runs {
+        let (label, mut command) = (run.label, run.command);
         let started = Instant::now();
-        let file = mp.join(format!("fsx-{seed}.dat"));
         // Artifacts (the operation log of a failure) go to the host, not the
         // volume under test.
-        let o = run_for(
-            Command::new(&fsx)
-                .args([
-                    "-v",
-                    "-N",
-                    &FSX_OPS.to_string(),
-                    "-S",
-                    &seed.to_string(),
-                    "-P",
-                ])
-                .arg(&work)
-                .arg("-f")
-                .arg(&config)
-                .arg(&file),
-            Duration::from_secs(900),
-        );
+        let o = run_for(&mut command, Duration::from_secs(900));
         let out = format!("{}{}", text(&o.stdout), text(&o.stderr));
         eprintln!(
-            "fsx seed {seed}: exit {:?} in {:?}; last line: {}",
+            "fsx {label}: exit {:?} in {:?}; last line: {}",
             o.status.code(),
             started.elapsed(),
             out.lines().last().unwrap_or("")
         );
-        report_daemon_memory(&env, seed, started.elapsed());
-        // `-v` logs one line per operation: the mmap operations really ran.
-        let count = |op: &str| {
-            out.lines()
-                .filter(|l| l.contains(&format!(" {op} ")))
-                .count()
-        };
-        let (mapread, mapwrite, truncate) =
-            (count("mapread"), count("mapwrite"), count("truncate"));
-        eprintln!("fsx seed {seed}: mapread {mapread}, mapwrite {mapwrite}, truncate {truncate}");
+        report_daemon_memory(&env, &label, started.elapsed());
+        if run.logs_operations {
+            // `-v` logs one line per operation: the mmap operations really ran.
+            let count = |op: &str| {
+                out.lines()
+                    .filter(|l| l.contains(&format!(" {op} ")))
+                    .count()
+            };
+            let (mapread, mapwrite, truncate) =
+                (count("mapread"), count("mapwrite"), count("truncate"));
+            eprintln!("fsx {label}: mapread {mapread}, mapwrite {mapwrite}, truncate {truncate}");
+            assert!(
+                mapread > 1000 && mapwrite > 1000 && truncate > 100,
+                "fsx did not exercise mmap/truncate as configured"
+            );
+        }
         assert!(
-            mapread > 1000 && mapwrite > 1000 && truncate > 100,
-            "fsx did not exercise mmap/truncate as configured"
-        );
-        assert!(
-            o.status.success() && out.contains("All operations completed A-OK!"),
-            "fsx -S {seed} -N {FSX_OPS} failed (artifacts in {}):\n{}",
+            o.status.success() && out.contains(run.ok_text),
+            "fsx {label} failed (artifacts in {}):\n{}",
             work.display(),
             out.lines().rev().take(25).collect::<Vec<_>>().join("\n")
         );
+        // Each run starts from an empty root: the files it names are its own
+        // (a run may not have made all of them).
+        for file in run.remove_after {
+            match fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    panic!("{}: {e}", file.display())
+                }
+                _ => {}
+            }
+        }
     }
 
     let o = env.eject(&mp);
@@ -163,11 +157,9 @@ fn fsx_with_mmap_on_a_mounted_volume() {
     env.assert_check_clean(&img);
     // The final fsx files survive a remount unchanged in size.
     env.mount_bg(&img, &mp, &[]);
-    for seed in FSX_SEEDS {
-        let len = fs::metadata(mp.join(format!("fsx-{seed}.dat")))
-            .unwrap()
-            .len();
-        assert!(len <= 1 << 20, "fsx-{seed}.dat has {len} bytes");
+    for file in &kept {
+        let len = fs::metadata(file).unwrap().len();
+        assert!(len <= 1 << 20, "{} has {len} bytes", file.display());
     }
     let o = env.eject(&mp);
     assert_eq!(o.status.code(), Some(0), "{o:?}");
@@ -217,10 +209,12 @@ fn this_repository_builds_and_tests_inside_the_volume() {
     if !enabled() {
         return;
     }
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap();
+    let source = os::plain_path(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap(),
+    );
     let env = Env::new();
     let img = env.image("selfbuild");
     let mp = env.mountpoint();
@@ -287,7 +281,7 @@ fn this_repository_builds_and_tests_inside_the_volume() {
         "cargo test in the volume: {tests}"
     );
     // The binary built inside the volume runs.
-    let built = target.join("debug/chonkfs");
+    let built = target.join(format!("debug/chonkfs{}", std::env::consts::EXE_SUFFIX));
     let v = run_for(
         Command::new(&built).arg("--version"),
         Duration::from_secs(60),

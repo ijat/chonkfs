@@ -26,12 +26,13 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 # The FUSE adapter and `rustix` are what the Unix `platform` files use; the
-# Windows file uses the one FFI crate.
+# Windows file uses the Dokany adapter and the Win32 crate.
 [target.'cfg(unix)'.dependencies]
 chonkfs-mount-fuse.workspace = true
 rustix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+chonkfs-mount-dokany.workspace = true
 chonkfs-win32.workspace = true
 winapi-util.workspace = true
 

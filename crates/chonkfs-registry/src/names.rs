@@ -1,17 +1,30 @@
 //! How an image's file name becomes a volume name and a default mount point.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::platform;
 
 /// The volume name of `image`: its file name without extension (lossy),
-/// `None` when that is empty. Also names the mount's log file.
+/// `None` when that is empty or is not one plain path component. The name
+/// becomes a path component (the App's `<folder>/<name>` mount point, the
+/// mount's log file), so a stem that walks, such as `..` from `...chonk` or
+/// `.` from `..chonk`, must never come back as a name.
 #[must_use]
 pub fn mount_name(image: &Path) -> Option<String> {
     image
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_one_plain_component(s))
+}
+
+/// Whether `name` is exactly one `Component::Normal` (not empty, `.`, `..`,
+/// a root, a prefix such as `C:`, or several components).
+fn is_one_plain_component(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(Component::Normal(part)), None) if part == name
+    )
 }
 
 /// Where `image` mounts when no mount point is given, for systems that have
@@ -47,6 +60,30 @@ mod tests {
         assert_eq!(mount_name(Path::new("")), None);
     }
 
+    #[test]
+    fn a_stem_that_walks_is_no_name() {
+        // `Path::file_stem` gives ".." for "...chonk" and "...", "." for "..chonk".
+        assert_eq!(Path::new("/a/...chonk").file_stem(), Some("..".as_ref()));
+        assert_eq!(Path::new("/a/...").file_stem(), Some("..".as_ref()));
+        assert_eq!(Path::new("/a/..chonk").file_stem(), Some(".".as_ref()));
+        assert_eq!(mount_name(Path::new("/a/...chonk")), None);
+        assert_eq!(mount_name(Path::new("/a/...")), None);
+        assert_eq!(mount_name(Path::new("/a/..chonk")), None);
+        assert_eq!(default_mountpoint(Path::new("/a/...chonk")), None);
+        assert_eq!(default_mountpoint(Path::new("/a/..chonk")), None);
+    }
+
+    #[test]
+    fn a_leading_dot_stem_is_still_a_name() {
+        // `Path::file_stem` keeps a lone leading dot: ".chonk" has no extension.
+        assert_eq!(
+            mount_name(Path::new("/a/.chonk")).as_deref(),
+            Some(".chonk")
+        );
+        assert_eq!(mount_name(Path::new("/a/.v.chonk")).as_deref(), Some(".v"));
+        assert_eq!(mount_name(Path::new("/a/v..chonk")).as_deref(), Some("v."));
+    }
+
     // only-on: macos: the only system with a place where volumes appear
     #[cfg(all(unix, not(target_os = "linux")))]
     #[test]
@@ -64,7 +101,7 @@ mod tests {
         assert_eq!(default_mountpoint(Path::new("/a/My Vol.chonk")), None);
     }
 
-    // only-on: windows: no mount point form is fixed before a mount layer exists (C5)
+    // only-on: windows: no default drive letter (M6 D4); the letter is always named
     #[cfg(windows)]
     #[test]
     fn windows_has_no_default_mount_point() {

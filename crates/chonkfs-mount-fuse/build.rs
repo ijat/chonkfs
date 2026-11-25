@@ -55,7 +55,7 @@ fn main() {
         if env::var("CHONKFS_REQUIRE_FUSE").is_ok_and(|v| v == "1") {
             eprintln!(
                 "error: CHONKFS_REQUIRE_FUSE=1 but chonkfs-mount-fuse has no Windows build; \
-                 the Windows mount is M6"
+                 the Windows mount is chonkfs-mount-dokany (CHONKFS_REQUIRE_DOKANY=1)"
             );
             std::process::exit(1);
         }

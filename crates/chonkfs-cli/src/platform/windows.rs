@@ -1,118 +1,162 @@
-//! Windows: no mount layer yet (the Windows mount is a later milestone), so
-//! the one serving backend is a placeholder that says so. Every other command
-//! works; what a mount would need (devices, quarantine, the way a serving
-//! process is told to stop) is answered here, in the way that will hold
-//! once there is a daemon to stop.
+//! Windows: the mount is served through Dokany 2 (`chonkfs-mount-dokany`),
+//! the one serving backend, and a mount point is a drive letter (M6 D4). What
+//! the commands ask of the OS is answered here: which letter is free and when
+//! a mount appears, how a serving process is told to stop (its named stop
+//! event) and what `--force` adds, how a background child is detached so it
+//! outlives the starting session, the quarantine of an image, and what import
+//! reads of the host.
 
-use std::ffi::OsStr;
-use std::fs::Metadata;
-use std::io;
-use std::os::windows::process::CommandExt;
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, Metadata};
+use std::io::{self, Read};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus};
-use std::sync::Arc;
+use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use chonkfs_core::Owner;
-use chonkfs_registry::entry::Entry;
-use chonkfs_vfs::{
-    FileKind, Filesystem, MountBackend, MountError, MountOptions, ServingBackend, Timestamp,
-    UnmountOutcome,
+use chonkfs_mount_dokany::DokanyBackend;
+use chonkfs_registry::entry::{self as registry, Entry};
+use chonkfs_vfs::{FileKind, MountBackend, ServingBackend, Timestamp, UnmountOutcome};
+use chonkfs_win32::{
+    DetachedChild, StopRequest, drive_letter_in_use, request_stop, spawn_with_own_handles,
+    supports_named_streams,
 };
-use chonkfs_win32::{StopRequest, request_stop};
 use winapi_util::{Handle, file::information};
 
-use super::{Identity, system_ts};
+use super::{Identity, motw, system_ts};
 
-/// The backend used when none is named: the placeholder.
-pub(crate) const DEFAULT_BACKEND: &str = "none";
+/// The backend used when none is named.
+pub(crate) const DEFAULT_BACKEND: &str = "dokany";
 
 /// Every backend, in the order `--help` lists them.
-pub(crate) const BACKENDS: &[MountBackend] = &[MountBackend::Serving(&NoBackend)];
+pub(crate) const BACKENDS: &[MountBackend] = &[MountBackend::Serving(&DokanyBackend)];
+
+/// The serving backend that ends mounts here: `chonkfs eject --force` removes
+/// the drive through it, since registry entries record no backend and Windows
+/// has one serving backend.
+pub(crate) fn serving_default() -> &'static dyn ServingBackend {
+    &DokanyBackend
+}
+
+/// The serving process has closed the image and removed its entry: only now
+/// may closing a foreground mount's console end the process (Windows ends it
+/// when the console handler returns, so the handler waits for this).
+pub(crate) fn finished_serving() {
+    chonkfs_mount_dokany::console_finished();
+}
 
 /// What `chonkfs mount --help` says about `fsync` (a sentence).
-pub(crate) const MOUNT_FSYNC_HELP: &str = "The Windows mount layer isn't built yet, so `mount` fails here; what `fsync` does will be documented with it.";
+pub(crate) const MOUNT_FSYNC_HELP: &str = "An application's `fsync` (`FlushFileBuffers`) commits at once, so a program that syncs often is as slow as a commit; `chonkfs eject` also commits, and with `--sync` every change commits before it returns.";
 
 /// Help of the mount point argument.
-pub(crate) const MOUNTPOINT_HELP: &str = "Where to mount (mounting isn't available on Windows yet)";
+pub(crate) const MOUNTPOINT_HELP: &str =
+    "A free drive letter such as X: (required; a folder or network path can't be a mount point)";
 
 /// Help of `--log-file`.
 pub(crate) const LOG_FILE_HELP: &str = "Log file of a background mount (default: <image name>.log in chonkfs's logs folder, %LOCALAPPDATA%\\chonkfs\\logs)";
 
 /// Help of `eject --force`.
-pub(crate) const EJECT_FORCE_HELP: &str =
-    "Has no effect on Windows yet (the Windows mount layer decides what forcing means)";
+pub(crate) const EJECT_FORCE_HELP: &str = "Also remove the drive through Dokany when the serving process can't be told to stop (it runs in another session). Files open on the volume lose access at every eject";
 
-/// Whether the system creates a missing mount point by itself: no.
-pub(crate) fn system_creates_mountpoint_in(_parent: &Path) -> bool {
-    false
-}
-
-/// What `eject` adds when a mount's daemon is gone.
+/// What `eject` adds when a mount's daemon is gone: Windows keeps listing a
+/// drive Dokany still holds.
 pub(crate) fn gone_mount_note(mountpoint: &Path) -> String {
+    let letter = mountpoint
+        .to_str()
+        .and_then(|m| m.chars().next())
+        .unwrap_or('X');
     format!(
-        "chonkfs has no Windows mount, so nothing is left mounted at {mp}",
-        mp = mountpoint.display()
+        "if Windows still lists {letter}:, remove it with `dokanctl /u {letter}:` from an \
+         administrator prompt (Dokany's own tool)"
     )
 }
 
-/// The placeholder serving backend (`--backend none`): present so `chonkfs
-/// mount` takes the real background start and fails in the serving child's
-/// first call, before anything is resolved or opened. The Windows mount layer
-/// replaces it.
-struct NoBackend;
+/// The mount point form the CLI takes: one drive letter (`X:`, `X:\`), checked
+/// from the text alone, before any path is resolved (M6 D4). A folder, a
+/// network path and a `\\?\` path are refused: only the letter form was
+/// stress-tested against Dokany, and nothing derived from user text may reach
+/// the mount options.
+pub(crate) fn mountpoint_form(mountpoint: &Path) -> Result<()> {
+    if registry::drive_root(mountpoint).is_some() {
+        return Ok(());
+    }
+    bail!(
+        "{} can't be a mount point on Windows: give a free drive letter such as X:",
+        mountpoint.display()
+    )
+}
 
-impl NoBackend {
-    fn unavailable() -> MountError {
-        MountError::Unavailable {
-            reason: "chonkfs has no Windows mount layer yet; create, import, check, info, \
-                     squeeze, scrub, upgrade and rollback work on images, and mounting will \
-                     come with the Windows mount layer"
-                .into(),
-        }
+/// The drive letter (upper case) of a normalized mount point `X:\`.
+fn letter_of(mountpoint: &Path) -> Option<u8> {
+    match mountpoint.to_str()?.as_bytes() {
+        [letter, b':', b'\\'] if letter.is_ascii_alphabetic() => Some(letter.to_ascii_uppercase()),
+        _ => None,
     }
 }
 
-impl ServingBackend for NoBackend {
-    fn name(&self) -> &'static str {
-        "none"
-    }
+/// What [`is_mounted`] watches: the drive letter being mounted.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MountWatch {
+    letter: u8,
+}
 
-    fn check_available(&self) -> Result<(), MountError> {
-        Err(Self::unavailable())
+/// Checks the mount point before mounting: it must be a free drive letter.
+/// Asked of the object manager alone (`GetLogicalDrives`), never of a file
+/// system, so a letter held by a dead or hung daemon can't block it (T3).
+pub(crate) fn check_mountpoint(mountpoint: &Path) -> Result<MountWatch> {
+    let Some(letter) = letter_of(mountpoint) else {
+        bail!(
+            "can't mount on {}: give a free drive letter such as X:",
+            mountpoint.display()
+        );
+    };
+    if drive_letter_in_use(letter) {
+        bail!(
+            "drive {}: is already in use; give a free drive letter",
+            char::from(letter)
+        );
     }
+    Ok(MountWatch { letter })
+}
 
-    fn serve(&self, _fs: Arc<dyn Filesystem>, _opts: &MountOptions) -> Result<(), MountError> {
-        Err(Self::unavailable())
-    }
-
-    fn request_unmount(&self) -> bool {
-        false
-    }
-
-    fn unmount(&self, _mountpoint: &Path, _force: bool) -> UnmountOutcome {
-        UnmountOutcome::Failed(Self::unavailable().to_string())
-    }
+/// Whether the letter is in use now, which is when Dokany has defined the
+/// drive. The mount point text isn't consulted (the letter was read once).
+pub(crate) fn is_mounted(_mountpoint: &Path, watch: &MountWatch) -> bool {
+    drive_letter_in_use(watch.letter)
 }
 
 /// Ends the mount `entry` records by asking its serving process to stop,
 /// through its named stop event (`chonkfs-win32`). Never terminates a
-/// process (T1), and calls no mount layer. `force` changes nothing yet.
-pub(crate) fn end_mount(entry: &Entry, _force: bool) -> UnmountOutcome {
+/// process (T1). Open files lose access at the stop whatever `force` says
+/// (D7), so there is no "busy". With `force`, a process that can't be reached
+/// (another session) is not the end of it: the drive is removed through
+/// Dokany from here, and the daemon, seeing its volume removed, closes the
+/// image cleanly.
+pub(crate) fn end_mount(entry: &Entry, force: bool) -> UnmountOutcome {
     let Ok(pid) = u32::try_from(entry.pid) else {
         return UnmountOutcome::Failed(format!("the registered pid {} is not valid", entry.pid));
     };
-    match request_stop(pid) {
-        Ok(StopRequest::Sent) => UnmountOutcome::Done,
-        Ok(StopRequest::NoListener) => UnmountOutcome::Failed(format!(
+    let mountpoint = &entry.mountpoint;
+    let unreached = match request_stop(pid) {
+        Ok(StopRequest::Sent) => return UnmountOutcome::Done,
+        Ok(StopRequest::NoListener) => format!(
             "the process serving {} (pid {pid}) can't be reached from this session",
-            entry.mountpoint.display()
-        )),
-        Err(e) => UnmountOutcome::Failed(format!(
+            mountpoint.display()
+        ),
+        Err(e) => format!(
             "can't ask the process serving {} (pid {pid}) to stop: {e}",
-            entry.mountpoint.display()
+            mountpoint.display()
+        ),
+    };
+    if !force {
+        return UnmountOutcome::Failed(unreached);
+    }
+    match serving_default().unmount(mountpoint, true) {
+        UnmountOutcome::Failed(why) => UnmountOutcome::Failed(format!(
+            "{unreached}, and removing the drive through Dokany failed: {why}"
         )),
+        other => other,
     }
 }
 
@@ -121,15 +165,61 @@ pub(crate) fn end_mount(entry: &Entry, _force: bool) -> UnmountOutcome {
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 /// `CREATE_NEW_PROCESS_GROUP`: the child is not in the starter's group.
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+/// `CREATE_BREAKAWAY_FROM_JOB`: the child leaves the starter's job object, so
+/// it is not ended when the job is (an SSH session's end closes its job and
+/// ends everything in it: an unplanned kill of a serving process).
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+/// `ERROR_ACCESS_DENIED`: what a spawn with `CREATE_BREAKAWAY_FROM_JOB` fails
+/// with when the starter's job forbids breakaway.
+const ERROR_ACCESS_DENIED: i32 = 5;
 
-/// Prepares the serving child of a background mount before it is spawned:
-/// no console and its own process group, the analogue of a new session.
-pub(crate) fn detach(cmd: &mut Command) {
-    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+/// What the parent tells the user when the child could not leave the job.
+const NO_BREAKAWAY: &str = "this session's job object forbids leaving it, so the mount ends when \
+     this session ends (or when the job does)";
+
+/// The serving child of a background mount, as the starter sees it.
+pub(crate) type Detached = DetachedChild;
+
+/// Starts the serving child of a background mount, detached: no console, its
+/// own process group, and out of the starter's job so that it outlives the
+/// session (D8). A job that forbids breakaway (`ERROR_ACCESS_DENIED` from the
+/// spawn, and only that) gets a second spawn without the flag, and the
+/// returned warning says the mount then ends with the session.
+///
+/// The child gets exactly three handles: stdin from `NUL`, stdout into a pipe
+/// the starter reads (`READY` or `ERROR: ...`), stderr into `log`. It does not
+/// inherit anything else the starter holds. Handle inheritance of a plain
+/// spawn would hand it every inheritable handle, and a caller that captured
+/// this process's output (an SSH session, a script, a test, an app) would see
+/// that output stay open until the mount ends, as if `mount` hung (F1 of M6
+/// step 8). Only `cmd`'s program and arguments are used; the signature is
+/// Unix's, which sets the standard handles on `cmd`.
+pub(crate) fn spawn_detached(
+    cmd: &mut Command,
+    log: File,
+) -> io::Result<(Detached, Option<String>)> {
+    let program = Path::new(cmd.get_program());
+    let args: Vec<OsString> = cmd.get_args().map(OsStr::to_owned).collect();
+    let (child, breakaway) =
+        spawn_with_fallback(|flags| spawn_with_own_handles(program, &args, &log, flags))?;
+    Ok((child, (!breakaway).then(|| NO_BREAKAWAY.to_owned())))
+}
+
+/// Spawns with the breakaway flag; on `ERROR_ACCESS_DENIED` and nothing else,
+/// again without it. Returns the child and whether it broke away.
+fn spawn_with_fallback<T>(mut spawn: impl FnMut(u32) -> io::Result<T>) -> io::Result<(T, bool)> {
+    let base = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    match spawn(base | CREATE_BREAKAWAY_FROM_JOB) {
+        Ok(child) => Ok((child, true)),
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+            spawn(base).map(|child| (child, false))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Detaches the serving child from inside the child: nothing to do, the
-/// spawn flags did it ([`detach`]).
+/// spawn flags did it ([`spawn_detached`]).
 pub(crate) fn detach_self() -> Result<(), String> {
     Ok(())
 }
@@ -137,8 +227,8 @@ pub(crate) fn detach_self() -> Result<(), String> {
 /// Asks a child that never became ready to end: sets its stop event, if it
 /// has made one. Never terminates it (T1); a child with no event is left
 /// alone.
-pub(crate) fn ask_child_to_stop(child: &Child) {
-    let _ = request_stop(child.id());
+pub(crate) fn ask_child_to_stop(pid: u32) {
+    let _ = request_stop(pid);
 }
 
 /// A supervised child gets no grace: Windows has no SIGTERM for a child
@@ -152,18 +242,66 @@ pub(crate) fn volume_owner() -> Owner {
     Owner { uid: 0, gid: 0 }
 }
 
-/// Windows has no quarantine attribute chonkfs reads: never quarantined.
-pub(crate) fn quarantine_of(_image: &Path, _attribute: &str) -> Result<Option<Vec<u8>>> {
-    Ok(None)
+/// Refuses an image whose `Zone.Identifier` stream (Mark-of-the-Web) isn't
+/// plainly local, intranet or trusted (M6 D9), before anything opens it.
+/// Windows has no quarantine attribute to hand on, so an allowed image
+/// returns `None`.
+///
+/// No stream is the usual case and mounts. Anything else but a clean zone 0, 1
+/// or 2 refuses, including a stream that can't be read: chonkfs can't tell
+/// what Windows would make of it, so any doubt fails closed. The one read
+/// error that is no mark is a volume without named streams (FAT, exFAT; Q39),
+/// which can't hold one ([`unreadable_mark`]). Only `mount` and
+/// `import` call this; `check`, `info` and the rest don't.
+pub(crate) fn quarantine_of(image: &Path, _attribute: &str) -> Result<Option<Vec<u8>>> {
+    let mut stream = image.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    let file = match File::open(&stream) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return unreadable_mark(image, &e, supports_named_streams),
+    };
+    let mut bytes = Vec::new();
+    // One byte past the cap tells the verdict the stream is too long.
+    if let Err(e) = file
+        .take(motw::MAX_STREAM_LEN as u64 + 1)
+        .read_to_end(&mut bytes)
+    {
+        bail!(
+            "can't read the Mark-of-the-Web of {}, so it isn't mounted or imported into: {e}. {UNBLOCK}",
+            image.display()
+        );
+    }
+    match motw::zone_verdict(&bytes) {
+        Ok(motw::Allowed) => Ok(None),
+        Err(refusal) => bail!(
+            "{} carries a Mark-of-the-Web from the Internet or one chonkfs can't read as local ({refusal}), so it isn't mounted or imported into. {UNBLOCK}",
+            image.display()
+        ),
+    }
 }
 
-/// A mount point's device: there are no mount points on Windows yet.
-pub(crate) fn device(_meta: &Metadata) -> io::Result<u64> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "mount points are not supported on Windows yet",
-    ))
+/// What a stream that can't be opened (an error other than not-found) means
+/// for `image`: on a volume without named streams (FAT, exFAT) there can be no
+/// mark, so the image is unmarked; on one with them, or when that can't be
+/// told, the image is refused (fail closed). `streams` answers whether the
+/// volume under a path holds named streams (a seam for the tests).
+fn unreadable_mark(
+    image: &Path,
+    error: &io::Error,
+    streams: impl FnOnce(&Path) -> io::Result<bool>,
+) -> Result<Option<Vec<u8>>> {
+    if matches!(streams(image), Ok(false)) {
+        return Ok(None);
+    }
+    bail!(
+        "can't read the Mark-of-the-Web of {}, so it isn't mounted or imported into: {error}. {UNBLOCK}",
+        image.display()
+    )
 }
+
+/// How to clear a Mark-of-the-Web, once the image is trusted.
+const UNBLOCK: &str = "If you trust the image, run `Unblock-File <image>` in PowerShell (or untick Unblock in its Properties) and try again";
 
 /// What import says of a symlink or a junction: both are skipped, never
 /// followed (their targets are drive paths that mean nothing in a POSIX
@@ -305,29 +443,162 @@ mod tests {
     }
 
     #[test]
-    fn the_placeholder_is_unavailable_before_anything_else() {
-        let err = NoBackend.check_available().unwrap_err();
-        assert!(
-            matches!(&err, MountError::Unavailable { reason } if reason.contains("no Windows mount layer yet")),
-            "{err}"
-        );
-        assert!(!NoBackend.request_unmount());
-        assert!(matches!(
-            NoBackend.unmount(Path::new("X:"), false),
-            UnmountOutcome::Failed(_)
-        ));
-    }
-
-    #[test]
-    fn the_only_backend_is_the_default_and_a_serving_one() {
+    fn dokany_is_the_default_and_the_only_serving_backend() {
         let names: Vec<_> = BACKENDS.iter().map(MountBackend::name).collect();
         assert_eq!(names, [DEFAULT_BACKEND]);
+        assert_eq!(DEFAULT_BACKEND, "dokany");
         assert!(matches!(BACKENDS[0], MountBackend::Serving(_)));
+        assert_eq!(serving_default().name(), DEFAULT_BACKEND);
     }
 
     #[test]
-    fn nothing_creates_mount_points() {
-        assert!(!system_creates_mountpoint_in(Path::new("C:\\")));
+    fn only_a_drive_letter_is_a_mount_point_form() {
+        for ok in ["X:", "x:", "X:\\", "x:/", "C:"] {
+            assert!(mountpoint_form(Path::new(ok)).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "X",
+            "X:\\dir",
+            "C:\\Users\\me\\mnt",
+            "mnt",
+            ".\\X:",
+            "\\\\server\\share",
+            "\\\\server\\share\\x",
+            "\\\\?\\X:\\",
+            "\\\\?\\C:\\dir",
+            "\\\\.\\X:",
+            "XY:",
+        ] {
+            let err = mountpoint_form(Path::new(bad)).unwrap_err().to_string();
+            assert!(err.contains("free drive letter such as X:"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_letter_is_read_from_the_normalized_root_only() {
+        assert_eq!(letter_of(Path::new("X:\\")), Some(b'X'));
+        assert_eq!(letter_of(Path::new("x:\\")), Some(b'X'));
+        for bad in ["X:", "X:\\a", "XY:\\", "1:\\", "C:\\Users"] {
+            assert_eq!(letter_of(Path::new(bad)), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_system_drive_is_never_a_free_mount_point() {
+        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let root = format!("{}\\", system.to_ascii_uppercase());
+        let err = check_mountpoint(Path::new(&root)).unwrap_err().to_string();
+        assert!(err.contains("already in use"), "{err}");
+        let err = check_mountpoint(Path::new("C:\\dir"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("free drive letter"), "{err}");
+    }
+
+    #[test]
+    fn a_free_letter_is_watched_until_it_is_in_use() {
+        // Z: is free on a test machine; if not, the check says so and there is nothing to watch.
+        let free = (b'D'..=b'Z')
+            .rev()
+            .find(|l| !drive_letter_in_use(*l))
+            .expect("some letter is free");
+        let root = format!("{}:\\", char::from(free));
+        let watch = check_mountpoint(Path::new(&root)).unwrap();
+        assert!(!is_mounted(Path::new(&root), &watch));
+        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let in_use = MountWatch {
+            letter: system.as_bytes()[0].to_ascii_uppercase(),
+        };
+        assert!(is_mounted(Path::new(&root), &in_use));
+    }
+
+    #[test]
+    fn the_gone_note_names_the_letter_and_dokanctl() {
+        let note = gone_mount_note(Path::new("X:\\"));
+        assert!(note.contains("dokanctl /u X:"), "{note}");
+        assert!(note.contains("still lists X:"), "{note}");
+    }
+
+    #[test]
+    fn breakaway_is_tried_first_and_given_up_only_on_access_denied() {
+        let wanted = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB;
+        // Allowed: one spawn, with the flag.
+        let mut flags = Vec::new();
+        let (child, broke_away) = spawn_with_fallback(|f| {
+            flags.push(f);
+            Ok("child")
+        })
+        .unwrap();
+        assert_eq!((child, broke_away, flags), ("child", true, vec![wanted]));
+        // Refused with ERROR_ACCESS_DENIED: a second spawn without the flag.
+        let mut flags = Vec::new();
+        let (_, broke_away) = spawn_with_fallback(|f| {
+            flags.push(f);
+            if f & CREATE_BREAKAWAY_FROM_JOB != 0 {
+                Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert!(!broke_away);
+        assert_eq!(
+            flags,
+            vec![wanted, DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP]
+        );
+        // Any other error is reported as it is, with no second spawn.
+        let mut tries = 0;
+        let err = spawn_with_fallback::<()>(|_| {
+            tries += 1;
+            Err(io::Error::from_raw_os_error(2))
+        })
+        .unwrap_err();
+        assert_eq!((tries, err.raw_os_error()), (1, Some(2)));
+        // A refusal of the second spawn is reported too.
+        let err =
+            spawn_with_fallback::<()>(|_| Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED)))
+                .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_ACCESS_DENIED));
+    }
+
+    #[test]
+    fn the_warning_says_the_mount_ends_with_the_session() {
+        assert!(
+            NO_BREAKAWAY.contains("ends when this session ends"),
+            "{NO_BREAKAWAY}"
+        );
+        assert!(!NO_BREAKAWAY.contains('\n'));
+    }
+
+    #[test]
+    fn an_unreadable_mark_is_no_mark_only_on_a_volume_that_holds_no_streams() {
+        let image = Path::new("X:\\a.chonk");
+        let error = io::Error::from_raw_os_error(123);
+        // A volume without named streams (FAT, exFAT) can't carry a mark.
+        assert!(matches!(
+            unreadable_mark(image, &error, |_| Ok(false)),
+            Ok(None)
+        ));
+        // One with streams, or one that can't be asked: refused.
+        for answer in [Ok(true), Err(io::Error::from_raw_os_error(5))] {
+            let refused = unreadable_mark(image, &error, |_| answer).unwrap_err();
+            let said = refused.to_string();
+            assert!(said.contains("can't read the Mark-of-the-Web"), "{said}");
+            assert!(said.contains("Unblock-File"), "{said}");
+        }
+    }
+
+    #[test]
+    fn the_seam_is_given_the_image_path() {
+        let image = Path::new("X:\\a.chonk");
+        let error = io::Error::from_raw_os_error(123);
+        let mut seen = None;
+        let _ = unreadable_mark(image, &error, |p| {
+            seen = Some(p.to_owned());
+            Ok(false)
+        });
+        assert_eq!(seen.as_deref(), Some(image));
     }
 
     #[test]
