@@ -11,12 +11,25 @@ repository.workspace = true
 chonkfs-vfs.workspace = true
 tracing.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+chonkfs-win32.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+
 [dev-dependencies]
 chonkfs-core = { workspace = true, features = ["testing"] }
 proptest.workspace = true
 
+[target.'cfg(windows)'.dev-dependencies]
+chonkfs-format.workspace = true
+chonkfs-meta.workspace = true
+chonkfs-store.workspace = true
+tempfile.workspace = true
+tracing-subscriber.workspace = true
+
 # Not `workspace = true`: the workspace forbids `unsafe`, and the Dokany glue
-# (a later step) is one of the two places allowed to use it, like
+# (`ffi`, `glue`, `session`) is one of the places allowed to use it, like
 # chonkfs-mount-fuse. The `mapping` module forbids it again for itself.
 [lints.rust]
 missing_docs = "warn"
