@@ -1218,8 +1218,6 @@ mod tests {
         assert_eq!(store.host_space().unwrap(), None);
     }
 
-    // only-on: unix: Windows has no host-space query yet (the next test pins that)
-    #[cfg(unix)]
     #[test]
     fn file_backing_reports_host_space() {
         let dir = tempfile::tempdir().unwrap();
@@ -1232,16 +1230,6 @@ mod tests {
             space.avail <= space.free && space.free <= space.total,
             "{space:?}"
         );
-    }
-
-    // only-on: windows: the Unix counterpart asks fstatvfs; Windows reports no host space
-    #[cfg(windows)]
-    #[test]
-    fn file_backing_reports_no_host_space_on_windows() {
-        let dir = tempfile::tempdir().unwrap();
-        let backing = FileBacking::create(&dir.path().join("a.chonk")).unwrap();
-        let store = Store::create(backing, CreateOptions::default()).unwrap();
-        assert_eq!(store.host_space().unwrap(), None);
     }
 
     #[test]

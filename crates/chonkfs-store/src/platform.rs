@@ -99,9 +99,16 @@ pub(crate) fn host_space(file: &File) -> io::Result<Option<HostSpace>> {
     }))
 }
 
-/// No host-space query on Windows yet: callers treat `None` as "unknown", the
-/// same as for a simulated disk.
+/// Free space on the volume holding `file`, from `GetDiskFreeSpaceExW`
+/// (`chonkfs-win32`). A drive Dokany serves reports it as its own free space,
+/// and Explorer refuses a copy that doesn't fit, so "unknown" would read as a
+/// full disk.
 #[cfg(windows)]
-pub(crate) fn host_space(_file: &File) -> io::Result<Option<HostSpace>> {
-    Ok(None)
+pub(crate) fn host_space(file: &File) -> io::Result<Option<HostSpace>> {
+    let space = chonkfs_win32::space_of_file(file)?;
+    Ok(Some(HostSpace {
+        total: space.total,
+        free: space.free,
+        avail: space.avail,
+    }))
 }
