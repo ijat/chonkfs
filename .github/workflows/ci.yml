@@ -11,21 +11,25 @@ env:
 jobs:
   # These runners have no macFUSE and no libfuse3 headers of version 3.17 or
   # newer, so they build and test the stub adapter: everything except the
-  # mount layer. `linux-fuse` below builds the real one.
+  # mount layer. The Windows runner builds without any mount layer (there is
+  # none yet). `linux-fuse` below builds the real adapter.
   check:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
+      # Windows runners convert line endings at checkout by default; the
+      # fixtures and sources are LF.
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       # Installs the toolchain pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo test --workspace --no-fail-fast
       # A failed flush once panicked in release builds only (DECISIONS.md, "A
       # failed flush keeps its dirty pages"), and release is what ships.
       - run: cargo test --release -p chonkfs-core --test crash_squeeze
