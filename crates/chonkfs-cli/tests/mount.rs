@@ -1,11 +1,14 @@
-//! `chonkfs mount` / `chonkfs eject` against real mounts (macFUSE, FSKit).
+//! `chonkfs mount` / `chonkfs eject` against real mounts (macFUSE, FSKit,
+//! libfuse3, Dokany).
 //!
 //! Gated: `#[ignore]` and `CHONKFS_MOUNT_TESTS=1`; run with
 //! `cargo test -p chonkfs-cli --test mount -- --ignored --test-threads=1`.
-//! Safety rules are in `common/mod.rs`.
+//! Safety rules are in `common/mod.rs`. On Windows (M6 step 7) a mount point
+//! is a drive letter, `eject` never reports busy (D7), and the image's
+//! headers can't be read while a daemon serves it (the lock is mandatory),
+//! so `common::commit_marker` stands in; the tests that need a Unix call carry
+//! their own `cfg` and an `only-on:` line.
 
-// only-on: macos, linux: needs a mount; the Windows mount is M6
-#![cfg(any(target_vendor = "apple", target_os = "linux"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
@@ -13,6 +16,7 @@ mod common;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -21,9 +25,8 @@ use chonkfs_store::FileBacking;
 use common::unique_name;
 #[cfg(target_os = "linux")]
 use common::wait_child;
-use common::{
-    BOUND, Env, POLL, enabled, header_sequence, os, run_bounded, text, try_header_sequence, within,
-};
+use common::{BOUND, Env, POLL, commit_marker, enabled, os, text, try_commit_marker, within};
+#[cfg(unix)]
 use rustix::process::{Pid, Signal, kill_process};
 
 fn pattern(len: usize, seed: usize) -> Vec<u8> {
@@ -38,14 +41,9 @@ fn read_file(path: PathBuf) -> Vec<u8> {
     within("read", move || fs::read(&path)).unwrap()
 }
 
+#[cfg(unix)]
 fn sigterm(pid: u32) {
     kill_process(Pid::from_raw(pid as i32).unwrap(), Signal::TERM).unwrap();
-}
-
-/// Whether any process's command line mentions `needle` (bounded `pgrep`).
-fn process_mentions(needle: &Path) -> bool {
-    let o = run_bounded(Command::new("/usr/bin/pgrep").arg("-f").arg(needle));
-    o.status.success()
 }
 
 #[test]
@@ -95,15 +93,7 @@ fn background_mount_round_trip_survives_remount() {
     // The data went into the image, not into the directory underneath.
     let check = text(&env.check(&img).stdout);
     assert!(check.contains("2 files, 2 directories"), "{check}");
-    assert!(
-        within("list", {
-            let mp = mp.clone();
-            move || fs::read_dir(mp).map(|d| d.count())
-        })
-        .unwrap()
-            == 0,
-        "unmounted mount point is empty"
-    );
+    os::assert_unmounted(&mp);
 
     env.mount_bg(&img, &mp, &[]);
     assert_eq!(read_file(mp.join("a.txt")), b"hello");
@@ -140,6 +130,8 @@ fn foreground_mount_serves_until_ejected() {
     env.assert_check_clean(&img);
 }
 
+// only-on: macos, linux: SIGTERM; a Windows daemon ends through its stop event (windows.rs), and a foreground one also on Ctrl-C
+#[cfg(unix)]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn sigterm_to_a_foreground_daemon_closes_cleanly() {
@@ -210,7 +202,7 @@ fn a_locked_image_fails_cleanly_and_leaves_no_process() {
     );
     assert!(text(&o.stdout).is_empty(), "{o:?}");
     assert!(
-        !process_mentions(&mp),
+        !os::process_mentions(&mp),
         "no mount process may be left behind"
     );
 
@@ -248,7 +240,7 @@ fn a_crafted_image_is_refused_before_any_mount_session() {
     ] {
         let (img, bytes) = env.parked_image(name);
         let mp = env.mountpoint();
-        let unique = mp.file_name().unwrap().to_string_lossy().into_owned();
+        let unique = os::mount_needle(&mp);
         for foreground in [false, true] {
             let mut args = vec![Path::new("mount")];
             if foreground {
@@ -264,12 +256,14 @@ fn a_crafted_image_is_refused_before_any_mount_session() {
                 "{shown}"
             );
             assert!(text(&o.stdout).is_empty(), "{shown}");
-            assert!(!process_mentions(&mp), "no mount process left: {shown}");
+            assert!(!os::process_mentions(&mp), "no mount process left: {shown}");
             assert!(
                 !os::mount_table_mentions(&unique),
                 "mounted anyway: {shown}"
             );
             assert!(env.registry_entries().is_empty(), "{shown}");
+            // only-on: macos, linux: a mount point is a directory there; a Windows one is a drive letter, which the mount table check above covers
+            #[cfg(unix)]
             assert_eq!(
                 fs::read_dir(&mp).unwrap().count(),
                 0,
@@ -326,16 +320,36 @@ fn eject_with_an_open_file_is_busy_until_it_is_closed() {
     })
     .unwrap();
 
-    let o = env.eject(&mp);
-    assert_eq!(o.status.code(), Some(1), "{o:?}");
-    assert!(text(&o.stderr).contains("busy"), "{o:?}");
-    assert!(!text(&o.stderr).contains("diskutil"), "{o:?}");
-    assert_eq!(env.registry_entries().len(), 1, "still mounted");
+    if os::EJECT_REFUSES_BUSY {
+        let o = env.eject(&mp);
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        assert!(text(&o.stderr).contains("busy"), "{o:?}");
+        assert!(!text(&o.stderr).contains("diskutil"), "{o:?}");
+        assert_eq!(env.registry_entries().len(), 1, "still mounted");
 
-    within("close", move || drop(held));
-    let o = env.eject(&mp);
-    assert_eq!(o.status.code(), Some(0), "{o:?}");
-    env.assert_check_clean(&img);
+        within("close", move || drop(held));
+        let o = env.eject(&mp);
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        env.assert_check_clean(&img);
+    } else {
+        // Windows never reports busy (D7): the stop ends the volume at once
+        // (r6 K5), the holder's next call fails, and what it wrote before
+        // the eject is in the image.
+        let mut held = held;
+        let o = env.eject(&mp);
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        assert!(env.registry_entries().is_empty());
+        let after = within("write after the eject", move || {
+            let r = held.write_all(b"more");
+            drop(held);
+            r
+        });
+        assert!(after.is_err(), "the holder's next write still worked");
+        env.assert_check_clean(&img);
+        env.mount_bg(&img, &mp, &["--readonly"]);
+        assert_eq!(read_file(mp.join("held.txt")), b"held");
+        assert_eq!(env.eject(&mp).status.code(), Some(0));
+    }
 }
 
 // only-on: linux: the busy grace is Linux eject's (F7: a desktop's gvfsd-trash walks new mounts); macOS reports busy at once
@@ -388,21 +402,13 @@ fn read_only_mount_rejects_writes_and_leaves_the_image_identical() {
     assert_eq!(read_file(mp.join("r.txt")), b"read me");
     let target = mp.join("new.txt");
     let err = within("write", move || fs::write(target, b"no")).unwrap_err();
-    assert_eq!(
-        err.raw_os_error(),
-        Some(rustix::io::Errno::ROFS.raw_os_error()),
-        "{err}"
-    );
+    os::assert_read_only_error(&err);
     let target = mp.join("r.txt");
     let err = within("append", move || {
         fs::OpenOptions::new().append(true).open(target).map(drop)
     })
     .unwrap_err();
-    assert_eq!(
-        err.raw_os_error(),
-        Some(rustix::io::Errno::ROFS.raw_os_error()),
-        "{err}"
-    );
+    os::assert_read_only_error(&err);
 
     let o = env.eject(&mp);
     assert_eq!(o.status.code(), Some(0), "{o:?}");
@@ -471,11 +477,11 @@ fn a_write_is_committed_within_the_settle_window() {
     let mp = env.mountpoint();
     // Default schedule: settle 1 s, interval 5 s.
     env.mount_bg(&img, &mp, &[]);
-    let base = header_sequence(&img);
+    let base = commit_marker(&img);
     write_file(mp.join("w.txt"), pattern(10_000, 3));
     let written = Instant::now();
     let limit = Duration::from_secs(1) + Duration::from_secs(2);
-    while header_sequence(&img) <= base {
+    while commit_marker(&img) <= base {
         assert!(
             written.elapsed() <= limit,
             "no commit within {limit:?} of the last write"
@@ -505,10 +511,10 @@ fn sync_mount_commits_before_the_write_returns() {
             "--commit-interval-ms=600000",
         ],
     );
-    let base = header_sequence(&img);
+    let base = commit_marker(&img);
     write_file(mp.join("s.txt"), pattern(5_000, 4));
     assert!(
-        header_sequence(&img) > base,
+        commit_marker(&img) > base,
         "--sync write returned before a commit"
     );
     let o = env.eject(&mp);
@@ -677,11 +683,8 @@ fn create_files_with(img: &Path, files: &[(&str, &[u8])]) -> Vec<u64> {
     use chonkfs_vfs::{Ctx, Filesystem, Ino, OpenFlags};
 
     let vol = chonkfs_core::Volume::open(open_meta(img), Default::default()).unwrap();
-    let ctx = Ctx {
-        uid: rustix::process::getuid().as_raw(),
-        gid: rustix::process::getgid().as_raw(),
-        pid: 0,
-    };
+    let (uid, gid) = os::expected_owner();
+    let ctx = Ctx { uid, gid, pid: 0 };
     let flags = OpenFlags {
         read: true,
         write: true,
@@ -839,17 +842,8 @@ fn a_stale_entry_is_reported_and_blocks_its_mount_point() {
     let env = Env::new();
     let img = env.image("stale");
     let mp = env.mountpoint();
-    let mut child = Command::new("/usr/bin/true").spawn().unwrap();
-    let dead_pid = child.id();
-    child.wait().unwrap();
-
-    let canon = |p: &Path| {
-        p.parent()
-            .unwrap()
-            .canonicalize()
-            .unwrap()
-            .join(p.file_name().unwrap())
-    };
+    let dead_pid = os::exited_pid();
+    let canon = |p: &Path| chonkfs_registry::entry::normalize(p).unwrap();
     let entry = env.registry_dir().join("stale-1.mount");
     let write_entry_for = |pid: u32| {
         fs::create_dir_all(env.registry_dir()).unwrap();
@@ -868,13 +862,14 @@ fn a_stale_entry_is_reported_and_blocks_its_mount_point() {
     // Alive needs both a live pid and a held entry lock (D22, F1): a live
     // pid (this test) with a free lock is gone, and so is a dead pid while
     // something else holds the lock.
-    for (pid, hold_lock) in [(std::process::id(), false), (dead_pid, true)] {
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut cases = vec![(std::process::id(), false)];
+    // only-on: macos, linux: Windows reads liveness from the held sidecar lock alone (registry D2), which only a live process can hold; a dead pid with a held lock can't be told apart from a live daemon there
+    #[cfg(unix)]
+    cases.push((dead_pid, true));
+    for (pid, hold_lock) in cases {
         write_entry_for(pid);
-        let lock = hold_lock.then(|| {
-            let f = File::open(&entry).unwrap();
-            f.try_lock().unwrap();
-            f
-        });
+        let lock = hold_lock.then(|| os::hold_alive(&entry));
         let o = env.eject(&mp);
         drop(lock);
         assert_eq!(
@@ -903,7 +898,7 @@ fn a_stale_entry_is_reported_and_blocks_its_mount_point() {
     assert_eq!(o.status.code(), Some(2), "{o:?}");
     assert!(text(&o.stderr).contains("ended abnormally"), "{o:?}");
     assert!(entry.exists(), "stale entries aren't cleaned silently");
-    assert!(!process_mentions(&mp));
+    assert!(!os::process_mentions(&mp));
     env.assert_check_clean(&img);
 
     // No entry at all.
@@ -943,11 +938,7 @@ fn mount_rollback_serves_the_older_tree_read_only() {
     assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
     let target = mp.join("created.txt");
     let err = within("write", move || fs::write(target, b"no")).unwrap_err();
-    assert_eq!(
-        err.raw_os_error(),
-        Some(rustix::io::Errno::ROFS.raw_os_error()),
-        "{err}"
-    );
+    os::assert_read_only_error(&err);
 
     let o = env.chonkfs(&[Path::new("status"), &mp]);
     assert_eq!(o.status.code(), Some(0), "{o:?}");
@@ -995,7 +986,7 @@ fn mount_rollback_with_sync_exits_2_and_mounts_nothing() {
     create_files(&img, &["a.txt"]);
     let before = fs::read(&img).unwrap();
     let mp = env.mountpoint();
-    let unique = mp.file_name().unwrap().to_string_lossy().into_owned();
+    let unique = os::mount_needle(&mp);
     let o = env.chonkfs(&[
         Path::new("mount"),
         Path::new("--rollback=1"),
@@ -1006,7 +997,7 @@ fn mount_rollback_with_sync_exits_2_and_mounts_nothing() {
     assert_eq!(o.status.code(), Some(2), "{o:?}");
     assert!(text(&o.stderr).contains("cannot be used with"), "{o:?}");
     assert!(text(&o.stdout).is_empty(), "{o:?}");
-    assert!(!process_mentions(&mp), "no mount process may be left");
+    assert!(!os::process_mentions(&mp), "no mount process may be left");
     assert!(!os::mount_table_mentions(&unique), "mounted anyway");
     assert!(env.registry_entries().is_empty());
     assert_eq!(fs::read(&img).unwrap(), before, "image untouched");
@@ -1073,7 +1064,7 @@ fn sequence_passes(img: &Path, above: u64, limit: Duration) -> bool {
     let start = Instant::now();
     loop {
         // A torn read (a slot being rewritten) just means "look again".
-        if try_header_sequence(img).is_some_and(|s| s > above) {
+        if try_commit_marker(img).is_some_and(|s| s > above) {
             return true;
         }
         if start.elapsed() > limit {
@@ -1111,7 +1102,7 @@ fn background_squeeze_packs_an_idle_volume_and_keeps_every_byte() {
     while copied.elapsed() < Duration::from_secs(1) {
         std::thread::sleep(POLL);
     }
-    let after_copy = header_sequence(&img);
+    let after_copy = commit_marker(&img);
     assert!(
         sequence_passes(&img, after_copy, Duration::from_secs(60)),
         "no squeeze commit within 60 s of idling (sequence stayed {after_copy})"
@@ -1152,7 +1143,7 @@ fn an_untouched_mount_goes_idle_enough_for_background_squeeze() {
     let profile_arg = format!("--profile={}", profile.display());
     env.mount_bg(&img, &mp, &["--squeeze-cold-ms=0", &profile_arg]);
     let mounted = Instant::now();
-    let base = header_sequence(&img);
+    let base = commit_marker(&img);
     let window = Duration::from_secs(60);
     let squeezed = sequence_passes(&img, base, window);
     let at = mounted.elapsed();

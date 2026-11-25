@@ -1059,10 +1059,9 @@ fn squeeze_works_on_an_image_that_was_not_closed_cleanly() {
 /// `mount` reads the image first, so an image it can't serve is refused
 /// without a write (here: metadata but no file system, closed or crashed).
 /// Nothing is mounted: the refusal comes before any mount point is touched.
-/// Skipped in a stub build (no libfuse3): `mount` then exits before it opens
-/// the image, so the test could not tell a refusal from a missing backend.
-// only-on: macos, linux: the refusal needs a mount layer to get past `check_available`; Windows has none until M6 (windows.rs pins what it does instead)
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+/// Skipped in a stub build (no libfuse3, no Dokany headers): `mount` then
+/// exits before it opens the image, so the test could not tell a refusal from
+/// a missing backend.
 #[test]
 fn mount_refuses_an_image_without_a_file_system_without_writing_to_it() {
     use std::sync::Arc;
@@ -1077,17 +1076,20 @@ fn mount_refuses_an_image_without_a_file_system_without_writing_to_it() {
 
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let mountpoint = dir.path().join("mnt");
     std::fs::create_dir(&home).unwrap();
-    std::fs::create_dir(&mountpoint).unwrap();
+    let mountpoint = common::os::mountpoint_in(dir.path());
     let img = dir.path().join("nofs.chonk");
     let crashed = img.with_extension("crashed");
-    let store = Store::create(create_backing(&img), CreateOptions::default()).unwrap();
+    // The copy is read through the backing that holds the image: a second
+    // handle can't read it on Windows (the lock is mandatory).
+    let holder = Arc::new(create_backing(&img));
+    let store = Store::create(Arc::clone(&holder), CreateOptions::default()).unwrap();
     let meta = Meta::create(Arc::new(store)).unwrap();
     meta.commit().unwrap();
-    std::fs::copy(&img, &crashed).unwrap();
+    std::fs::write(&crashed, bytes_through(&holder)).unwrap();
     let store = meta.close().unwrap();
     Arc::into_inner(store).unwrap().close().unwrap();
+    drop(holder);
     assert!(was_clean(&img));
     assert!(!was_clean(&crashed), "the copy must look crashed");
 
