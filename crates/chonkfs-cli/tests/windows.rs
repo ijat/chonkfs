@@ -648,6 +648,114 @@ fn eject_force_removes_the_drive_of_a_daemon_it_cannot_ask_to_stop() {
     env.assert_check_clean(&image);
 }
 
+/// Writes `text` as the image's `Zone.Identifier` stream (its Mark-of-the-Web).
+fn mark(image: &Path, text: &str) {
+    fs::write(zone_stream(image), text).unwrap();
+}
+
+fn zone_stream(image: &Path) -> PathBuf {
+    let mut stream = image.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    PathBuf::from(stream)
+}
+
+/// D9: an image marked as from the Internet, or marked in a way chonkfs can't
+/// read as local, is refused by the serving process before it opens the
+/// image: exit 2, the zone and the way to unblock named, the image's bytes and
+/// modification time untouched, nothing registered. `check` still runs.
+#[test]
+fn an_image_with_a_mark_of_the_web_is_refused_before_it_is_opened() {
+    if stub_build() {
+        eprintln!("skipped: a stub build never gets as far as the image");
+        return;
+    }
+    let env = Env::new();
+    let image = env.image("marked");
+    let bytes = fs::read(&image).unwrap();
+    let cases = [
+        ("[ZoneTransfer]\r\nZoneId=3\r\n", "zone 3"),
+        ("[ZoneTransfer]\r\nZoneId=4\r\n", "zone 4"),
+        ("[ZoneTransfer]\r\nZoneId=2\r\nZoneId=3\r\n", "zone 3"),
+        ("[ZoneTransfer]\r\nzoneid=3\r\n", "zone 3"),
+        (
+            "[ZoneTransfer]\r\nHostUrl=about:internet\r\n",
+            "no readable zone",
+        ),
+        (
+            "[ZoneTransfer]\r\nZoneId=Internet\r\n",
+            "zone chonkfs doesn't recognise",
+        ),
+    ];
+    for (stream, says) in cases {
+        mark(&image, stream);
+        // Written after the stream: writing a stream moves the file's own time.
+        let modified = fs::metadata(&image).unwrap().modified().unwrap();
+        for foreground in [false, true] {
+            let mut args = vec![Path::new("mount")];
+            if foreground {
+                args.push(Path::new("--foreground"));
+            }
+            args.extend([image.as_path(), Path::new(LETTER)]);
+            let o = env.chonkfs(&args);
+            let (out, err) = (text(&o.stdout), text(&o.stderr));
+            let ctx =
+                format!("{stream:?} (foreground: {foreground})\nstdout:\n{out}\nstderr:\n{err}");
+            assert_eq!(o.status.code(), Some(2), "{ctx}");
+            assert!(err.contains(says), "names {says:?}: {ctx}");
+            assert!(err.contains("Unblock-File"), "says how to unblock: {ctx}");
+            assert!(
+                env.registry_entries().is_empty(),
+                "nothing is registered: {ctx}"
+            );
+            assert!(
+                !chonkfs_win32::drive_letter_in_use(b'Z'),
+                "nothing was mounted: {ctx}"
+            );
+        }
+        assert_eq!(fs::read(&image).unwrap(), bytes, "the image is untouched");
+        assert_eq!(
+            fs::metadata(&image).unwrap().modified().unwrap(),
+            modified,
+            "the image's modification time is untouched"
+        );
+        // Every other command still reads the image.
+        env.assert_check_clean(&image);
+    }
+}
+
+/// D9, the other side: an image with no mark mounts, and so does one whose
+/// mark is zone 1 or 2; the same image refused as zone 3 mounts once its
+/// stream is removed.
+#[test]
+#[ignore = "mounts Z: through Dokany; needs CHONKFS_MOUNT_TESTS=1"]
+fn an_image_mounts_once_its_mark_of_the_web_is_gone_or_local() {
+    if !common::enabled() {
+        return;
+    }
+    let env = Env::new();
+    let image = env.image("unblocked");
+    let mp = Path::new(LETTER);
+    env.track(mp);
+
+    mark(&image, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    let o = env.chonkfs(&[Path::new("mount"), image.as_path(), mp]);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(text(&o.stderr).contains("zone 3"), "{o:?}");
+    assert!(env.registry_entries().is_empty());
+
+    fs::remove_file(zone_stream(&image)).unwrap();
+    env.mount_bg(&image, mp, &[]);
+    assert_eq!(env.eject(mp).status.code(), Some(0));
+
+    for zone in [1, 2] {
+        mark(&image, &format!("[ZoneTransfer]\r\nZoneId={zone}\r\n"));
+        env.mount_bg(&image, mp, &[]);
+        let o = env.eject(mp);
+        assert_eq!(o.status.code(), Some(0), "zone {zone}: {o:?}");
+    }
+    env.assert_check_clean(&image);
+}
+
 /// The core API's view of an imported image (closed, so the lock is free).
 fn open_volume(image: &Path) -> Volume {
     use std::sync::Arc;

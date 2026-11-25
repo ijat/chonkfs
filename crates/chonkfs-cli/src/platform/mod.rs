@@ -71,6 +71,11 @@ mod macos;
 #[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) use macos::*;
 
+// Only the pure verdict on a `Zone.Identifier` stream: tested on every OS,
+// read and used by `windows.rs`.
+#[cfg(any(windows, test))]
+mod motw;
+
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

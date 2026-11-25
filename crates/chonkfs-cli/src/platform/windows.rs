@@ -7,8 +7,8 @@
 //! reads of the host.
 
 use std::ffi::OsStr;
-use std::fs::Metadata;
-use std::io;
+use std::fs::{File, Metadata};
+use std::io::{self, Read};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
@@ -22,7 +22,7 @@ use chonkfs_vfs::{FileKind, MountBackend, ServingBackend, Timestamp, UnmountOutc
 use chonkfs_win32::{StopRequest, drive_letter_in_use, make_std_handles_private, request_stop};
 use winapi_util::{Handle, file::information};
 
-use super::{Identity, system_ts};
+use super::{Identity, motw, system_ts};
 
 /// The backend used when none is named.
 pub(crate) const DEFAULT_BACKEND: &str = "dokany";
@@ -230,10 +230,48 @@ pub(crate) fn volume_owner() -> Owner {
     Owner { uid: 0, gid: 0 }
 }
 
-/// Windows has no quarantine attribute chonkfs reads: never quarantined.
-pub(crate) fn quarantine_of(_image: &Path, _attribute: &str) -> Result<Option<Vec<u8>>> {
-    Ok(None)
+/// Refuses an image whose `Zone.Identifier` stream (Mark-of-the-Web) isn't
+/// plainly local, intranet or trusted (M6 D9), before anything opens it.
+/// Windows has no quarantine attribute to hand on, so an allowed image
+/// returns `None`.
+///
+/// No stream is the usual case and mounts. Anything else but a clean zone 0, 1
+/// or 2 refuses, including a stream that can't be read: chonkfs can't tell
+/// what Windows would make of it, so any doubt fails closed. Only `mount` and
+/// `import` call this; `check`, `info` and the rest don't.
+pub(crate) fn quarantine_of(image: &Path, _attribute: &str) -> Result<Option<Vec<u8>>> {
+    let mut stream = image.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    let file = match File::open(&stream) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => bail!(
+            "can't read the Mark-of-the-Web of {}, so it isn't mounted: {e}. {UNBLOCK}",
+            image.display()
+        ),
+    };
+    let mut bytes = Vec::new();
+    // One byte past the cap tells the verdict the stream is too long.
+    if let Err(e) = file
+        .take(motw::MAX_STREAM_LEN as u64 + 1)
+        .read_to_end(&mut bytes)
+    {
+        bail!(
+            "can't read the Mark-of-the-Web of {}, so it isn't mounted: {e}. {UNBLOCK}",
+            image.display()
+        );
+    }
+    match motw::zone_verdict(&bytes) {
+        Ok(motw::Allowed) => Ok(None),
+        Err(refusal) => bail!(
+            "{} carries a Mark-of-the-Web from the Internet or one chonkfs can't read as local ({refusal}), so it isn't mounted or imported into. {UNBLOCK}",
+            image.display()
+        ),
+    }
 }
+
+/// How to clear a Mark-of-the-Web, once the image is trusted.
+const UNBLOCK: &str = "If you trust the image, run `Unblock-File <image>` in PowerShell (or untick Unblock in its Properties) and try again";
 
 /// What import says of a symlink or a junction: both are skipped, never
 /// followed (their targets are drive paths that mean nothing in a POSIX
