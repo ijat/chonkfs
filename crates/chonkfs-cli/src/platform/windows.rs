@@ -268,7 +268,7 @@ pub(crate) fn quarantine_of(image: &Path, _attribute: &str) -> Result<Option<Vec
         .read_to_end(&mut bytes)
     {
         bail!(
-            "can't read the Mark-of-the-Web of {}, so it isn't mounted: {e}. {UNBLOCK}",
+            "can't read the Mark-of-the-Web of {}, so it isn't mounted or imported into: {e}. {UNBLOCK}",
             image.display()
         );
     }
@@ -295,7 +295,7 @@ fn unreadable_mark(
         return Ok(None);
     }
     bail!(
-        "can't read the Mark-of-the-Web of {}, so it isn't mounted: {error}. {UNBLOCK}",
+        "can't read the Mark-of-the-Web of {}, so it isn't mounted or imported into: {error}. {UNBLOCK}",
         image.display()
     )
 }

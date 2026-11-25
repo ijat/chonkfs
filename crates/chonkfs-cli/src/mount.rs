@@ -576,7 +576,8 @@ pub(crate) fn inherited_xattrs(image: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> 
 /// this value on every item in place of any quarantine stored in the image
 /// (S4; probed: FSKit passes it to Gatekeeper, DECISIONS.md → S2). Fails closed: if the image's
 /// attributes can't be read, nothing is mounted. Reading it is per OS
-/// (`platform::quarantine_of`; Windows has none).
+/// (`platform::quarantine_of`); on Windows it is the Mark-of-the-Web check,
+/// which refuses a marked image and hands nothing on.
 fn quarantine_of(image: &Path) -> Result<Option<Vec<u8>>> {
     platform::quarantine_of(image, QUARANTINE)
 }
