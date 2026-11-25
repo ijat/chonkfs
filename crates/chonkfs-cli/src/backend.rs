@@ -6,20 +6,12 @@
 //! `SystemBackend` is asked to mount and leaves serving to the system.
 
 use anyhow::{Result, bail};
-use chonkfs_mount_fuse::FuseBackend;
-use chonkfs_vfs::{MountBackend, ServingBackend};
+use chonkfs_vfs::MountBackend;
 
 use crate::platform;
 
 /// The backend used when none is named.
-pub(crate) const DEFAULT: &str = "fuse";
-
-/// The serving backend that ends mounts here: `chonkfs eject` unmounts through
-/// it, since registry entries record no backend and each OS has one serving
-/// backend (an OS with two would have to record it in the entry).
-pub(crate) fn serving_default() -> &'static dyn ServingBackend {
-    &FuseBackend
-}
+pub(crate) const DEFAULT: &str = platform::DEFAULT_BACKEND;
 
 /// The backend called `name`.
 pub(crate) fn by_name(name: &str) -> Result<MountBackend> {
@@ -44,30 +36,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backends_are_found_by_name() {
-        assert!(matches!(by_name("fuse"), Ok(MountBackend::Serving(_))));
-        assert!(by_name(DEFAULT).is_ok());
+    fn the_default_is_a_serving_backend() {
+        assert!(matches!(by_name(DEFAULT), Ok(MountBackend::Serving(_))));
+    }
+
+    #[test]
+    fn an_unknown_backend_lists_the_known_ones() {
         let err = by_name("nfs").unwrap_err().to_string();
-        assert!(err.contains("(known: fuse"), "{err}");
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    #[test]
-    fn macos_knows_fskit_too() {
-        assert!(matches!(by_name("fskit"), Ok(MountBackend::System(_))));
-        let err = by_name("nfs").unwrap_err().to_string();
-        assert!(err.contains("known: fuse, fskit"), "{err}");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_has_no_fskit() {
-        let err = by_name("fskit").unwrap_err().to_string();
-        assert_eq!(err, "unknown mount backend 'fskit' (known: fuse)");
-    }
-
-    #[test]
-    fn the_serving_default_is_the_default_backend() {
-        assert_eq!(serving_default().name(), DEFAULT);
+        let known: Vec<_> = platform::BACKENDS.iter().map(MountBackend::name).collect();
+        assert_eq!(
+            err,
+            format!("unknown mount backend 'nfs' (known: {})", known.join(", "))
+        );
+        assert!(known.contains(&DEFAULT));
     }
 }

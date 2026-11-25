@@ -8,7 +8,6 @@
 //! signals the child and walks away.
 
 use std::io::{ErrorKind, Read};
-use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,13 +15,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use rustix::process::{Pid, Signal, kill_process};
 
 use super::Verdict;
 use super::child::{DAMAGED, REFUSED};
+use crate::platform;
 
-/// After the deadline: how long a child gets to exit after SIGTERM.
-pub(super) const TERM_GRACE: Duration = Duration::from_secs(2);
+/// After the deadline: how long a child gets to exit after being asked to
+/// stop (SIGTERM; none on Windows, which has no such request for a child
+/// without a console).
+pub(super) const TERM_GRACE: Duration = platform::TERM_GRACE;
 /// Then: how long after SIGKILL before it is abandoned.
 pub(super) const KILL_GRACE: Duration = Duration::from_secs(1);
 /// After the child exited: how long each pipe gets to reach end of file. A
@@ -146,11 +147,12 @@ pub(crate) fn run(mut cmd: Command, deadline: Option<Duration>, capture: bool) -
     Ok(Ended::Exited { status, stdout })
 }
 
-/// SIGTERM, then SIGKILL, each followed by a bounded poll; never a blocking
-/// wait. A child in uninterruptible sleep survives both and is left behind.
+/// Asks the child to stop (SIGTERM; skipped where there is no grace), then
+/// kills it, each followed by a bounded poll; never a blocking wait. A child
+/// in uninterruptible sleep survives both and is left behind.
 fn abandon(child: &mut Child) {
-    if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
-        let _ = kill_process(pid, Signal::TERM);
+    if !TERM_GRACE.is_zero() {
+        platform::ask_child_to_stop(child);
     }
     if exited_within(child, TERM_GRACE) {
         return;
@@ -159,7 +161,7 @@ fn abandon(child: &mut Child) {
     if !exited_within(child, KILL_GRACE) {
         tracing::warn!(
             pid = child.id(),
-            "the preflight child ignored SIGKILL (stuck in the kernel?); left behind"
+            "the preflight child ignored the kill (stuck in the kernel?); left behind"
         );
     }
 }
@@ -208,35 +210,14 @@ pub(crate) fn supervise(cmd: Command, deadline: Duration, capture: bool) -> Resu
     })
 }
 
-/// How a crashed child ended, for a message: `SIGABRT`, `exit code 101`.
+/// How a crashed child ended, for a message: `SIGABRT`, `exit code 101`
+/// (`exit code 0xC0000409` on Windows).
 pub(crate) fn describe(status: ExitStatus) -> String {
-    if let Some(code) = status.code() {
-        return format!("exit code {code}");
-    }
-    let Some(sig) = status.signal() else {
-        return status.to_string();
-    };
-    let named = [
-        (Signal::ABORT, "SIGABRT"),
-        (Signal::SEGV, "SIGSEGV"),
-        (Signal::BUS, "SIGBUS"),
-        (Signal::ILL, "SIGILL"),
-        (Signal::FPE, "SIGFPE"),
-        (Signal::TRAP, "SIGTRAP"),
-        (Signal::SYS, "SIGSYS"),
-        (Signal::KILL, "SIGKILL"),
-        (Signal::TERM, "SIGTERM"),
-        (Signal::INT, "SIGINT"),
-        (Signal::HUP, "SIGHUP"),
-        (Signal::PIPE, "SIGPIPE"),
-    ];
-    named
-        .iter()
-        .find(|(s, _)| s.as_raw() == sig)
-        .map_or_else(|| format!("signal {sig}"), |(_, name)| (*name).to_owned())
+    platform::describe_exit(status)
 }
 
-#[cfg(test)]
+// only-on: macos, linux: the cases run `/bin/sh` scripts and POSIX signals
+#[cfg(all(test, unix))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
 
@@ -347,6 +328,86 @@ mod tests {
     #[test]
     fn without_capture_the_status_still_comes_back() {
         let Ended::Exited { status, stdout, .. } = run(sh("exit 2"), None, false).unwrap() else {
+            panic!("timed out");
+        };
+        assert_eq!(status.code(), Some(2));
+        assert!(stdout.is_empty());
+    }
+}
+
+// only-on: windows: the Windows twin of the cases above (`cmd`, `powershell`)
+#[cfg(all(test, windows))]
+mod windows_tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use std::os::windows::process::CommandExt;
+
+    use super::*;
+
+    const T: Duration = Duration::from_secs(30);
+
+    /// `cmd /C <script>`, the script passed as it is (`&` separates commands).
+    fn cmd(script: &str) -> Command {
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/C").raw_arg(script);
+        cmd
+    }
+
+    #[test]
+    fn exit_0_passes() {
+        assert_eq!(supervise(cmd("exit 0"), T, true).unwrap(), Verdict::Passed);
+    }
+
+    #[test]
+    fn exit_10_and_11_carry_their_line() {
+        assert_eq!(
+            supervise(cmd("echo metadata damaged: x& exit 10"), T, true).unwrap(),
+            Verdict::Damaged("metadata damaged: x".into())
+        );
+        assert_eq!(
+            supervise(cmd("echo can't open a: in use& exit 11"), T, true).unwrap(),
+            Verdict::Refused("can't open a: in use".into())
+        );
+    }
+
+    #[test]
+    fn any_other_exit_code_is_a_crash() {
+        assert_eq!(
+            supervise(cmd("exit 101"), T, true).unwrap(),
+            Verdict::Crashed("exit code 101".into())
+        );
+        assert_eq!(
+            supervise(cmd("exit 1"), T, true).unwrap(),
+            Verdict::Crashed("exit code 1".into())
+        );
+    }
+
+    #[test]
+    fn an_access_violation_is_a_crash_in_hex() {
+        // 0xC0000005, as the system ends a process that touches bad memory.
+        assert_eq!(
+            supervise(cmd("exit 3221225477"), T, true).unwrap(),
+            Verdict::Crashed("exit code 0xC0000005".into())
+        );
+    }
+
+    #[test]
+    fn a_child_past_its_deadline_is_killed_promptly() {
+        let mut sleeper = Command::new("powershell");
+        sleeper.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 60"]);
+        let started = Instant::now();
+        let v = supervise(sleeper, Duration::from_secs(2), true).unwrap();
+        assert_eq!(v, Verdict::TimedOut(Duration::from_secs(2)));
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn without_capture_the_status_still_comes_back() {
+        let Ended::Exited { status, stdout, .. } = run(cmd("exit 2"), None, false).unwrap() else {
             panic!("timed out");
         };
         assert_eq!(status.code(), Some(2));

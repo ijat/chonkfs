@@ -3,7 +3,7 @@
 //! Background mounts (the default) never fork (plan D11, I-NOFORK): this
 //! process re-executes itself as `chonkfs mount --foreground --detached-child`
 //! with stdout piped and stderr going to a log file. The child detaches with
-//! `setsid`, opens and mounts the image, and reports exactly one line on
+//! `platform::detach_self` (a new session on Unix), opens and mounts the image, and reports exactly one line on
 //! stdout: `READY` once the mount is live and registered, or `ERROR: <why>`,
 //! and before either any number of `WARN: <what>` lines (a read-only mount of
 //! an image that failed the preflight's integrity check). The parent turns
@@ -19,7 +19,6 @@
 
 use std::fs::{self, OpenOptions as FileOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,11 +34,10 @@ use chonkfs_registry::entry::{self as registry, Entry, Liveness, Registration};
 use chonkfs_registry::names;
 use chonkfs_store::{FileBacking, OpenOptions, Store};
 use chonkfs_vfs::{Filesystem, MountBackend, MountOptions, ServingBackend, SystemBackend};
-use rustix::process::{Pid, Signal, kill_process};
 use tracing::{error, info, warn};
 
 use crate::backend;
-use crate::platform::{self, NO_ATTRIBUTE};
+use crate::platform;
 use crate::preflight;
 use crate::profile::Profile;
 use crate::status::StatusWriter;
@@ -127,8 +125,8 @@ pub(crate) fn run(args: &Args) -> Result<u8> {
     };
     if args.detached_child {
         // Our own session: the terminal's SIGINT/SIGHUP no longer reach us.
-        if let Err(e) = rustix::process::setsid() {
-            return Err(report_child_error(anyhow!("setsid failed: {e}")));
+        if let Err(e) = platform::detach_self() {
+            return Err(report_child_error(anyhow!("{e}")));
         }
         serve(serving, args, true).map_err(report_child_error)
     } else if args.foreground {
@@ -298,6 +296,7 @@ fn background(args: &Args) -> Result<u8> {
         target.mountpoint.display(),
         log.display()
     );
+    platform::detach(&mut cmd);
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -381,14 +380,11 @@ fn reap(child: &mut Child) -> bool {
     exited
 }
 
-/// SIGTERM, never SIGKILL (plan D11 rev1, T1): if the child mounted in the
-/// meantime, SIGTERM makes it unmount first. A child that outlives the wait is
-/// left alone. Returns a note for the error message.
+/// Asks the child to stop, never kills it (plan D11 rev1, T1): if the child
+/// mounted in the meantime, it unmounts first. A child that outlives the wait
+/// is left alone. Returns a note for the error message.
 fn terminate(child: &mut Child) -> String {
-    let pid = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
-    if let Some(pid) = pid {
-        let _ = kill_process(pid, Signal::TERM);
-    }
+    platform::ask_child_to_stop(child);
     if wait_exit(child, EXIT_TIMEOUT) {
         String::new()
     } else {
@@ -559,10 +555,6 @@ fn write_profile(args: &Args) {
 /// only items that carry it.
 const QUARANTINE: &str = "com.apple.quarantine";
 
-/// Largest quarantine value read from an image (real ones are well under
-/// 1 KiB).
-const MAX_QUARANTINE_LEN: usize = 64 * 1024;
-
 /// The extended attributes every item of `image` reports wherever its
 /// volume is served or written to (mount, import): its quarantine, if any.
 pub(crate) fn inherited_xattrs(image: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -584,22 +576,10 @@ pub(crate) fn inherited_xattrs(image: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>> 
 /// unquarantined and skip Gatekeeper (security review S2). The volume reports
 /// this value on every item in place of any quarantine stored in the image
 /// (S4; probed: FSKit passes it to Gatekeeper, DECISIONS.md → S2). Fails closed: if the image's
-/// attributes can't be read, nothing is mounted.
+/// attributes can't be read, nothing is mounted. Reading it is per OS
+/// (`platform::quarantine_of`; Windows has none).
 fn quarantine_of(image: &Path) -> Result<Option<Vec<u8>>> {
-    let mut value = Vec::with_capacity(MAX_QUARANTINE_LEN);
-    match rustix::fs::getxattr(
-        image,
-        QUARANTINE,
-        rustix::buffer::spare_capacity(&mut value),
-    ) {
-        Ok(_) => Ok(Some(value)),
-        // No attribute, or a file system without attributes: not quarantined.
-        Err(e) if e == NO_ATTRIBUTE || e == rustix::io::Errno::NOTSUP => Ok(None),
-        Err(e) => Err(anyhow!(
-            "can't check whether {} is quarantined: {e}",
-            image.display()
-        )),
-    }
+    platform::quarantine_of(image, QUARANTINE)
 }
 
 /// Opens image → store → metadata → volume, before anything is mounted.
@@ -694,12 +674,13 @@ fn check_mountpoint(mountpoint: &Path) -> Result<u64> {
     let parent = mountpoint
         .parent()
         .ok_or_else(|| anyhow!("can't mount on {}", mountpoint.display()))?;
-    let parent_dev = fs::metadata(parent)
-        .with_context(|| format!("can't use {}", parent.display()))?
-        .dev();
+    let parent_dev = platform::device(
+        &fs::metadata(parent).with_context(|| format!("can't use {}", parent.display()))?,
+    )
+    .with_context(|| format!("can't use {}", parent.display()))?;
     match fs::metadata(mountpoint) {
         Ok(m) if !m.is_dir() => bail!("{} is not a directory", mountpoint.display()),
-        Ok(m) if m.dev() != parent_dev => {
+        Ok(m) if platform::device(&m)? != parent_dev => {
             bail!("{} is already a mount point", mountpoint.display())
         }
         Ok(_) => {}
@@ -724,7 +705,10 @@ fn announce_when_mounted(
     report: &Report,
 ) {
     loop {
-        let mounted = fs::metadata(mountpoint).is_ok_and(|m| m.dev() != parent_dev);
+        let mounted = fs::metadata(mountpoint)
+            .ok()
+            .and_then(|m| platform::device(&m).ok())
+            .is_some_and(|dev| dev != parent_dev);
         let mut phase = phase.lock().unwrap_or_else(PoisonError::into_inner);
         if !matches!(*phase, Phase::Mounting) {
             return;

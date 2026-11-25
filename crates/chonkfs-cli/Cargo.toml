@@ -16,16 +16,23 @@ anyhow.workspace = true
 chonkfs-core.workspace = true
 chonkfs-format.workspace = true
 chonkfs-meta.workspace = true
-chonkfs-mount-fuse.workspace = true
 chonkfs-registry.workspace = true
 chonkfs-store.workspace = true
 chonkfs-vfs.workspace = true
 clap.workspace = true
 indicatif.workspace = true
-rustix.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+# The FUSE adapter and `rustix` are what the Unix `platform` files use; the
+# Windows file uses the one FFI crate.
+[target.'cfg(unix)'.dependencies]
+chonkfs-mount-fuse.workspace = true
+rustix.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+chonkfs-win32.workspace = true
 
 [dev-dependencies]
 chonkfs-core = { workspace = true, features = ["testing"] }

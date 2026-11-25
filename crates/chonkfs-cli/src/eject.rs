@@ -11,9 +11,11 @@
 //! neither liveness nor the close check needs the image at its registered
 //! path: a mount whose image was moved or deleted ejects by mount point.
 //!
-//! The only thing ever done to a mount point is the serving backend's
-//! `unmount` while its daemon is verifiably alive, with a bounded wait (plan
-//! C-DEADMOUNT, T3): no mount-table queries, no `stat`.
+//! The only thing ever done to a mount is `platform::end_mount` while its
+//! daemon is verifiably alive: on Unix the serving backend's `unmount` with a
+//! bounded wait (plan C-DEADMOUNT, T3; no mount-table queries, no `stat`), on
+//! Windows a request on the process's named stop event. Nothing is ever
+//! killed.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -63,7 +65,7 @@ fn eject_live(entry: &Entry, force: bool, timeout: Duration) -> Result<u8> {
         mp.display(),
         if force { " (forced)" } else { "" }
     );
-    match crate::backend::serving_default().unmount(mp, force) {
+    match crate::platform::end_mount(entry, force) {
         UnmountOutcome::Done => {}
         UnmountOutcome::Busy => {
             eprintln!(

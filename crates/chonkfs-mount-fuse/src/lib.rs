@@ -12,6 +12,11 @@
 //!
 //! The adapter serves in the calling process and never forks or daemonizes;
 //! detaching is the caller's job (`chonkfs mount` re-executes itself).
+//!
+//! The crate is empty on Windows: its mount layer is a later milestone and
+//! has its own adapter.
+
+#![cfg(unix)]
 
 mod abi;
 mod errno;

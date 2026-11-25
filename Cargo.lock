@@ -720,6 +720,7 @@ dependencies = [
  "chonkfs-registry",
  "chonkfs-store",
  "chonkfs-vfs",
+ "chonkfs-win32",
  "clap",
  "indicatif",
  "redb",
