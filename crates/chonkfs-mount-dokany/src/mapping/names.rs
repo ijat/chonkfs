@@ -66,6 +66,17 @@ pub fn check_new_name(name: &[u8]) -> St<()> {
     Ok(())
 }
 
+/// Whether a directory may list the stored name `name`: only when it is one a path could name,
+/// exactly as [`split_path`] would read it back. The core stores any UTF-8 without `/` or NUL, so
+/// an image written elsewhere may hold `..\x`, `a:b` or `a\b`; listed, a tool that joins the
+/// listed name onto a destination path would write outside it (security review S2), and none
+/// of them opens anyway. `.` and `..` are the caller's to list.
+#[must_use]
+pub fn listable(name: &[u8]) -> bool {
+    let wide = to_wide(name);
+    !wide.contains(&SEPARATOR) && component(&wide).is_ok_and(|bytes| bytes == name)
+}
+
 /// A name from the core as the UTF-16 a layer shows.
 #[must_use]
 pub fn to_wide(name: &[u8]) -> Vec<u16> {
@@ -76,6 +87,31 @@ pub fn to_wide(name: &[u8]) -> Vec<u16> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn only_names_a_path_can_name_are_listable() {
+        for ok in [
+            "a", "a b", "é", "😀", "a.b", "..a", "a..", "...", "x*?<>|\"",
+        ] {
+            assert!(listable(ok.as_bytes()), "{ok:?}");
+        }
+        for bad in [
+            "a\\b",
+            "..\\x",
+            "..\\..\\AppData\\x.cmd",
+            "\\",
+            "a:b",
+            ":",
+            "a\0b",
+            ".",
+            "..",
+            "",
+        ] {
+            assert!(!listable(bad.as_bytes()), "{bad:?}");
+        }
+        // Not UTF-8: listed it would read back as other bytes.
+        assert!(!listable(b"a\xffb"));
+    }
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()

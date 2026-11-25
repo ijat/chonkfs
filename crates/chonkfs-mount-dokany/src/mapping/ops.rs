@@ -18,7 +18,7 @@ use crate::mapping::attrs::{
     flags_of, time_arg,
 };
 use crate::mapping::handles::{HandleId, HandleTable};
-use crate::mapping::names::{check_new_name, split_path, to_wide};
+use crate::mapping::names::{check_new_name, listable, split_path, to_wide};
 use crate::mapping::status::{
     STATUS_ACCESS_DENIED, STATUS_CANNOT_DELETE, STATUS_DIRECTORY_NOT_EMPTY, STATUS_END_OF_FILE,
     STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
@@ -750,7 +750,9 @@ impl Mapper {
     }
 
     /// Lists a directory with every entry's metadata. Only a non-root directory lists `.` and
-    /// `..`. An entry removed meanwhile is left out.
+    /// `..`. An entry removed meanwhile is left out, and so is one whose stored name no path
+    /// could name ([`listable`]: `\`, `:` and the rest; security review S2), so every listed
+    /// name opens.
     ///
     /// # Errors
     /// `STATUS_INVALID_HANDLE`, else the core's status.
@@ -764,7 +766,15 @@ impl Mapper {
             }))?;
             let mut out = Vec::with_capacity(entries.len());
             for e in entries {
-                if (e.name == b"." || e.name == b"..") && f.ino == Ino::ROOT {
+                if e.name == b"." || e.name == b".." {
+                    if f.ino == Ino::ROOT {
+                        continue;
+                    }
+                } else if !listable(&e.name) {
+                    tracing::debug!(
+                        name = %String::from_utf8_lossy(&e.name).escape_debug(),
+                        "not listed: no Windows path can name it"
+                    );
                     continue;
                 }
                 let Ok(attr) = self.fs().getattr(e.ino, None) else {
@@ -1258,6 +1268,28 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(names(&m, "\\"), ["shared"]);
+        balanced(&m);
+    }
+
+    #[test]
+    fn readdir_leaves_out_names_no_path_can_name() {
+        let m = mapper(true);
+        make(&m, "\\d", true);
+        make(&m, "\\d\\ok", false);
+        let (d, _) = m.open(&w("\\d"), 0, 0, PID).unwrap();
+        let ino = m.file(d).unwrap().ino;
+        for name in [&b"a\\b"[..], b"..\\x", b"..\\..\\AppData\\x.cmd", b"a:b"] {
+            m.fs().mkdir(&caller(PID), ino, name, 0o755).unwrap();
+        }
+        let mut listed = m
+            .readdir(d)
+            .unwrap()
+            .into_iter()
+            .map(|e| String::from_utf16_lossy(&e.name))
+            .collect::<Vec<_>>();
+        listed.sort();
+        assert_eq!(listed, [".", "..", "ok"]);
+        assert!(m.close(d));
         balanced(&m);
     }
 
