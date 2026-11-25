@@ -172,6 +172,38 @@ fn mount_in_the_foreground_is_unavailable_the_same_way() {
     assert!(!image.exists() && !mountpoint.exists());
 }
 
+/// The background start resolves both paths before it spawns the child, so a
+/// missing parent folder (or a drive that doesn't exist) is reported as such,
+/// not as the missing mount layer (README, Windows; DESIGN §3).
+#[test]
+fn mount_with_a_missing_parent_folder_says_it_cannot_resolve_it() {
+    let env = Env::new();
+    let present = env.dir().join("present.chonk");
+    let missing_dir = env.dir().join("no-such-dir");
+    let cases = [
+        // The image's parent is missing.
+        (missing_dir.join("a.chonk"), env.dir().join("mp")),
+        // The mount point's parent is missing.
+        (present, missing_dir.join("mp")),
+    ];
+    for (image, mountpoint) in &cases {
+        let o = env.chonkfs(&[Path::new("mount"), image.as_path(), mountpoint.as_path()]);
+        let err = text(&o.stderr);
+        assert_eq!(o.status.code(), Some(2), "{o:?}");
+        assert!(err.contains("can't resolve"), "{err}");
+        assert!(
+            err.contains(missing_dir.to_str().unwrap()),
+            "names the missing folder: {err}"
+        );
+        assert!(
+            !err.contains("no Windows mount layer"),
+            "the backend is not asked first: {err}"
+        );
+        assert!(env.registry_entries().is_empty(), "nothing is registered");
+        assert!(!missing_dir.exists(), "nothing was created");
+    }
+}
+
 /// The Windows twin of `cli.rs`'s line-break test: Windows can't create files
 /// with a line break in the name, so the paths are ones that don't exist, and
 /// the refusal still comes first (before the backend, which would say "no
@@ -231,6 +263,10 @@ fn eject_of_a_process_with_no_stop_event_says_it_cannot_be_reached() {
     let err = text(&o.stderr);
     assert_eq!(o.status.code(), Some(2), "{o:?}");
     assert!(err.contains("can't be reached from this session"), "{err}");
+    assert!(
+        err.contains("can't eject ") && !err.contains("umount"),
+        "no umount happens on Windows, so none is named: {err}"
+    );
     assert!(
         err.contains(&format!("pid {}", helper.pid())),
         "names the process: {err}"

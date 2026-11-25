@@ -74,7 +74,7 @@ fn eject_live(entry: &Entry, force: bool, timeout: Duration) -> Result<u8> {
             );
             return Ok(EJECT_EXIT_BUSY);
         }
-        UnmountOutcome::Failed(why) => bail!("umount {} failed: {why}", mp.display()),
+        UnmountOutcome::Failed(why) => bail!("can't eject {}: {why}", mp.display()),
         UnmountOutcome::Stuck { pid } => bail!(
             "umount didn't return within {} s; the mount may be stuck (umount pid {pid})",
             UNMOUNT_TIMEOUT.as_secs()

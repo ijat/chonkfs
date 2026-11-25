@@ -660,8 +660,7 @@ mod tests {
         out
     }
 
-    /// Writes `n` random-looking bytes (no zero blocks) and a file with
-    /// holes, shared by the tests of every OS.
+    /// Contents, holes and hard links: what every OS imports.
     #[test]
     fn contents_holes_and_hard_links_are_copied() {
         let dir = tempfile::tempdir().unwrap();
