@@ -955,6 +955,61 @@ fn crashed_copy(img: &Path) -> std::path::PathBuf {
     copy
 }
 
+/// Overwrites the tail header copy of `img` with data, as extents written
+/// after the last commit and never committed do in a crash (the allocator
+/// places them at the last root's `data_end`, where the tail copy sits).
+fn overwrite_tail_copy(img: &Path) {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let (store, _) = Store::open(open_backing(img, false), OpenOptions::default()).unwrap();
+    let at = store.header().unwrap().current_root().unwrap().data_end;
+    drop(store);
+    let mut f = std::fs::OpenOptions::new().write(true).open(img).unwrap();
+    f.seek(SeekFrom::Start(at)).unwrap();
+    f.write_all(&[0xA5; 4096]).unwrap();
+}
+
+/// M4-TAIL: an image not closed cleanly whose tail copy was overwritten by
+/// uncommitted extents is sound (A or B opened it), so `check` says so as a
+/// note; the same damage on a cleanly closed image stays a problem.
+#[test]
+fn check_notes_an_overwritten_tail_of_an_unclean_image_but_not_of_a_clean_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("a.chonk");
+    created(&img);
+    write_a_file(&img);
+
+    let crashed = crashed_copy(&img);
+    let sound = chonkfs(&["check"], &crashed);
+    assert_eq!(sound.status.code(), Some(0), "{}", both(&sound));
+    assert!(!stdout(&sound).contains("overwritten"), "{}", both(&sound));
+    overwrite_tail_copy(&crashed);
+    let o = chonkfs(&["check"], &crashed);
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(
+        stdout(&o).contains(
+            "header    Tail: overwritten after the last commit (expected: not closed cleanly)"
+        ),
+        "{}",
+        both(&o)
+    );
+    assert!(!stdout(&o).contains("PROBLEM"), "{}", both(&o));
+    assert!(!was_clean(&crashed));
+
+    let closed = dir.path().join("closed.chonk");
+    std::fs::copy(&img, &closed).unwrap();
+    assert!(was_clean(&closed));
+    overwrite_tail_copy(&closed);
+    let o = chonkfs(&["check"], &closed);
+    assert_eq!(o.status.code(), Some(1), "{}", both(&o));
+    assert!(
+        stdout(&o).contains("PROBLEM   header copy Tail"),
+        "{}",
+        both(&o)
+    );
+    assert!(!stdout(&o).contains("overwritten"), "{}", both(&o));
+}
+
 /// A refusal must not write: the bytes stay as they were, and an image that
 /// was not closed cleanly stays that way (the marker is what `check` reports
 /// after a crash).

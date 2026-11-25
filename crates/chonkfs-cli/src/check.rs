@@ -125,7 +125,18 @@ pub(crate) fn run(path: &Path, rollback: usize) -> Result<bool> {
     );
     crate::out!("roots     {} kept for rollback", header.roots.len());
 
+    // An image not closed cleanly may hold uncommitted extents past the last
+    // commit, written over the tail copy: nothing is wrong. That holds only
+    // when a start copy (A or B) opened the image and is the newest commit
+    // (no rollback); the tail copy is then redundant. A bad A or B, and any
+    // tail copy of a cleanly closed image, stay problems.
+    let tail_may_be_overwritten = header.state == VolumeState::Open
+        && rollback == 0
+        && report.slot != chonkfs_format::HeaderSlot::Tail;
+
     for (slot, res) in store.header_copies()? {
+        let tail_overwritten_after_crash =
+            tail_may_be_overwritten && slot == chonkfs_format::HeaderSlot::Tail && res.is_err();
         match res {
             Ok(seq) => crate::out!("header    {slot:?}: commit {seq}"),
             Err(why) => {
@@ -135,6 +146,10 @@ pub(crate) fn run(path: &Path, rollback: usize) -> Result<bool> {
                     && slot != chonkfs_format::HeaderSlot::Tail;
                 if expected_empty {
                     crate::out!("header    {slot:?}: not written yet");
+                } else if tail_overwritten_after_crash {
+                    crate::out!(
+                        "header    {slot:?}: overwritten after the last commit (expected: not closed cleanly)"
+                    );
                 } else {
                     problems.push(format!("header copy {slot:?}: {why}"));
                 }
