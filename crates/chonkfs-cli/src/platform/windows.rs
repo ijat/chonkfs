@@ -4,6 +4,7 @@
 //! process is told to stop) is answered here, in the way that will hold
 //! once there is a daemon to stop.
 
+use std::ffi::OsStr;
 use std::fs::Metadata;
 use std::io;
 use std::os::windows::process::CommandExt;
@@ -16,9 +17,13 @@ use anyhow::Result;
 use chonkfs_core::Owner;
 use chonkfs_registry::entry::Entry;
 use chonkfs_vfs::{
-    Filesystem, MountBackend, MountError, MountOptions, ServingBackend, UnmountOutcome,
+    FileKind, Filesystem, MountBackend, MountError, MountOptions, ServingBackend, Timestamp,
+    UnmountOutcome,
 };
 use chonkfs_win32::{StopRequest, request_stop};
+use winapi_util::{Handle, file::information};
+
+use super::{Identity, system_ts};
 
 /// The backend used when none is named: the placeholder.
 pub(crate) const DEFAULT_BACKEND: &str = "none";
@@ -160,6 +165,102 @@ pub(crate) fn device(_meta: &Metadata) -> io::Result<u64> {
     ))
 }
 
+/// What import says of a symlink or a junction: both are skipped, never
+/// followed (their targets are drive paths that mean nothing in a POSIX
+/// image, and following one could read outside the source tree).
+const LINK_SKIPPED: &str = "symbolic links and junctions are not imported on Windows";
+
+/// A host name as the bytes the image stores: UTF-8 of a valid Unicode name.
+/// A name with an unpaired surrogate is refused, never converted lossily.
+pub(crate) fn name_bytes(name: &OsStr) -> io::Result<Vec<u8>> {
+    name.to_str()
+        .map(|n| n.as_bytes().to_vec())
+        .ok_or_else(|| io::Error::other("the name is not valid Unicode"))
+}
+
+/// Identity (volume serial number, file index) and link count of the item
+/// at `path`, which `meta` (read without following links) describes. Opens
+/// the item, so a symlink or junction is refused first: it is never opened.
+pub(crate) fn identity(path: &Path, meta: &Metadata) -> io::Result<Identity> {
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::other(LINK_SKIPPED));
+    }
+    let info = information(&Handle::from_path_any(path)?)?;
+    Ok(Identity {
+        id: (info.volume_serial_number(), info.file_index()),
+        links: info.number_of_links(),
+    })
+}
+
+/// The owner import acts as: 0/0 (see [`volume_owner`]).
+pub(crate) fn effective_owner() -> Owner {
+    volume_owner()
+}
+
+/// The owner of a host item: 0/0, whoever owns it on the host.
+pub(crate) fn owner_of(_meta: &Metadata) -> Owner {
+    volume_owner()
+}
+
+/// The permission bits an item gets: directories 0o755, files 0o644, or
+/// 0o444 with the read-only attribute.
+pub(crate) fn mode(meta: &Metadata) -> u16 {
+    mode_of(meta.is_dir(), meta.permissions().readonly())
+}
+
+fn mode_of(is_dir: bool, read_only: bool) -> u16 {
+    match (is_dir, read_only) {
+        (true, _) => 0o755,
+        (false, true) => 0o444,
+        (false, false) => 0o644,
+    }
+}
+
+/// Access time of a host item.
+pub(crate) fn atime(meta: &Metadata) -> Option<Timestamp> {
+    meta.accessed().ok().and_then(system_ts)
+}
+
+/// Modification time of a host item.
+pub(crate) fn mtime(meta: &Metadata) -> Option<Timestamp> {
+    meta.modified().ok().and_then(system_ts)
+}
+
+/// Windows items carry no BSD file flags.
+pub(crate) fn bsd_flags(_meta: &Metadata) -> u32 {
+    0
+}
+
+/// Symlinks and junctions are not imported, so nothing is read from one.
+pub(crate) fn symlink_target(_path: &Path) -> io::Result<Vec<u8>> {
+    Err(io::Error::other(LINK_SKIPPED))
+}
+
+/// Windows has no fifos or device nodes to import.
+pub(crate) fn special_kind(_meta: &Metadata) -> Option<(FileKind, u64)> {
+    None
+}
+
+/// Windows items carry no extended attributes chonkfs reads (alternate data
+/// streams are not imported).
+pub(crate) fn xattr_names(_path: &Path) -> io::Result<Vec<Vec<u8>>> {
+    Ok(Vec::new())
+}
+
+/// Never called while [`xattr_names`] lists nothing.
+pub(crate) fn xattr_value(
+    _path: &Path,
+    _name: &[u8],
+    _limit: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    Ok(None)
+}
+
+/// No value is ever read, so none is too large.
+pub(crate) fn xattr_too_large(_e: &io::Error) -> bool {
+    false
+}
+
 /// First status code of the NTSTATUS error range (`0xC0000005` access
 /// violation, `0xC0000409` stack buffer overrun): shown in hex.
 const NTSTATUS_ERROR: u32 = 0xC000_0000;
@@ -233,5 +334,68 @@ mod tests {
     fn the_owner_is_zero() {
         let o = volume_owner();
         assert_eq!((o.uid, o.gid), (0, 0));
+    }
+
+    #[test]
+    fn modes_follow_the_read_only_attribute_and_directories_are_open() {
+        assert_eq!(mode_of(false, false), 0o644);
+        assert_eq!(mode_of(false, true), 0o444);
+        assert_eq!(mode_of(true, false), 0o755);
+        assert_eq!(mode_of(true, true), 0o755);
+    }
+
+    #[test]
+    fn every_import_owner_is_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = std::fs::metadata(dir.path()).unwrap();
+        let o = owner_of(&meta);
+        assert_eq!((o.uid, o.gid), (0, 0));
+        let o = effective_owner();
+        assert_eq!((o.uid, o.gid), (0, 0));
+    }
+
+    #[test]
+    fn names_must_be_valid_unicode() {
+        use std::os::windows::ffi::OsStringExt;
+        assert_eq!(
+            name_bytes(OsStr::new("a\u{e9}")).unwrap(),
+            "a\u{e9}".as_bytes()
+        );
+        let bad = std::ffi::OsString::from_wide(&[0x61, 0xD800, 0x62]);
+        assert!(name_bytes(&bad).is_err());
+    }
+
+    #[test]
+    fn two_names_of_one_file_share_an_identity_with_two_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::hard_link(&a, &b).unwrap();
+        let other = dir.path().join("c");
+        std::fs::write(&other, b"y").unwrap();
+        let id = |p: &Path| identity(p, &std::fs::symlink_metadata(p).unwrap()).unwrap();
+        assert_eq!(id(&a), id(&b));
+        assert_eq!(id(&a).links, 2);
+        assert_ne!(id(&a).id, id(&other).id);
+        assert_eq!(id(&other).links, 1);
+        // Directories can be identified too.
+        assert_eq!(id(dir.path()).links, 1);
+    }
+
+    #[test]
+    fn a_symlink_is_never_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("t");
+        std::fs::write(&target, b"x").unwrap();
+        let link = dir.path().join("l");
+        if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+            // Creating symlinks needs a privilege this session lacks.
+            return;
+        }
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert!(identity(&link, &meta).is_err());
+        assert!(symlink_target(&link).is_err());
     }
 }

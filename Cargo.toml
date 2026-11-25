@@ -68,6 +68,8 @@ tempfile = "3.27.0"
 thiserror = "2.0.21"
 # Win32 calls of chonkfs-win32 (the named stop event). Features are set there.
 windows-sys = "0.61.2"
+# Safe file identity and link count of a Windows file (chonkfs-cli import).
+winapi-util = "0.1.11"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # Pinned exactly: together these two crates *define* directory name-key

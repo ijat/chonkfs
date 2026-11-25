@@ -1,9 +1,11 @@
 //! What macOS and Linux share: the FUSE adapter as the one serving backend,
 //! POSIX signals and sessions, `getuid`, extended attributes, `st_dev`.
 
+use std::ffi::OsStr;
 use std::fs::Metadata;
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
@@ -13,10 +15,10 @@ use anyhow::{Result, anyhow};
 use chonkfs_core::Owner;
 use chonkfs_mount_fuse::FuseBackend;
 use chonkfs_registry::entry::Entry;
-use chonkfs_vfs::{ServingBackend, UnmountOutcome};
+use chonkfs_vfs::{FileKind, ServingBackend, Timestamp, UnmountOutcome};
 use rustix::process::{Pid, Signal, kill_process};
 
-use super::NO_ATTRIBUTE;
+use super::{Identity, NO_ATTRIBUTE};
 
 /// The backend used when none is named.
 pub(crate) const DEFAULT_BACKEND: &str = "fuse";
@@ -124,6 +126,120 @@ pub(crate) fn describe_exit(status: ExitStatus) -> String {
         .iter()
         .find(|(s, _)| s.as_raw() == sig)
         .map_or_else(|| format!("signal {sig}"), |(_, name)| (*name).to_owned())
+}
+
+/// A host name as the bytes the image stores: Unix names are bytes already.
+pub(crate) fn name_bytes(name: &OsStr) -> io::Result<Vec<u8>> {
+    Ok(name.as_bytes().to_vec())
+}
+
+/// Identity `(st_dev, st_ino)` and link count of the item `meta` describes
+/// (read without following a symlink). `path` is unused here.
+pub(crate) fn identity(_path: &Path, meta: &Metadata) -> io::Result<Identity> {
+    Ok(Identity {
+        id: (meta.dev(), meta.ino()),
+        links: meta.nlink(),
+    })
+}
+
+/// The owner import acts as: the effective user and group.
+pub(crate) fn effective_owner() -> Owner {
+    Owner {
+        uid: rustix::process::geteuid().as_raw(),
+        gid: rustix::process::getegid().as_raw(),
+    }
+}
+
+/// The owner of a host item.
+pub(crate) fn owner_of(meta: &Metadata) -> Owner {
+    Owner {
+        uid: meta.uid(),
+        gid: meta.gid(),
+    }
+}
+
+/// The permission bits of a host item, setuid/setgid/sticky included.
+pub(crate) fn mode(meta: &Metadata) -> u16 {
+    // The mask leaves 12 bits.
+    (meta.mode() & 0o7777) as u16
+}
+
+/// Access time of a host item.
+pub(crate) fn atime(meta: &Metadata) -> Option<Timestamp> {
+    Some(stat_ts(meta.atime(), meta.atime_nsec()))
+}
+
+/// Modification time of a host item.
+pub(crate) fn mtime(meta: &Metadata) -> Option<Timestamp> {
+    Some(stat_ts(meta.mtime(), meta.mtime_nsec()))
+}
+
+fn stat_ts(secs: i64, nanos: i64) -> Timestamp {
+    Timestamp {
+        secs,
+        // `stat` keeps nanoseconds in 0..1e9.
+        nanos: nanos.clamp(0, 999_999_999) as u32,
+    }
+}
+
+/// Where the symlink at `path` points, as the bytes the image stores.
+pub(crate) fn symlink_target(path: &Path) -> io::Result<Vec<u8>> {
+    Ok(std::fs::read_link(path)?.as_os_str().as_bytes().to_vec())
+}
+
+/// The kind and device number of a fifo or device node, `None` for anything
+/// else.
+pub(crate) fn special_kind(meta: &Metadata) -> Option<(FileKind, u64)> {
+    let ft = meta.file_type();
+    let kind = if ft.is_fifo() {
+        FileKind::Fifo
+    } else if ft.is_char_device() {
+        FileKind::CharDevice
+    } else if ft.is_block_device() {
+        FileKind::BlockDevice
+    } else {
+        return None;
+    };
+    Some((kind, meta.rdev()))
+}
+
+/// The names of `path`'s extended attributes, not following a symlink.
+pub(crate) fn xattr_names(path: &Path) -> io::Result<Vec<Vec<u8>>> {
+    let mut cap = 4096;
+    loop {
+        let mut list = Vec::with_capacity(cap);
+        match rustix::fs::llistxattr(path, rustix::buffer::spare_capacity(&mut list)) {
+            Ok(_) => {
+                return Ok(list
+                    .split(|&b| b == 0)
+                    .filter(|n| !n.is_empty())
+                    .map(<[u8]>::to_vec)
+                    .collect());
+            }
+            Err(rustix::io::Errno::RANGE) if cap < (1 << 24) => cap *= 16,
+            // A file system without extended attributes.
+            Err(rustix::io::Errno::NOTSUP) => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// The value of extended attribute `name` of `path`, not following a
+/// symlink; `None` if it is gone. A value longer than `limit` fails with an
+/// error [`xattr_too_large`] recognises.
+pub(crate) fn xattr_value(path: &Path, name: &[u8], limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let name = OsStr::from_bytes(name);
+    let mut value = Vec::with_capacity(limit);
+    match rustix::fs::lgetxattr(path, name, rustix::buffer::spare_capacity(&mut value)) {
+        Ok(_) => Ok(Some(value)),
+        Err(e) if e == NO_ATTRIBUTE => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether `e` from [`xattr_value`] says the value is longer than the limit.
+pub(crate) fn xattr_too_large(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(rustix::io::Errno::RANGE.raw_os_error())
 }
 
 #[cfg(test)]

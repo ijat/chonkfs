@@ -12,22 +12,25 @@
 //! bits, owner, access/modification/creation times, user file flags,
 //! extended attributes, symlinks, hard links (within the source), fifos and
 //! device nodes. Sockets don't (like `cp`).
+//!
+//! What the host says about an item (names, identity, owner, mode, times,
+//! symlinks, special files, extended attributes) comes from the `platform`
+//! module; on Windows that is names, bytes, a mode from the read-only
+//! attribute, times and hard links, and symlinks and junctions are skipped.
 
 use std::collections::HashMap;
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chonkfs_core::{FILE_BLOCK, InheritedXattrs, MAX_IO, Progress, Unit, Volume, VolumeOptions};
 use chonkfs_vfs::{
-    Ctx, FileKind, Filesystem, Ino, OpenFlags, SetAttr, TimeSet, Timestamp, VfsError, XattrMode,
+    Ctx, FileKind, Filesystem, Ino, OpenFlags, SetAttr, TimeSet, VfsError, XattrMode,
 };
 
+use crate::platform::{FileId, system_ts};
 use crate::{mount, platform, preflight, ui};
 
 /// Largest extended-attribute value the volume stores; larger ones are
@@ -39,9 +42,12 @@ pub(crate) fn run(image: &Path, source: &Path, dest: &str) -> Result<u8> {
     let top = std::fs::symlink_metadata(source)
         .with_context(|| format!("can't read {}", source.display()))?;
     let image_id = std::fs::metadata(image)
-        .map(|m| (m.dev(), m.ino()))
+        .and_then(|m| platform::identity(image, &m))
+        .map(|i| i.id)
         .with_context(|| format!("can't open {}", image.display()))?;
-    if (top.dev(), top.ino()) == image_id {
+    let top_id = platform::identity(source, &top)
+        .with_context(|| format!("can't read {}", source.display()))?;
+    if top_id.id == image_id {
         bail!("{} is the image itself", source.display());
     }
 
@@ -139,15 +145,22 @@ fn target(fs: &dyn Filesystem, dest: &str, name: &[u8]) -> Result<Ino> {
 /// The name `source` gets in the image: its last component, as `cp -R`
 /// would name it.
 fn entry_name(source: &Path) -> Result<Vec<u8>> {
-    if let Some(n) = source.file_name() {
-        return Ok(n.as_bytes().to_vec());
-    }
-    // `.`, `..` or `/`: name it after what it resolves to.
-    let real = std::fs::canonicalize(source)
-        .with_context(|| format!("can't read {}", source.display()))?;
-    real.file_name()
-        .map(|n| n.as_bytes().to_vec())
-        .ok_or_else(|| anyhow!("{} has no name to import it under", source.display()))
+    let name = if let Some(n) = source.file_name() {
+        n.to_owned()
+    } else {
+        // `.`, `..` or `/`: name it after what it resolves to.
+        let real = std::fs::canonicalize(source)
+            .with_context(|| format!("can't read {}", source.display()))?;
+        real.file_name()
+            .ok_or_else(|| anyhow!("{} has no name to import it under", source.display()))?
+            .to_owned()
+    };
+    platform::name_bytes(&name).with_context(|| {
+        format!(
+            "can't import {}: its name can't be stored",
+            source.display()
+        )
+    })
 }
 
 /// The inode of directory `path` (`/`-separated, from the image's root).
@@ -250,23 +263,24 @@ type ItemResult<T> = std::result::Result<T, ItemError>;
 struct Importer<'a> {
     fs: &'a dyn Filesystem,
     ctx: Ctx,
-    /// Source `(dev, ino)` → imported inode, for files with more than one
+    /// Source file identity → imported inode, for files with more than one
     /// link, so later names become links to it.
-    links: HashMap<(u64, u64), Ino>,
+    links: HashMap<FileId, Ino>,
     /// The image file, never copied into itself.
-    image_id: Option<(u64, u64)>,
+    image_id: Option<FileId>,
     progress: &'a Progress,
     report: Report,
     buf: Vec<u8>,
 }
 
 impl<'a> Importer<'a> {
-    fn new(fs: &'a dyn Filesystem, image_id: Option<(u64, u64)>, progress: &'a Progress) -> Self {
+    fn new(fs: &'a dyn Filesystem, image_id: Option<FileId>, progress: &'a Progress) -> Self {
+        let owner = platform::effective_owner();
         Self {
             fs,
             ctx: Ctx {
-                uid: rustix::process::geteuid().as_raw(),
-                gid: rustix::process::getegid().as_raw(),
+                uid: owner.uid,
+                gid: owner.gid,
                 pid: 0,
             },
             links: HashMap::new(),
@@ -292,7 +306,8 @@ impl<'a> Importer<'a> {
     }
 
     fn item(&mut self, path: &Path, meta: &Metadata, parent: Ino, name: &[u8]) -> ItemResult<()> {
-        let id = (meta.dev(), meta.ino());
+        let ident = platform::identity(path, meta).map_err(|e| ItemError::reading(path, e))?;
+        let id = ident.id;
         if Some(id) == self.image_id {
             return Err(ItemError::reading(
                 path,
@@ -304,7 +319,7 @@ impl<'a> Importer<'a> {
         if ft.is_dir() {
             let e = self
                 .fs
-                .mkdir(&self.ctx, parent, name, perm(meta))
+                .mkdir(&self.ctx, parent, name, platform::mode(meta))
                 .map_err(vol)?;
             // Attributes after the children: adding them changed the times.
             let res = self
@@ -315,7 +330,7 @@ impl<'a> Importer<'a> {
             self.report.dirs += 1;
             return Ok(());
         }
-        if meta.nlink() > 1
+        if ident.links > 1
             && let Some(&ino) = self.links.get(&id)
         {
             let e = self.fs.link(&self.ctx, ino, parent, name).map_err(vol)?;
@@ -326,20 +341,20 @@ impl<'a> Importer<'a> {
         let ino = if ft.is_file() {
             self.file(path, meta, parent, name)?
         } else if ft.is_symlink() {
-            let target = std::fs::read_link(path).map_err(|e| ItemError::reading(path, e))?;
+            let target = platform::symlink_target(path).map_err(|e| ItemError::reading(path, e))?;
             let e = self
                 .fs
-                .symlink(&self.ctx, parent, name, target.as_os_str().as_bytes())
+                .symlink(&self.ctx, parent, name, &target)
                 .map_err(vol)?;
             let res = self.finish(path, meta, e.attr.ino, None);
             self.fs.forget(e.attr.ino, 1);
             res?;
             self.report.symlinks += 1;
             e.attr.ino
-        } else if let Some(kind) = special_kind(&ft) {
+        } else if let Some((kind, rdev)) = platform::special_kind(meta) {
             let e = self
                 .fs
-                .mknod(&self.ctx, parent, name, kind, perm(meta), meta.rdev())
+                .mknod(&self.ctx, parent, name, kind, platform::mode(meta), rdev)
                 .map_err(vol)?;
             let res = self.finish(path, meta, e.attr.ino, None);
             self.fs.forget(e.attr.ino, 1);
@@ -352,7 +367,7 @@ impl<'a> Importer<'a> {
                 io::Error::other("sockets can't be copied"),
             ));
         };
-        if meta.nlink() > 1 {
+        if ident.links > 1 {
             self.links.insert(id, ino);
         }
         Ok(())
@@ -377,7 +392,15 @@ impl<'a> Importer<'a> {
                     continue;
                 }
             };
-            self.import(&child, &meta, ino, entry.file_name().as_bytes())?;
+            let name = match platform::name_bytes(&entry.file_name()) {
+                Ok(n) => n,
+                Err(e) => {
+                    tracing::warn!("skipped {}: {e}", child.display());
+                    self.report.skipped += 1;
+                    continue;
+                }
+            };
+            self.import(&child, &meta, ino, &name)?;
         }
         Ok(())
     }
@@ -393,7 +416,7 @@ impl<'a> Importer<'a> {
         };
         let (e, fh) = self
             .fs
-            .create(&self.ctx, parent, name, perm(meta), flags, true)
+            .create(&self.ctx, parent, name, platform::mode(meta), flags, true)
             .map_err(vol)?;
         let ino = e.attr.ino;
         let copied = self.contents(path, &mut src, ino, fh);
@@ -493,13 +516,14 @@ impl<'a> Importer<'a> {
         size: Option<u64>,
     ) -> ItemResult<()> {
         self.xattrs(path, ino)?;
+        let owner = platform::owner_of(meta);
         let set = SetAttr {
-            perm: Some(perm(meta)),
-            uid: Some(meta.uid()),
-            gid: Some(meta.gid()),
+            perm: Some(platform::mode(meta)),
+            uid: Some(owner.uid),
+            gid: Some(owner.gid),
             size,
-            atime: Some(TimeSet::At(ts(meta.atime(), meta.atime_nsec()))),
-            mtime: Some(TimeSet::At(ts(meta.mtime(), meta.mtime_nsec()))),
+            atime: platform::atime(meta).map(TimeSet::At),
+            mtime: platform::mtime(meta).map(TimeSet::At),
             ctime: None,
             btime: meta.created().ok().and_then(system_ts),
             flags: Some(platform::bsd_flags(meta)),
@@ -512,12 +536,12 @@ impl<'a> Importer<'a> {
 
     /// Copies the extended attributes of `path` (not following a symlink).
     fn xattrs(&mut self, path: &Path, ino: Ino) -> ItemResult<()> {
-        for name in xattr_names(path).map_err(|e| ItemError::reading(path, e))? {
-            let value = match xattr_value(path, &name) {
+        for name in platform::xattr_names(path).map_err(|e| ItemError::reading(path, e))? {
+            let value = match platform::xattr_value(path, &name, MAX_XATTR_VALUE) {
                 Ok(Some(v)) => v,
                 // Removed since it was listed.
                 Ok(None) => continue,
-                Err(e) if e.raw_os_error() == Some(rustix::io::Errno::RANGE.raw_os_error()) => {
+                Err(e) if platform::xattr_too_large(&e) => {
                     self.skip_xattr(path, &name);
                     continue;
                 }
@@ -561,85 +585,6 @@ fn read_full(src: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(n)
 }
 
-/// The names of `path`'s extended attributes, not following a symlink.
-fn xattr_names(path: &Path) -> io::Result<Vec<Vec<u8>>> {
-    let mut cap = 4096;
-    loop {
-        let mut list = Vec::with_capacity(cap);
-        match rustix::fs::llistxattr(path, rustix::buffer::spare_capacity(&mut list)) {
-            Ok(_) => {
-                return Ok(list
-                    .split(|&b| b == 0)
-                    .filter(|n| !n.is_empty())
-                    .map(<[u8]>::to_vec)
-                    .collect());
-            }
-            Err(rustix::io::Errno::RANGE) if cap < (1 << 24) => cap *= 16,
-            // A file system without extended attributes.
-            Err(rustix::io::Errno::NOTSUP) => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-        }
-    }
-}
-
-/// The value of extended attribute `name` of `path`, not following a
-/// symlink; `None` if it is gone. A value larger than the volume stores
-/// fails with `ERANGE`.
-fn xattr_value(path: &Path, name: &[u8]) -> io::Result<Option<Vec<u8>>> {
-    let name = std::ffi::OsStr::from_bytes(name);
-    let mut value = Vec::with_capacity(MAX_XATTR_VALUE);
-    match rustix::fs::lgetxattr(path, name, rustix::buffer::spare_capacity(&mut value)) {
-        Ok(_) => Ok(Some(value)),
-        Err(e) if e == platform::NO_ATTRIBUTE => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-
-fn perm(meta: &Metadata) -> u16 {
-    // The mask leaves 12 bits.
-    (meta.mode() & 0o7777) as u16
-}
-
-fn special_kind(ft: &std::fs::FileType) -> Option<FileKind> {
-    if ft.is_fifo() {
-        Some(FileKind::Fifo)
-    } else if ft.is_char_device() {
-        Some(FileKind::CharDevice)
-    } else if ft.is_block_device() {
-        Some(FileKind::BlockDevice)
-    } else {
-        None
-    }
-}
-
-fn ts(secs: i64, nanos: i64) -> Timestamp {
-    Timestamp {
-        secs,
-        // `stat` keeps nanoseconds in 0..1e9.
-        nanos: nanos.clamp(0, 999_999_999) as u32,
-    }
-}
-
-fn system_ts(t: SystemTime) -> Option<Timestamp> {
-    match t.duration_since(SystemTime::UNIX_EPOCH) {
-        Ok(d) => Some(Timestamp {
-            secs: i64::try_from(d.as_secs()).ok()?,
-            nanos: d.subsec_nanos(),
-        }),
-        Err(before) => {
-            let d = before.duration();
-            let secs = -i64::try_from(d.as_secs()).ok()?;
-            Some(match d.subsec_nanos() {
-                0 => Timestamp { secs, nanos: 0 },
-                n => Timestamp {
-                    secs: secs - 1,
-                    nanos: 1_000_000_000 - n,
-                },
-            })
-        }
-    }
-}
-
 fn print(r: &Report) {
     crate::out!(
         "imported  {} files, {} folders, {} symlinks, {} hard links, {} other",
@@ -666,16 +611,12 @@ fn print(r: &Report) {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::FileTimes;
-    use std::os::unix::fs::PermissionsExt;
-    use std::time::{Duration, UNIX_EPOCH};
-
     use chonkfs_core::testing::{fixture, mappings, verify_image};
 
     use super::*;
 
     /// Imports `src` as `name` into the root of `fs`.
-    fn import_into(fs: &dyn Filesystem, src: &Path, image_id: Option<(u64, u64)>) -> Report {
+    fn import_into(fs: &dyn Filesystem, src: &Path, image_id: Option<FileId>) -> Report {
         let progress = Progress::new();
         let mut importer = Importer::new(fs, image_id, &progress);
         let meta = std::fs::symlink_metadata(src).unwrap();
@@ -719,30 +660,15 @@ mod tests {
         out
     }
 
+    /// Writes `n` random-looking bytes (no zero blocks) and a file with
+    /// holes, shared by the tests of every OS.
     #[test]
-    fn copies_contents_attributes_links_and_holes() {
+    fn contents_holes_and_hard_links_are_copied() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
         std::fs::create_dir_all(src.join("sub")).unwrap();
         std::fs::write(src.join("a.txt"), b"hello").unwrap();
-        std::fs::set_permissions(src.join("a.txt"), std::fs::Permissions::from_mode(0o640))
-            .unwrap();
-        let mtime = UNIX_EPOCH + Duration::new(1_000_000_000, 123_456_789);
-        File::options()
-            .write(true)
-            .open(src.join("a.txt"))
-            .unwrap()
-            .set_times(FileTimes::new().set_modified(mtime).set_accessed(mtime))
-            .unwrap();
-        rustix::fs::lsetxattr(
-            src.join("a.txt"),
-            "user.k",
-            b"v",
-            rustix::fs::XattrFlags::empty(),
-        )
-        .unwrap();
         std::fs::hard_link(src.join("a.txt"), src.join("sub/b.txt")).unwrap();
-        std::os::unix::fs::symlink("../a.txt", src.join("sub/link")).unwrap();
         // Two zero blocks, one byte, then a zero block at the end.
         let block = FILE_BLOCK as usize;
         let mut sparse = vec![0u8; 4 * block];
@@ -755,29 +681,14 @@ mod tests {
         let r = import_into(&f.vol, &src, None);
         assert_eq!(
             (r.files, r.dirs, r.symlinks, r.hard_links, r.skipped),
-            (3, 2, 1, 1, 0)
+            (3, 2, 0, 1, 0)
         );
-        assert_eq!(r.xattrs, 1);
         assert_eq!(r.hole_bytes, 3 * block as u64);
 
         let a = find(&f.vol, "src/a.txt");
-        let host = std::fs::metadata(src.join("a.txt")).unwrap();
         assert_eq!(read_all(&f.vol, a.ino), b"hello");
-        assert_eq!((a.perm, a.nlink), (0o640, 2));
-        assert_eq!((a.uid, a.gid), (host.uid(), host.gid()));
-        assert_eq!(
-            a.mtime,
-            Timestamp {
-                secs: 1_000_000_000,
-                nanos: 123_456_789
-            }
-        );
-        assert_eq!(a.atime, a.mtime);
-        assert_eq!(f.vol.getxattr(a.ino, b"user.k").unwrap(), b"v");
+        assert_eq!(a.nlink, 2);
         assert_eq!(find(&f.vol, "src/sub/b.txt").ino, a.ino);
-        let link = find(&f.vol, "src/sub/link");
-        assert_eq!(f.vol.readlink(link.ino).unwrap(), b"../a.txt");
-
         let s = find(&f.vol, "src/sparse");
         assert_eq!(s.size, sparse.len() as u64);
         assert_eq!(read_all(&f.vol, s.ino), sparse);
@@ -790,63 +701,19 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_items_and_sockets_are_skipped_and_the_rest_imported() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("s");
-        std::fs::create_dir(&src).unwrap();
-        std::fs::write(src.join("ok"), b"fine").unwrap();
-        std::fs::write(src.join("locked"), b"secret").unwrap();
-        std::fs::set_permissions(src.join("locked"), std::fs::Permissions::from_mode(0o000))
-            .unwrap();
-        let _sock = std::os::unix::net::UnixListener::bind(src.join("sock")).unwrap();
-        if File::open(src.join("locked")).is_ok() {
-            // Running as root: nothing is unreadable.
-            return;
-        }
-
-        let f = fixture(false);
-        let r = import_into(&f.vol, &src, None);
-        assert_eq!((r.files, r.skipped), (1, 2));
-        assert_eq!(read_all(&f.vol, find(&f.vol, "s/ok").ino), b"fine");
-        for gone in ["locked", "sock"] {
-            assert_eq!(
-                f.vol.lookup(find(&f.vol, "s").ino, gone.as_bytes()),
-                Err(VfsError::NotFound),
-                "{gone}"
-            );
-        }
-    }
-
-    #[test]
     fn the_image_itself_is_not_imported() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("s");
         std::fs::create_dir(&src).unwrap();
         std::fs::write(src.join("x.chonk"), b"image").unwrap();
-        let m = std::fs::metadata(src.join("x.chonk")).unwrap();
+        let image = src.join("x.chonk");
+        let id = platform::identity(&image, &std::fs::metadata(&image).unwrap())
+            .unwrap()
+            .id;
 
         let f = fixture(false);
-        let r = import_into(&f.vol, &src, Some((m.dev(), m.ino())));
+        let r = import_into(&f.vol, &src, Some(id));
         assert_eq!((r.files, r.skipped), (0, 1));
-    }
-
-    // macOS only: Linux caps every xattr value at 64 KiB (`XATTR_SIZE_MAX`),
-    // so the oversized source value can't be created there.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn values_larger_than_the_volume_stores_are_skipped() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("f");
-        std::fs::write(&file, b"x").unwrap();
-        let big = vec![b'q'; MAX_XATTR_VALUE + 1];
-        rustix::fs::lsetxattr(&file, "user.big", &big, rustix::fs::XattrFlags::empty()).unwrap();
-        rustix::fs::lsetxattr(&file, "user.small", b"s", rustix::fs::XattrFlags::empty()).unwrap();
-
-        let f = fixture(false);
-        let r = import_into(&f.vol, &file, None);
-        assert_eq!((r.files, r.xattrs, r.xattrs_skipped), (1, 1, 1));
-        let ino = find(&f.vol, "f").ino;
-        assert_eq!(f.vol.listxattr(ino).unwrap(), vec![b"user.small".to_vec()]);
     }
 
     #[test]
@@ -874,15 +741,114 @@ mod tests {
         }
     }
 
-    #[test]
-    fn timestamps_before_the_epoch_keep_nanoseconds_positive() {
-        let t = UNIX_EPOCH - Duration::new(1, 250_000_000);
-        assert_eq!(
-            system_ts(t),
-            Some(Timestamp {
-                secs: -2,
-                nanos: 750_000_000
-            })
-        );
+    /// What only a Unix host has: modes, owners, nanosecond times, xattrs,
+    /// symlinks, sockets.
+    #[cfg(unix)]
+    mod unix_host {
+        use std::fs::FileTimes;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use chonkfs_vfs::Timestamp;
+
+        use super::*;
+
+        #[test]
+        fn copies_attributes_xattrs_and_symlinks() {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            std::fs::create_dir_all(src.join("sub")).unwrap();
+            std::fs::write(src.join("a.txt"), b"hello").unwrap();
+            std::fs::set_permissions(src.join("a.txt"), std::fs::Permissions::from_mode(0o640))
+                .unwrap();
+            let mtime = UNIX_EPOCH + Duration::new(1_000_000_000, 123_456_789);
+            File::options()
+                .write(true)
+                .open(src.join("a.txt"))
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(mtime).set_accessed(mtime))
+                .unwrap();
+            rustix::fs::lsetxattr(
+                src.join("a.txt"),
+                "user.k",
+                b"v",
+                rustix::fs::XattrFlags::empty(),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("../a.txt", src.join("sub/link")).unwrap();
+
+            let f = fixture(false);
+            let r = import_into(&f.vol, &src, None);
+            assert_eq!(
+                (r.files, r.dirs, r.symlinks, r.hard_links, r.skipped),
+                (1, 2, 1, 0, 0)
+            );
+            assert_eq!(r.xattrs, 1);
+
+            let a = find(&f.vol, "src/a.txt");
+            let host = std::fs::metadata(src.join("a.txt")).unwrap();
+            assert_eq!(a.perm, 0o640);
+            assert_eq!((a.uid, a.gid), (host.uid(), host.gid()));
+            assert_eq!(
+                a.mtime,
+                Timestamp {
+                    secs: 1_000_000_000,
+                    nanos: 123_456_789
+                }
+            );
+            assert_eq!(a.atime, a.mtime);
+            assert_eq!(f.vol.getxattr(a.ino, b"user.k").unwrap(), b"v");
+            let link = find(&f.vol, "src/sub/link");
+            assert_eq!(f.vol.readlink(link.ino).unwrap(), b"../a.txt");
+        }
+
+        #[test]
+        fn unreadable_items_and_sockets_are_skipped_and_the_rest_imported() {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("s");
+            std::fs::create_dir(&src).unwrap();
+            std::fs::write(src.join("ok"), b"fine").unwrap();
+            std::fs::write(src.join("locked"), b"secret").unwrap();
+            std::fs::set_permissions(src.join("locked"), std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            let _sock = std::os::unix::net::UnixListener::bind(src.join("sock")).unwrap();
+            if File::open(src.join("locked")).is_ok() {
+                // Running as root: nothing is unreadable.
+                return;
+            }
+
+            let f = fixture(false);
+            let r = import_into(&f.vol, &src, None);
+            assert_eq!((r.files, r.skipped), (1, 2));
+            assert_eq!(read_all(&f.vol, find(&f.vol, "s/ok").ino), b"fine");
+            for gone in ["locked", "sock"] {
+                assert_eq!(
+                    f.vol.lookup(find(&f.vol, "s").ino, gone.as_bytes()),
+                    Err(VfsError::NotFound),
+                    "{gone}"
+                );
+            }
+        }
+
+        // macOS only: Linux caps every xattr value at 64 KiB (`XATTR_SIZE_MAX`),
+        // so the oversized source value can't be created there.
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn values_larger_than_the_volume_stores_are_skipped() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("f");
+            std::fs::write(&file, b"x").unwrap();
+            let big = vec![b'q'; MAX_XATTR_VALUE + 1];
+            rustix::fs::lsetxattr(&file, "user.big", &big, rustix::fs::XattrFlags::empty())
+                .unwrap();
+            rustix::fs::lsetxattr(&file, "user.small", b"s", rustix::fs::XattrFlags::empty())
+                .unwrap();
+
+            let f = fixture(false);
+            let r = import_into(&f.vol, &file, None);
+            assert_eq!((r.files, r.xattrs, r.xattrs_skipped), (1, 1, 1));
+            let ino = find(&f.vol, "f").ino;
+            assert_eq!(f.vol.listxattr(ino).unwrap(), vec![b"user.small".to_vec()]);
+        }
     }
 }

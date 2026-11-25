@@ -11,6 +11,49 @@
 //! the other commands work). `unix.rs` holds what macOS and Linux share:
 //! signals, `rustix`, the FUSE adapter. No target falls into another OS's
 //! file.
+//!
+//! Each OS file also answers what `import` asks of the host: names, file
+//! identity, owner, mode, times, symlink targets, special files and extended
+//! attributes (see `import.rs`, which holds the one flow).
+
+use std::time::SystemTime;
+
+use chonkfs_vfs::Timestamp;
+
+/// What identifies a file on its volume: `(device or volume serial, inode or
+/// file index)`.
+pub(crate) type FileId = (u64, u64);
+
+/// A host file's identity and how many names it has: two items with the same
+/// `id` are one file, and `links > 1` means the other names may be in the
+/// tree being imported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Identity {
+    pub(crate) id: FileId,
+    pub(crate) links: u64,
+}
+
+/// A system time as a volume timestamp, nanoseconds always in `0..1e9`
+/// (before the epoch, seconds round down).
+pub(crate) fn system_ts(t: SystemTime) -> Option<Timestamp> {
+    match t.duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => Some(Timestamp {
+            secs: i64::try_from(d.as_secs()).ok()?,
+            nanos: d.subsec_nanos(),
+        }),
+        Err(before) => {
+            let d = before.duration();
+            let secs = -i64::try_from(d.as_secs()).ok()?;
+            Some(match d.subsec_nanos() {
+                0 => Timestamp { secs, nanos: 0 },
+                n => Timestamp {
+                    secs: secs - 1,
+                    nanos: 1_000_000_000 - n,
+                },
+            })
+        }
+    }
+}
 
 #[cfg(unix)]
 mod unix;
@@ -31,3 +74,22 @@ pub(crate) use macos::*;
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::*;
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn timestamps_before_the_epoch_keep_nanoseconds_positive() {
+        let t = SystemTime::UNIX_EPOCH - Duration::new(1, 250_000_000);
+        assert_eq!(
+            system_ts(t),
+            Some(Timestamp {
+                secs: -2,
+                nanos: 750_000_000
+            })
+        );
+    }
+}

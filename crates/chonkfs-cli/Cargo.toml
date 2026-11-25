@@ -33,6 +33,7 @@ rustix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 chonkfs-win32.workspace = true
+winapi-util.workspace = true
 
 [dev-dependencies]
 chonkfs-core = { workspace = true, features = ["testing"] }
