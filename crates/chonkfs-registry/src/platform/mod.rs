@@ -12,6 +12,8 @@
 //! - `remove_stale_lock(path)`: what a stale entry leaves besides its file.
 //! - `liveness(pid, file, path)` and `probe_release(path)`: the outside view.
 //! - `plain(path)`: the spelling `normalize` returns for a resolved path.
+//! - `drive_root(path)` and `same_path(a, b)`: the drive-letter mount point
+//!   form and the case rule of path comparison (Windows only; Unix has none).
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -148,6 +150,16 @@ mod unix {
     /// A resolved Unix path is already plain.
     pub(crate) fn plain(path: PathBuf) -> PathBuf {
         path
+    }
+
+    /// Unix mount points are directories, never a drive letter.
+    pub(crate) fn drive_root(_path: &Path) -> Option<PathBuf> {
+        None
+    }
+
+    /// Unix paths are compared as written.
+    pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+        a == b
     }
 
     /// Whether a process with this pid exists (ours or another user's).

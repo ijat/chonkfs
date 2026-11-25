@@ -130,11 +130,31 @@ pub fn run_for(cmd: &mut Command, limit: Duration) -> Output {
             child.id()
         );
     };
+    // The pipes end when every holder of their write ends is gone. A command
+    // that started a daemon (a background mount) must not leave it holding
+    // them: its caller would wait for the daemon's end, not the command's.
+    // Bounded, so such a leak is a failure and not a hang.
+    let (out, err) = (finished(out, cmd, limit), finished(err, cmd, limit));
     Output {
         status,
-        stdout: out.join().unwrap(),
-        stderr: err.join().unwrap(),
+        stdout: out,
+        stderr: err,
     }
+}
+
+/// The bytes a [`drain`] thread read, once its pipe ended: panics if a process
+/// the command started still holds the pipe `limit` after the command exited.
+fn finished(reader: thread::JoinHandle<Vec<u8>>, cmd: &Command, limit: Duration) -> Vec<u8> {
+    let deadline = Instant::now() + limit;
+    while !reader.is_finished() {
+        assert!(
+            Instant::now() < deadline,
+            "command {cmd:?} exited, but a process it started still holds its output pipe \
+             open ({limit:?} later): its caller would hang until that process ends"
+        );
+        thread::sleep(POLL);
+    }
+    reader.join().unwrap()
 }
 
 fn drain(mut r: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {

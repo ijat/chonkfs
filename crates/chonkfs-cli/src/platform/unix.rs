@@ -2,7 +2,7 @@
 //! POSIX signals and sessions, `getuid`, extended attributes, `st_dev`.
 
 use std::ffi::OsStr;
-use std::fs::Metadata;
+use std::fs::{self, Metadata};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -11,14 +11,14 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use chonkfs_core::Owner;
 use chonkfs_mount_fuse::FuseBackend;
 use chonkfs_registry::entry::Entry;
 use chonkfs_vfs::{FileKind, ServingBackend, Timestamp, UnmountOutcome};
 use rustix::process::{Pid, Signal, kill_process};
 
-use super::{Identity, NO_ATTRIBUTE};
+use super::{Identity, NO_ATTRIBUTE, system_creates_mountpoint_in};
 
 /// The backend used when none is named.
 pub(crate) const DEFAULT_BACKEND: &str = "fuse";
@@ -41,9 +41,12 @@ pub(crate) fn end_mount(entry: &Entry, force: bool) -> UnmountOutcome {
 pub(crate) const EJECT_FORCE_HELP: &str =
     "Unmount even if files are open (their programs lose access)";
 
-/// Prepares the serving child of a background mount before it is spawned:
-/// nothing on Unix, the child detaches itself ([`detach_self`]).
-pub(crate) fn detach(_cmd: &mut Command) {}
+/// Starts the serving child of a background mount: a plain spawn on Unix, the
+/// child detaches itself ([`detach_self`]). The second value is a warning for
+/// the user, never set here.
+pub(crate) fn spawn_detached(cmd: &mut Command) -> io::Result<(Child, Option<String>)> {
+    cmd.spawn().map(|child| (child, None))
+}
 
 /// Detaches the serving child from its starting terminal, from inside the
 /// child: its own session, so the terminal's SIGINT/SIGHUP no longer reach it.
@@ -96,8 +99,57 @@ pub(crate) fn quarantine_of(image: &Path, attribute: &str) -> Result<Option<Vec<
 
 /// The device a file lives on: a mount point is on another device than its
 /// parent once something is mounted there.
-pub(crate) fn device(meta: &Metadata) -> io::Result<u64> {
+fn device(meta: &Metadata) -> io::Result<u64> {
     Ok(meta.dev())
+}
+
+/// Every mount point form is accepted before anything is resolved: a Unix
+/// mount point is any directory, and what is wrong with one is found when it
+/// is checked ([`check_mountpoint`]).
+#[allow(clippy::unnecessary_wraps)] // the Windows side refuses forms
+pub(crate) fn mountpoint_form(_mountpoint: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// What [`is_mounted`] compares against: the device of the mount point's
+/// parent, taken before anything is mounted.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MountWatch {
+    parent_dev: u64,
+}
+
+/// Checks the mount point before mounting and returns what [`is_mounted`]
+/// needs to see the mount appear.
+///
+/// Any existing directory works; a missing one only where the system
+/// creates it itself (macOS: directly under its volumes folder, plan D14
+/// rev1).
+pub(crate) fn check_mountpoint(mountpoint: &Path) -> Result<MountWatch> {
+    let parent = mountpoint
+        .parent()
+        .ok_or_else(|| anyhow!("can't mount on {}", mountpoint.display()))?;
+    let parent_dev =
+        device(&fs::metadata(parent).with_context(|| format!("can't use {}", parent.display()))?)
+            .with_context(|| format!("can't use {}", parent.display()))?;
+    match fs::metadata(mountpoint) {
+        Ok(m) if !m.is_dir() => bail!("{} is not a directory", mountpoint.display()),
+        Ok(m) if device(&m)? != parent_dev => {
+            bail!("{} is already a mount point", mountpoint.display())
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound && system_creates_mountpoint_in(parent) => {}
+        Err(e) => return Err(e).with_context(|| format!("can't use {}", mountpoint.display())),
+    }
+    Ok(MountWatch { parent_dev })
+}
+
+/// Whether the mount point is on its own device now (the kernel finished
+/// mounting, which happens only after FUSE `init` was answered).
+pub(crate) fn is_mounted(mountpoint: &Path, watch: &MountWatch) -> bool {
+    fs::metadata(mountpoint)
+        .ok()
+        .and_then(|m| device(&m).ok())
+        .is_some_and(|dev| dev != watch.parent_dev)
 }
 
 /// How a crashed child ended, for a message: `SIGABRT`, `exit code 101`.

@@ -1,14 +1,18 @@
-//! What the CLI does on Windows, where there is no mount layer yet (plan M5):
-//! `mount` says so before it opens anything, `eject` ends a registered
-//! process through its named stop event, and `import` takes a Windows tree.
-//! Every other command runs in `cli.rs`, on every OS.
+//! What the CLI does on Windows (plan M5, M6): `mount` takes a drive letter and
+//! refuses every other form before anything opens, `eject` ends a registered
+//! process through its named stop event (and, with `--force`, removes the
+//! drive through Dokany when the process can't be reached), a registered path
+//! matches whatever its case, the background start leaves the starting
+//! session's job object when it may, and `import` takes a Windows tree. Every
+//! other command runs in `cli.rs`, on every OS.
 //!
-//! No test here mounts anything or ends a serving process: the helpers serve
-//! nothing, they only hold a registry entry and (for the stop test) the event
-//! `eject` signals. A helper that has to go is ended with `Child::kill`, which
-//! T1 allows because it serves no mount.
+//! The tests that run without a mount (every plain `cargo test`) serve
+//! nothing: the helpers only hold a registry entry and (for the stop test)
+//! the event `eject` signals. A helper that has to go is ended with
+//! `Child::kill`, which T1 allows because it serves no mount. The one test
+//! that mounts is `#[ignore]` and needs `CHONKFS_MOUNT_TESTS=1`.
 
-// only-on: windows: the placeholder mount backend, the stop event and the Windows import (D6, D7, D11)
+// only-on: windows: the Dokany mount, the stop event, drive letters and the Windows import (M5 D6, D7, D11; M6 D4, D7, D8)
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -16,6 +20,7 @@ mod common;
 
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -28,7 +33,7 @@ use chonkfs_registry::entry::{Entry, normalize};
 use chonkfs_store::{FileBacking, OpenOptions, Store};
 use chonkfs_vfs::{Filesystem, Ino, Timestamp};
 use chonkfs_win32::StopEvent;
-use common::{BOUND, Env, text, wait_child_for};
+use common::{BOUND, Env, os, text, wait_child_for};
 
 /// Set (to `stoppable` or `silent`) in the helper process: this test binary
 /// re-executed on [`helper_entry`].
@@ -132,106 +137,235 @@ fn absent_mountpoint(env: &Env, name: &str) -> PathBuf {
     normalize(&env.dir().join(name)).unwrap()
 }
 
+/// A mount point that is a drive letter and free on any test machine that
+/// isn't using Z:; the tests below that name it never mount on it (they stop
+/// before anything is served), the one that does is gated.
+const LETTER: &str = "Z:";
+
+/// Whether this build of `chonkfs` lacks Dokany (no SDK headers at build
+/// time): its `mount` can't serve and says so before anything else.
+fn stub_build() -> bool {
+    os::mount_layer().is_err_and(|e| e.contains("built without Dokany"))
+}
+
+/// A stub build refuses at its first call: before anything is resolved,
+/// opened or registered, whatever the paths are. (A build with Dokany takes
+/// the paths on to the checks the other tests pin.)
 #[test]
-fn mount_in_the_background_is_unavailable_before_anything_is_opened_or_registered() {
+fn a_stub_build_refuses_a_background_mount_before_anything_is_opened_or_registered() {
+    if !stub_build() {
+        eprintln!("skipped: this build has Dokany");
+        return;
+    }
     let env = Env::new();
     let image = env.dir().join("absent.chonk");
-    let mountpoint = env.dir().join("absent-mp");
-    let o = env.chonkfs(&[Path::new("mount"), image.as_path(), mountpoint.as_path()]);
+    let o = env.chonkfs(&[Path::new("mount"), image.as_path(), Path::new(LETTER)]);
     let (out, err) = (text(&o.stdout), text(&o.stderr));
     assert_eq!(o.status.code(), Some(2), "stdout:\n{out}\nstderr:\n{err}");
     assert!(
-        err.contains("no Windows mount layer"),
+        err.contains("built without Dokany"),
         "an unavailable mount layer is what is reported, not a missing image: {err}"
     );
     assert!(env.registry_entries().is_empty(), "nothing is registered");
     assert!(!image.exists(), "the image was never opened or created");
-    assert!(!mountpoint.exists(), "the mount point was never created");
     assert!(
-        env.log("absent").contains("no Windows mount layer"),
+        env.log("absent").contains("built without Dokany"),
         "the background child logged why: {:?}",
         env.log("absent")
     );
 }
 
 #[test]
-fn mount_in_the_foreground_is_unavailable_the_same_way() {
+fn a_stub_build_refuses_a_foreground_mount_the_same_way() {
+    if !stub_build() {
+        eprintln!("skipped: this build has Dokany");
+        return;
+    }
     let env = Env::new();
     let image = env.dir().join("absent.chonk");
-    let mountpoint = env.dir().join("absent-mp");
     let o = env.chonkfs(&[
         Path::new("mount"),
         Path::new("--foreground"),
         image.as_path(),
-        mountpoint.as_path(),
+        Path::new(LETTER),
     ]);
     let err = text(&o.stderr);
     assert_eq!(o.status.code(), Some(2), "{o:?}");
-    assert!(err.contains("no Windows mount layer"), "{err}");
+    assert!(err.contains("built without Dokany"), "{err}");
     assert!(env.registry_entries().is_empty(), "nothing is registered");
-    assert!(!image.exists() && !mountpoint.exists());
+    assert!(!image.exists());
 }
 
-/// The background start resolves both paths before it spawns the child, so a
-/// missing parent folder (or a drive that doesn't exist) is reported as such,
-/// not as the missing mount layer (README, Windows; DESIGN §3).
+/// D4: every mount point that isn't a drive letter is refused from its text
+/// alone, by the starting process, before a child is started, a log made, a
+/// path resolved (a network path would ask the network) or the image opened.
 #[test]
-fn mount_with_a_missing_parent_folder_says_it_cannot_resolve_it() {
+fn a_folder_a_network_path_or_a_verbatim_path_is_refused_before_anything_opens() {
     let env = Env::new();
-    let present = env.dir().join("present.chonk");
-    let missing_dir = env.dir().join("no-such-dir");
-    let cases = [
-        // The image's parent is missing.
-        (missing_dir.join("a.chonk"), env.dir().join("mp")),
-        // The mount point's parent is missing.
-        (present, missing_dir.join("mp")),
+    let image = env.dir().join("absent.chonk");
+    let folder = env.dir().join("a-folder");
+    fs::create_dir(&folder).unwrap();
+    let refused = [
+        folder.to_str().unwrap().to_owned(),
+        // A folder that doesn't exist: still the form that is refused.
+        env.dir()
+            .join("no-such-folder")
+            .to_str()
+            .unwrap()
+            .to_owned(),
+        "\\\\no-such-server.invalid\\share\\x".to_owned(),
+        format!("\\\\?\\{}", folder.display()),
+        "Z:\\sub".to_owned(),
+        "ZZ:".to_owned(),
+        ".".to_owned(),
     ];
-    for (image, mountpoint) in &cases {
-        let o = env.chonkfs(&[Path::new("mount"), image.as_path(), mountpoint.as_path()]);
-        let err = text(&o.stderr);
-        assert_eq!(o.status.code(), Some(2), "{o:?}");
-        assert!(err.contains("can't resolve"), "{err}");
-        assert!(
-            err.contains(missing_dir.to_str().unwrap()),
-            "names the missing folder: {err}"
-        );
-        assert!(
-            !err.contains("no Windows mount layer"),
-            "the backend is not asked first: {err}"
-        );
-        assert!(env.registry_entries().is_empty(), "nothing is registered");
-        assert!(!missing_dir.exists(), "nothing was created");
-    }
-}
-
-/// The Windows twin of `cli.rs`'s line-break test: Windows can't create files
-/// with a line break in the name, so the paths are ones that don't exist, and
-/// the refusal still comes first (before the backend, which would say "no
-/// mount layer").
-#[test]
-fn mount_refuses_a_path_with_a_line_break_before_starting_anything() {
-    let env = Env::new();
-    let plain = env.dir().join("plain.chonk");
-    let broken = env.dir().join("a\nb.chonk");
-    let mountpoint = env.dir().join("mp");
-    let broken_mountpoint = env.dir().join("mp\rx");
-    for (image, mp) in [(&broken, &mountpoint), (&plain, &broken_mountpoint)] {
+    for mountpoint in &refused {
         let o = env.chonkfs(&[
             Path::new("mount"),
             Path::new("--"),
             image.as_path(),
-            mp.as_path(),
+            Path::new(mountpoint),
         ]);
         let err = text(&o.stderr);
-        assert_eq!(o.status.code(), Some(2), "{o:?}");
-        assert!(err.contains("line break"), "{err}");
-        assert!(env.registry_entries().is_empty());
+        assert_eq!(o.status.code(), Some(2), "{mountpoint}: {o:?}");
+        assert!(
+            err.contains("free drive letter such as X:"),
+            "{mountpoint}: names the form: {err}"
+        );
+        assert!(env.registry_entries().is_empty(), "nothing is registered");
         assert!(!env.registry_dir().exists(), "nothing started: no registry");
         assert!(
             !chonkfs_registry::entry::logs_dir_in(env.home()).exists(),
             "nothing started: no log"
         );
+        assert!(!image.exists(), "the image was never opened or created");
     }
+    assert_eq!(
+        fs::read_dir(&folder).unwrap().count(),
+        0,
+        "the folder is untouched"
+    );
+}
+
+/// A letter in use is refused by the serving process before it opens the
+/// image: the system drive always is.
+#[test]
+fn a_letter_in_use_is_refused_before_the_image_is_opened() {
+    if stub_build() {
+        eprintln!("skipped: a stub build never gets as far as the letter");
+        return;
+    }
+    let env = Env::new();
+    let image = env.dir().join("absent.chonk");
+    let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    let o = env.chonkfs(&[
+        Path::new("mount"),
+        Path::new("--foreground"),
+        image.as_path(),
+        Path::new(&system),
+    ]);
+    let err = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(err.contains("already in use"), "{err}");
+    assert!(env.registry_entries().is_empty());
+    assert!(!image.exists());
+}
+
+/// The background start resolves the image path before it spawns the child,
+/// so a missing parent folder is reported as such, not as a missing mount
+/// layer (README, Windows; DESIGN §3). A drive-letter mount point has no
+/// parent to miss.
+#[test]
+fn mount_with_a_missing_parent_folder_says_it_cannot_resolve_it() {
+    let env = Env::new();
+    let missing_dir = env.dir().join("no-such-dir");
+    let image = missing_dir.join("a.chonk");
+    let o = env.chonkfs(&[Path::new("mount"), image.as_path(), Path::new(LETTER)]);
+    let err = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(err.contains("can't resolve"), "{err}");
+    assert!(
+        err.contains(missing_dir.to_str().unwrap()),
+        "names the missing folder: {err}"
+    );
+    assert!(
+        !err.contains("built without Dokany"),
+        "the backend is not asked first: {err}"
+    );
+    assert!(env.registry_entries().is_empty(), "nothing is registered");
+    assert!(!missing_dir.exists(), "nothing was created");
+}
+
+/// The Windows twin of `cli.rs`'s line-break test: Windows can't create files
+/// with a line break in the name, so the path is one that doesn't exist, and
+/// the refusal still comes first (before the backend). A mount point can't
+/// carry a line break at all: only a drive letter is a mount point, and the
+/// form check refuses anything else (pinned above).
+#[test]
+fn mount_refuses_an_image_path_with_a_line_break_before_starting_anything() {
+    let env = Env::new();
+    let broken = env.dir().join("a\nb.chonk");
+    let o = env.chonkfs(&[
+        Path::new("mount"),
+        Path::new("--"),
+        broken.as_path(),
+        Path::new(LETTER),
+    ]);
+    let err = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(err.contains("line break"), "{err}");
+    assert!(env.registry_entries().is_empty());
+    assert!(!env.registry_dir().exists(), "nothing started: no registry");
+    assert!(
+        !chonkfs_registry::entry::logs_dir_in(env.home()).exists(),
+        "nothing started: no log"
+    );
+}
+
+/// Whether the job object this process runs in forbids breakaway: a spawn
+/// with `CREATE_BREAKAWAY_FROM_JOB` then fails with `ERROR_ACCESS_DENIED`.
+/// `cargo test` runs its test binaries in cargo's own job (A1): which way it
+/// goes is printed, and recorded in the task's notes.
+fn breakaway_refused() -> bool {
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    let tried = Command::new("cmd")
+        .args(["/C", "exit", "0"])
+        .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match tried {
+        Ok(_) => false,
+        Err(e) => {
+            assert_eq!(e.raw_os_error(), Some(5), "unexpected spawn error: {e}");
+            true
+        }
+    }
+}
+
+/// D8: the background start asks to leave the starter's job, and only when
+/// the job forbids that does it start the child inside it, with one warning
+/// that the mount then ends with the session. Nothing is mounted: the image
+/// is absent, so the child ends with its error either way.
+#[test]
+fn the_background_start_warns_exactly_when_the_job_forbids_breakaway() {
+    let env = Env::new();
+    let image = env.dir().join("absent.chonk");
+    let refused = breakaway_refused();
+    eprintln!("breakaway refused by this test run's job: {refused}");
+    let o = env.chonkfs(&[Path::new("mount"), image.as_path(), Path::new(LETTER)]);
+    let err = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "the child's error: {o:?}");
+    assert_eq!(
+        err.matches("ends when this session ends").count(),
+        usize::from(refused),
+        "the warning is printed once if breakaway is refused, never otherwise: {err}"
+    );
+    if refused {
+        assert!(err.contains("warning: "), "{err}");
+    }
+    assert!(env.registry_entries().is_empty());
 }
 
 #[test]
@@ -264,8 +398,8 @@ fn eject_of_a_process_with_no_stop_event_says_it_cannot_be_reached() {
     assert_eq!(o.status.code(), Some(2), "{o:?}");
     assert!(err.contains("can't be reached from this session"), "{err}");
     assert!(
-        err.contains("can't eject ") && !err.contains("umount"),
-        "no umount happens on Windows, so none is named: {err}"
+        err.contains("can't eject ") && !err.contains("umount") && !err.contains("Dokany"),
+        "no umount happens on Windows, and without --force Dokany is not asked: {err}"
     );
     assert!(
         err.contains(&format!("pid {}", helper.pid())),
@@ -311,6 +445,207 @@ fn eject_of_an_unregistered_path_says_so() {
         text(&o.stderr).contains("no chonkfs mount registered"),
         "{o:?}"
     );
+}
+
+/// The registry stores `X:\`; a user may type `x:`, `X:` or `x:\`, and an
+/// image path in any case: the same entry is found (D4, `same_path`).
+#[test]
+fn a_letter_or_an_image_path_in_another_case_finds_the_same_entry() {
+    let env = Env::new();
+    let image = normalize(&env.dir().join("Served.chonk")).unwrap();
+    let wrong_case_image = image.with_file_name("SERVED.chonk");
+    let letter = Path::new("Y:\\");
+    for target in [
+        Path::new("Y:"),
+        Path::new("y:"),
+        Path::new("y:\\"),
+        Path::new("Y:/"),
+        wrong_case_image.as_path(),
+    ] {
+        let mut helper = Helper::start(&env, "stoppable", &image, letter);
+        let o = env.eject(target);
+        let (out, err) = (text(&o.stdout), text(&o.stderr));
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{}: stdout:\n{out}\nstderr:\n{err}",
+            target.display()
+        );
+        let status = wait_child_for(&mut helper.child, Duration::from_secs(5))
+            .expect("the helper did not end within 5 s of the stop request");
+        assert!(status.success(), "{status}");
+        assert!(env.registry_entries().is_empty());
+    }
+}
+
+/// `mount` finds a registered mount on its letter whatever the spelling, and
+/// refuses before it checks the letter or opens the image.
+#[test]
+fn mount_refuses_a_letter_that_is_registered_whatever_its_spelling() {
+    if stub_build() {
+        eprintln!("skipped: a stub build never gets as far as the registry");
+        return;
+    }
+    let env = Env::new();
+    let image = env.dir().join("served.chonk");
+    let _helper = Helper::start(&env, "silent", &image, Path::new("Y:\\"));
+    let wanted = env.dir().join("absent.chonk");
+    for spelling in ["Y:", "y:", "y:\\"] {
+        let o = env.chonkfs(&[
+            Path::new("mount"),
+            Path::new("--foreground"),
+            wanted.as_path(),
+            Path::new(spelling),
+        ]);
+        let err = text(&o.stderr);
+        assert_eq!(o.status.code(), Some(2), "{spelling}: {o:?}");
+        assert!(
+            err.contains("already has a chonkfs mount"),
+            "{spelling}: {err}"
+        );
+        assert!(!wanted.exists());
+    }
+    assert_eq!(
+        env.registry_entries().len(),
+        1,
+        "the live entry is left alone"
+    );
+}
+
+/// `--force` falls back to removing the drive through Dokany when the stop
+/// event can't be reached; for a letter nothing is mounted on, Dokany has
+/// nothing to remove, so the eject fails (2) and the live entry stays. The
+/// message names both what was tried. Without `--force` Dokany isn't asked
+/// (pinned above: no "Dokany" in that message).
+#[test]
+fn eject_force_with_no_stop_event_falls_back_to_removing_the_drive() {
+    let env = Env::new();
+    let image = env.dir().join("served.chonk");
+    let _helper = Helper::start(&env, "silent", &image, Path::new("Y:\\"));
+
+    let o = env.chonkfs(&[Path::new("eject"), Path::new("--force"), Path::new("Y:")]);
+    let err = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(err.contains("can't eject "), "{err}");
+    assert!(err.contains("can't be reached from this session"), "{err}");
+    assert!(
+        err.contains("removing the drive through Dokany failed"),
+        "{err}"
+    );
+    assert!(!err.contains("umount"), "{err}");
+    assert_eq!(
+        env.registry_entries().len(),
+        1,
+        "a live entry is left alone"
+    );
+}
+
+/// Mounts [`LETTER`] through Dokany, writes a file, ejects, and checks the
+/// image: the product path of the milestone, from the command line.
+#[test]
+#[ignore = "mounts Z: through Dokany; needs CHONKFS_MOUNT_TESTS=1"]
+fn a_drive_letter_mounts_serves_a_file_and_ejects_cleanly() {
+    if !common::enabled() {
+        return;
+    }
+    let env = Env::new();
+    let image = env.image("round-trip");
+    let mp = Path::new(LETTER);
+    env.track(mp);
+    let o = env.mount_bg(&image, mp, &[]);
+    assert!(text(&o.stdout).contains("Z:"), "{o:?}");
+    assert_eq!(env.registry_entries().len(), 1, "registered once mounted");
+    let entry = env.registry_entries().remove(0);
+    let entry_text = fs::read_to_string(&entry).unwrap();
+    assert!(entry_text.contains("mountpoint=Z:\\"), "{entry_text}");
+
+    let file = PathBuf::from("Z:\\hello.txt");
+    let wrote = common::within("write and read on Z:", move || {
+        fs::write(&file, b"through dokany").unwrap();
+        fs::read(&file).unwrap()
+    });
+    assert_eq!(wrote, b"through dokany");
+
+    // A second mount on the same letter, in any spelling, is refused.
+    let other = env.image("second");
+    let o = env.chonkfs(&[Path::new("mount"), other.as_path(), Path::new("z:")]);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(
+        text(&o.stderr).contains("already has a chonkfs mount"),
+        "{o:?}"
+    );
+
+    let o = env.eject(Path::new("z:"));
+    let (out, err) = (text(&o.stdout), text(&o.stderr));
+    assert_eq!(o.status.code(), Some(0), "stdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("closed cleanly"), "{out}");
+    assert!(env.registry_entries().is_empty(), "the entry is gone");
+    assert!(
+        !chonkfs_win32::drive_letter_in_use(b'Z'),
+        "the letter is free"
+    );
+    env.assert_check_clean(&image);
+}
+
+/// `eject --force` when the daemon can't be asked to stop (another session):
+/// the entry is repointed at a process with no stop event, as a daemon of
+/// another session looks from here, and the drive is removed through Dokany
+/// by this process, which never mounted anything. The daemon sees its volume
+/// removed from outside and closes the image cleanly.
+#[test]
+#[ignore = "mounts Z: through Dokany; needs CHONKFS_MOUNT_TESTS=1"]
+fn eject_force_removes_the_drive_of_a_daemon_it_cannot_ask_to_stop() {
+    if !common::enabled() {
+        return;
+    }
+    let env = Env::new();
+    let image = env.image("force");
+    let mp = Path::new(LETTER);
+    env.track(mp);
+    env.mount_bg(&image, mp, &[]);
+    let silent = Helper::start(
+        &env,
+        "silent",
+        &env.dir().join("other.chonk"),
+        Path::new("Y:\\"),
+    );
+    let entry = env
+        .registry_entries()
+        .into_iter()
+        .find(|e| fs::read_to_string(e).unwrap().contains("mountpoint=Z:\\"))
+        .expect("the daemon's entry");
+    let text_before = fs::read_to_string(&entry).unwrap();
+    let repointed: String = text_before
+        .lines()
+        .map(|l| {
+            if l.starts_with("pid=") {
+                format!("pid={}\n", silent.pid())
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    assert_ne!(repointed, text_before);
+    fs::write(&entry, repointed).unwrap();
+
+    // Without --force: not reachable, nothing happens to the mount.
+    let o = env.eject(mp);
+    assert_eq!(o.status.code(), Some(2), "{o:?}");
+    assert!(
+        text(&o.stderr).contains("can't be reached from this session"),
+        "{o:?}"
+    );
+    assert!(chonkfs_win32::drive_letter_in_use(b'Z'), "still mounted");
+
+    let o = env.chonkfs(&[Path::new("eject"), Path::new("--force"), mp]);
+    let (out, err) = (text(&o.stdout), text(&o.stderr));
+    assert_eq!(o.status.code(), Some(0), "stdout:\n{out}\nstderr:\n{err}");
+    assert!(out.contains("closed cleanly"), "{out}");
+    assert!(
+        !chonkfs_win32::drive_letter_in_use(b'Z'),
+        "the letter is free"
+    );
+    env.assert_check_clean(&image);
 }
 
 /// The core API's view of an imported image (closed, so the lock is free).

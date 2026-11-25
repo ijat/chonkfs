@@ -64,7 +64,7 @@ mod tests {
         assert_eq!(default_mountpoint(Path::new("/a/My Vol.chonk")), None);
     }
 
-    // only-on: windows: no mount point form is fixed before a mount layer exists (C5)
+    // only-on: windows: no default drive letter (M6 D4); the letter is always named
     #[cfg(windows)]
     #[test]
     fn windows_has_no_default_mount_point() {

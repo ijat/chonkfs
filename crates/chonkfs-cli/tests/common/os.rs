@@ -2,8 +2,8 @@
 //! (plan D10): a test asks here instead of testing `cfg` itself. Each system
 //! has its own arm (macOS, Linux, Windows); none is "everything else", so a
 //! new target fails to compile here instead of silently taking another's.
-//! What only the mount suites ask (they run on macOS and Linux; the Windows
-//! mount is M6) has no Windows arm.
+//! What only the mount suites ask (they run on macOS and Linux; their Windows
+//! column is M6 step 7) has no Windows arm yet.
 
 /// The owner `chonkfs create` gives the root of a new volume: the caller's
 /// own ids on macOS and Linux, 0/0 on Windows (D10), which has no ids and
@@ -30,10 +30,13 @@ pub fn mount_layer() -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Whether this build can serve a mount: Windows has no mount layer before M6.
+/// Whether this build can serve a mount (a build without Dokany's headers is
+/// a stub that can't; so is a machine without Dokany 2.x installed); the
+/// error says why not. A stub build's reason contains "built without Dokany".
 #[cfg(windows)]
 pub fn mount_layer() -> Result<(), String> {
-    Err("Windows has no mount layer yet (M6)".to_owned())
+    chonkfs_vfs::ServingBackend::check_available(&chonkfs_mount_dokany::DokanyBackend)
+        .map_err(|e| e.to_string())
 }
 
 /// The spelling a case-only or normalization-only rename leaves on a
@@ -135,6 +138,6 @@ pub const FSKIT_REFUSAL: &str = "paid Apple Developer Program";
 #[cfg(target_os = "linux")]
 pub const FSKIT_REFUSAL: &str = "unknown mount backend 'fskit' (known: fuse)";
 /// What `mount --backend fskit` is refused with (see above); the only backend
-/// there is the placeholder `none`.
+/// there is Dokany.
 #[cfg(windows)]
-pub const FSKIT_REFUSAL: &str = "unknown mount backend 'fskit' (known: none)";
+pub const FSKIT_REFUSAL: &str = "unknown mount backend 'fskit' (known: dokany)";

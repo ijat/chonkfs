@@ -716,6 +716,7 @@ dependencies = [
  "chonkfs-format",
  "chonkfs-fuzz",
  "chonkfs-meta",
+ "chonkfs-mount-dokany",
  "chonkfs-mount-fuse",
  "chonkfs-registry",
  "chonkfs-store",

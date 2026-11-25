@@ -1,5 +1,6 @@
 //! Windows: the registry under `%LOCALAPPDATA%\chonkfs` (plan D4), no
-//! default mount point (C5), and liveness from a sidecar lock (plan D2).
+//! no default mount point (M6 D4: a drive letter is always named), the drive
+//! letter and case rules of paths, and liveness from a sidecar lock (plan D2).
 //!
 //! A Windows lock is mandatory: an entry locked whole couldn't be read while
 //! its daemon lives (r5 L-A). So the entry `<id>.mount` is never locked; the
@@ -56,7 +57,8 @@ pub(crate) fn logs_dir(root: &Path) -> PathBuf {
     logs_dir_in(root)
 }
 
-/// No default mount point on Windows until a mount layer fixes its form (C5).
+/// No default mount point on Windows: the drive letter is always named, as on
+/// Linux (a default letter would be a surprise; M6 D4).
 pub(crate) fn default_mountpoint(_name: &str) -> Option<PathBuf> {
     None
 }
@@ -185,6 +187,32 @@ fn entry_tells(path: &Path) -> Release {
     }
 }
 
+/// The mount point `X:\` for a path that is one ASCII letter, a colon and at
+/// most one separator (`X:`, `x:`, `X:\`, `X:/`); `None` for any other text,
+/// including a path with more after the root. The letter is upper-cased.
+/// Spelling only: `std::path::absolute("X:")` would give the *current
+/// directory* on drive X, and a canonicalisation would ask the file system.
+pub(crate) fn drive_root(path: &Path) -> Option<PathBuf> {
+    let (&letter, rest) = path.to_str()?.as_bytes().split_first()?;
+    if !letter.is_ascii_alphabetic() || !matches!(rest, b":" | b":\\" | b":/") {
+        return None;
+    }
+    Some(PathBuf::from(format!(
+        "{}:\\",
+        char::from(letter.to_ascii_uppercase())
+    )))
+}
+
+/// Whether `a` and `b` name the same place on a case-insensitive file system:
+/// equal after Unicode upper-casing of both texts. A path that is not valid
+/// Unicode is compared exactly (a registered path always is valid Unicode).
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    match (a.to_str(), b.to_str()) {
+        (Some(a), Some(b)) => a.to_uppercase() == b.to_uppercase(),
+        _ => a == b,
+    }
+}
+
 /// `path` with a verbatim disk prefix `\\?\X:\` (what `canonicalize` returns)
 /// turned into `X:\`, the spelling users type and other tools print. Any
 /// other verbatim form (`\\?\UNC\…`, `\\?\Volume{…}`) has no such plain
@@ -259,6 +287,50 @@ mod tests {
         ] {
             assert_eq!(plain(kept.into()), Path::new(kept), "{kept}");
         }
+    }
+
+    #[test]
+    fn a_drive_letter_alone_is_the_root_of_that_drive() {
+        for text in ["X:", "x:", "X:\\", "x:\\", "X:/", "x:/"] {
+            assert_eq!(
+                drive_root(Path::new(text)),
+                Some(PathBuf::from("X:\\")),
+                "{text}"
+            );
+        }
+        for text in [
+            "",
+            "X",
+            ":",
+            "1:",
+            "\u{e9}:",
+            "XY:",
+            "X:\\a",
+            "X:a",
+            "X::",
+            "X:\\\\",
+            "X:\\.",
+            "\\\\?\\X:\\",
+            "\\\\srv\\s",
+            "C:\\Users",
+            "X: ",
+        ] {
+            assert_eq!(drive_root(Path::new(text)), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn paths_differing_in_case_are_the_same_place() {
+        assert!(same_path(
+            Path::new("C:\\Users\\Me\\x.chonk"),
+            Path::new("c:\\users\\ME\\X.CHONK")
+        ));
+        assert!(same_path(
+            Path::new("C:\\caf\u{e9}"),
+            Path::new("C:\\CAF\u{c9}")
+        ));
+        assert!(!same_path(Path::new("C:\\a"), Path::new("C:\\b")));
+        assert!(!same_path(Path::new("C:\\a"), Path::new("D:\\a")));
     }
 
     #[test]
