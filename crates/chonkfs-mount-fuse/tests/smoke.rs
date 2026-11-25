@@ -20,6 +20,7 @@
 
 mod common {
     pub mod os;
+    pub mod recording;
 }
 
 use std::fs::{self, File};
@@ -39,6 +40,7 @@ use chonkfs_mount_fuse::{FuseBackend, signal_handlers_active};
 use chonkfs_store::{CreateOptions, FileBacking, OpenOptions, Store};
 use chonkfs_vfs::{Ctx, Filesystem, Ino, MountError, MountOptions, ServingBackend, XattrMode};
 use common::os;
+use common::recording::RecordingFs;
 use rustix::fs::XattrFlags;
 use rustix::process::{Signal, getpid, kill_process};
 use tempfile::TempDir;
@@ -178,11 +180,19 @@ struct Mounted {
 }
 
 fn mount(image: &Image) -> Mounted {
+    mount_wrapped(image, |volume| volume)
+}
+
+/// Like [`mount`], serving what `wrap` makes of the opened volume.
+fn mount_wrapped(
+    image: &Image,
+    wrap: impl FnOnce(Arc<dyn Filesystem>) -> Arc<dyn Filesystem>,
+) -> Mounted {
     let n = NEXT_MOUNT.fetch_add(1, Ordering::Relaxed);
     let mnt = std::env::temp_dir().join(format!("chonkfs-t-{}-{n}", std::process::id()));
     fs::create_dir(&mnt).unwrap();
     let volume = Arc::new(open_volume(&image.path));
-    let fs: Arc<dyn Filesystem> = volume.clone();
+    let fs = wrap(volume.clone());
     let opts = MountOptions {
         mountpoint: mnt.clone(),
         volume_name: "chonkfs-smoke".into(),
@@ -451,34 +461,51 @@ fn statvfs_reports_the_core_numbers() {
         return;
     }
     let image = new_image();
-    let m = mount(&image);
+    let mut recorder = None;
+    let m = mount_wrapped(&image, |volume| {
+        let recording = Arc::new(RecordingFs::new(volume));
+        recorder = Some(recording.clone());
+        recording
+    });
+    let recorder = recorder.unwrap();
     // The core derives its totals from the host volume's free space, which
-    // other processes change: compare only when the core reads the same
-    // before and after the `statvfs`.
-    let volume = m.volume.as_ref().unwrap();
-    let mut compared = false;
-    for _ in 0..20 {
-        let before = volume.statfs().unwrap();
+    // other processes change, and macOS answers `statvfs` from an earlier
+    // `STATFS` reply: a fresh read of the core can't be compared with it,
+    // not even when the core reads the same before and after (F5). What
+    // must hold exactly is that the mount reports one of the answers the
+    // daemon really gave: the ones since the previous `statvfs` began (the
+    // answer to the call before it can still be in flight when that call
+    // returns), or on Linux the answer to this very call.
+    let mut window_start = 0;
+    for round in 0..5 {
+        let this_start = recorder.statfs_count();
         let st = rustix::fs::statvfs(&m.mnt).unwrap();
-        let after = volume.statfs().unwrap();
-        if before != after {
-            thread::sleep(POLL);
-            continue;
-        }
-        assert_eq!(
-            st.f_frsize * st.f_blocks,
-            u64::from(before.block_size) * before.blocks,
-            "f_frsize {} × f_blocks {} vs {before:?}",
-            st.f_frsize,
-            st.f_blocks
+        let answers = recorder.statfs_since(window_start);
+        let reported = (st.f_frsize, st.f_blocks);
+        let given: Vec<(u64, u64)> = answers
+            .iter()
+            .map(|a| (u64::from(a.block_size), a.blocks))
+            .collect();
+        assert!(
+            given.contains(&reported),
+            "round {round}: statvfs (f_frsize, f_blocks) = {reported:?}, \
+             the daemon answered {given:?}"
         );
+        if os::STATVFS_ANSWERED_BY_ITS_OWN_STATFS {
+            assert_eq!(
+                given.last(),
+                Some(&reported),
+                "round {round}: not the answer to this call"
+            );
+        }
         if cfg!(target_os = "linux") {
             assert_eq!(st.f_namemax, 255);
         }
-        compared = true;
-        break;
+        window_start = this_start;
+        thread::sleep(POLL);
     }
-    assert!(compared, "the host volume never held still");
+    // The recorder holds the volume too, and closing needs the last reference.
+    drop(recorder);
     m.unmount_and_close();
 }
 
