@@ -116,7 +116,7 @@ unsafe extern "C" {
     pub(crate) fn cds_remove_mount_point(letter: u16) -> i32;
     pub(crate) fn cds_mount_code_name(code: i32) -> *const c_char;
     pub(crate) fn cds_console_attach();
-    pub(crate) fn cds_console_detach();
+    pub(crate) fn cds_console_release();
     pub(crate) fn cds_console_requested() -> i32;
     #[cfg(test)]
     pub(crate) fn cds_requester_decision_for_test(requester: *const u16, owner: *const u16) -> i32;

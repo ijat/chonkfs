@@ -26,7 +26,8 @@
 /* D12: Dokany unmounts a volume whose request outlives this; room for a slow commit. */
 #define REQUEST_TIMEOUT_MS 60000
 #define DLL_NAME L"dokan2.dll"
-/* How long a console close waits for the stop: Windows ends the process 5 s after the event. */
+/* How long a console close waits for the image close: Windows ends the process 5 s after the
+ * event. */
 #define CLOSE_WAIT_MS 4500
 /* CreateToolhelp32Snapshot may fail with ERROR_BAD_LENGTH while modules load; it is retried. */
 #define SNAPSHOT_TRIES 5
@@ -521,11 +522,16 @@ uint32_t cds_load(cds_load_result *out)
 /* ------------------------------------------------------------------ console (foreground mounts) */
 
 static volatile LONG g_console_requested;
-/* Set when the stop finished; created once, never closed (a waiting handler may hold it). */
+/* 1 while console_handler is registered. */
+static volatile LONG g_console_registered;
+/* Set once the process finished with the image (cds_console_release); created once, never
+ * closed (a waiting handler may hold it). */
 static HANDLE g_console_done;
 
 /* A background daemon is started without a console (DETACHED_PROCESS), so only a foreground
- * mount gets these events. */
+ * mount gets these events. The handler stays registered from the mount until the process has
+ * closed the image (cds_console_release), so a close during the stop and the image close still
+ * waits instead of ending the process at once. */
 static BOOL WINAPI console_handler(DWORD type)
 {
     switch (type) {
@@ -535,7 +541,8 @@ static BOOL WINAPI console_handler(DWORD type)
         return TRUE;
     case CTRL_CLOSE_EVENT:
         InterlockedExchange(&g_console_requested, 1);
-        /* The process ends when this returns: give the stop the time Windows allows. */
+        /* The process ends when this returns: wait for the image to be closed, up to the time
+         * Windows allows. A process that exits first ends this wait with it. */
         if (g_console_done != NULL)
             WaitForSingleObject(g_console_done, CLOSE_WAIT_MS);
         return TRUE;
@@ -551,12 +558,14 @@ void cds_console_attach(void)
     else
         ResetEvent(g_console_done);
     InterlockedExchange(&g_console_requested, 0);
-    SetConsoleCtrlHandler(console_handler, TRUE);
+    if (InterlockedExchange(&g_console_registered, 1) == 0)
+        SetConsoleCtrlHandler(console_handler, TRUE);
 }
 
-void cds_console_detach(void)
+void cds_console_release(void)
 {
-    SetConsoleCtrlHandler(console_handler, FALSE);
+    if (InterlockedExchange(&g_console_registered, 0) != 0)
+        SetConsoleCtrlHandler(console_handler, FALSE);
     if (g_console_done != NULL)
         SetEvent(g_console_done);
 }

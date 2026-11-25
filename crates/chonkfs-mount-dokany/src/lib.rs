@@ -30,6 +30,19 @@ use std::sync::Arc;
 
 use chonkfs_vfs::{Filesystem, MountError, MountOptions, ServingBackend, UnmountOutcome};
 
+/// Tells the adapter this process has finished with the image it served: call it after
+/// [`DokanyBackend::serve`] returned and the image was closed (its final commit and clean mark).
+///
+/// Closing a foreground mount's console ends the process as soon as chonkfs's console handler
+/// returns, so the handler waits (up to the ~5 s Windows allows) until this is called or the
+/// process exits; releasing it at the stop would end the process before the image is closed.
+/// Unregisters the handler, so Ctrl+C has its default effect again. A no-op when nothing was
+/// served, and in the stub build.
+pub fn console_finished() {
+    #[cfg(chonkfs_dokany)]
+    session::console_release();
+}
+
 /// Dokany 2.x (`dokan2.dll` from System32 and its kernel driver).
 ///
 /// Mount points are drive letters only (`X:`, `x:` or `X:\`, plan D4); a directory is refused.

@@ -102,10 +102,11 @@ int32_t cds_remove_mount_point(uint16_t letter);
 /* The name of a DOKAN_* mount result, for messages. */
 const char *cds_mount_code_name(int32_t code);
 
-/* The console control handler (Ctrl+C, Ctrl+Break, closing the console): attach registers it and
- * clears the flag; detach unregisters it and releases a close that is waiting for the stop. */
+/* The console control handler (Ctrl+C, Ctrl+Break, closing the console): attach registers it (once)
+ * and clears the flag; release unregisters it and lets a waiting close end the process. Release
+ * runs only once the process has closed the image, not at the stop. */
 void cds_console_attach(void);
-void cds_console_detach(void);
+void cds_console_release(void);
 /* 1 once a console event asked to stop since attach. */
 int32_t cds_console_requested(void);
 

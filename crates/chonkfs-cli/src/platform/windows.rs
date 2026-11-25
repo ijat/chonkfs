@@ -39,6 +39,13 @@ pub(crate) fn serving_default() -> &'static dyn ServingBackend {
     &DokanyBackend
 }
 
+/// The serving process has closed the image and removed its entry: only now
+/// may closing a foreground mount's console end the process (Windows ends it
+/// when the console handler returns, so the handler waits for this).
+pub(crate) fn finished_serving() {
+    chonkfs_mount_dokany::console_finished();
+}
+
 /// What `chonkfs mount --help` says about `fsync` (a sentence).
 pub(crate) const MOUNT_FSYNC_HELP: &str = "An application's `fsync` (`FlushFileBuffers`) commits at once, so a program that syncs often is as slow as a commit; `chonkfs eject` also commits, and with `--sync` every change commits before it returns.";
 

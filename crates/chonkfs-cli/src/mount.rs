@@ -525,6 +525,8 @@ fn serve(backend: &'static dyn ServingBackend, args: &Args, detached: bool) -> R
     };
 
     write_profile(args);
+    // Last: a closing console may end the process from here on.
+    platform::finished_serving();
 
     match served {
         Err(e) if was_ready => {

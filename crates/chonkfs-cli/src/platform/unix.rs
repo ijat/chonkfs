@@ -37,6 +37,10 @@ pub(crate) fn end_mount(entry: &Entry, force: bool) -> UnmountOutcome {
     serving_default().unmount(&entry.mountpoint, force)
 }
 
+/// The serving process has closed the image and removed its entry. Nothing
+/// to do on Unix: no handler there waits for this.
+pub(crate) fn finished_serving() {}
+
 /// Help of `eject --force`.
 pub(crate) const EJECT_FORCE_HELP: &str =
     "Unmount even if files are open (their programs lose access)";

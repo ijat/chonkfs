@@ -6,7 +6,9 @@
 //! daemon always has a listener → `Filesystem::init` → `DokanCreateFileSystem` → wait for a
 //! stop (the stop event, a console event, or the volume removed from outside) → `DokanCloseHandle`
 //! (unmounts if still mounted and waits for Dokany's threads) → close every handle Dokany never
-//! closed (R1) → `Filesystem::destroy`, exactly once → return.
+//! closed (R1) → `Filesystem::destroy`, exactly once → return. The console handler a foreground
+//! mount registers outlives `serve`: the caller closes the image afterwards and then calls
+//! [`console_release`] (`crate::console_finished`), so closing the console waits for that close.
 //!
 //! Each step that must be undone is a guard whose `Drop` undoes it, declared in the order that
 //! makes the drops run in reverse: the Dokany session first, then the mapper (its handles give
@@ -177,7 +179,7 @@ pub(crate) fn serve(fs: Arc<dyn Filesystem>, opts: &MountOptions) -> Result<(), 
     // Declared in this order so the drops run in reverse: see the module docs.
     let started = Started::init(fs.clone())?;
     let mapper = Mapper::new(fs);
-    let console = Console::attach();
+    console_attach();
     let session = Mounted::mount(&mapper, letter, props.case_sensitive, read_only, drive)?;
     info!(
         drive = %shown,
@@ -200,7 +202,8 @@ pub(crate) fn serve(fs: Arc<dyn Filesystem>, opts: &MountOptions) -> Result<(), 
         Err(_) => {}
     }
     drop(session);
-    drop(console);
+    // The console handler stays: the caller closes the image after this returns, and a console
+    // close must wait for that, not end the process now (`console_release`).
     release_leftovers(&mapper);
     drop(mapper);
     started.destroy();
@@ -306,22 +309,19 @@ impl Drop for Started {
     }
 }
 
-/// chonkfs's console control handler, registered while serving.
-struct Console;
-
-impl Console {
-    fn attach() -> Self {
-        // SAFETY: registers the shim's handler; serialized by the serving slot.
-        unsafe { ffi::cds_console_attach() };
-        Self
-    }
+/// Registers chonkfs's console control handler (once per process) and clears its flag. It stays
+/// registered after `serve` returns, until [`console_release`].
+fn console_attach() {
+    // SAFETY: registers the shim's handler and resets its event; serialized by the serving slot.
+    unsafe { ffi::cds_console_attach() };
 }
 
-impl Drop for Console {
-    fn drop(&mut self) {
-        // SAFETY: unregisters the handler `attach` registered.
-        unsafe { ffi::cds_console_detach() };
-    }
+/// The process has finished with the image: unregisters the console handler and lets a waiting
+/// console close end the process. Safe to call any number of times, attached or not.
+pub(crate) fn console_release() {
+    // SAFETY: unregisters the shim's handler if registered and sets an event created once and
+    // never closed; both calls are safe from any thread at any time.
+    unsafe { ffi::cds_console_release() };
 }
 
 /// A live Dokany instance; dropping it unmounts and waits for Dokany's threads.
