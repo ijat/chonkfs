@@ -51,7 +51,7 @@ Rough expectation for a typical 200 GB dev folder: about **half the size**. That
 
 - **macOS:** macOS 27 or later, Apple Silicon. [macFUSE](https://macfuse.github.io/) 5.x with its **FSKit backend** enabled (5.5.0 is installed on the development Mac; 5.4.0 was the first tested). No kernel extension and no reboot. Enable it in *System Settings → General → Login Items & Extensions → By Category → File System Extensions*.
 - **Linux:** x86_64 with libfuse3 3.17 or newer (the `fuse3` package, which provides `fusermount3`) and `/dev/fuse`; building also needs `pkg-config` and the libfuse3 headers (`libfuse3-dev`). Built and run on Debian 13 (kernel 6.12, libfuse 3.17.2); other distributions, older libfuse and other CPUs are untested. See *Linux* below.
-- A Windows adapter comes later; the core is OS-neutral.
+- **Windows:** x86_64, built with Rust 1.92 (MSVC) and run on Windows 11 (build 26200). Only the command-line tool works, and there is **no mount yet**: nothing else needs installing. See *Windows* below.
 
 ## Roadmap
 
@@ -63,7 +63,9 @@ Rough expectation for a typical 200 GB dev folder: about **half the size**. That
 6. ~~Safety: fuzzing and the preflight, recovery data written and checked (0.4.0), repair with `scrub`, read-path self-heal, `rollback`~~ ✅ (the benchmark of the recovery cost is still to do)
 7. ~~`chonkfs.app`: double-click mounting and a menu bar item~~ ✅ (see *Using the App*)
 8. ~~Linux x86_64 (libfuse3), from the same sources~~ ✅ (see *Linux*)
-9. Later: encryption, snapshots, JPEG/zip recompression, NFS add-on, parity across slices, Windows
+9. ~~Windows x86_64: the command-line tool without a mount~~ ✅ (see *Windows*)
+10. Windows mount, on [Dokany](https://dokan-dev.github.io/) 2.3.1 (next)
+11. Later: encryption, snapshots, JPEG/zip recompression, NFS add-on, parity across slices
 
 ## Using the App
 
@@ -146,6 +148,17 @@ chonkfs commits about 1 s after activity stops, at least every 5 s while busy, a
 - **Extended attributes.** Every name stored in an image is listed, `com.apple.*` names from a Mac image included (`getfattr -d` shows only `user.*` unless you pass `-m -`; `cp -a` and `rsync -aX` carry `user.*`). Linux refuses `user.*` attributes on symlinks. Setting an empty value without flags stores an empty value, and removing a missing attribute fails with `ENODATA`.
 - **If a mount gets stuck.** libfuse's `auto_unmount` makes a `fusermount3` watcher remove the mount once the daemon is gone. In the one test of that (the daemon killed with SIGKILL, once, on Debian 13), the mount was gone after 50 ms and `chonkfs eject` said the daemon was gone and cleared its record, the image checked clean and remounted with its last commit. Still, stop a volume with `chonkfs eject` (or SIGTERM / Ctrl-C), never `kill -9`; if a mount is somehow left behind, `fusermount3 -u <mount point>` removes it, and a mount that doesn't answer is not something to retry.
 - **Not covered:** other distributions and older libfuse than 3.17 (untested), ARM Linux, containers without `/dev/fuse`, and running as root.
+
+### Windows
+
+`chonkfs.exe` is the same program built for Windows x86_64 from the same sources. **It can't mount yet**: the Windows mount layer (Dokany) is the next milestone, so on Windows an image can be created, filled, checked, repaired and moved, but its files can't be read back out until it is mounted on a Mac or Linux machine (or, later, here).
+
+- **What works:** `create`, `import`, `check`, `info`, `status` (it lists no volumes), `squeeze`, `scrub`, `upgrade`, `rollback`, and the preflight that runs before them. Run on one Windows 11 machine (build 26200): the test suite (everything except the tests that need a mount) passes there, and images made on Windows were checked and mounted on a Mac; images made on a Mac and on Linux were taken through `check`, `info`, `scrub`, `squeeze`, `rollback` and `upgrade` on Windows and checked again on their own system. The image format is unchanged.
+- **`chonkfs mount` says so and stops.** `chonkfs mount work.chonk X:\mnt` exits 2 with "mount backend unavailable: chonkfs has no Windows mount layer yet…" before it opens the image or touches the mount point, and registers nothing. `chonkfs eject` is there for the day a Windows volume is served: it asks the registered process to stop through a named event (`Local\chonkfs-stop-<pid>`; such an event belongs to one Windows session, so a process in another session probably can't be reached, which is not tested: `eject` then fails with exit 2) and never ends a process; `--force` changes nothing yet.
+- **Where chonkfs keeps its state.** `%LOCALAPPDATA%\chonkfs\mounts` and `%LOCALAPPDATA%\chonkfs\logs`. `LOCALAPPDATA` must be set to an absolute path, otherwise the command fails and names the variable (there is no fallback). `HOME` is not used.
+- **`import` on Windows** copies regular files and folders: file contents, the read-only attribute (a read-only file is stored as mode `0444`, any other as `0644`; folders `0755`), modified, access and creation times as Windows reports them, and hard links (two names of one file stay one file). Everything is stored as owner 0/0, which chonkfs never checks. **Symbolic links and junctions are skipped with a warning and never followed** (so nothing outside the folder is read; the command exits 1, like any import that skipped something). There are no extended attributes, alternate data streams or special files, and a name that isn't valid Unicode is refused with its path rather than altered.
+- **Paths.** An image or mount point path that starts with `\\?\` and a drive letter (`\\?\C:\x`) is recorded in the registry and matched as `C:\x`; other `\\?\` forms (`\\?\UNC\…`, `\\?\Volume{…}`) are kept as typed.
+- **Not covered:** other Windows versions, ARM, a mount, and anything run from a desktop session (the tests ran over SSH). The CI job for Windows is configured (`windows-latest`) but GitHub Actions hasn't run it, so it is unverified; the run on the Windows machine is what the claims above rest on.
 
 ### Images from other people
 
