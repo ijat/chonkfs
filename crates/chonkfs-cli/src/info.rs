@@ -33,7 +33,7 @@ pub(crate) fn run(image: &Path) -> Result<u8> {
     let image = registry::normalize(image)?;
     let entries: Vec<(Entry, Liveness)> = registry::list()?
         .into_iter()
-        .filter(|(entry, _)| entry.image == image)
+        .filter(|(entry, _)| registry::same_path(&entry.image, &image))
         .collect();
     if let Some((entry, _)) = entries.iter().find(|(_, l)| *l == Liveness::Alive) {
         return mounted(entry);
