@@ -23,8 +23,9 @@ const CRATES: [&str; 4] = [
 /// Text that marks an OS specific outside a `platform` module: OS names,
 /// OS paths and tools, the OS-only APIs (`rustix`, `std::os::unix`/`windows`,
 /// the Win32 crates) and the environment variable a system keeps its state
-/// under. A `cfg` on `unix` or `windows` is an OS test like `target_os`.
-const FORBIDDEN: [&str; 17] = [
+/// under. A `cfg` on `unix` or `windows` is an OS test like `target_os`; those
+/// are found by [`cfg_os_hits`], not by text.
+const FORBIDDEN: [&str; 13] = [
     "target_os",
     "target_vendor",
     "/sbin/",
@@ -35,14 +36,14 @@ const FORBIDDEN: [&str; 17] = [
     "rustix",
     "std::os::unix",
     "std::os::windows",
-    "cfg(unix)",
-    "cfg(windows)",
-    "cfg(not(unix))",
-    "cfg(not(windows))",
     "windows_sys",
     "chonkfs_win32",
     "LOCALAPPDATA",
 ];
+
+/// The words that make a `cfg` an OS test when they appear in it outside a
+/// string: the `unix` and `windows` families and `target_family`.
+const CFG_OS_WORDS: [&str; 3] = ["unix", "windows", "target_family"];
 
 /// The patterns a `platform` file is known to contain somewhere: proof that
 /// the scan below can see them.
@@ -103,10 +104,89 @@ fn production_lines(source: &str) -> Vec<(usize, &str)> {
         .collect()
 }
 
+/// `text` with the contents of its string literals blanked, so a word inside
+/// a string (`feature = "windows"`) is not read as a `cfg` word.
+fn without_strings(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let (mut in_string, mut escaped) = (false, false);
+    for (i, &c) in chars.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            out.push(if c == '\n' { '\n' } else { ' ' });
+        } else {
+            // A quote in a character literal (`'"'`) opens no string.
+            let char_literal =
+                c == '"' && i > 0 && chars[i - 1] == '\'' && chars.get(i + 1) == Some(&'\'');
+            in_string = c == '"' && !char_literal;
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The 1-based lines of `text` where a `cfg(..)`, `cfg!(..)` or `cfg_attr(..)`
+/// names `unix`, `windows` or `target_family` anywhere inside its parentheses
+/// (so `all(..)`, `any(..)` and `not(..)` are looked into, and a condition that
+/// runs over several lines is read whole).
+fn cfg_os_hits(text: &str) -> Vec<usize> {
+    let text = without_strings(text);
+    let bytes = text.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = text[from..].find("cfg") {
+        let start = from + at;
+        from = start + 3;
+        if start > 0 && is_ident(bytes[start - 1]) {
+            continue;
+        }
+        let mut open = from;
+        if text[open..].starts_with("_attr") {
+            open += "_attr".len();
+        }
+        if text[open..].starts_with('!') {
+            open += 1;
+        }
+        if !text[open..].starts_with('(') {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut end = text.len();
+        for (i, b) in bytes.iter().enumerate().skip(open) {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let words = text[open..end].split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
+        if words.into_iter().any(|w| CFG_OS_WORDS.contains(&w)) {
+            found.push(text[..start].matches('\n').count() + 1);
+        }
+    }
+    found
+}
+
 fn hits(source: &str) -> Vec<(usize, String)> {
-    production_lines(source)
+    let production = production_lines(source);
+    let text: Vec<&str> = production.iter().map(|(_, l)| *l).collect();
+    let cfg_lines = cfg_os_hits(&text.join("\n"));
+    production
         .into_iter()
-        .filter(|(_, line)| FORBIDDEN.iter().any(|p| line.contains(p)))
+        .filter(|(n, line)| cfg_lines.contains(n) || FORBIDDEN.iter().any(|p| line.contains(p)))
         .map(|(n, line)| (n, line.trim().to_owned()))
         .collect()
 }
@@ -124,16 +204,43 @@ fn the_scan_finds_what_it_looks_for() {
             "use std::os::windows::process::CommandExt;",
             "std::os::windows",
         ),
-        ("#[cfg(unix)]", "cfg(unix)"),
-        ("#[cfg(windows)]", "cfg(windows)"),
-        ("#[cfg(not(unix))]", "cfg(not(unix))"),
-        ("#[cfg(not(windows))]", "cfg(not(windows))"),
         ("use windows_sys::Win32::Foundation;", "windows_sys"),
         ("chonkfs_win32::StopEvent::create(1)", "chonkfs_win32"),
         ("std::env::var_os(\"LOCALAPPDATA\")", "LOCALAPPDATA"),
     ] {
         assert!(FORBIDDEN.contains(&token), "{token} is not scanned for");
         assert_eq!(hits(line).len(), 1, "{line} was not found");
+    }
+    // Each form of a `cfg` on the OS family: found.
+    for line in [
+        "#[cfg(unix)]",
+        "#[cfg(windows)]",
+        "#[cfg(not(unix))]",
+        "#[cfg(not(windows))]",
+        "if cfg!(windows) {",
+        "if cfg!(unix) {",
+        "#[cfg(all(unix, not(target_os = \"linux\")))]",
+        "#[cfg(any(windows, test))]",
+        "#[cfg(all(test, not(windows)))]",
+        "#[cfg(target_family = \"windows\")]",
+        "#[cfg_attr(unix, derive(Debug))]",
+        "#[cfg_attr(not(windows), allow(dead_code))]",
+        "#[cfg(all(\n    feature = \"x\",\n    unix\n))]",
+    ] {
+        assert_eq!(hits(line).len(), 1, "{line} was not found");
+    }
+    // Text that merely looks like one: not found.
+    for line in [
+        "#[cfg(test)]",
+        "#[cfg(all(feature = \"windows\", not(test)))]",
+        "#[cfg(debug_assertions)]",
+        "if cfg!(debug_assertions) {",
+        "fn my_cfg(unix: bool) {}",
+        "let windows = cfg(1);",
+        "// the unix and windows arms",
+        "let q = '\"'; #[cfg(test)] let w = 1;",
+    ] {
+        assert!(hits(line).is_empty(), "{line} was found");
     }
     assert_eq!(production_lines("x\ny\n").len(), 2);
     assert!(is_platform(Path::new("src/platform.rs")));
