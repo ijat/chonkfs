@@ -8,6 +8,7 @@
 //! <dir>`; it is never a workspace dependency) and fails, rather than skips,
 //! without it. Safety rules are in `common/mod.rs`.
 
+// only-on: macos, linux: needs a mount; the Windows mount is M6
 #![cfg(any(target_vendor = "apple", target_os = "linux"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

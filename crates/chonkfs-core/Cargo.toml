@@ -25,9 +25,11 @@ tracing.workspace = true
 chonkfs-core = { path = ".", features = ["testing"] }
 liblzma.workspace = true
 proptest.workspace = true
-rustix.workspace = true
 tempfile.workspace = true
 zstd.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix.workspace = true
 
 [lints]
 workspace = true

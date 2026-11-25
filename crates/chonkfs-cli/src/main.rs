@@ -253,8 +253,7 @@ enum Command {
     Eject {
         /// Mount point or image file of the mount.
         target: PathBuf,
-        /// Unmount even if files are open (their programs lose access).
-        #[arg(long)]
+        #[arg(long, help = platform::EJECT_FORCE_HELP)]
         force: bool,
         /// Seconds to wait for the image to be closed after unmounting.
         #[arg(long, default_value_t = eject::DEFAULT_WAIT_SECS)]

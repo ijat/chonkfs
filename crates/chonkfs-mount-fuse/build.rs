@@ -2,6 +2,9 @@
 //!
 //! - Found (macOS: macFUSE; Linux: libfuse3 >= 3.17): compiles
 //!   `csrc/chonkfs_fuse.c`, links `fuse3` and sets `cfg(chonkfs_fuse)`.
+//! - Windows: nothing is probed and nothing is printed; the crate is empty
+//!   there (`lib.rs`), and `CHONKFS_REQUIRE_FUSE=1` is a build error, since
+//!   the Windows mount is a later milestone (M6).
 //! - Not found, or another OS: no C at all; the crate builds a stub whose
 //!   backend reports `MountError::Unavailable`, so CI runners without libfuse
 //!   stay green. `CHONKFS_REQUIRE_FUSE=1` turns this into a build error
@@ -47,6 +50,17 @@ fn main() {
     }
     println!("cargo::rerun-if-changed=csrc/chonkfs_fuse.c");
     println!("cargo::rerun-if-changed=csrc/chonkfs_fuse.h");
+
+    if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows") {
+        if env::var("CHONKFS_REQUIRE_FUSE").is_ok_and(|v| v == "1") {
+            eprintln!(
+                "error: CHONKFS_REQUIRE_FUSE=1 but chonkfs-mount-fuse has no Windows build; \
+                 the Windows mount is M6"
+            );
+            std::process::exit(1);
+        }
+        return;
+    }
 
     match find() {
         Ok(fuse) => build(&fuse),

@@ -11,6 +11,7 @@
 //! caches attributes except right after its own mutations (I-COHERENT), so
 //! assertions read attributes after the operation that changes them.
 
+// only-on: macos, linux: needs a mount; the Windows mount is M6
 #![cfg(any(target_vendor = "apple", target_os = "linux"))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

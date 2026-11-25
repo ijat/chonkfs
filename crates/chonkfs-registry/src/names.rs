@@ -47,7 +47,8 @@ mod tests {
         assert_eq!(mount_name(Path::new("")), None);
     }
 
-    #[cfg(not(target_os = "linux"))]
+    // only-on: macos: the only system with a place where volumes appear
+    #[cfg(all(unix, not(target_os = "linux")))]
     #[test]
     fn the_default_mount_point_is_under_volumes() {
         assert_eq!(
@@ -56,12 +57,21 @@ mod tests {
         );
     }
 
+    // only-on: linux: only Linux has no default mount point (D4); macOS has /Volumes
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_has_no_default_mount_point() {
         assert_eq!(default_mountpoint(Path::new("/a/My Vol.chonk")), None);
     }
 
+    // only-on: windows: no mount point form is fixed before a mount layer exists (C5)
+    #[cfg(windows)]
+    #[test]
+    fn windows_has_no_default_mount_point() {
+        assert_eq!(default_mountpoint(Path::new("C:\\a\\My Vol.chonk")), None);
+    }
+
+    // only-on: macos, linux: a non-UTF-8 path can only be built from bytes on Unix
     #[cfg(unix)]
     #[test]
     fn a_non_utf8_name_is_read_lossily() {

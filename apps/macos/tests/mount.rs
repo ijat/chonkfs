@@ -13,6 +13,7 @@
 //! killed. Nothing here runs `diskutil`, lists the mount table or reads
 //! inside a mount point.
 
+// only-on: macos: needs a mount (macFUSE); the App runs on macOS only
 #![cfg(target_os = "macos")]
 #![allow(missing_docs)]
 // A test reports failures by panicking.

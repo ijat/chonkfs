@@ -8,8 +8,10 @@
 //! under real-time order, so recovery lands on a prefix of the linearisation).
 //!
 //! The child is this test binary run again on `process_crash_child` with the
-//! job in the environment. It kills itself with SIGKILL rather than
+//! job in the environment. On Unix it kills itself with SIGKILL rather than
 //! `abort()`: the same uncatchable death without a macOS crash report per run.
+//! On Windows it calls `abort()`, which ends the process at once with exit code
+//! `0xC0000409` and no cleanup (`os` below).
 //!
 //! A second pair, `process_crash_squeeze_child` and the test that runs it,
 //! does the same to the M4 background operations on a real image file: a
@@ -24,7 +26,6 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -37,6 +38,43 @@ use chonkfs_meta::Meta;
 use chonkfs_store::{CreateOptions, FileBacking, OpenOptions, Store};
 use chonkfs_vfs::{Filesystem, Ino, SetAttr};
 use common::*;
+
+/// How the child dies and how the parent recognises it, per OS.
+mod os {
+    use std::process::ExitStatus;
+
+    /// SIGKILL to this process; returns never (the signal arrives first).
+    // only-on: unix: SIGKILL is a Unix signal; the child dies without unwinding or flushing
+    #[cfg(unix)]
+    pub fn die() -> ! {
+        rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL)
+            .unwrap();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+
+    /// `abort()` ends the process at once, runs no destructor and flushes nothing.
+    // only-on: windows: no SIGKILL on Windows; abort() is the uncatchable end (exit code 0xC0000409, P7)
+    #[cfg(windows)]
+    pub fn die() -> ! {
+        std::process::abort()
+    }
+
+    /// Whether `status` is the end `die` causes.
+    // only-on: unix: the child ends by signal 9
+    #[cfg(unix)]
+    pub fn is_the_kill(status: &ExitStatus) -> bool {
+        std::os::unix::process::ExitStatusExt::signal(status) == Some(9)
+    }
+
+    /// Whether `status` is the end `die` causes.
+    // only-on: windows: abort() ends the process with STATUS_FAIL_FAST_EXCEPTION
+    #[cfg(windows)]
+    pub fn is_the_kill(status: &ExitStatus) -> bool {
+        status.code() == Some(0xC000_0409_u32 as i32)
+    }
+}
 
 const JOB_ENV: &str = "CHONKFS_CRASH_CHILD";
 const OPS: usize = 120;
@@ -232,8 +270,7 @@ fn process_crash_child() {
     let die_after = Duration::from_millis(10 + rng.below(260) as u64);
     std::thread::spawn(move || {
         std::thread::sleep(die_after);
-        rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL)
-            .unwrap();
+        os::die();
     });
 
     let stdout = std::io::stdout();
@@ -358,10 +395,10 @@ fn run_child(test: &str, env: &str, path: &Path, seed: u64) -> usize {
         std::thread::sleep(Duration::from_millis(5));
     };
     let committed = reader.join().unwrap();
-    if status.signal() != Some(9) {
+    if !os::is_the_kill(&status) {
         let mut err = String::new();
         std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut err).unwrap();
-        panic!("seed {seed}: the child ended with {status:?}, not SIGKILL:\n{err}");
+        panic!("seed {seed}: the child ended with {status:?}, not the planned kill:\n{err}");
     }
     committed
 }
@@ -430,19 +467,10 @@ const SQUEEZE_JOB_ENV: &str = "CHONKFS_CRASH_SQUEEZE_CHILD";
 const SQUEEZE_SEEDS: u64 = 16;
 const MIB: usize = 1 << 20;
 
-/// SIGKILL to this process; returns never (the signal arrives first).
-fn die() -> ! {
-    rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL)
-        .unwrap();
-    loop {
-        std::thread::sleep(Duration::from_secs(1));
-    }
-}
-
 fn die_after(ms: u64) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(ms));
-        die();
+        os::die();
     });
 }
 
@@ -484,7 +512,7 @@ fn process_crash_squeeze_child() {
         move |at: &'static str| {
             if at == point && counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 == nth
             {
-                die();
+                os::die();
             }
         }
     };
@@ -516,7 +544,7 @@ fn process_crash_squeeze_child() {
         }
     }
     // The operation was faster than the death: die right after it.
-    die();
+    os::die();
 }
 
 fn put_all(v: &Volume, ino: Ino, data: &[u8]) {

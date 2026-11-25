@@ -1,5 +1,5 @@
 //! Linux: FUSE through libfuse3 and the kernel, no place where volumes
-//! appear on their own.
+//! appear on their own. The rest of the Unix side is in `unix.rs`.
 
 use std::fs::Metadata;
 use std::path::Path;

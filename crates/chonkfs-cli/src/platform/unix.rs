@@ -1,0 +1,253 @@
+//! What macOS and Linux share: the FUSE adapter as the one serving backend,
+//! POSIX signals and sessions, `getuid`, extended attributes, `st_dev`.
+
+use std::ffi::OsStr;
+use std::fs::Metadata;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus};
+use std::time::Duration;
+
+use anyhow::{Result, anyhow};
+use chonkfs_core::Owner;
+use chonkfs_mount_fuse::FuseBackend;
+use chonkfs_registry::entry::Entry;
+use chonkfs_vfs::{FileKind, ServingBackend, Timestamp, UnmountOutcome};
+use rustix::process::{Pid, Signal, kill_process};
+
+use super::{Identity, NO_ATTRIBUTE};
+
+/// The backend used when none is named.
+pub(crate) const DEFAULT_BACKEND: &str = "fuse";
+
+/// The serving backend that ends mounts here: `chonkfs eject` unmounts through
+/// it, since registry entries record no backend and each OS has one serving
+/// backend (an OS with two would have to record it in the entry).
+pub(crate) fn serving_default() -> &'static dyn ServingBackend {
+    &FuseBackend
+}
+
+/// Ends the mount `entry` records, which is served by a live daemon of this
+/// session: the serving backend's own unmount, the way the system's tool
+/// does it.
+pub(crate) fn end_mount(entry: &Entry, force: bool) -> UnmountOutcome {
+    serving_default().unmount(&entry.mountpoint, force)
+}
+
+/// Help of `eject --force`.
+pub(crate) const EJECT_FORCE_HELP: &str =
+    "Unmount even if files are open (their programs lose access)";
+
+/// Prepares the serving child of a background mount before it is spawned:
+/// nothing on Unix, the child detaches itself ([`detach_self`]).
+pub(crate) fn detach(_cmd: &mut Command) {}
+
+/// Detaches the serving child from its starting terminal, from inside the
+/// child: its own session, so the terminal's SIGINT/SIGHUP no longer reach it.
+pub(crate) fn detach_self() -> Result<(), String> {
+    rustix::process::setsid()
+        .map(|_| ())
+        .map_err(|e| format!("setsid failed: {e}"))
+}
+
+/// Asks a child process to end, the polite way (SIGTERM): if it mounted in
+/// the meantime, it unmounts first (T1). Never SIGKILL.
+pub(crate) fn ask_child_to_stop(child: &Child) {
+    if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
+        let _ = kill_process(pid, Signal::TERM);
+    }
+}
+
+/// How long a supervised child gets to exit after [`ask_child_to_stop`]
+/// before it is killed.
+pub(crate) const TERM_GRACE: Duration = Duration::from_secs(2);
+
+/// The owner of a new volume's root directory: the caller.
+pub(crate) fn volume_owner() -> Owner {
+    Owner {
+        uid: rustix::process::getuid().as_raw(),
+        gid: rustix::process::getgid().as_raw(),
+    }
+}
+
+/// Largest quarantine value read from an image (real ones are well under
+/// 1 KiB).
+const MAX_QUARANTINE_LEN: usize = 64 * 1024;
+
+/// The value of the extended attribute `attribute` on the image file, if it
+/// has one: the quarantine macOS puts on downloaded files (see
+/// `mount::inherited_xattrs`). Fails closed: if the image's attributes can't
+/// be read, nothing is mounted.
+pub(crate) fn quarantine_of(image: &Path, attribute: &str) -> Result<Option<Vec<u8>>> {
+    let mut value = Vec::with_capacity(MAX_QUARANTINE_LEN);
+    match rustix::fs::getxattr(image, attribute, rustix::buffer::spare_capacity(&mut value)) {
+        Ok(_) => Ok(Some(value)),
+        // No attribute, or a file system without attributes: not quarantined.
+        Err(e) if e == NO_ATTRIBUTE || e == rustix::io::Errno::NOTSUP => Ok(None),
+        Err(e) => Err(anyhow!(
+            "can't check whether {} is quarantined: {e}",
+            image.display()
+        )),
+    }
+}
+
+/// The device a file lives on: a mount point is on another device than its
+/// parent once something is mounted there.
+pub(crate) fn device(meta: &Metadata) -> io::Result<u64> {
+    Ok(meta.dev())
+}
+
+/// How a crashed child ended, for a message: `SIGABRT`, `exit code 101`.
+pub(crate) fn describe_exit(status: ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        return format!("exit code {code}");
+    }
+    let Some(sig) = status.signal() else {
+        return status.to_string();
+    };
+    let named = [
+        (Signal::ABORT, "SIGABRT"),
+        (Signal::SEGV, "SIGSEGV"),
+        (Signal::BUS, "SIGBUS"),
+        (Signal::ILL, "SIGILL"),
+        (Signal::FPE, "SIGFPE"),
+        (Signal::TRAP, "SIGTRAP"),
+        (Signal::SYS, "SIGSYS"),
+        (Signal::KILL, "SIGKILL"),
+        (Signal::TERM, "SIGTERM"),
+        (Signal::INT, "SIGINT"),
+        (Signal::HUP, "SIGHUP"),
+        (Signal::PIPE, "SIGPIPE"),
+    ];
+    named
+        .iter()
+        .find(|(s, _)| s.as_raw() == sig)
+        .map_or_else(|| format!("signal {sig}"), |(_, name)| (*name).to_owned())
+}
+
+/// A host name as the bytes the image stores: Unix names are bytes already.
+pub(crate) fn name_bytes(name: &OsStr) -> io::Result<Vec<u8>> {
+    Ok(name.as_bytes().to_vec())
+}
+
+/// Identity `(st_dev, st_ino)` and link count of the item `meta` describes
+/// (read without following a symlink). `path` is unused here.
+pub(crate) fn identity(_path: &Path, meta: &Metadata) -> io::Result<Identity> {
+    Ok(Identity {
+        id: (meta.dev(), meta.ino()),
+        links: meta.nlink(),
+    })
+}
+
+/// The owner import acts as: the effective user and group.
+pub(crate) fn effective_owner() -> Owner {
+    Owner {
+        uid: rustix::process::geteuid().as_raw(),
+        gid: rustix::process::getegid().as_raw(),
+    }
+}
+
+/// The owner of a host item.
+pub(crate) fn owner_of(meta: &Metadata) -> Owner {
+    Owner {
+        uid: meta.uid(),
+        gid: meta.gid(),
+    }
+}
+
+/// The permission bits of a host item, setuid/setgid/sticky included.
+pub(crate) fn mode(meta: &Metadata) -> u16 {
+    // The mask leaves 12 bits.
+    (meta.mode() & 0o7777) as u16
+}
+
+/// Access time of a host item.
+pub(crate) fn atime(meta: &Metadata) -> Option<Timestamp> {
+    Some(stat_ts(meta.atime(), meta.atime_nsec()))
+}
+
+/// Modification time of a host item.
+pub(crate) fn mtime(meta: &Metadata) -> Option<Timestamp> {
+    Some(stat_ts(meta.mtime(), meta.mtime_nsec()))
+}
+
+fn stat_ts(secs: i64, nanos: i64) -> Timestamp {
+    Timestamp {
+        secs,
+        // `stat` keeps nanoseconds in 0..1e9.
+        nanos: nanos.clamp(0, 999_999_999) as u32,
+    }
+}
+
+/// Where the symlink at `path` points, as the bytes the image stores.
+pub(crate) fn symlink_target(path: &Path) -> io::Result<Vec<u8>> {
+    Ok(std::fs::read_link(path)?.as_os_str().as_bytes().to_vec())
+}
+
+/// The kind and device number of a fifo or device node, `None` for anything
+/// else.
+pub(crate) fn special_kind(meta: &Metadata) -> Option<(FileKind, u64)> {
+    let ft = meta.file_type();
+    let kind = if ft.is_fifo() {
+        FileKind::Fifo
+    } else if ft.is_char_device() {
+        FileKind::CharDevice
+    } else if ft.is_block_device() {
+        FileKind::BlockDevice
+    } else {
+        return None;
+    };
+    Some((kind, meta.rdev()))
+}
+
+/// The names of `path`'s extended attributes, not following a symlink.
+pub(crate) fn xattr_names(path: &Path) -> io::Result<Vec<Vec<u8>>> {
+    let mut cap = 4096;
+    loop {
+        let mut list = Vec::with_capacity(cap);
+        match rustix::fs::llistxattr(path, rustix::buffer::spare_capacity(&mut list)) {
+            Ok(_) => {
+                return Ok(list
+                    .split(|&b| b == 0)
+                    .filter(|n| !n.is_empty())
+                    .map(<[u8]>::to_vec)
+                    .collect());
+            }
+            Err(rustix::io::Errno::RANGE) if cap < (1 << 24) => cap *= 16,
+            // A file system without extended attributes.
+            Err(rustix::io::Errno::NOTSUP) => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// The value of extended attribute `name` of `path`, not following a
+/// symlink; `None` if it is gone. A value longer than `limit` fails with an
+/// error [`xattr_too_large`] recognises.
+pub(crate) fn xattr_value(path: &Path, name: &[u8], limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let name = OsStr::from_bytes(name);
+    let mut value = Vec::with_capacity(limit);
+    match rustix::fs::lgetxattr(path, name, rustix::buffer::spare_capacity(&mut value)) {
+        Ok(_) => Ok(Some(value)),
+        Err(e) if e == NO_ATTRIBUTE => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether `e` from [`xattr_value`] says the value is longer than the limit.
+pub(crate) fn xattr_too_large(e: &io::Error) -> bool {
+    e.raw_os_error() == Some(rustix::io::Errno::RANGE.raw_os_error())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_serving_default_is_the_default_backend() {
+        assert_eq!(serving_default().name(), DEFAULT_BACKEND);
+    }
+}

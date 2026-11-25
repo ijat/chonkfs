@@ -115,3 +115,12 @@ pub const REMOVE_MISSING_XATTR: Result<(), Errno> = Err(NO_ATTRIBUTE);
 pub const EMPTY_PLAIN_SETXATTR_STORES: bool = false;
 #[cfg(target_os = "linux")]
 pub const EMPTY_PLAIN_SETXATTR_STORES: bool = true;
+
+/// Whether a `statvfs` on the mount is answered by a `STATFS` the daemon
+/// receives for that very call (Linux). On macOS FSKit answers from the
+/// reply to an earlier request and refreshes it asynchronously, so the
+/// answer can be one behind (DECISIONS.md, F5 probe).
+#[cfg(target_vendor = "apple")]
+pub const STATVFS_ANSWERED_BY_ITS_OWN_STATFS: bool = false;
+#[cfg(target_os = "linux")]
+pub const STATVFS_ANSWERED_BY_ITS_OWN_STATFS: bool = true;

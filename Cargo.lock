@@ -720,6 +720,7 @@ dependencies = [
  "chonkfs-registry",
  "chonkfs-store",
  "chonkfs-vfs",
+ "chonkfs-win32",
  "clap",
  "indicatif",
  "redb",
@@ -728,6 +729,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
+ "winapi-util",
 ]
 
 [[package]]
@@ -848,6 +850,13 @@ name = "chonkfs-vfs"
 version = "0.4.0"
 dependencies = [
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "chonkfs-win32"
+version = "0.4.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 //! macOS: FUSE through macFUSE's FSKit backend, volumes under `/Volumes`.
 //! Also compiled on other non-Linux Unix targets, which only build the stub
-//! adapter.
+//! adapter. The rest of the Unix side is in `unix.rs`.
 
 use std::fs::Metadata;
 use std::path::Path;
@@ -108,6 +108,12 @@ mod tests {
             err.to_string().contains("paid Apple Developer Program"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn fuse_and_fskit_are_known() {
+        let names: Vec<_> = BACKENDS.iter().map(MountBackend::name).collect();
+        assert_eq!(names, ["fuse", "fskit"]);
     }
 
     #[test]

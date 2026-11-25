@@ -10,8 +10,10 @@ links = "fuse3"
 
 [dependencies]
 chonkfs-vfs.workspace = true
-rustix.workspace = true
 tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [build-dependencies]
 cc.workspace = true
@@ -22,9 +24,11 @@ chonkfs-core = { workspace = true, features = ["testing"] }
 chonkfs-format.workspace = true
 chonkfs-meta.workspace = true
 chonkfs-store.workspace = true
-rustix.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix.workspace = true
 
 # Not `workspace = true`: the workspace forbids `unsafe`, and this crate is the
 # one place allowed to use it (the libfuse FFI boundary). Everything else

@@ -3,21 +3,21 @@
 //! daemon of a mount point or image without asking the system's mount table
 //! (which can hang on a mount whose daemon died, plan C-DEADMOUNT).
 //!
-//! A daemon is alive only if its pid exists **and** it still holds the
-//! exclusive `flock` on its own entry file ([`Registration`]). The lock dies
-//! with its process, so a reused pid can't make a dead mount look alive (plan
-//! D22), and it never depends on the image: an image that was moved, renamed
-//! or deleted while mounted, or that the caller can't open, doesn't make an
-//! entry undecidable (review F1). Entries are never trusted beyond that.
+//! A daemon is alive only while it holds an exclusive lock that dies with
+//! its process ([`Registration`]). On Unix the lock is a `flock` on the entry
+//! file itself and the daemon's pid must exist too; on Windows, where locks
+//! are mandatory and would make a locked entry unreadable, it is a lock on a
+//! sidecar file `<id>.lock` beside the entry (plan D2). Either way a reused
+//! pid can't make a dead mount look alive (plan D22), and liveness never
+//! depends on the image: an image that was moved, renamed or deleted while
+//! mounted, or that the caller can't open, doesn't make an entry undecidable
+//! (review F1). Entries are never trusted beyond that. The per-OS parts live
+//! in `platform`.
 
 use std::fs;
-use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::MetadataExt;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-use rustix::io::Errno;
-use rustix::process::{Pid, test_kill_process};
 
 use crate::{Error, kv, platform};
 
@@ -52,7 +52,7 @@ pub struct Entry {
 /// Whether a registered daemon is still serving.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Liveness {
-    /// Its process exists and holds its entry's lock.
+    /// Its process holds its entry's lock (on Unix its pid exists, too).
     Alive,
     /// Its process is gone, or the entry's lock is free: the mount ended
     /// abnormally (a clean exit removes the entry).
@@ -72,25 +72,31 @@ pub enum Release {
     TimedOut,
 }
 
-/// A mount's entry while its daemon serves: the entry file, exclusively
-/// `flock`ed for as long as this value lives. The lock is the daemon's proof
-/// of life (see the module docs); the descriptor is close-on-exec and the CLI
-/// never forks, so no other process can inherit it.
+/// A mount's entry while its daemon serves, with the file whose exclusive
+/// lock lives as long as this value: the entry itself on Unix, its sidecar on
+/// Windows. The lock is the daemon's proof of life (see the module docs); the
+/// handle isn't inherited by children (close-on-exec on Unix, where the CLI
+/// never forks; std's handles are not inheritable on Windows).
 #[derive(Debug)]
 pub struct Registration {
     entry: Entry,
     path: PathBuf,
-    _lock: fs::File,
+    lock: fs::File,
 }
 
 impl Registration {
-    /// Removes the entry file, then releases the lock. In that order: whoever
-    /// gets the lock afterwards sees the file gone, which is how `eject` tells
-    /// a clean close from a failed one ([`Entry::wait_released`]).
+    /// Removes the entry file, then (on Windows) its sidecar, then releases
+    /// the lock. In that order: whoever gets the lock afterwards sees the
+    /// entry gone, which is how `eject` tells a clean close from a failed one
+    /// ([`Entry::wait_released`]). If the entry can't be removed, the lock is
+    /// released as if the daemon had died.
     pub fn remove(self) -> Result<()> {
         match fs::remove_file(&self.path) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::io("remove", &self.path, e)),
-            _ => Ok(()),
+            _ => {
+                platform::release(self.lock, &self.path);
+                Ok(())
+            }
         }
     }
 
@@ -101,19 +107,21 @@ impl Registration {
 }
 
 impl Entry {
-    /// A new entry for this process.
+    /// A new entry for this process. Fails when this process's id doesn't
+    /// fit the `pid` field ([`Error::PidOutOfRange`]); it is never truncated.
     pub fn new(
         image: PathBuf,
         mountpoint: PathBuf,
         uuid: String,
         read_only: bool,
         rollback: usize,
-    ) -> Self {
-        let pid = rustix::process::getpid().as_raw_nonzero().get();
+    ) -> Result<Self> {
+        let own = std::process::id();
+        let pid = i32::try_from(own).map_err(|_| Error::PidOutOfRange { pid: own })?;
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        Self {
+        Ok(Self {
             id: format!("{pid}-{nanos}"),
             pid,
             image,
@@ -121,7 +129,7 @@ impl Entry {
             uuid,
             read_only,
             rollback,
-        }
+        })
     }
 
     /// The entry file's text. Fails, writing nothing, when a path isn't UTF-8
@@ -169,28 +177,14 @@ impl Entry {
         fs::create_dir_all(dir).map_err(|e| Error::io("create", dir, e))?;
         let tmp = dir.join(format!(".{}.tmp", self.id));
         let path = self.path(dir);
-        let res = (|| -> io::Result<fs::File> {
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(text.as_bytes())?;
-            f.sync_all()?;
-            // Locked before it gets its listed name, so no reader ever sees
-            // this entry unlocked while the daemon lives. A fresh temp file
-            // nobody else knows about: the lock can't be contended.
-            f.try_lock().map_err(io::Error::from)?;
-            fs::rename(&tmp, &path)?;
-            Ok(f)
-        })();
-        match res {
-            Ok(lock) => Ok(Registration {
-                entry: self,
-                path,
-                _lock: lock,
-            }),
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                Err(Error::io("write", path, e))
-            }
-        }
+        // The entry gets its listed name only once the lock is held, so no
+        // reader ever sees it unlocked while the daemon lives.
+        let lock = platform::register(&tmp, &path, &text)?;
+        Ok(Registration {
+            entry: self,
+            path,
+            lock,
+        })
     }
 
     /// Where the daemon publishes its status for `chonkfs status`.
@@ -204,7 +198,8 @@ impl Entry {
         dir.join(format!("{}.{STATUS_SUFFIX}", self.id))
     }
 
-    /// Removes a stale entry (and its status file); already gone is fine.
+    /// Removes a stale entry (and its status file, and on Windows its
+    /// sidecar lock); already gone is fine.
     pub fn remove(&self) -> Result<()> {
         if let Ok(status) = self.status_path() {
             let _ = fs::remove_file(status);
@@ -212,7 +207,7 @@ impl Entry {
         let path = self.path(&dir()?);
         match fs::remove_file(&path) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::io("remove", path, e)),
-            _ => Ok(()),
+            _ => platform::remove_stale_lock(&path),
         }
     }
 
@@ -234,74 +229,39 @@ impl Entry {
 
 fn wait_released_at(path: &Path, deadline: Instant, poll: std::time::Duration) -> Release {
     loop {
-        let file = match fs::File::open(path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Release::Closed,
-            Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "can't open mount entry");
-                return Release::NotConfirmed;
-            }
-            Ok(file) => file,
-        };
-        // Shared, like `liveness`: concurrent probes never contend with each
-        // other, only with the daemon's exclusive lock.
-        match file.try_lock_shared() {
-            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                drop(file);
-                std::thread::sleep(poll);
-            }
-            Err(fs::TryLockError::WouldBlock) => return Release::TimedOut,
-            Err(fs::TryLockError::Error(e)) => {
-                tracing::warn!(path = %path.display(), error = %e, "can't probe mount entry");
-                return Release::NotConfirmed;
-            }
-            // The daemon removes its entry *before* releasing the lock, so
-            // with the lock in hand the name tells: gone (or replaced) means
-            // it was removed after a clean close.
-            Ok(()) => {
-                let same = match (file.metadata(), fs::symlink_metadata(path)) {
-                    (Ok(held), Ok(named)) => held.dev() == named.dev() && held.ino() == named.ino(),
-                    _ => false,
-                };
-                return if same {
-                    Release::NotConfirmed
-                } else {
-                    Release::Closed
-                };
-            }
+        match platform::probe_release(path) {
+            Some(release) => return release,
+            None if Instant::now() < deadline => std::thread::sleep(poll),
+            None => return Release::TimedOut,
         }
     }
 }
 
-/// The directory of registered mounts under `home`; where it is depends on
-/// the operating system (`platform`).
+/// The directory of registered mounts under `home` (on Windows the root of the
+/// per-user local data folder); where it is depends on the operating system
+/// (`platform`).
 #[must_use]
 pub fn dir_in(home: &Path) -> PathBuf {
     platform::mounts_dir_in(home)
 }
 
-/// The directory of registered mounts for the user's `HOME` (on Linux
-/// `XDG_STATE_HOME` too, when it is an absolute path).
+/// The directory of registered mounts for the user: under the user's home on
+/// Unix (on Linux `XDG_STATE_HOME` too, when it is an absolute path), under
+/// the local data folder on Windows (`platform` names the variables).
 pub fn dir() -> Result<PathBuf> {
-    Ok(platform::mounts_dir(&home()?))
+    Ok(platform::mounts_dir(&platform::state_root()?))
 }
 
-/// The directory where background mounts log, under `home`.
+/// The directory where background mounts log, under `home` (see [`dir_in`]).
 #[must_use]
 pub fn logs_dir_in(home: &Path) -> PathBuf {
     platform::logs_dir_in(home)
 }
 
-/// The directory where background mounts log, for the user's `HOME` (and
-/// `XDG_STATE_HOME`, as [`dir`]).
+/// The directory where background mounts log, for the user (the same root
+/// as [`dir`]).
 pub fn logs_dir() -> Result<PathBuf> {
-    Ok(platform::logs_dir(&home()?))
-}
-
-fn home() -> Result<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-        .ok_or(Error::HomeNotSet)
+    Ok(platform::logs_dir(&platform::state_root()?))
 }
 
 /// `path` as the text an entry stores, or why it can't be stored.
@@ -355,7 +315,7 @@ pub fn list_in(dir: &Path) -> Result<Vec<(Entry, Liveness)>> {
         match read {
             Ok((file, text)) => match Entry::decode(id, &text) {
                 Some(entry) => {
-                    let liveness = liveness(&entry, &file, &path);
+                    let liveness = platform::liveness(entry.pid, &file, &path);
                     entries.push((entry, liveness));
                 }
                 None => tracing::warn!(path = %path.display(), "ignoring malformed mount entry"),
@@ -369,58 +329,28 @@ pub fn list_in(dir: &Path) -> Result<Vec<(Entry, Liveness)>> {
     Ok(entries)
 }
 
-/// Whether `entry`'s daemon still serves (plan D22): its pid exists and the
-/// lock on `file` (the entry file, already open) is held. Never touches the
-/// image or the mount point, so it always reaches a verdict.
-fn liveness(entry: &Entry, file: &fs::File, path: &Path) -> Liveness {
-    if !pid_exists(entry.pid) {
-        return Liveness::Gone;
-    }
-    // A shared probe: other CLIs probing the same entry at the same moment
-    // hold shared locks too, so `WouldBlock` comes only from the daemon's
-    // exclusive lock (F5). Released again when `file` is dropped.
-    match file.try_lock_shared() {
-        Ok(()) => Liveness::Gone,
-        Err(fs::TryLockError::WouldBlock) => Liveness::Alive,
-        // Unexpected on a file this process just read. Gone is the safe
-        // verdict: it never sends `umount` to a mount whose daemon may be
-        // dead (C-DEADMOUNT); wrongly applied to a live daemon, it only
-        // drops that mount's entry, and the mount still ends normally.
-        Err(fs::TryLockError::Error(e)) => {
-            tracing::warn!(path = %path.display(), error = %e, "can't probe mount entry; treating it as gone");
-            Liveness::Gone
-        }
-    }
-}
-
 /// An absolute spelling of `path` that is the same however the user wrote it
 /// (`/tmp/x` and `/private/tmp/x`): the parent directory is resolved, the
 /// last component is kept as is. The path itself is never `stat`ed, since it
-/// may be a mount point whose daemon died.
+/// may be a mount point whose daemon died. On Windows a resolved `\\?\X:\`
+/// prefix is written `X:\`.
 pub fn normalize(path: &Path) -> Result<PathBuf> {
     let abs = std::path::absolute(path).map_err(|e| Error::io("resolve", path, e))?;
     match (abs.parent(), abs.file_name()) {
-        (Some(parent), Some(name)) => Ok(parent
-            .canonicalize()
-            .map_err(|e| Error::io("resolve", parent, e))?
-            .join(name)),
+        (Some(parent), Some(name)) => Ok(platform::plain(
+            parent
+                .canonicalize()
+                .map_err(|e| Error::io("resolve", parent, e))?
+                .join(name),
+        )),
         _ => Ok(abs),
     }
-}
-
-/// Whether a process with this pid exists (ours or another user's).
-fn pid_exists(pid: i32) -> bool {
-    let Some(pid) = Pid::from_raw(pid) else {
-        return false;
-    };
-    // EPERM: it exists but belongs to someone else. Any other error is
-    // unexpected; count it as existing so nothing is declared dead on a guess.
-    !matches!(test_kill_process(pid), Err(Errno::SRCH))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::io;
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use super::*;
@@ -439,6 +369,8 @@ mod tests {
         SPAWN.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    // only-on: macos, linux: a child that exits at once, to get a dead pid; Windows doesn't consult the pid
+    #[cfg(unix)]
     fn spawn_true() -> TestResult<std::process::Child> {
         let _guard = spawn_guard();
         Ok(std::process::Command::new("/usr/bin/true").spawn()?)
@@ -484,10 +416,17 @@ mod tests {
         // The last component needn't exist (and is never looked at).
         assert_eq!(
             normalize(&dir.path().join("missing"))?,
-            real.join("missing")
+            platform::plain(real.join("missing"))
         );
+        // On Windows `absolute` folds `sub\..` away by itself, so the parent
+        // that doesn't exist is spelled without it there.
+        let missing_parent = if cfg!(windows) {
+            "sub/missing"
+        } else {
+            "sub/../missing"
+        };
         assert_eq!(
-            normalize(&dir.path().join("sub/../missing")).ok(),
+            normalize(&dir.path().join(missing_parent)).ok(),
             None,
             "a parent that doesn't exist can't be resolved"
         );
@@ -495,7 +434,7 @@ mod tests {
     }
 
     fn own_entry(image: &str) -> Entry {
-        Entry::new(image.into(), "/Volumes/mp".into(), "00".into(), false, 0)
+        Entry::new(image.into(), "/Volumes/mp".into(), "00".into(), false, 0).unwrap()
     }
 
     fn only(dir: &Path) -> TestResult<(Entry, Liveness)> {
@@ -527,6 +466,8 @@ mod tests {
         Ok(())
     }
 
+    // only-on: macos, linux: Windows liveness reads the sidecar lock only, not the pid
+    #[cfg(unix)]
     #[test]
     fn a_held_lock_with_a_dead_pid_is_gone() -> TestResult {
         let dir = tempfile::tempdir()?;
@@ -597,14 +538,204 @@ mod tests {
         Ok(())
     }
 
+    // only-on: macos, linux: the pid check is part of the Unix protocol only
+    #[cfg(unix)]
     #[test]
     fn own_pid_exists_and_reaped_child_does_not() -> TestResult {
+        use platform::pid_exists;
         assert!(pid_exists(std::process::id().try_into()?));
         let mut child = spawn_true()?;
         let pid = i32::try_from(child.id())?;
         child.wait()?;
         assert!(!pid_exists(pid));
         assert!(!pid_exists(0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_entry_carries_this_process_id() -> TestResult {
+        let e = own_entry("/x");
+        assert_eq!(e.pid, i32::try_from(std::process::id())?);
+        assert!(e.id.starts_with(&format!("{}-", e.pid)), "{}", e.id);
+        Ok(())
+    }
+
+    /// The protocol seen from outside, on every OS: registered = alive and
+    /// readable; removed = gone and closed; dropped (death) = gone and not
+    /// confirmed.
+    #[test]
+    fn register_remove_and_death_seen_from_outside() -> TestResult {
+        let _guard = spawn_guard();
+        let dir = tempfile::tempdir()?;
+        let poll = std::time::Duration::from_millis(5);
+
+        let reg = own_entry("/x").register_in(dir.path())?;
+        let path = entry_path(dir.path(), &reg);
+        assert_eq!(only(dir.path())?, (reg.entry().clone(), Liveness::Alive));
+        // Readable while held through another handle (r5 L-A's failure on
+        // Windows would show here as os error 33).
+        assert_eq!(fs::read_to_string(&path)?, reg.entry().encode()?);
+        reg.remove()?;
+        assert!(!path.exists(), "the entry is removed");
+        assert!(list_in(dir.path())?.is_empty());
+        assert_eq!(
+            wait_released_at(&path, Instant::now(), poll),
+            Release::Closed
+        );
+
+        let reg = own_entry("/y").register_in(dir.path())?;
+        let path = entry_path(dir.path(), &reg);
+        drop(reg);
+        assert_eq!(only(dir.path())?.1, Liveness::Gone);
+        assert_eq!(
+            wait_released_at(&path, Instant::now(), poll),
+            Release::NotConfirmed
+        );
+        // Stale cleanup leaves nothing of the entry's lock behind.
+        fs::remove_file(&path)?;
+        platform::remove_stale_lock(&path)?;
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn an_orphaned_lock_file_is_not_listed() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("42-7.lock"), b"")?;
+        fs::write(
+            dir.path().join("43-7.lock"),
+            b"pid=1\nimage=/a\nmountpoint=/b\n",
+        )?;
+        assert!(list_in(dir.path())?.is_empty());
+        Ok(())
+    }
+
+    // only-on: windows: sidecar placement, P3
+    #[cfg(windows)]
+    #[test]
+    fn registration_creates_and_removes_a_sidecar() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let reg = own_entry("C:\\x.chonk").register_in(dir.path())?;
+        let path = entry_path(dir.path(), &reg);
+        let sidecar = path.with_extension("lock");
+        assert!(sidecar.exists());
+        // The entry itself is never locked: it can be locked by anyone.
+        let entry_file = fs::File::open(&path)?;
+        entry_file.try_lock_shared().map_err(io::Error::from)?;
+        drop(entry_file);
+        reg.remove()?;
+        assert!(!path.exists() && !sidecar.exists());
+        Ok(())
+    }
+
+    // only-on: windows: sidecar placement, P3
+    #[cfg(windows)]
+    #[test]
+    fn normalize_writes_a_plain_drive_path() -> TestResult {
+        assert_eq!(normalize(Path::new("\\\\?\\C:\\x"))?, Path::new("C:\\x"));
+        let dir = tempfile::tempdir()?;
+        let n = normalize(&dir.path().join("m"))?;
+        assert!(
+            !n.to_string_lossy().starts_with("\\\\?\\"),
+            "{}",
+            n.display()
+        );
+        Ok(())
+    }
+
+    /// The helper of `a_killed_daemon_is_gone_within_a_second`: registers in
+    /// the directory the variable names, says so, then waits to be killed.
+    /// Does nothing when the variable is unset (a normal test run).
+    // only-on: windows: sidecar placement, P3
+    #[cfg(windows)]
+    #[test]
+    fn registry_helper() -> TestResult {
+        use std::io::Write as _;
+        let Ok(dir) = std::env::var(HELPER_ENV) else {
+            return Ok(());
+        };
+        let reg = own_entry("C:\\helper.chonk").register_in(Path::new(&dir))?;
+        // On a line of its own: the harness has already printed the test's
+        // name without a line break.
+        println!("\nREGISTERED {}", reg.entry().id);
+        io::stdout().flush()?;
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        drop(reg);
+        Ok(())
+    }
+
+    // only-on: windows: sidecar placement, P3
+    #[cfg(windows)]
+    const HELPER_ENV: &str = "CHONKFS_REGISTRY_TEST_HELPER";
+
+    /// Kills its child when dropped, so a failing test leaves no helper.
+    // only-on: windows: sidecar placement, P3
+    #[cfg(windows)]
+    struct Helper(std::process::Child);
+
+    // only-on: windows: sidecar placement, P3
+    #[cfg(windows)]
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A daemon ended by `TerminateProcess` (it serves no mount: T1 doesn't
+    /// apply) is seen gone within 1 s, and its entry stays readable.
+    // only-on: windows: sidecar placement, P3
+    #[cfg(windows)]
+    #[test]
+    fn a_killed_daemon_is_gone_within_a_second() -> TestResult {
+        use std::io::BufRead as _;
+        use std::process::{Command, Stdio};
+        let dir = tempfile::tempdir()?;
+        let mut helper = {
+            let _guard = spawn_guard();
+            Helper(
+                Command::new(std::env::current_exe()?)
+                    .args([
+                        "--exact",
+                        "entry::tests::registry_helper",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env(HELPER_ENV, dir.path())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()?,
+            )
+        };
+        let stdout = helper.0.stdout.take().ok_or("no stdout")?;
+        let mut lines = io::BufReader::new(stdout).lines();
+        loop {
+            let line = lines.next().ok_or("helper ended before registering")??;
+            if line.starts_with("REGISTERED ") {
+                break;
+            }
+        }
+        let (entry, liveness) = only(dir.path())?;
+        assert_eq!(liveness, Liveness::Alive);
+        assert_eq!(entry.pid, i32::try_from(helper.0.id())?);
+        let path = entry.path(dir.path());
+        let written = fs::read_to_string(&path)?;
+        assert_eq!(written, entry.encode()?, "readable while the helper lives");
+
+        helper.0.kill()?;
+        let killed = Instant::now();
+        while only(dir.path())?.1 != Liveness::Gone {
+            assert!(
+                killed.elapsed() < std::time::Duration::from_secs(1),
+                "still alive 1 s after the kill"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            written,
+            "the entry is left readable"
+        );
         Ok(())
     }
 
@@ -629,6 +760,7 @@ mod tests {
         Ok(())
     }
 
+    // only-on: macos, linux: a non-UTF-8 path can only be built from bytes on Unix
     #[cfg(unix)]
     #[test]
     fn a_non_utf8_path_cannot_be_stored() {
