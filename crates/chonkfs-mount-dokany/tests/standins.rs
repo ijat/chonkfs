@@ -1133,7 +1133,8 @@ fn decoy_dll_is_not_loaded() {
         let mods: Vec<&str> = ran
             .lines()
             .iter()
-            .filter_map(|l| l.strip_prefix("DECOYMOD "))
+            // The child's `println!` can land on libtest's own `test decoy_child ... ` line.
+            .filter_map(|l| l.split_once("DECOYMOD ").map(|(_, path)| path))
             .collect();
         eprintln!(
             "PROBE decoy {variant}: decoy {} ; child {}; dokan2* modules {mods:?}",
