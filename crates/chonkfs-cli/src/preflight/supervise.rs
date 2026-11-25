@@ -217,7 +217,8 @@ pub(crate) fn describe(status: ExitStatus) -> String {
 }
 
 // only-on: macos, linux: the cases run `/bin/sh` scripts and POSIX signals
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
 
@@ -336,7 +337,8 @@ mod tests {
 }
 
 // only-on: windows: the Windows twin of the cases above (`cmd`, `powershell`)
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 mod windows_tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
 
