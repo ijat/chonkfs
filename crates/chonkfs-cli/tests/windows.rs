@@ -723,6 +723,37 @@ fn an_image_with_a_mark_of_the_web_is_refused_before_it_is_opened() {
     }
 }
 
+/// Q38: `import` writes into the image, and Windows has no way to mark what
+/// it writes, so a marked image is refused there as for `mount`: nothing is
+/// imported and the image's bytes stay as they were; with the stream gone the
+/// same import runs.
+#[test]
+fn import_into_an_image_with_a_mark_of_the_web_is_refused_too() {
+    let env = Env::new();
+    let image = env.image("marked-import");
+    let src = env.dir().join("tree");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("a.txt"), b"alpha").unwrap();
+    mark(&image, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    let bytes = fs::read(&image).unwrap();
+
+    let o = env.chonkfs(&[Path::new("import"), image.as_path(), src.as_path()]);
+    let (out, err) = (text(&o.stdout), text(&o.stderr));
+    assert_eq!(o.status.code(), Some(2), "stdout:\n{out}\nstderr:\n{err}");
+    assert!(err.contains("zone 3"), "{err}");
+    assert!(
+        err.contains("imported into"),
+        "says import is refused: {err}"
+    );
+    assert!(err.contains("Unblock-File"), "{err}");
+    assert_eq!(fs::read(&image).unwrap(), bytes, "the image is untouched");
+
+    fs::remove_file(zone_stream(&image)).unwrap();
+    let o = env.chonkfs(&[Path::new("import"), image.as_path(), src.as_path()]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    env.assert_check_clean(&image);
+}
+
 /// D9, the other side: an image with no mark mounts, and so does one whose
 /// mark is zone 1 or 2; the same image refused as zone 3 mounts once its
 /// stream is removed.

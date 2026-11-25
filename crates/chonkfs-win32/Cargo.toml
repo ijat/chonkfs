@@ -1,6 +1,6 @@
 [package]
 name = "chonkfs-win32"
-description = "The Win32 calls chonkfs needs outside a mount adapter: the named stop event, which drive letters are in use, which handles a child inherits"
+description = "The Win32 calls chonkfs needs outside a mount adapter: the named stop event, which drive letters are in use, whether a volume holds named streams, which handles a child inherits"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
 ] }
 

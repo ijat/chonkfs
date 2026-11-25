@@ -19,7 +19,10 @@ use chonkfs_core::Owner;
 use chonkfs_mount_dokany::DokanyBackend;
 use chonkfs_registry::entry::{self as registry, Entry};
 use chonkfs_vfs::{FileKind, MountBackend, ServingBackend, Timestamp, UnmountOutcome};
-use chonkfs_win32::{StopRequest, drive_letter_in_use, make_std_handles_private, request_stop};
+use chonkfs_win32::{
+    StopRequest, drive_letter_in_use, make_std_handles_private, request_stop,
+    supports_named_streams,
+};
 use winapi_util::{Handle, file::information};
 
 use super::{Identity, motw, system_ts};
@@ -237,7 +240,9 @@ pub(crate) fn volume_owner() -> Owner {
 ///
 /// No stream is the usual case and mounts. Anything else but a clean zone 0, 1
 /// or 2 refuses, including a stream that can't be read: chonkfs can't tell
-/// what Windows would make of it, so any doubt fails closed. Only `mount` and
+/// what Windows would make of it, so any doubt fails closed. The one read
+/// error that is no mark is a volume without named streams (FAT, exFAT; Q39),
+/// which can't hold one ([`unreadable_mark`]). Only `mount` and
 /// `import` call this; `check`, `info` and the rest don't.
 pub(crate) fn quarantine_of(image: &Path, _attribute: &str) -> Result<Option<Vec<u8>>> {
     let mut stream = image.as_os_str().to_owned();
@@ -245,10 +250,7 @@ pub(crate) fn quarantine_of(image: &Path, _attribute: &str) -> Result<Option<Vec
     let file = match File::open(&stream) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => bail!(
-            "can't read the Mark-of-the-Web of {}, so it isn't mounted: {e}. {UNBLOCK}",
-            image.display()
-        ),
+        Err(e) => return unreadable_mark(image, &e, supports_named_streams),
     };
     let mut bytes = Vec::new();
     // One byte past the cap tells the verdict the stream is too long.
@@ -268,6 +270,25 @@ pub(crate) fn quarantine_of(image: &Path, _attribute: &str) -> Result<Option<Vec
             image.display()
         ),
     }
+}
+
+/// What a stream that can't be opened (an error other than not-found) means
+/// for `image`: on a volume without named streams (FAT, exFAT) there can be no
+/// mark, so the image is unmarked; on one with them, or when that can't be
+/// told, the image is refused (fail closed). `streams` answers whether the
+/// volume under a path holds named streams (a seam for the tests).
+fn unreadable_mark(
+    image: &Path,
+    error: &io::Error,
+    streams: impl FnOnce(&Path) -> io::Result<bool>,
+) -> Result<Option<Vec<u8>>> {
+    if matches!(streams(image), Ok(false)) {
+        return Ok(None);
+    }
+    bail!(
+        "can't read the Mark-of-the-Web of {}, so it isn't mounted: {error}. {UNBLOCK}",
+        image.display()
+    )
 }
 
 /// How to clear a Mark-of-the-Web, once the image is trusted.
@@ -539,6 +560,36 @@ mod tests {
             "{NO_BREAKAWAY}"
         );
         assert!(!NO_BREAKAWAY.contains('\n'));
+    }
+
+    #[test]
+    fn an_unreadable_mark_is_no_mark_only_on_a_volume_that_holds_no_streams() {
+        let image = Path::new("X:\\a.chonk");
+        let error = io::Error::from_raw_os_error(123);
+        // A volume without named streams (FAT, exFAT) can't carry a mark.
+        assert!(matches!(
+            unreadable_mark(image, &error, |_| Ok(false)),
+            Ok(None)
+        ));
+        // One with streams, or one that can't be asked: refused.
+        for answer in [Ok(true), Err(io::Error::from_raw_os_error(5))] {
+            let refused = unreadable_mark(image, &error, |_| answer).unwrap_err();
+            let said = refused.to_string();
+            assert!(said.contains("can't read the Mark-of-the-Web"), "{said}");
+            assert!(said.contains("Unblock-File"), "{said}");
+        }
+    }
+
+    #[test]
+    fn the_seam_is_given_the_image_path() {
+        let image = Path::new("X:\\a.chonk");
+        let error = io::Error::from_raw_os_error(123);
+        let mut seen = None;
+        let _ = unreadable_mark(image, &error, |p| {
+            seen = Some(p.to_owned());
+            Ok(false)
+        });
+        assert_eq!(seen.as_deref(), Some(image));
     }
 
     #[test]

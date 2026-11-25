@@ -9,6 +9,9 @@
 //! serving process on Windows to end, without killing it (T1); and which
 //! drive letters are in use ([`drives`]), asked without touching any volume.
 //!
+//! Whether the volume under a path can hold named streams ([`volume`]): only
+//! on one that can does a file carry a `Zone.Identifier` mark.
+//!
 //! It also holds which handles a child inherits ([`handles`]): a background
 //! mount must not carry its starter's captured output pipe along.
 //!
@@ -19,7 +22,9 @@
 pub mod drives;
 pub mod handles;
 pub mod stop;
+pub mod volume;
 
 pub use drives::drive_letter_in_use;
 pub use handles::make_std_handles_private;
 pub use stop::{StopEvent, StopRequest, request_stop};
+pub use volume::supports_named_streams;
