@@ -804,6 +804,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "chonkfs-mount-dokany"
+version = "0.4.0"
+dependencies = [
+ "chonkfs-core",
+ "chonkfs-vfs",
+ "proptest",
+ "tracing",
+]
+
+[[package]]
 name = "chonkfs-mount-fuse"
 version = "0.4.0"
 dependencies = [
