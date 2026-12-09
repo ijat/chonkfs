@@ -311,6 +311,24 @@ Awesome glyphs are under CC BY 4.0 (apps/desktop/assets/licenses/CC-BY-4.0.txt).
 
 
 ================================================================================
+FreeType-derived code in luneui-rs v0.8.2 (compiled into chonkfs-app)
+================================================================================
+
+luneui-rs v0.8.2, the toolkit chonkfs-app is built on, compiles in a copy of
+swash 0.2.10's outline embolden (lune-ui-wgpu/src/raster/embolden.rs,
+© 2020 Chad Brokaw, MIT OR Apache-2.0), which is a port of FreeType's
+FT_Outline_EmboldenXY. The FreeType licence asks binary distributions to carry
+this credit:
+
+    Portions of this software are copyright © The FreeType Project
+    (https://freetype.org). All rights reserved.
+
+luneui-rs and swash do not name the FreeType version that was ported, so no
+year is given. The FreeType licence is in
+apps/desktop/assets/licenses/FreeType-FTL.txt.
+
+
+================================================================================
 Not bundled
 ================================================================================
 
