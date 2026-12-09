@@ -169,10 +169,10 @@ POSSIBILITY OF SUCH DAMAGE.
 RznSans v1.007 (font files, bundled in chonkfs.app and compiled into chonkfs-app)
 ================================================================================
 
-RznSans-Regular.ttf and RznSans-Medium.ttf (apps/macos/assets/fonts/) are the
+RznSans-Regular.ttf and RznSans-Medium.ttf (apps/desktop/assets/fonts/) are the
 unmodified release files of RznSans v1.007. RznSans is licensed under the SIL
 Open Font License 1.1. The text that follows is the OFL.txt of that release,
-unchanged (also apps/macos/assets/licenses/RznSans-OFL-1.1.txt).
+unchanged (also apps/desktop/assets/licenses/RznSans-OFL-1.1.txt).
 
 This license applies only to the compiled RznSans font binaries distributed
 from this project (the files under `fonts/`, the exports served from
@@ -282,16 +282,16 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 RobotoMono Nerd Font Mono (font file, bundled in chonkfs.app and compiled into chonkfs-app)
 ================================================================================
 
-RobotoMonoNerdFontMono-Regular.ttf (apps/macos/assets/fonts/) is the copy shipped
+RobotoMonoNerdFontMono-Regular.ttf (apps/desktop/assets/fonts/) is the copy shipped
 with luneui-rs v0.5.0 (apps/gallery/assets/). It is used only for the toolkit's
 Codicon glyphs; no chonkfs text is set in it. Roboto Mono is licensed under the
-Apache License 2.0 (apps/macos/assets/licenses/Apache-2.0.txt); the Nerd Fonts
-patcher and fonts are licensed as in apps/macos/assets/licenses/NerdFonts-MIT.txt.
+Apache License 2.0 (apps/desktop/assets/licenses/Apache-2.0.txt); the Nerd Fonts
+patcher and fonts are licensed as in apps/desktop/assets/licenses/NerdFonts-MIT.txt.
 The patched glyphs come from the upstream sources below. The list is taken from
 the Nerd Fonts license audit
 (https://github.com/ryanoasis/nerd-fonts/blob/master/license-audit.md), as
 reproduced in luneui-rs v0.5.0's THIRD_PARTY_NOTICES.md. The Codicons and Font
-Awesome glyphs are under CC BY 4.0 (apps/macos/assets/licenses/CC-BY-4.0.txt).
+Awesome glyphs are under CC BY 4.0 (apps/desktop/assets/licenses/CC-BY-4.0.txt).
 
 | Source                    | Licence                                |
 |---------------------------|----------------------------------------|
