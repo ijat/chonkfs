@@ -2,8 +2,8 @@
 # The one live run of chonkfs.app: launch, reopen, open a document, SIGTERM
 # (D31, D44, D50). Run it in a logged-in GUI session.
 #
-#   apps/macos/smoke.sh [path/to/chonkfs.app]    default: target/chonkfs.app
-#   apps/macos/smoke.sh --help
+#   apps/desktop/smoke.sh [path/to/chonkfs.app]    default: target/chonkfs.app
+#   apps/desktop/smoke.sh --help
 #
 # What it does to your session: a menu bar icon appears, then the App's window
 # takes the front (don't type meanwhile), about a minute in all.
@@ -201,7 +201,7 @@ main() {
   here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
   root=$(cd "$here/../.." && pwd)
   APP=${1:-$root/target/chonkfs.app}
-  [ -d "$APP" ] || fail "no $APP; run apps/macos/bundle.sh first"
+  [ -d "$APP" ] || fail "no $APP; run apps/desktop/bundle.sh first"
   APP=$(cd "$APP" && pwd -P)
   [ -x "$APP/Contents/MacOS/chonkfs-app" ] || fail "$APP has no Contents/MacOS/chonkfs-app"
 

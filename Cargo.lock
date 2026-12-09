@@ -62,7 +62,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "objc2 0.5.3",
  "objc2-foundation 0.2.2",
- "objc2-ui-kit",
+ "objc2-ui-kit 0.2.2",
 ]
 
 [[package]]
@@ -1839,8 +1839,8 @@ checksum = "7f66e8d5d03f609abc3a39e6f08e4164ebf1447a732906d39eb9b99b7919ef39"
 
 [[package]]
 name = "lune-ui"
-version = "0.5.0"
-source = "git+https://github.com/lune-rs/luneui-rs?rev=b767f51f0619d9905bba20f246d160b3fe6368ef#b767f51f0619d9905bba20f246d160b3fe6368ef"
+version = "0.8.2"
+source = "git+https://github.com/lune-rs/luneui-rs?rev=638703cb8d6dd0ffc6ef9c3069c32a21b725d63e#638703cb8d6dd0ffc6ef9c3069c32a21b725d63e"
 dependencies = [
  "lune-ui-core",
  "lune-ui-platform",
@@ -1850,27 +1850,36 @@ dependencies = [
 
 [[package]]
 name = "lune-ui-core"
-version = "0.5.0"
-source = "git+https://github.com/lune-rs/luneui-rs?rev=b767f51f0619d9905bba20f246d160b3fe6368ef#b767f51f0619d9905bba20f246d160b3fe6368ef"
+version = "0.8.2"
+source = "git+https://github.com/lune-rs/luneui-rs?rev=638703cb8d6dd0ffc6ef9c3069c32a21b725d63e#638703cb8d6dd0ffc6ef9c3069c32a21b725d63e"
 
 [[package]]
 name = "lune-ui-platform"
-version = "0.5.0"
-source = "git+https://github.com/lune-rs/luneui-rs?rev=b767f51f0619d9905bba20f246d160b3fe6368ef#b767f51f0619d9905bba20f246d160b3fe6368ef"
+version = "0.8.2"
+source = "git+https://github.com/lune-rs/luneui-rs?rev=638703cb8d6dd0ffc6ef9c3069c32a21b725d63e#638703cb8d6dd0ffc6ef9c3069c32a21b725d63e"
 dependencies = [
+ "block2 0.6.2",
+ "jni",
  "lune-ui-core",
+ "ndk-context",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "objc2-ui-kit 0.3.2",
  "raw-window-handle",
  "tray-icon",
+ "wasm-bindgen",
+ "web-sys",
  "window-vibrancy",
+ "windows-sys 0.61.2",
  "winit",
 ]
 
 [[package]]
 name = "lune-ui-wgpu"
-version = "0.5.0"
-source = "git+https://github.com/lune-rs/luneui-rs?rev=b767f51f0619d9905bba20f246d160b3fe6368ef#b767f51f0619d9905bba20f246d160b3fe6368ef"
+version = "0.8.2"
+source = "git+https://github.com/lune-rs/luneui-rs?rev=638703cb8d6dd0ffc6ef9c3069c32a21b725d63e#638703cb8d6dd0ffc6ef9c3069c32a21b725d63e"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -1886,13 +1895,18 @@ dependencies = [
 
 [[package]]
 name = "lune-ui-winit"
-version = "0.5.0"
-source = "git+https://github.com/lune-rs/luneui-rs?rev=b767f51f0619d9905bba20f246d160b3fe6368ef#b767f51f0619d9905bba20f246d160b3fe6368ef"
+version = "0.8.2"
+source = "git+https://github.com/lune-rs/luneui-rs?rev=638703cb8d6dd0ffc6ef9c3069c32a21b725d63e#638703cb8d6dd0ffc6ef9c3069c32a21b725d63e"
 dependencies = [
  "accesskit",
  "accesskit_winit",
  "arboard",
+ "js-sys",
  "lune-ui-core",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
  "winit",
 ]
 
@@ -2352,6 +2366,18 @@ dependencies = [
  "objc2-symbols",
  "objc2-uniform-type-identifiers 0.2.2",
  "objc2-user-notifications",
+]
+
+[[package]]
+name = "objc2-ui-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d87d638e33c06f577498cbcc50491496a3ed4246998a7fbba7ccb98b1e7eab22"
+dependencies = [
+ "bitflags 2.13.2",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -3836,6 +3862,7 @@ dependencies = [
  "thiserror 2.0.21",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
+ "wgpu-core-deps-wasm",
  "wgpu-core-deps-windows-linux-android",
  "wgpu-hal",
  "wgpu-naga-bridge",
@@ -3856,6 +3883,15 @@ name = "wgpu-core-deps-emscripten"
 version = "30.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d98b86cf4abf524a902dd35f18ca6a3f08fc2ae9847c8f10b48e30491b1f0b86"
+dependencies = [
+ "wgpu-hal",
+]
+
+[[package]]
+name = "wgpu-core-deps-wasm"
+version = "30.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b20f43aeb9962d05e61e3ccb717e2e27ba1b04e979d4ca7e361384f8ee03db56"
 dependencies = [
  "wgpu-hal",
 ]
@@ -4212,7 +4248,7 @@ dependencies = [
  "objc2 0.5.3",
  "objc2-app-kit 0.2.2",
  "objc2-foundation 0.2.2",
- "objc2-ui-kit",
+ "objc2-ui-kit 0.2.2",
  "orbclient",
  "percent-encoding",
  "pin-project",

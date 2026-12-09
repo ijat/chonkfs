@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Builds, assembles and ad-hoc signs chonkfs.app; installs or removes it.
 #
-#   apps/macos/bundle.sh              build target/chonkfs.app (writes nothing outside target/)
-#   apps/macos/bundle.sh --install    copy it to ~/Applications/chonkfs.app and register it
-#   apps/macos/bundle.sh --uninstall  unregister and delete that copy and the login item's plist
-#   apps/macos/bundle.sh --help
+#   apps/desktop/bundle.sh              build target/chonkfs.app (writes nothing outside target/)
+#   apps/desktop/bundle.sh --install    copy it to ~/Applications/chonkfs.app and register it
+#   apps/desktop/bundle.sh --uninstall  unregister and delete that copy and the login item's plist
+#   apps/desktop/bundle.sh --help
 #
 # The bundle carries the App (`chonkfs-app`) and the CLI it drives (`chonkfs`)
 # in Contents/MacOS, the icon, NOTICE and the license texts in Resources. The
@@ -53,7 +53,7 @@ refuse_while_running() {
 
 install_app() {
   local app=$1
-  [ -d "$app" ] || die "no $app; run apps/macos/bundle.sh first"
+  [ -d "$app" ] || die "no $app; run apps/desktop/bundle.sh first"
   refuse_while_running
   mkdir -p "$HOME/Applications"
   if [ -e "$INSTALLED" ]; then
@@ -168,7 +168,7 @@ build() {
 
   make_icns "$ROOT/branding/mascot.jpg" "$app/Contents/Resources/AppIcon.icns" "$work"
   cp "$ROOT/NOTICE" "$app/Contents/Resources/NOTICE"
-  cp "$ROOT"/apps/macos/assets/licenses/*.txt "$ROOT/LICENSE-APACHE" "$ROOT/LICENSE-MIT" \
+  cp "$ROOT"/apps/desktop/assets/licenses/*.txt "$ROOT/LICENSE-APACHE" "$ROOT/LICENSE-MIT" \
     "$app/Contents/Resources/licenses/"
   rm -rf "$work"
 

@@ -74,9 +74,9 @@ Rough expectation for a typical 200 GB dev folder: about **half the size**. That
 A pre-release build (`chonkfs.app` with the CLI inside, Apple Silicon, macOS 27+) is attached to each GitHub release. It needs [macFUSE](https://macfuse.github.io) with its FSKit extension enabled (5.4.0 is the only version tested). Because the App is ad-hoc signed and not notarized, a downloaded copy is blocked by Gatekeeper: after unzipping, run `xattr -dr com.apple.quarantine chonkfs.app` (or use *System Settings → Privacy & Security → Open Anyway*). To build it yourself:
 
 ```sh
-apps/macos/bundle.sh             # builds target/chonkfs.app (release build of the CLI and the App; needs macFUSE's headers)
-apps/macos/bundle.sh --install   # copies it to ~/Applications/chonkfs.app and registers it with Launch Services
-apps/macos/bundle.sh --uninstall # unregisters and deletes that copy and the login item's plist
+apps/desktop/bundle.sh             # builds target/chonkfs.app (release build of the CLI and the App; needs macFUSE's headers)
+apps/desktop/bundle.sh --install   # copies it to ~/Applications/chonkfs.app and registers it with Launch Services
+apps/desktop/bundle.sh --uninstall # unregisters and deletes that copy and the login item's plist
 ```
 
 - **First run.** The App lives in the menu bar (no Dock icon until its window is open). Open it by hand and its window shows two sections, *Images* and *Settings*. If macFUSE isn't usable yet, *Images* says so at the top and *Settings → Setup* has the steps: install macFUSE (*Get macFUSE*), enable its FSKit extension in *System Settings → General → Login Items & Extensions → By Category → File System Extensions* (*Open System Settings*), then *Check again*, which mounts and ejects a scratch image to prove it works.

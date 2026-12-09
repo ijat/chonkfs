@@ -24,9 +24,9 @@ tracing.workspace = true
 # test on every platform.
 [target.'cfg(target_os = "macos")'.dependencies]
 anyhow.workspace = true
-# luneui-rs v0.5.0 (tag 59678ed), pinned by commit (D4 rev 1). `accesskit`
+# luneui-rs v0.8.2 (tag v0.8.2), pinned by commit (D4 rev 1). `accesskit`
 # lets VoiceOver read the surfaces (D45).
-lune-ui = { git = "https://github.com/lune-rs/luneui-rs", rev = "b767f51f0619d9905bba20f246d160b3fe6368ef", features = ["accesskit"] }
+lune-ui = { git = "https://github.com/lune-rs/luneui-rs", rev = "638703cb8d6dd0ffc6ef9c3069c32a21b725d63e", features = ["accesskit"] }
 # The AppKit stack is pinned exactly: these are the versions every App probe ran on (D43).
 winit = "=0.30.13"
 # The AppKit glue (`src/appkit.rs`): Apple Events, the activation policy, open
