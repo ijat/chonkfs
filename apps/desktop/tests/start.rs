@@ -59,10 +59,13 @@ mod windows {
     use winit::platform::pump_events::EventLoopExtPumpEvents;
     use winit::window::WindowId;
 
-    /// The longest the primary pumps its loop.
-    const PRIMARY_LIFE: Duration = Duration::from_secs(20);
     /// The longest a hand-off run or the primary may take.
     const BOUND: Duration = Duration::from_secs(15);
+    /// The longest the primary pumps its loop: past both bounded hand-offs plus
+    /// a margin, so a slow first run never finds the primary gone (the second
+    /// copy would then become a full App in session 0). It ends as soon as it
+    /// sees the reopen.
+    const PRIMARY_LIFE: Duration = Duration::from_secs(2 * BOUND.as_secs() + 15);
 
     /// What the primary prints for each event, one line each.
     struct Printer {
