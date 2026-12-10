@@ -54,6 +54,7 @@ use crate::controller::{self, Command, Config, Controller, LettersSource, Limits
 use crate::glyph::{self, GlyphForm, Ink};
 use crate::login;
 use crate::model::{Menu, Setup, Snapshot};
+use crate::mountpoint::TargetKind;
 use crate::platform::{
     self,
     profile::{OsProfile, ShortcutModifier},
@@ -128,10 +129,15 @@ pub fn run(prepared: Prepared, launch: &Launch) -> Result<(), HostError> {
         }),
     );
     let snapshot = Arc::new(empty_snapshot());
-    let home = std::env::var_os(platform::ROOT_VAR)
-        .map(PathBuf::from)
-        .unwrap_or_default();
     let profile = platform::PROFILE;
+    // `~` is the user's home. Where mount points are drive letters the root
+    // variable names `%LOCALAPPDATA%`, which is not the home: show full paths.
+    let home = match profile.target {
+        TargetKind::Folders => std::env::var_os(platform::ROOT_VAR)
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+        TargetKind::DriveLetters => PathBuf::new(),
+    };
     let mut app = App {
         profile,
         running: None,

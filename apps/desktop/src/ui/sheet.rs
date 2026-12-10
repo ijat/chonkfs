@@ -19,7 +19,7 @@ use lune_ui::widgets::dropdown::DropdownOptions;
 use lune_ui::widgets::field::FieldOptions;
 use lune_ui::widgets::form_field::{self, FormField};
 
-use super::images::{Place, fit_place, tilde};
+use super::images::{Place, fit_place, separator_of, tilde};
 use super::menubar::style;
 use super::window::Action;
 use crate::controller::Remember;
@@ -172,6 +172,14 @@ pub struct Outcome {
     pub close: bool,
 }
 
+/// The letter a sheet starts on: the nearest free one, else (only `A:`/`B:`
+/// free) the first the list offers, so the combo is disabled only when no
+/// letter is free at all (D5').
+fn suggested_letter(in_use: LettersInUse) -> Option<char> {
+    mountpoint::nearest_free_letter(in_use)
+        .or_else(|| mountpoint::free_letters(in_use).first().copied())
+}
+
 fn name_of(image: &Path) -> String {
     chonkfs_registry::names::mount_name(image).unwrap_or_else(|| image.display().to_string())
 }
@@ -215,7 +223,7 @@ impl Sheet {
             letters_in_use: ctx.letters_in_use,
             letter: match ctx.target {
                 TargetKind::Folders => None,
-                TargetKind::DriveLetters => mountpoint::nearest_free_letter(ctx.letters_in_use),
+                TargetKind::DriveLetters => suggested_letter(ctx.letters_in_use),
             },
             picked: false,
             own_letter: None,
@@ -331,7 +339,7 @@ impl Sheet {
     pub fn set_letters_in_use(&mut self, in_use: LettersInUse) {
         self.letters_in_use = in_use;
         if self.on_letters() && self.letter.is_none() {
-            self.letter = mountpoint::nearest_free_letter(in_use);
+            self.letter = suggested_letter(in_use);
         }
     }
 
@@ -439,7 +447,9 @@ impl Sheet {
     fn letter_note(&self) -> (String, bool) {
         match self.letter {
             None => (NO_LETTER_NOTE.to_owned(), true),
-            Some(letter) if !self.letter_is_free(letter) => {
+            // Our own mount is in flight: the CLI mounts the letter before the
+            // registry shows it, so a snapshot may say it is taken (not an error).
+            Some(letter) if !self.is_submitted() && !self.letter_is_free(letter) => {
                 (format!("{letter}: is in use now."), true)
             }
             Some(letter) => match (&self.refusal, self.moved) {
@@ -658,11 +668,12 @@ pub fn placeholder<H: Copy + PartialEq>(
         return fitted;
     }
     // The last component alone is too long: "…/" and as much of it as fits.
-    let last = path.rsplit('/').next().unwrap_or(path);
+    let sep = separator_of(path);
+    let last = path.rsplit(std::path::is_separator).next().unwrap_or(path);
     let chars: Vec<char> = last.chars().collect();
     for keep in (0..chars.len()).rev() {
         let head: String = chars[..keep].iter().collect();
-        let line = format!("\u{2026}/{}\u{2026}{SUFFIX}", head.trim_end());
+        let line = format!("\u{2026}{sep}{}\u{2026}{SUFFIX}", head.trim_end());
         if wide(p, &line) <= width {
             return line;
         }
@@ -1023,16 +1034,40 @@ mod tests {
     }
 
     #[test]
-    fn with_no_free_letter_the_sheet_says_so_and_cannot_mount_until_one_frees() {
+    fn with_only_a_and_b_free_the_sheet_starts_on_b_and_can_mount() {
         let mut s = letter_sheet("DEFGHIJKLMNOPQRSTUVWXYZ");
+        assert_eq!(s.chosen_letter(), Some('B'), "A: and B: stay, C: never");
+        assert_eq!(s.letter_options(), ['B', 'A']);
+        assert_eq!(s.note(), (LETTER_HINT.to_owned(), false));
+        assert!(s.can_confirm());
+        assert_eq!(
+            location_sent(&s.confirm(at(0), &Progress::Idle)),
+            Some(PathBuf::from("B:\\"))
+        );
+    }
+
+    #[test]
+    fn with_no_free_letter_the_sheet_says_so_and_cannot_mount_until_one_frees() {
+        let mut s = letter_sheet("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
         assert_eq!(s.chosen_letter(), None);
-        assert_eq!(s.letter_options(), ['B', 'A'], "A: and B: stay, C: never");
+        assert_eq!(s.letter_options(), Vec::<char>::new());
         assert_eq!(s.note(), (NO_LETTER_NOTE.to_owned(), true));
         assert!(!s.can_confirm());
         assert_eq!(s.confirm(at(0), &Progress::Idle), Outcome::default());
-        s.set_letters_in_use(letters("DEFGHIJKLMNOPQRSTUVWXZ"));
+        s.set_letters_in_use(letters("ABCDEFGHIJKLMNOPQRSTUVWXZ"));
         assert_eq!(s.chosen_letter(), Some('Y'), "a letter freed up");
         assert!(s.can_confirm());
+    }
+
+    #[test]
+    fn the_sheets_own_mount_is_not_reported_as_taken_while_it_runs() {
+        let mut s = letter_sheet("");
+        assert_eq!(s.chosen_letter(), Some('Z'));
+        let _ = s.confirm(at(0), &Progress::Idle);
+        assert!(s.is_submitted());
+        // The CLI mounted Z: before the registry shows it: the snapshot says taken.
+        s.set_letters_in_use(letters("Z"));
+        assert_eq!(s.note(), (LETTER_HINT.to_owned(), false));
     }
 
     #[test]
@@ -1665,7 +1700,7 @@ mod tests {
 
     #[test]
     fn with_no_free_letter_the_combo_is_disabled_and_shows_its_words_and_cannot_open() {
-        let mut r = Rig::new(letter_sheet("DEFGHIJKLMNOPQRSTUVWXYZ"));
+        let mut r = Rig::new(letter_sheet("ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
         let nodes = r.settle();
         let c = combo(&nodes);
         assert!(c.states.contains(State::Disabled));

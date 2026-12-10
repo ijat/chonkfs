@@ -483,6 +483,14 @@ fn has_check_setup(item: &Item) -> bool {
     item.buttons.iter().any(|b| b.which == Btn::CheckSetup)
 }
 
+/// The separator `path` is written with: its first one, `/` when it has none
+/// (a Windows path keeps `\`; on Unix the only separator is `/`).
+pub(crate) fn separator_of(path: &str) -> char {
+    path.chars()
+        .find(|c| std::path::is_separator(*c))
+        .unwrap_or('/')
+}
+
 /// The location line cut to `width`: the path loses its middle, never its last
 /// component ("~/Documents/…/Old laptop backup"). When even the last component
 /// doesn't fit, the whole line is returned for the caller to cut at its end.
@@ -496,19 +504,20 @@ pub fn fit_place<H: Copy + PartialEq>(
     if wide(p, &place.words()) <= width || place.path.is_empty() {
         return place.words();
     }
-    let parts: Vec<&str> = place.path.split('/').collect();
+    let sep = separator_of(&place.path);
+    let parts: Vec<&str> = place.path.split(std::path::is_separator).collect();
     let Some((last, head)) = parts.split_last() else {
         return place.words();
     };
     // The most leading components that still fit with "…/" and the last one.
     for keep in (0..head.len()).rev() {
-        let lead = head[..keep].join("/");
-        let path = if keep == 0 && place.path.starts_with('/') {
-            format!("/\u{2026}/{last}")
+        let lead = head[..keep].join(&sep.to_string());
+        let path = if keep == 0 && place.path.starts_with(std::path::is_separator) {
+            format!("{sep}\u{2026}{sep}{last}")
         } else if keep == 0 {
-            format!("\u{2026}/{last}")
+            format!("\u{2026}{sep}{last}")
         } else {
-            format!("{lead}/\u{2026}/{last}")
+            format!("{lead}{sep}\u{2026}{sep}{last}")
         };
         let line = format!("{}{path}{}", place.prefix, place.suffix);
         if wide(p, &line) <= width {
@@ -1285,6 +1294,34 @@ mod tests {
         };
         let line = fit_place(&mut p, st, &default, 190.0);
         assert!(line.ends_with("Datasets (default)"), "{line}");
+    }
+
+    #[test]
+    fn a_cut_path_keeps_the_separator_the_os_writes_it_with() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let path = [
+            "X:",
+            "Documents",
+            "Projects",
+            "Clients",
+            "Old laptop backup",
+        ]
+        .join("\u{0}");
+        let path = path.replace('\u{0}', &sep.to_string());
+        assert_eq!(separator_of(&path), sep);
+        assert_eq!(separator_of("nothing"), '/');
+        let mut text = crate::ui::fonts::text_cache();
+        let mut p = painter(&mut text);
+        let t = THEME;
+        let st = style(t.font_s, LINE, t.fg_tertiary);
+        let place = Place {
+            prefix: "Mounts at ".into(),
+            path: path.clone(),
+            suffix: String::new(),
+        };
+        let expected = format!("Mounts at X:{sep}Documents{sep}\u{2026}{sep}Old laptop backup");
+        let room = p.measure(&Spec::plain(&expected, st)).0;
+        assert_eq!(fit_place(&mut p, st, &place, room + 1.0), expected);
     }
 
     #[test]
