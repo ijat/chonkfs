@@ -29,6 +29,8 @@ use super::sheet::Progress;
 use super::window::{Action, State};
 use super::words::{self, Line};
 use crate::model::{RowState, Snapshot};
+use crate::mountpoint::{self, LettersInUse, TargetKind};
+use crate::platform::profile::OsProfile;
 
 /// Padding inside a row, left and right (the text inset) and top and bottom.
 const PAD: f32 = 12.0;
@@ -171,6 +173,14 @@ pub struct View {
     pub home: PathBuf,
     /// The default folder from Settings.
     pub default_folder: Option<PathBuf>,
+    /// What a mount point is on this OS.
+    pub target: TargetKind,
+    /// The drive letters in use now (the snapshot's); 0 where mount points
+    /// are folders.
+    pub letters_in_use: LettersInUse,
+    /// What the empty list says under its title (the OS's file manager is in
+    /// it).
+    pub empty_subtitle: String,
 }
 
 impl View {
@@ -184,6 +194,9 @@ impl View {
             items: Vec::new(),
             home: PathBuf::new(),
             default_folder: None,
+            target: TargetKind::Folders,
+            letters_in_use: 0,
+            empty_subtitle: String::new(),
         }
     }
 }
@@ -202,11 +215,12 @@ pub fn tilde(path: &Path, home: &Path) -> String {
 }
 
 /// The notice the setup state asks for.
-fn notice(setup: &crate::model::Setup) -> Option<String> {
+fn notice(setup: &crate::model::Setup, profile: &OsProfile) -> Option<String> {
     use crate::model::Setup;
     match setup {
         Setup::CantStart(line) => Some(format!(
-            "chonkfs can't mount images yet: its mount tool doesn't start, most often because macFUSE isn't installed. It said: {line}"
+            "chonkfs can't mount images yet: its mount tool doesn't start, most often because {} isn't installed. It said: {line}",
+            profile.words.driver
         )),
         Setup::CliMissing => Some(
             "chonkfs can't mount images: its command-line tool is missing from the app. Reinstall chonkfs."
@@ -241,11 +255,20 @@ pub fn actions(state: &RowState, known: bool) -> (Vec<Button>, Vec<MenuAction>) 
     }
 }
 
-fn location_words(row: &crate::model::Row, show: &dyn Fn(&Path) -> String) -> Place {
+fn location_words(
+    row: &crate::model::Row,
+    show: &dyn Fn(&Path) -> String,
+    profile: &OsProfile,
+) -> Place {
     let place = |prefix: &str, path: String, suffix: &str| Place {
         prefix: prefix.to_owned(),
         path,
         suffix: suffix.to_owned(),
+    };
+    // A drive root reads `X:`: the backslash is the spelling of the registry.
+    let show = |path: &Path| match mountpoint::letter_of(path) {
+        Some(letter) if profile.target == TargetKind::DriveLetters => format!("{letter}:"),
+        _ => show(path),
     };
     if let RowState::Mounted { at, .. } = &row.state {
         return place("Mounted at ", show(at), "");
@@ -253,7 +276,11 @@ fn location_words(row: &crate::model::Row, show: &dyn Fn(&Path) -> String) -> Pl
     match (&row.location, &row.default_target) {
         (Some(location), _) => place("Mounts at ", show(location), ""),
         (None, Some(target)) => place("Mounts at ", show(target), " (default)"),
-        (None, None) => place("Mounts under /Volumes (default)", String::new(), ""),
+        (None, None) => place(
+            &format!("Mounts {} (default)", profile.words.default_place),
+            String::new(),
+            "",
+        ),
     }
 }
 
@@ -267,9 +294,10 @@ fn progress_of(state: &RowState) -> Progress {
     }
 }
 
-/// The section's rows and words for `snapshot`; `home` is shown as `~`.
+/// The section's rows and words for `snapshot`; `home` is shown as `~` and
+/// `profile` gives the OS's nouns.
 #[must_use]
-pub fn view(snapshot: &Snapshot, home: &Path) -> View {
+pub fn view(snapshot: &Snapshot, home: &Path, profile: &OsProfile) -> View {
     let items = snapshot
         .rows
         .iter()
@@ -280,8 +308,8 @@ pub fn view(snapshot: &Snapshot, home: &Path) -> View {
                 name: row.name.clone(),
                 path: row.image.display().to_string(),
                 state: words::row_state(&row.state),
-                location: location_words(row, &|p| tilde(p, home)),
-                location_full: location_words(row, &|p| p.display().to_string()).words(),
+                location: location_words(row, &|p| tilde(p, home), profile),
+                location_full: location_words(row, &|p| p.display().to_string(), profile).words(),
                 mount_at_start: row.mount_at_start,
                 buttons,
                 menu,
@@ -297,10 +325,16 @@ pub fn view(snapshot: &Snapshot, home: &Path) -> View {
     View {
         loaded: true,
         subtitle: words::header_status(&snapshot.menu),
-        notice: notice(&snapshot.setup),
+        notice: notice(&snapshot.setup, profile),
         items,
         home: home.to_owned(),
         default_folder: snapshot.default_folder.clone(),
+        target: profile.target,
+        letters_in_use: snapshot.letters_in_use,
+        empty_subtitle: format!(
+            "Double-click a .chonk file in {} to mount it, or choose one here.",
+            profile.words.file_manager
+        ),
     }
 }
 
@@ -449,6 +483,14 @@ fn has_check_setup(item: &Item) -> bool {
     item.buttons.iter().any(|b| b.which == Btn::CheckSetup)
 }
 
+/// The separator `path` is written with: its first one, `/` when it has none
+/// (a Windows path keeps `\`; on Unix the only separator is `/`).
+pub(crate) fn separator_of(path: &str) -> char {
+    path.chars()
+        .find(|c| std::path::is_separator(*c))
+        .unwrap_or('/')
+}
+
 /// The location line cut to `width`: the path loses its middle, never its last
 /// component ("~/Documents/…/Old laptop backup"). When even the last component
 /// doesn't fit, the whole line is returned for the caller to cut at its end.
@@ -462,19 +504,20 @@ pub fn fit_place<H: Copy + PartialEq>(
     if wide(p, &place.words()) <= width || place.path.is_empty() {
         return place.words();
     }
-    let parts: Vec<&str> = place.path.split('/').collect();
+    let sep = separator_of(&place.path);
+    let parts: Vec<&str> = place.path.split(std::path::is_separator).collect();
     let Some((last, head)) = parts.split_last() else {
         return place.words();
     };
     // The most leading components that still fit with "…/" and the last one.
     for keep in (0..head.len()).rev() {
-        let lead = head[..keep].join("/");
-        let path = if keep == 0 && place.path.starts_with('/') {
-            format!("/\u{2026}/{last}")
+        let lead = head[..keep].join(&sep.to_string());
+        let path = if keep == 0 && place.path.starts_with(std::path::is_separator) {
+            format!("{sep}\u{2026}{sep}{last}")
         } else if keep == 0 {
-            format!("\u{2026}/{last}")
+            format!("\u{2026}{sep}{last}")
         } else {
-            format!("{lead}/\u{2026}/{last}")
+            format!("{lead}{sep}\u{2026}{sep}{last}")
         };
         let line = format!("{}{path}{}", place.prefix, place.suffix);
         if wide(p, &line) <= width {
@@ -586,7 +629,7 @@ pub fn draw(
             &EmptyState {
                 image: None,
                 title: "No images yet",
-                subtitle: "Double-click a .chonk file in Finder to mount it, or choose one here.",
+                subtitle: &view.empty_subtitle,
                 actions: &["Mount a file\u{2026}"],
             },
         );
@@ -882,6 +925,7 @@ fn menu(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::profile::{MACOS, WINDOWS};
     use chonkfs_registry::status::Squeeze;
 
     use crate::model::{EjectNote, Setup};
@@ -891,7 +935,7 @@ mod tests {
     const HOME: &str = "/Users/me";
 
     fn view_of(f: WindowFixture) -> View {
-        view(&f.snapshot(), Path::new(HOME))
+        view(&f.snapshot(), Path::new(HOME), &MACOS)
     }
 
     fn state_of(f: WindowFixture, name: &str) -> RowState {
@@ -1021,6 +1065,7 @@ mod tests {
                 s
             },
             Path::new(HOME),
+            &MACOS,
         );
         assert_eq!(
             none.items[2].location.words(),
@@ -1041,7 +1086,7 @@ mod tests {
         let mut s = WindowFixture::Empty.snapshot();
         s.setup = Setup::CliMissing;
         assert_eq!(
-            view(&s, Path::new(HOME)).notice.as_deref(),
+            view(&s, Path::new(HOME), &MACOS).notice.as_deref(),
             Some(
                 "chonkfs can't mount images: its command-line tool is missing from the app. Reinstall chonkfs."
             )
@@ -1054,7 +1099,7 @@ mod tests {
             Setup::NoAnswer,
         ] {
             s.setup = ok;
-            assert_eq!(view(&s, Path::new(HOME)).notice, None);
+            assert_eq!(view(&s, Path::new(HOME), &MACOS).notice, None);
         }
         assert!(!View::loading().loaded);
     }
@@ -1252,6 +1297,60 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_path_keeps_the_separator_the_os_writes_it_with() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let path = [
+            "X:",
+            "Documents",
+            "Projects",
+            "Clients",
+            "Old laptop backup",
+        ]
+        .join("\u{0}");
+        let path = path.replace('\u{0}', &sep.to_string());
+        assert_eq!(separator_of(&path), sep);
+        assert_eq!(separator_of("nothing"), '/');
+        let mut text = crate::ui::fonts::text_cache();
+        let mut p = painter(&mut text);
+        let t = THEME;
+        let st = style(t.font_s, LINE, t.fg_tertiary);
+        let place = Place {
+            prefix: "Mounts at ".into(),
+            path: path.clone(),
+            suffix: String::new(),
+        };
+        let expected = format!("Mounts at X:{sep}Documents{sep}\u{2026}{sep}Old laptop backup");
+        let room = p.measure(&Spec::plain(&expected, st)).0;
+        assert_eq!(fit_place(&mut p, st, &place, room + 1.0), expected);
+    }
+
+    #[test]
+    fn on_drive_letters_a_saved_letter_reads_x_and_none_reads_the_default_words() {
+        let s = WindowFixture::Letters.snapshot();
+        let v = view(&s, Path::new(HOME), &WINDOWS);
+        assert_eq!(v.target, TargetKind::DriveLetters);
+        assert_eq!(v.letters_in_use, s.letters_in_use);
+        // Mounted at Z:, saved at Y:, and no letter.
+        assert_eq!(v.items[0].location.words(), "Mounted at Z:");
+        assert_eq!(v.items[1].location.words(), "Mounts at Y:");
+        assert_eq!(
+            v.items[2].location.words(),
+            "Mounts at a free drive letter, nearest Z: (default)"
+        );
+        // What the tooltip says is the registry's spelling.
+        assert_eq!(v.items[1].location_full, "Mounts at Y:");
+        assert_eq!(
+            v.items[1].stored_location.as_deref(),
+            Some(Path::new("Y:\\")),
+            "the stored location is the drive root"
+        );
+        // A folder is shown as before, on the Mac's profile.
+        let v = view(&WindowFixture::Three.snapshot(), Path::new(HOME), &MACOS);
+        assert_eq!(v.target, TargetKind::Folders);
+        assert_eq!(v.items[1].location.words(), "Mounts at ~/Mounts/backup");
+    }
+
+    #[test]
     fn the_columns_line_up_across_rows() {
         let c = cols(600.0, 80.0, 150.0);
         assert_eq!(c.text_x, 12.0);
@@ -1261,5 +1360,32 @@ mod tests {
         // The More slot is the column's last 24 px, 8 after the buttons.
         assert_eq!(c.buttons_right, c.actions_x + 150.0 - 24.0 - 8.0);
         assert_eq!(cols(10.0, 80.0, 200.0).text_w, 0.0);
+    }
+
+    #[test]
+    fn the_windows_words_name_file_explorer_dokany_and_the_drive_letter() {
+        let mut s = WindowFixture::Three.snapshot();
+        s.rows[2].default_target = None;
+        let v = view(&s, Path::new(HOME), &WINDOWS);
+        assert_eq!(
+            v.items[2].location.words(),
+            "Mounts at a free drive letter, nearest Z: (default)"
+        );
+        assert_eq!(
+            v.empty_subtitle,
+            "Double-click a .chonk file in File Explorer to mount it, or choose one here."
+        );
+        let mut s = WindowFixture::Three.snapshot();
+        s.setup = crate::model::Setup::CantStart("x".into());
+        let notice = view(&s, Path::new(HOME), &WINDOWS).notice.expect("notice");
+        assert!(
+            notice.contains("most often because Dokany 2 isn't installed"),
+            "{notice}"
+        );
+        // And the Mac's are what they were.
+        assert_eq!(
+            view(&WindowFixture::Three.snapshot(), Path::new(HOME), &MACOS).empty_subtitle,
+            "Double-click a .chonk file in Finder to mount it, or choose one here."
+        );
     }
 }

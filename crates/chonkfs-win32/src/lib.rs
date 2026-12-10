@@ -1,4 +1,4 @@
-//! The Win32 calls chonkfs needs outside a mount adapter, behind a safe API.
+//! The Win32 calls the CLI and the App need outside a mount adapter, behind a safe API.
 //!
 //! Why it exists: the workspace allows `unsafe` only in FFI and adapter
 //! crates, `chonkfs-registry` must stay a dependency-free leaf and
@@ -13,6 +13,10 @@
 //! on one that can does a file carry a `Zone.Identifier` mark; and how much
 //! space the volume holding an open file has left.
 //!
+//! The App's shell calls ([`shell`]): its AppUserModelID, the Windows folder
+//! and the right to bring a running copy's window forward. The App itself
+//! stays free of `unsafe` (plan M3 D1).
+//!
 //! It also starts a background mount's serving child with exactly the handles
 //! it needs ([`spawn`]): it must not carry its starter's captured output
 //! pipe (an SSH session's, a script's) along.
@@ -22,11 +26,13 @@
 #![cfg(windows)]
 
 pub mod drives;
+pub mod shell;
 pub mod spawn;
 pub mod stop;
 pub mod volume;
 
 pub use drives::drive_letter_in_use;
+pub use shell::{allow_any_foreground, app_user_model_id, set_app_user_model_id, windows_dir};
 pub use spawn::{DetachedChild, spawn_with_own_handles};
 pub use stop::{StopEvent, StopRequest, request_stop};
 pub use volume::{VolumeSpace, space_of_file, supports_named_streams};

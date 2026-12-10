@@ -19,20 +19,33 @@ chonkfs-registry.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
-# The GUI stack is macOS only: `cargo tree -p chonkfs-app --target
+# The GUI stack is macOS and Windows only: `cargo tree -p chonkfs-app --target
 # x86_64-unknown-linux-gnu` must list none of it, so the pure modules build and
 # test on every platform.
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 anyhow.workspace = true
 # luneui-rs v0.8.3 (tag v0.8.3), pinned by commit (D4 rev 1). `accesskit`
 # lets VoiceOver read the surfaces (D45).
 lune-ui = { git = "https://github.com/lune-rs/luneui-rs", rev = "889d2af8822dac85e9fa8d666815f71f5de7e57c", features = ["accesskit"] }
 # The AppKit stack is pinned exactly: these are the versions every App probe ran on (D43).
 winit = "=0.30.13"
-# The AppKit leftovers (`src/platform/macos.rs`): the activation policy, the
-# folder panel and the bundle path. Documents, the image panel, the single
-# instance and the login item come from luneui's services. Only the features
-# it uses.
+wgpu = "30"
+pollster = "0.4"
+# Encodes the offscreen frame as PNG; already in the lock through lune-ui.
+png = "0.18"
+tracing-subscriber.workspace = true
+
+# The Win32 calls the Windows arm needs (the AppUserModelID, the Windows
+# folder, the foreground right): the App itself stays free of `unsafe`.
+[target.'cfg(windows)'.dependencies]
+chonkfs-win32.workspace = true
+
+# Objective-C is macOS only: `cargo tree -p chonkfs-app --target
+# x86_64-pc-windows-msvc` must list none of it. The AppKit leftovers
+# (`src/platform/macos.rs`): the activation policy, the folder panel and the
+# bundle path. Documents, the image panel, the single instance and the login
+# item come from luneui's services. Only the features it uses.
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "=0.6.5"
 block2 = "=0.6.2"
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
@@ -55,11 +68,6 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
     "NSSavePanel",
     "NSWindow",
 ] }
-wgpu = "30"
-pollster = "0.4"
-# Encodes the offscreen frame as PNG; already in the lock through lune-ui.
-png = "0.18"
-tracing-subscriber.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

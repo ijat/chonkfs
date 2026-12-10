@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use chonkfs_registry::entry::{self, Liveness};
 use chonkfs_registry::status;
 
+use super::LettersSource;
 use crate::model::Live;
+use crate::mountpoint::LettersInUse;
 
 /// One reading of the registry.
 #[derive(Debug)]
@@ -24,10 +26,14 @@ pub(crate) struct Polled {
     pub started: Instant,
     /// The live mounts, or why the registry couldn't be listed.
     pub live: Result<Vec<Live>, String>,
+    /// The drive letters in use at the reading; 0 where mount points are
+    /// folders.
+    pub letters: LettersInUse,
 }
 
 /// Starts the poller thread. It sends each reading through `send` and stops
-/// when `send` fails or the returned nudge sender is dropped.
+/// when `send` fails or the returned nudge sender is dropped. `letters` is
+/// read with each reading where mount points are drive letters.
 ///
 /// # Errors
 /// When the thread can't be started.
@@ -35,6 +41,7 @@ pub(crate) fn spawn(
     home: &Path,
     trial_root: &Path,
     every: Duration,
+    letters: Option<LettersSource>,
     send: impl Fn(Polled) -> bool + Send + 'static,
 ) -> std::io::Result<Sender<()>> {
     let (nudge_tx, nudge_rx) = mpsc::channel::<()>();
@@ -49,7 +56,12 @@ pub(crate) fn spawn(
             loop {
                 let started = Instant::now();
                 let live = read(&dir, &roots);
-                if !send(Polled { started, live }) {
+                let letters = letters.as_ref().map_or(0, LettersSource::read);
+                if !send(Polled {
+                    started,
+                    live,
+                    letters,
+                }) {
                     return;
                 }
                 match nudge_rx.recv_timeout(every) {
@@ -111,7 +123,12 @@ mod tests {
         .expect("encode");
         let path = dir.join(format!("{id}.mount"));
         fs::write(&path, text).expect("write");
+        // Unix locks the entry itself; Windows locks the empty `<id>.lock`
+        // beside it (the registry's sidecar).
+        #[cfg(unix)]
         let file = File::open(&path).expect("open");
+        #[cfg(windows)]
+        let file = File::create(path.with_extension("lock")).expect("sidecar");
         file.lock().expect("lock");
         file
     }
@@ -166,7 +183,7 @@ mod tests {
         fs::create_dir(&root).expect("mkdir");
         let roots = trial_roots(&root);
         assert_eq!(roots[0], root);
-        let canonical = root.canonicalize().expect("canonical");
-        assert!(roots.contains(&canonical), "{roots:?}");
+        let spelled = entry::normalize(&root).expect("normalize");
+        assert!(roots.contains(&spelled), "{roots:?}");
     }
 }

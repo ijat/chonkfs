@@ -25,15 +25,8 @@ use super::words::Line;
 use crate::controller::Url;
 use crate::login;
 use crate::model::{Setup, Snapshot};
-
-/// What Start at login does.
-const LOGIN_NOTE: &str =
-    "Opens chonkfs in the menu bar when you log in, so images set to mount at start mount.";
-/// The Login Items row: macOS can turn the login item off behind the App's back (A1).
-const LOGIN_ITEMS_NOTE: &str = "macOS may switch Start at login off under System Settings \u{2192} General \u{2192} Login Items & Extensions; turn it back on there.";
-/// The paragraph under every setup state but Ready: where macFUSE comes from
-/// and where its extension is turned on (CLAUDE.md, environment facts).
-pub const INSTRUCTIONS: &str = "chonkfs mounts images through macFUSE. If it isn't installed, get it from its site. Then open System Settings \u{2192} General \u{2192} Login Items & Extensions \u{2192} By Category \u{2192} File System Extensions and turn macFUSE on.";
+use crate::mountpoint::TargetKind;
+use crate::platform::profile::OsProfile;
 
 /// The most lines a detail or an error takes before it is cut with an ellipsis.
 pub const MAX_LINES: usize = 3;
@@ -93,11 +86,15 @@ pub struct View {
     pub setup: SetupView,
     /// Start at login.
     pub login: LoginView,
-    /// The default folder.
-    pub folder: FolderView,
+    /// The default folder; `None` where mount points are drive letters (the
+    /// App picks the letter, so there is no folder to set: M3 D3).
+    pub folder: Option<FolderView>,
+    /// The OS's nouns, for the words the drawing adds (the instructions, the
+    /// buttons, the login settings row).
+    pub profile: &'static OsProfile,
 }
 
-fn setup_view(setup: &Setup) -> SetupView {
+fn setup_view(setup: &Setup, profile: &OsProfile) -> SetupView {
     let (title, detail, can_check) = match setup {
         Setup::Ready => (
             Line::plain("Ready"),
@@ -116,7 +113,10 @@ fn setup_view(setup: &Setup) -> SetupView {
         ),
         Setup::CantStart(line) => (
             Line::toned("The mount tool doesn't start", Tone::Warn),
-            format!("Most often macFUSE isn't installed. It said: {line}"),
+            format!(
+                "Most often {} isn't installed. It said: {line}",
+                profile.words.driver
+            ),
             true,
         ),
         Setup::CliMissing => (
@@ -143,11 +143,24 @@ fn setup_view(setup: &Setup) -> SetupView {
     }
 }
 
-fn login_view(snapshot: &Snapshot) -> LoginView {
+fn login_view(snapshot: &Snapshot, profile: &OsProfile) -> LoginView {
+    let words = &profile.words;
+    // What Start at login does.
+    let note = format!(
+        "Opens chonkfs in {} when you {}, so images set to mount at start mount.",
+        words.item_place, words.sign_in
+    );
     let (on, enabled, description) = match &snapshot.login {
-        login::State::On => (true, true, LOGIN_NOTE.to_owned()),
-        login::State::Off => (false, true, LOGIN_NOTE.to_owned()),
-        login::State::Unavailable(why) => (false, false, format!("Not available here: {why}.")),
+        login::State::On => (true, true, note),
+        login::State::Off => (false, true, note),
+        login::State::Unavailable(why) => (
+            false,
+            false,
+            format!(
+                "Not available here: {}.",
+                words.login_unavailable.unwrap_or(why)
+            ),
+        ),
     };
     LoginView {
         on,
@@ -160,8 +173,11 @@ fn login_view(snapshot: &Snapshot) -> LoginView {
     }
 }
 
-fn folder_view(snapshot: &Snapshot, home: &Path) -> FolderView {
-    match &snapshot.default_folder {
+fn folder_view(snapshot: &Snapshot, home: &Path, profile: &OsProfile) -> Option<FolderView> {
+    if profile.target == TargetKind::DriveLetters {
+        return None;
+    }
+    Some(match &snapshot.default_folder {
         Some(folder) => FolderView {
             description: format!(
                 "Images without a location of their own mount in {}, in a folder named after the image.",
@@ -170,20 +186,24 @@ fn folder_view(snapshot: &Snapshot, home: &Path) -> FolderView {
             set: true,
         },
         None => FolderView {
-            description: "Not set. Images without a location of their own mount under /Volumes."
-                .to_owned(),
+            description: format!(
+                "Not set. Images without a location of their own mount {}.",
+                profile.words.default_place
+            ),
             set: false,
         },
-    }
+    })
 }
 
-/// The section's rows and words for `snapshot`; `home` is shown as `~`.
+/// The section's rows and words for `snapshot`; `home` is shown as `~` and
+/// `profile` gives the OS's nouns.
 #[must_use]
-pub fn view(snapshot: &Snapshot, home: &Path) -> View {
+pub fn view(snapshot: &Snapshot, home: &Path, profile: &'static OsProfile) -> View {
     View {
-        setup: setup_view(&snapshot.setup),
-        login: login_view(snapshot),
-        folder: folder_view(snapshot, home),
+        setup: setup_view(&snapshot.setup, profile),
+        login: login_view(snapshot, profile),
+        folder: folder_view(snapshot, home, profile),
+        profile,
     }
 }
 
@@ -376,9 +396,6 @@ fn button_right(
     (r.x, clicked)
 }
 
-/// The Open System Settings button's label, here and in the setup.
-const OPEN_SETTINGS: &str = "Open System Settings";
-
 /// Draws the section in `inner`, the page body's box, and returns the
 /// content's height. What was clicked goes to `out`.
 pub fn draw(
@@ -389,13 +406,25 @@ pub fn draw(
     out: &mut Vec<Action>,
 ) -> f32 {
     let mut y = inner.y;
-    y += setup(ui, Rect::new(inner.x, y, inner.w, 0.0), &view.setup, out);
+    y += setup(
+        ui,
+        Rect::new(inner.x, y, inner.w, 0.0),
+        &view.setup,
+        view.profile,
+        out,
+    );
     y += PANEL_GAP;
     y += general(ui, Rect::new(inner.x, y, inner.w, 0.0), view, state, out);
     y - inner.y
 }
 
-fn setup(ui: &mut Ui<'_>, at: Rect, setup: &SetupView, out: &mut Vec<Action>) -> f32 {
+fn setup(
+    ui: &mut Ui<'_>,
+    at: Rect,
+    setup: &SetupView,
+    profile: &OsProfile,
+    out: &mut Vec<Action>,
+) -> f32 {
     panel(ui, "setup", at, "Setup", |ui, body| {
         let t = *ui.theme();
         let mut y = body.y;
@@ -428,12 +457,13 @@ fn setup(ui: &mut Ui<'_>, at: Rect, setup: &SetupView, out: &mut Vec<Action>) ->
             },
         );
         if setup.instructions {
+            let words = &profile.words;
             hairline(ui, body, y);
             y += 1.0 + BLOCK_PAD;
             let w = body.w - 2.0 * row::PAD;
             let x = body.x + row::PAD;
             let spec = Spec::plain(
-                INSTRUCTIONS,
+                words.instructions,
                 style(t.font_base, PARAGRAPH_LINE, t.fg_secondary),
             )
             .wrapped(w);
@@ -442,30 +472,29 @@ fn setup(ui: &mut Ui<'_>, at: Rect, setup: &SetupView, out: &mut Vec<Action>) ->
             ui.node(Node::new(
                 id,
                 Role::StaticText,
-                INSTRUCTIONS,
+                words.instructions,
                 Rect::new(x, y, w, h),
             ));
             y += h + BUTTON_GAP;
             // The buttons have no fill at rest, so their labels line up with
             // the paragraph: each rect starts one button padding to the left.
             let slot = Rect::new(x - BUTTON_PAD, y, w, SMALL_HEIGHT);
-            let open_w = small_width(ui, OPEN_SETTINGS, &SMALL);
-            let (_, opened) = button_right(ui, slot, slot.x + open_w, OPEN_SETTINGS, &SMALL, true);
-            if opened {
-                out.push(Action::OpenUrl(Url::SettingsPane));
+            // The driver's settings button, where the OS has such a page.
+            let mut right = slot.x;
+            if profile.urls.driver_settings.is_some() {
+                let open_w = small_width(ui, words.open_settings, &SMALL);
+                right = slot.x + open_w;
+                let (_, opened) = button_right(ui, slot, right, words.open_settings, &SMALL, true);
+                if opened {
+                    out.push(Action::OpenUrl(Url::DriverSettings));
+                }
+                right += BUTTON_GAP;
             }
-            let get = "Get macFUSE";
+            let get = words.get_driver;
             let get_w = small_width(ui, get, &SMALL);
-            let (_, got) = button_right(
-                ui,
-                slot,
-                slot.x + open_w + BUTTON_GAP + get_w,
-                get,
-                &SMALL,
-                true,
-            );
+            let (_, got) = button_right(ui, slot, right + get_w, get, &SMALL, true);
             if got {
-                out.push(Action::OpenUrl(Url::MacfuseSite));
+                out.push(Action::OpenUrl(Url::DriverSite));
             }
             y += SMALL_HEIGHT + BLOCK_PAD;
         }
@@ -521,16 +550,17 @@ fn general(
             )
         });
 
-        // Where macOS can switch it off; nothing to say when it isn't ours.
+        // Where the OS can switch it off; nothing to say when it isn't ours.
         if login.enabled {
+            let words = &view.profile.words;
             hairline(ui, body, y);
             y += 1.0;
             let spec = RowSpec {
-                title: "Login Items & Extensions",
+                title: words.login_settings_title,
                 title_color: t.fg_primary,
-                description: LOGIN_ITEMS_NOTE,
+                description: words.login_settings_note,
                 error: None,
-                control_w: small_width(ui, OPEN_SETTINGS, &SMALL),
+                control_w: small_width(ui, words.open_settings, &SMALL),
                 enabled: true,
             };
             y += setting_row(
@@ -540,9 +570,9 @@ fn general(
                 &spec,
                 |ui, slot| {
                     let (_, clicked) =
-                        button_right(ui, slot, slot.right(), OPEN_SETTINGS, &SMALL, true);
+                        button_right(ui, slot, slot.right(), words.open_settings, &SMALL, true);
                     if clicked {
-                        out.push(Action::OpenUrl(Url::SettingsPane));
+                        out.push(Action::OpenUrl(Url::LoginSettings));
                     }
                 },
             );
@@ -550,45 +580,47 @@ fn general(
 
         // The default folder. The control is sized for both buttons whether
         // or not Clear is there, so the description doesn't change width.
-        hairline(ui, body, y);
-        y += 1.0;
-        let (choose, clear) = ("Choose\u{2026}", "Clear");
-        let folder = &view.folder;
-        let spec = RowSpec {
-            title: "Default folder",
-            title_color: t.fg_primary,
-            description: &folder.description,
-            error: None,
-            control_w: small_width(ui, choose, &SMALL)
-                + BUTTON_GAP
-                + small_width(ui, clear, &SMALL),
-            enabled: true,
-        };
-        y += setting_row(
-            ui,
-            "folder",
-            Rect::new(body.x, y, body.w, 0.0),
-            &spec,
-            |ui, slot| {
-                let (left, picked) = button_right(ui, slot, slot.right(), choose, &SMALL, true);
-                if picked {
-                    out.push(Action::ChooseDefaultFolder);
-                }
-                if folder.set {
-                    let (_, cleared) =
-                        button_right(ui, slot, left - BUTTON_GAP, clear, &SMALL, true);
-                    if cleared {
-                        out.push(Action::SetDefaultFolder(None));
+        if let Some(folder) = &view.folder {
+            hairline(ui, body, y);
+            y += 1.0;
+            let (choose, clear) = ("Choose\u{2026}", "Clear");
+            let spec = RowSpec {
+                title: "Default folder",
+                title_color: t.fg_primary,
+                description: &folder.description,
+                error: None,
+                control_w: small_width(ui, choose, &SMALL)
+                    + BUTTON_GAP
+                    + small_width(ui, clear, &SMALL),
+                enabled: true,
+            };
+            y += setting_row(
+                ui,
+                "folder",
+                Rect::new(body.x, y, body.w, 0.0),
+                &spec,
+                |ui, slot| {
+                    let (left, picked) = button_right(ui, slot, slot.right(), choose, &SMALL, true);
+                    if picked {
+                        out.push(Action::ChooseDefaultFolder);
                     }
-                }
-            },
-        );
+                    if folder.set {
+                        let (_, cleared) =
+                            button_right(ui, slot, left - BUTTON_GAP, clear, &SMALL, true);
+                        if cleared {
+                            out.push(Action::SetDefaultFolder(None));
+                        }
+                    }
+                },
+            );
+        }
         y - body.y
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::profile::{MACOS, OsProfile, WINDOWS};
     use std::time::Duration;
 
     use lune_ui::access::{Node as Access, State as Flag};
@@ -605,7 +637,7 @@ mod tests {
     const HOME: &str = "/Users/me";
 
     fn view_of(f: SettingsFixture) -> View {
-        view(&f.snapshot(), Path::new(HOME))
+        view(&f.snapshot(), Path::new(HOME), &MACOS)
     }
 
     #[test]
@@ -676,17 +708,18 @@ mod tests {
     fn start_at_login_the_default_folder_and_the_login_error_follow_the_snapshot() {
         let off = view_of(SettingsFixture::Ready);
         assert!(!off.login.on && off.login.enabled && off.login.error.is_none());
+        let folder = off.folder.as_ref().expect("the Mac has the row");
         assert!(
-            off.folder.set
-                && off
-                    .folder
+            folder.set
+                && folder
                     .description
                     .contains("~/chonk, in a folder named after the image")
         );
         let on = view_of(SettingsFixture::NotChecked);
-        assert!(on.login.on && !on.folder.set);
+        let folder = on.folder.as_ref().expect("the Mac has the row");
+        assert!(on.login.on && !folder.set);
         assert_eq!(
-            on.folder.description,
+            folder.description,
             "Not set. Images without a location of their own mount under /Volumes."
         );
         let off = view_of(SettingsFixture::Unavailable).login;
@@ -720,6 +753,10 @@ mod tests {
 
     impl Rig {
         fn new(f: SettingsFixture) -> Self {
+            Self::with_profile(f, &MACOS)
+        }
+
+        fn with_profile(f: SettingsFixture, profile: &'static OsProfile) -> Self {
             let size = f.size();
             let mut h = UiHarness::new(size);
             h.theme = THEME;
@@ -728,7 +765,7 @@ mod tests {
             Self {
                 h,
                 size,
-                view: window::view(&f.snapshot(), Path::new(HOME)),
+                view: window::view(&f.snapshot(), Path::new(HOME), profile),
                 state,
             }
         }
@@ -798,7 +835,7 @@ mod tests {
     fn the_instructions_show_exactly_when_setup_is_not_ready() {
         for f in SettingsFixture::ALL {
             let nodes = Rig::new(f).settle();
-            let shown = has(&nodes, Role::StaticText, INSTRUCTIONS);
+            let shown = has(&nodes, Role::StaticText, MACOS.words.instructions);
             assert_eq!(shown, f != SettingsFixture::Ready, "{f:?}");
             assert_eq!(has(&nodes, Role::Button, "Get macFUSE"), shown, "{f:?}");
         }
@@ -818,7 +855,7 @@ mod tests {
     fn clear_is_there_exactly_when_a_default_folder_is_set() {
         for f in SettingsFixture::ALL {
             let nodes = Rig::new(f).settle();
-            let set = view_of(f).folder.set;
+            let set = view_of(f).folder.is_some_and(|folder| folder.set);
             assert_eq!(has(&nodes, Role::Button, "Clear"), set, "{f:?}");
             assert!(has(&nodes, Role::Button, "Choose\u{2026}"), "{f:?}");
         }
@@ -838,6 +875,100 @@ mod tests {
     }
 
     #[test]
+    fn the_windows_setup_names_dokany_and_has_no_settings_button() {
+        let nodes = Rig::with_profile(SettingsFixture::CantStart, &WINDOWS).settle();
+        assert!(has(&nodes, Role::StaticText, WINDOWS.words.instructions));
+        assert!(has(&nodes, Role::Button, "Get Dokany"));
+        assert!(has(&nodes, Role::Button, "Check again"));
+        // The setup has no settings page of its own; the one button left is the
+        // login row's.
+        let settings = |n: &&Access| n.role == Role::Button && n.name == "Open Settings";
+        assert_eq!(
+            nodes.iter().filter(settings).count(),
+            1,
+            "only the login row has one"
+        );
+        let v = view(
+            &SettingsFixture::CantStart.snapshot(),
+            Path::new(HOME),
+            &WINDOWS,
+        );
+        assert!(
+            v.setup
+                .detail
+                .starts_with("Most often Dokany 2 isn't installed. It said: ")
+        );
+    }
+
+    #[test]
+    fn the_windows_controls_send_their_commands() {
+        let go = |f, role, name: &str| Rig::with_profile(f, &WINDOWS).click(role, name).actions;
+        assert_eq!(
+            go(SettingsFixture::CantStart, Role::Button, "Get Dokany"),
+            [Action::OpenUrl(Url::DriverSite)]
+        );
+        assert_eq!(
+            go(SettingsFixture::Ready, Role::Button, "Open Settings"),
+            [Action::OpenUrl(Url::LoginSettings)]
+        );
+    }
+
+    #[test]
+    fn the_windows_login_row_and_words_are_the_profiles() {
+        let nodes = Rig::with_profile(SettingsFixture::Ready, &WINDOWS).settle();
+        assert!(has(&nodes, Role::Group, "Startup apps"));
+        assert!(!has(&nodes, Role::Group, "Login Items & Extensions"));
+        let note = nodes
+            .iter()
+            .find(|n| n.role == Role::Group && n.name == "Startup apps")
+            .and_then(|n| n.description.clone())
+            .expect("note");
+        assert_eq!(
+            note,
+            "Windows may switch Start at login off under Settings \u{2192} Apps \u{2192} Startup."
+        );
+        let v = view(
+            &SettingsFixture::Ready.snapshot(),
+            Path::new(HOME),
+            &WINDOWS,
+        );
+        assert_eq!(
+            v.login.description,
+            "Opens chonkfs in the notification area when you sign in, so images set to mount at start mount."
+        );
+        assert_eq!(v.folder, None, "no default folder on drive letters");
+        let off = view(
+            &SettingsFixture::Unavailable.snapshot(),
+            Path::new(HOME),
+            &WINDOWS,
+        );
+        assert_eq!(
+            off.login.description,
+            "Not available here: start at login needs chonkfs installed with its installer."
+        );
+        assert!(!off.login.enabled);
+    }
+
+    #[test]
+    fn windows_has_no_default_folder_row_even_with_a_folder_in_the_settings_file() {
+        for f in SettingsFixture::ALL {
+            let snapshot = f.snapshot();
+            assert_eq!(
+                view(&snapshot, Path::new(HOME), &WINDOWS).folder,
+                None,
+                "{f:?}"
+            );
+            let nodes = Rig::with_profile(f, &WINDOWS).settle();
+            assert!(!has(&nodes, Role::Group, "Default folder"), "{f:?}");
+            assert!(!has(&nodes, Role::Button, "Choose\u{2026}"), "{f:?}");
+            assert!(!has(&nodes, Role::Button, "Clear"), "{f:?}");
+        }
+        // The Mac still has it, with the same words.
+        let nodes = Rig::new(SettingsFixture::Ready).settle();
+        assert!(has(&nodes, Role::Group, "Default folder"));
+    }
+
+    #[test]
     fn each_control_sends_its_command() {
         let go = |f, role, name: &str| Rig::new(f).click(role, name).actions;
         assert_eq!(
@@ -846,11 +977,11 @@ mod tests {
         );
         assert_eq!(
             go(SettingsFixture::CantStart, Role::Button, "Get macFUSE"),
-            [Action::OpenUrl(Url::MacfuseSite)]
+            [Action::OpenUrl(Url::DriverSite)]
         );
         assert_eq!(
             go(SettingsFixture::Ready, Role::Button, "Open System Settings"),
-            [Action::OpenUrl(Url::SettingsPane)]
+            [Action::OpenUrl(Url::LoginSettings)]
         );
         assert_eq!(
             go(SettingsFixture::Ready, Role::Button, "Choose\u{2026}"),
@@ -871,8 +1002,8 @@ mod tests {
         // And the commands they are.
         assert_eq!(Action::CheckSetup.command(), Some(Command::CheckSetup));
         assert_eq!(
-            Action::OpenUrl(Url::MacfuseSite).command(),
-            Some(Command::OpenUrl(Url::MacfuseSite))
+            Action::OpenUrl(Url::DriverSite).command(),
+            Some(Command::OpenUrl(Url::DriverSite))
         );
         assert_eq!(
             Action::SetStartAtLogin(true).command(),
@@ -902,12 +1033,12 @@ mod tests {
                 continue;
             }
             let nodes = Rig::new(f).settle();
-            let paragraph = find(&nodes, Role::StaticText, INSTRUCTIONS).bounds;
-            let first = find(&nodes, Role::Button, OPEN_SETTINGS);
+            let paragraph = find(&nodes, Role::StaticText, MACOS.words.instructions).bounds;
+            let first = find(&nodes, Role::Button, MACOS.words.open_settings);
             // The Open System Settings of the Setup panel is the first one.
             let first = nodes
                 .iter()
-                .filter(|n| n.role == Role::Button && n.name == OPEN_SETTINGS)
+                .filter(|n| n.role == Role::Button && n.name == MACOS.words.open_settings)
                 .map(|n| n.bounds)
                 .min_by(|a, b| a.y.total_cmp(&b.y))
                 .unwrap_or(first.bounds);
@@ -973,7 +1104,7 @@ mod tests {
             let control_w = if title == "Start at login" {
                 TOGGLE.0
             } else if title == "Login Items & Extensions" {
-                w(OPEN_SETTINGS, &SMALL)
+                w(MACOS.words.open_settings, &SMALL)
             } else if title == "Default folder" {
                 w("Choose\u{2026}", &SMALL) + BUTTON_GAP + w("Clear", &SMALL)
             } else {

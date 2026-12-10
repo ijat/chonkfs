@@ -5,6 +5,8 @@
 //! fails in dyld without macFUSE, P-LINK). The full check, on request, makes a
 //! throwaway image in a private temp folder, mounts it, ejects it and removes
 //! the folder: the one way to learn that macFUSE's file-system extension is on.
+//! Where mount points are drive letters (Windows) there is no `mnt` folder:
+//! the trial mounts at the free letter nearest `Z:` and ejects that letter.
 
 use std::collections::hash_map::RandomState;
 use std::fs;
@@ -13,9 +15,11 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::Duration;
 
+use super::LettersSource;
 use super::child::{self, Exit};
 use super::jobs::{EjectOutcome, MountOutcome, eject_outcome, mount_outcome};
 use crate::model::Setup;
+use crate::mountpoint::{self, TargetKind};
 use crate::platform;
 
 /// The trial folder's mode: private, like the App's own files (D47).
@@ -58,6 +62,21 @@ pub(crate) struct Trial {
     pub mount: Duration,
     /// The bound of `eject`.
     pub eject: Duration,
+    /// What a mount point is here.
+    pub target: TargetKind,
+    /// The drive letters in use, asked just before the mount where `target`
+    /// is [`TargetKind::DriveLetters`].
+    pub letters: LettersSource,
+}
+
+/// The trial's mount point.
+#[derive(Debug, PartialEq, Eq)]
+struct Mnt {
+    /// Where the volume goes.
+    point: PathBuf,
+    /// The point is a folder to make first inside the trial folder; a drive
+    /// letter is not.
+    make_dir: bool,
 }
 
 impl Trial {
@@ -65,6 +84,26 @@ impl Trial {
     /// grace a finished child's reader gets, and the folder calls.
     pub(crate) fn longest(&self) -> Duration {
         self.short * 4 + self.mount + self.eject + Duration::from_secs(3)
+    }
+
+    /// The mount point for the trial folder `dir`: `dir/mnt`, or the free
+    /// drive letter nearest `Z:`.
+    ///
+    /// # Errors
+    /// The words for the setup when no drive letter is free.
+    fn mount_point(&self, dir: &Path) -> Result<Mnt, String> {
+        match self.target {
+            TargetKind::Folders => Ok(Mnt {
+                point: dir.join("mnt"),
+                make_dir: true,
+            }),
+            TargetKind::DriveLetters => mountpoint::nearest_free_letter(self.letters.read())
+                .map(|letter| Mnt {
+                    point: mountpoint::letter_root(letter),
+                    make_dir: false,
+                })
+                .ok_or_else(|| mountpoint::ResolveError::NoFreeLetter.to_string()),
+        }
     }
 
     /// Runs the trial on the calling (worker) thread; `abandon` gets every
@@ -81,16 +120,26 @@ impl Trial {
             ))
         };
         let image = dir.join("trial.chonk");
-        let mnt = dir.join("mnt");
 
         match self.child(&["create"], &[&image], self.short, abandon) {
             Exit::Code { code: 0, .. } => {}
             Exit::NoAnswer => return no_answer(&dir),
             other => return left(failure_line(&other)),
         }
-        if let Err(e) = platform::dir_builder(TRIAL_DIR_MODE).create(&mnt) {
-            return left(format!("can't create {}: {e}", mnt.display()));
+        let mnt = match self.mount_point(&dir) {
+            Ok(mnt) => mnt,
+            Err(line) => {
+                // Nothing is mounted, so the folder is plain files again.
+                remove_trial_dir(&dir);
+                return Setup::TrialFailed(line);
+            }
+        };
+        if mnt.make_dir
+            && let Err(e) = platform::dir_builder(TRIAL_DIR_MODE).create(&mnt.point)
+        {
+            return left(format!("can't create {}: {e}", mnt.point.display()));
         }
+        let mnt = mnt.point;
         match mount_outcome(&self.child(&["mount"], &[&image, &mnt], self.mount, abandon)) {
             MountOutcome::Mounted => {}
             MountOutcome::NoAnswer => return no_answer(&dir),
@@ -104,9 +153,7 @@ impl Trial {
             EjectOutcome::Busy(line) | EjectOutcome::Failed(line) => return left(line),
         }
         // Only now, with the volume ejected, is the folder plain files again.
-        if let Err(e) = fs::remove_dir_all(&dir) {
-            tracing::warn!(dir = %dir.display(), error = %e, "can't remove the trial folder");
-        }
+        remove_trial_dir(&dir);
         Setup::Ready
     }
 
@@ -126,6 +173,14 @@ impl Trial {
             abandon(c);
         }
         ran.exit
+    }
+}
+
+/// Removes the trial folder `dir`; only called when no volume of the trial is
+/// mounted (it was never mounted, or was ejected: no mount point lies in it).
+fn remove_trial_dir(dir: &Path) {
+    if let Err(e) = fs::remove_dir_all(dir) {
+        tracing::warn!(dir = %dir.display(), error = %e, "can't remove the trial folder");
     }
 }
 
@@ -192,6 +247,48 @@ mod tests {
             Setup::CantStart("chonkfs exited with status 1".into())
         );
         assert_eq!(version_setup(&Exit::NoAnswer), Setup::NoAnswer);
+    }
+
+    fn trial(target: TargetKind, in_use: u32) -> Trial {
+        Trial {
+            cli: PathBuf::from("/cli/chonkfs"),
+            home: PathBuf::from("/home"),
+            root: PathBuf::from("/tmp"),
+            short: Duration::from_secs(1),
+            mount: Duration::from_secs(1),
+            eject: Duration::from_secs(1),
+            target,
+            letters: LettersSource::new(move || in_use),
+        }
+    }
+
+    #[test]
+    fn on_folders_the_trial_mounts_in_a_folder_it_makes_inside_its_own() {
+        let t = trial(TargetKind::Folders, !0);
+        assert_eq!(
+            t.mount_point(Path::new("/tmp/chonkfs-trial-1")),
+            Ok(Mnt {
+                point: PathBuf::from("/tmp/chonkfs-trial-1/mnt"),
+                make_dir: true
+            })
+        );
+    }
+
+    #[test]
+    fn on_drive_letters_the_trial_mounts_at_the_nearest_free_letter_and_makes_no_folder() {
+        let t = trial(TargetKind::DriveLetters, 1 << 25);
+        assert_eq!(
+            t.mount_point(Path::new("/tmp/chonkfs-trial-1")),
+            Ok(Mnt {
+                point: PathBuf::from("Y:\\"),
+                make_dir: false
+            })
+        );
+        let none = trial(TargetKind::DriveLetters, (1 << 26) - (1 << 3));
+        assert_eq!(
+            none.mount_point(Path::new("/tmp/chonkfs-trial-1")),
+            Err("no free drive letter".to_owned())
+        );
     }
 
     #[test]

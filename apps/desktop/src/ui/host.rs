@@ -32,8 +32,8 @@ use lune_ui::strings::{DisplayFormat, StringTable};
 use lune_ui::surface::{Acquired, WindowSurface};
 use lune_ui::text::TextCache;
 use lune_ui::tray::{
-    Tray, TrayAction, TrayButton, TrayEvent, TrayImage, TrayPlatform, TrayRect, TraySurface,
-    TrayToggle, bar_from_tray, place_surface, set_event_handler, tray_surface,
+    Tray, TrayAction, TrayButton, TrayEvent, TrayImage, TrayRect, TraySurface, TrayToggle,
+    bar_from_tray, place_surface, set_event_handler, tray_surface,
 };
 use lune_ui::ui::{FrameConfig, Ui, UiStore};
 use lune_ui::window::{glass_attributes, popover_attributes};
@@ -50,11 +50,15 @@ use super::theme::{MATERIAL, THEME};
 use super::window::{self, Routing, Trigger};
 use super::{AppEvent, Choice, FolderPurpose, fonts, images, settings};
 use crate::config::{Launch, Paths};
-use crate::controller::{self, Command, Config, Controller, Limits};
+use crate::controller::{self, Command, Config, Controller, LettersSource, Limits};
 use crate::glyph::{self, GlyphForm, Ink};
 use crate::login;
 use crate::model::{Menu, Setup, Snapshot};
-use crate::platform;
+use crate::mountpoint::TargetKind;
+use crate::platform::{
+    self,
+    profile::{OsProfile, ShortcutModifier},
+};
 
 /// Why the host stopped with an error.
 #[derive(Debug, thiserror::Error)]
@@ -125,10 +129,17 @@ pub fn run(prepared: Prepared, launch: &Launch) -> Result<(), HostError> {
         }),
     );
     let snapshot = Arc::new(empty_snapshot());
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
+    let profile = platform::PROFILE;
+    // `~` is the user's home. Where mount points are drive letters the root
+    // variable names `%LOCALAPPDATA%`, which is not the home: show full paths.
+    let home = match profile.target {
+        TargetKind::Folders => std::env::var_os(platform::ROOT_VAR)
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+        TargetKind::DriveLetters => PathBuf::new(),
+    };
     let mut app = App {
+        profile,
         running: None,
         login: launch.login,
         asked_mount_at_start: false,
@@ -139,10 +150,10 @@ pub fn run(prepared: Prepared, launch: &Launch) -> Result<(), HostError> {
         failure: None,
         controller,
         proxy: event_loop.create_proxy(),
-        view: menubar::view(&snapshot),
+        view: menubar::view(&snapshot, profile),
         window_view: window::View {
             images: images::View::loading(),
-            settings: settings::view(&snapshot, &home),
+            settings: settings::view(&snapshot, &home, profile),
         },
         snapshot,
     };
@@ -165,6 +176,7 @@ fn empty_snapshot() -> Snapshot {
         login_error: None,
         attention: Vec::new(),
         default_folder: None,
+        letters_in_use: 0,
     }
 }
 
@@ -172,7 +184,7 @@ fn empty_snapshot() -> Snapshot {
 /// own executable (D35), the user's home, the running bundle and the system's
 /// temp folder for the setup trial.
 fn controller_config(launch: &Launch) -> Result<Config, HostError> {
-    let home = std::env::var_os("HOME");
+    let home = std::env::var_os(platform::ROOT_VAR);
     // Checked the same way as the App's own paths (main already did).
     Paths::from_home(home.clone()).map_err(|e| HostError::Setup(e.to_string()))?;
     let cli = match std::env::current_exe() {
@@ -191,6 +203,9 @@ fn controller_config(launch: &Launch) -> Result<Config, HostError> {
         login_items: Arc::new(platform::services::LoginService),
         trial_root: std::env::temp_dir(),
         limits: Limits::default(),
+        urls: platform::PROFILE.urls,
+        target: platform::PROFILE.target,
+        letters: LettersSource::new(platform::drive_letters_in_use),
     })
 }
 
@@ -211,6 +226,9 @@ struct Running {
 }
 
 struct App {
+    /// What differs between the operating systems: read once, handed to the
+    /// views and to the pieces that follow its rules (plan M3 D9).
+    profile: &'static OsProfile,
     running: Option<Running>,
     /// Started by the login item: the controller's Mount at start retries
     /// once (its [`Config::login`]); the main window never opens by itself
@@ -288,11 +306,16 @@ impl App {
                 text: fonts::text_cache(),
             }
         };
-        let mut popover = Popover::new(event_loop, &mut renderer.gpu)?;
+        let mut popover = Popover::new(event_loop, &mut renderer.gpu, self.profile)?;
         popover.view = self.view.clone();
         let scale = popover.window().scale_factor();
-        let status = StatusItem::new(menubar::glyph_form(&self.snapshot), scale, &self.tooltip())
-            .map_err(|e| format!("status item: {e}"))?;
+        let status = StatusItem::new(
+            self.profile,
+            menubar::glyph_form(&self.snapshot),
+            scale,
+            &self.tooltip(),
+        )
+        .map_err(|e| format!("status item: {e}"))?;
         tracing::info!("tray placed");
         Ok(Running {
             main: None,
@@ -305,7 +328,7 @@ impl App {
     /// Does what `trigger` decides (D20, D21): mounts the known images, shows
     /// the window, and notes the images that need the mount sheet.
     fn route(&mut self, event_loop: &ActiveEventLoop, trigger: Trigger<'_>) {
-        let routing = window::route(trigger, &self.snapshot);
+        let routing = window::route(trigger, &self.snapshot, self.profile.target);
         self.apply(event_loop, routing);
     }
 
@@ -433,7 +456,8 @@ impl App {
         }
     }
 
-    /// The window's own keys: Cmd-W closes it, Cmd-Q quits (mounts stay).
+    /// The window's own keys: Cmd-W (Ctrl-W on Windows) closes it, Cmd-Q
+    /// (Ctrl-Q) quits (mounts stay).
     fn shortcut(&mut self, event_loop: &ActiveEventLoop, shortcut: Shortcut) {
         match shortcut {
             Shortcut::CloseWindow => self.close_window(),
@@ -454,7 +478,8 @@ impl App {
             }
             WindowEvent::ModifiersChanged(m) => main.mods = m.state(),
             WindowEvent::KeyboardInput { event: key, .. } if key.state == ElementState::Pressed => {
-                if let Some(shortcut) = shortcut(&key.logical_key, main.mods) {
+                if let Some(shortcut) = shortcut(&key.logical_key, main.mods, self.profile.shortcut)
+                {
                     self.shortcut(event_loop, shortcut);
                     return;
                 }
@@ -544,8 +569,8 @@ impl ApplicationHandler<AppEvent> for App {
                     setup = ?snapshot.setup,
                     "snapshot"
                 );
-                self.view = menubar::view(&snapshot);
-                self.window_view = window::view(&snapshot, &self.home);
+                self.view = menubar::view(&snapshot, self.profile);
+                self.window_view = window::view(&snapshot, &self.home, self.profile);
                 self.snapshot = snapshot;
                 // The controller has read the App's files: Mount at start can
                 // run (it waits for the registry's first reading itself).
@@ -685,18 +710,23 @@ fn merge_flow(a: ControlFlow, b: ControlFlow) -> ControlFlow {
 /// A key chord the main window handles itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shortcut {
-    /// Cmd-W.
+    /// Cmd-W (Ctrl-W).
     CloseWindow,
-    /// Cmd-Q.
+    /// Cmd-Q (Ctrl-Q).
     Quit,
 }
 
-/// What a key means in the main window: Cmd-W and Cmd-Q, and no other chord.
-/// The default app menu (A3) may take Cmd-Q first; this is the same answer.
-fn shortcut(key: &Key, mods: ModifiersState) -> Option<Shortcut> {
-    let only_cmd = mods.super_key() && !mods.shift_key() && !mods.alt_key() && !mods.control_key();
+/// What a key means in the main window: W and Q with the OS's modifier
+/// (`modifier`: Cmd, or Ctrl on Windows) alone, and no other chord. The
+/// default app menu (A3) may take Cmd-Q first; this is the same answer.
+fn shortcut(key: &Key, mods: ModifiersState, modifier: ShortcutModifier) -> Option<Shortcut> {
+    let (wanted, others) = match modifier {
+        ShortcutModifier::Super => (mods.super_key(), mods.control_key()),
+        ShortcutModifier::Control => (mods.control_key(), mods.super_key()),
+    };
+    let only_modifier = wanted && !others && !mods.shift_key() && !mods.alt_key();
     let Key::Character(c) = key else { return None };
-    match (only_cmd, c.to_ascii_lowercase().as_str()) {
+    match (only_modifier, c.to_ascii_lowercase().as_str()) {
         (true, "w") => Some(Shortcut::CloseWindow),
         (true, "q") => Some(Shortcut::Quit),
         _ => None,
@@ -915,11 +945,18 @@ struct Popover {
     /// The status item's rect the surface was opened from, to place it again
     /// when its size changes while it is open.
     anchor: Option<TrayRect>,
+    /// Where the surface sits in relation to the bar: the click's surface (a
+    /// left click opens the Windows flyout, a right click the menu).
+    placement: TraySurface,
 }
 
 impl Popover {
     /// A hidden popover window with a surface on `gpu`.
-    fn new(event_loop: &ActiveEventLoop, gpu: &mut Gpu) -> Result<Self, String> {
+    fn new(
+        event_loop: &ActiveEventLoop,
+        gpu: &mut Gpu,
+        profile: &OsProfile,
+    ) -> Result<Self, String> {
         let window = Arc::new(
             event_loop
                 .create_window(popover_attributes(INITIAL_SIZE))
@@ -950,8 +987,9 @@ impl Popover {
             visible: false,
             had_focus: false,
             flow: ControlFlow::Wait,
-            view: menubar::view(&empty_snapshot()),
+            view: menubar::view(&empty_snapshot(), profile),
             anchor: None,
+            placement: TraySurface::MenuUnderBar,
         })
     }
 
@@ -987,10 +1025,12 @@ impl Popover {
             .unwrap_or((Rect::new(0.0, 0.0, 1920.0, 1080.0), window.scale_factor()))
     }
 
-    /// Opens the surface from the item at `tray`: sizes the window to it,
-    /// places it and shows it. Reopening what is shown moves and resizes it.
-    fn open(&mut self, tray: TrayRect) {
+    /// Opens the surface `placement` from the item at `tray`: sizes the window
+    /// to it, places it and shows it. Reopening what is shown moves and resizes
+    /// it.
+    fn open(&mut self, tray: TrayRect, placement: TraySurface) {
         self.anchor = Some(tray);
+        self.placement = placement;
         let window = self.window().clone();
         self.place(tray);
         self.open = true;
@@ -1006,7 +1046,7 @@ impl Popover {
     fn place(&self, tray: TrayRect) {
         let (screen, scale) = self.screen_of(tray);
         let logical = menubar::size(&self.view);
-        let at = placed_position(screen, scale, tray, logical);
+        let at = placed_position(self.placement, screen, scale, tray, logical);
         let window = self.window();
         // Size first, then move: macOS keeps a resized window's bottom edge where
         // it was, so a move made before the resize lands a different top edge.
@@ -1140,7 +1180,13 @@ impl Popover {
 /// The space is the monitor's: its origin stays physical (and global, so a
 /// second monitor's offset is its own) and only the offsets from it are divided
 /// by the monitor's own scale, then the result is multiplied back.
-fn placed_position(screen: Rect, scale: f64, tray: TrayRect, logical: (f32, f32)) -> (f64, f64) {
+fn placed_position(
+    placement: TraySurface,
+    screen: Rect,
+    scale: f64,
+    tray: TrayRect,
+    logical: (f32, f32),
+) -> (f64, f64) {
     let (ox, oy) = (f64::from(screen.x), f64::from(screen.y));
     let screen_l = Rect::new(
         0.0,
@@ -1155,7 +1201,7 @@ fn placed_position(screen: Rect, scale: f64, tray: TrayRect, logical: (f32, f32)
         (tray.h / scale) as f32,
     );
     let placed = place_surface(
-        TraySurface::MenuUnderBar,
+        placement,
         screen_l,
         bar_from_tray(screen_l, tray_l),
         logical,
@@ -1183,8 +1229,12 @@ fn is_focus_loss(event: &WindowEvent, open: bool, visible: bool, had_focus: bool
 
 // ---- the status item ------------------------------------------------------------------------
 
-/// The item in the menu bar, its click rules and the look of its picture.
+/// The item in the menu bar (the notification area on Windows), its click
+/// rules and the look of its picture.
 struct StatusItem {
+    /// The OS's tray rules: which surface a click opens, whether the bar's
+    /// look waits for the item's rect.
+    profile: &'static OsProfile,
     tray: Tray,
     toggle: TrayToggle,
     /// The form and ink of the picture on the item now.
@@ -1196,22 +1246,24 @@ struct StatusItem {
     watch: Option<(TrayRect, Instant)>,
     /// The rect that held still for [`SETTLE`].
     settled: Option<TrayRect>,
-    /// The glyph's side in pixels: 18 at 1x, 36 at 2x.
+    /// The glyph's side in pixels (the profile's, by the display's scale).
     px: u32,
 }
 
 impl StatusItem {
     /// Puts the item in the menu bar. Call [`set_event_handler`] first.
     fn new(
+        profile: &'static OsProfile,
         form: GlyphForm,
         display_scale: f64,
         tooltip: &str,
     ) -> Result<Self, lune_ui::tray::TrayError> {
-        let px = if display_scale >= 1.5 { 36 } else { 18 };
+        let px = profile.tray_icon.at(display_scale);
         // Black until the bar can say what it is.
         let ink = Ink::for_bar(None);
         let tray = Tray::new(image(form, px, ink), tooltip)?;
         Ok(Self {
+            profile,
             tray,
             toggle: TrayToggle::new(),
             shown: (form, ink),
@@ -1281,7 +1333,12 @@ impl StatusItem {
         if self.wants_poll() {
             self.polls += 1;
             self.observe(event_loop);
-            let dark = self.settled.and_then(|_| self.tray.bar_is_dark());
+            // Where the bar's look doesn't need the item's rect it is read at once.
+            let dark = if self.profile.tone_waits_for_rect {
+                self.settled.and_then(|_| self.tray.bar_is_dark())
+            } else {
+                self.tray.bar_is_dark()
+            };
             if dark.is_some() {
                 self.tone_known = true;
                 ink = Ink::for_bar(dark);
@@ -1306,9 +1363,9 @@ impl StatusItem {
         };
         match self
             .toggle
-            .click(tray_surface(TrayPlatform::MacOs, left), now)
+            .click(tray_surface(self.profile.tray, left), now)
         {
-            TrayAction::Open(_) => popover.open(rect),
+            TrayAction::Open(surface) => popover.open(rect, surface),
             TrayAction::Close => popover.close(),
             TrayAction::None => {}
         }
@@ -1344,19 +1401,47 @@ mod tests {
     #[test]
     fn cmd_w_closes_and_cmd_q_quits_and_no_other_chord_does() {
         let key = |c: &str| Key::Character(c.into());
+        const SUPER: ShortcutModifier = ShortcutModifier::Super;
         let cmd = ModifiersState::SUPER;
-        assert_eq!(shortcut(&key("w"), cmd), Some(Shortcut::CloseWindow));
-        assert_eq!(shortcut(&key("W"), cmd), Some(Shortcut::CloseWindow));
-        assert_eq!(shortcut(&key("q"), cmd), Some(Shortcut::Quit));
-        assert_eq!(shortcut(&key("w"), ModifiersState::empty()), None);
-        assert_eq!(shortcut(&key("w"), cmd | ModifiersState::SHIFT), None);
-        assert_eq!(shortcut(&key("w"), cmd | ModifiersState::ALT), None);
-        assert_eq!(shortcut(&key("w"), ModifiersState::CONTROL), None);
-        assert_eq!(shortcut(&key("e"), cmd), None);
+        assert_eq!(shortcut(&key("w"), cmd, SUPER), Some(Shortcut::CloseWindow));
+        assert_eq!(shortcut(&key("W"), cmd, SUPER), Some(Shortcut::CloseWindow));
+        assert_eq!(shortcut(&key("q"), cmd, SUPER), Some(Shortcut::Quit));
+        assert_eq!(shortcut(&key("w"), ModifiersState::empty(), SUPER), None);
         assert_eq!(
-            shortcut(&Key::Named(winit::keyboard::NamedKey::Enter), cmd),
+            shortcut(&key("w"), cmd | ModifiersState::SHIFT, SUPER),
             None
         );
+        assert_eq!(shortcut(&key("w"), cmd | ModifiersState::ALT, SUPER), None);
+        assert_eq!(shortcut(&key("w"), ModifiersState::CONTROL, SUPER), None);
+        assert_eq!(shortcut(&key("e"), cmd, SUPER), None);
+        assert_eq!(
+            shortcut(&Key::Named(winit::keyboard::NamedKey::Enter), cmd, SUPER),
+            None
+        );
+    }
+
+    #[test]
+    fn ctrl_w_closes_and_ctrl_q_quits_on_windows_and_cmd_does_nothing_there() {
+        let key = |c: &str| Key::Character(c.into());
+        let ctrl = ModifiersState::CONTROL;
+        const CTRL: ShortcutModifier = ShortcutModifier::Control;
+        assert_eq!(shortcut(&key("w"), ctrl, CTRL), Some(Shortcut::CloseWindow));
+        assert_eq!(shortcut(&key("W"), ctrl, CTRL), Some(Shortcut::CloseWindow));
+        assert_eq!(shortcut(&key("q"), ctrl, CTRL), Some(Shortcut::Quit));
+        assert_eq!(shortcut(&key("w"), ModifiersState::empty(), CTRL), None);
+        assert_eq!(
+            shortcut(&key("w"), ctrl | ModifiersState::SHIFT, CTRL),
+            None
+        );
+        assert_eq!(shortcut(&key("w"), ctrl | ModifiersState::ALT, CTRL), None);
+        assert_eq!(
+            shortcut(&key("w"), ctrl | ModifiersState::SUPER, CTRL),
+            None
+        );
+        assert_eq!(shortcut(&key("w"), ModifiersState::SUPER, CTRL), None);
+        assert_eq!(shortcut(&key("e"), ctrl, CTRL), None);
+        // And Ctrl does nothing where the modifier is Cmd.
+        assert_eq!(shortcut(&key("w"), ctrl, ShortcutModifier::Super), None);
     }
 
     #[test]
@@ -1390,6 +1475,8 @@ mod tests {
         ));
     }
 
+    const MENU: TraySurface = TraySurface::MenuUnderBar;
+
     fn tray(x: f64, y: f64, w: f64, h: f64) -> TrayRect {
         TrayRect { x, y, w, h }
     }
@@ -1400,6 +1487,7 @@ mod tests {
         // (3726, -2, 68, 66) physical: a bar 32 logical px high, so the menu is
         // 4 logical px under it (36), 72 physical, and flush right: 2400 - 220.
         let at = placed_position(
+            MENU,
             Rect::new(0.0, 0.0, 4800.0, 2700.0),
             2.0,
             tray(3726.0, -2.0, 68.0, 66.0),
@@ -1408,6 +1496,7 @@ mod tests {
         assert_eq!(at, (4360.0, 72.0));
         // The same at scale 1 on the halved monitor: the same logical placement.
         let at1 = placed_position(
+            MENU,
             Rect::new(0.0, 0.0, 2400.0, 1350.0),
             1.0,
             tray(1863.0, -1.0, 34.0, 33.0),
@@ -1419,12 +1508,14 @@ mod tests {
     #[test]
     fn a_second_monitor_places_by_its_own_origin_and_scale() {
         let first = placed_position(
+            MENU,
             Rect::new(0.0, 0.0, 4800.0, 2700.0),
             2.0,
             tray(3726.0, -2.0, 68.0, 66.0),
             (220.0, 270.0),
         );
         let second = placed_position(
+            MENU,
             Rect::new(4800.0, 0.0, 4800.0, 2700.0),
             2.0,
             tray(4800.0 + 3726.0, -2.0, 68.0, 66.0),

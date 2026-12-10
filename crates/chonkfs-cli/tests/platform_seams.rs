@@ -50,15 +50,17 @@ const CFG_OS_WORDS: [&str; 3] = ["unix", "windows", "target_family"];
 const KNOWN_POSITIVES: [&str; 3] = ["target_os", "target_vendor", "cfg(windows)"];
 
 /// Text that marks an OS specific in the App's shared modules (`apps/desktop`):
-/// OS names, the OS-only std modules, the Win32 crate, and the toolkit's and
-/// the Objective-C bindings' OS layers. The App reaches the OS through its one
-/// `platform` module (plan M2 D1).
-const APP_FORBIDDEN: [&str; 8] = [
+/// OS names, the OS-only std modules, the Win32 crates (`windows_sys` and the
+/// repo's `chonkfs_win32`), and the toolkit's and the Objective-C bindings' OS
+/// layers. The App reaches the OS through its one `platform` module (plan M2
+/// D1, plan M3 D1).
+const APP_FORBIDDEN: [&str; 9] = [
     "target_os",
     "target_vendor",
     "std::os::unix",
     "std::os::windows",
     "windows_sys",
+    "chonkfs_win32",
     "winit::platform",
     "objc2",
     "block2",
@@ -385,6 +387,7 @@ fn the_app_scan_finds_what_it_looks_for() {
         ("use std::os::unix::fs::PermissionsExt;", "std::os::unix"),
         ("use std::os::windows::io::AsRawHandle;", "std::os::windows"),
         ("use windows_sys::Win32::Foundation;", "windows_sys"),
+        ("chonkfs_win32::StopEvent::create(1)", "chonkfs_win32"),
         (
             "use winit::platform::macos::EventLoopBuilderExtMacOS;",
             "winit::platform",
@@ -423,6 +426,29 @@ fn the_app_scan_finds_what_it_looks_for() {
             false
         )
         .is_empty()
+    );
+}
+
+#[test]
+fn the_apps_platform_module_has_an_arm_for_each_os_family() {
+    // Each OS family has its own file and the module names the Windows arm, so
+    // no OS falls into another's (the same rule as the crates above).
+    let (platform, _, _) = app_files();
+    let text_of = |name: &str| {
+        let file = platform
+            .iter()
+            .find(|p| p.file_name().is_some_and(|n| n == name))
+            .unwrap_or_else(|| panic!("the App's platform module has no {name}"));
+        fs::read_to_string(file).unwrap()
+    };
+    for arm in ["unix.rs", "macos.rs", "windows.rs"] {
+        assert!(!text_of(arm).trim().is_empty(), "{arm} is empty");
+    }
+    let module = text_of("mod.rs");
+    assert!(
+        module.contains("cfg(windows)") || module.contains("target_os = \"windows\""),
+        "the App's platform module names no Windows arm, so Windows would fall into another \
+         system's"
     );
 }
 

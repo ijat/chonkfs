@@ -23,7 +23,9 @@ use super::images::{self, TOGGLE_HOLD};
 use super::settings;
 use super::sheet::{self, Sheet};
 use crate::controller::{Command, Remember, Url};
-use crate::model::Snapshot;
+use crate::model::{RowState, Snapshot};
+use crate::mountpoint::{self, TargetKind};
+use crate::platform::profile::OsProfile;
 use crate::state::images::ImageRecord;
 
 /// The window's size when it opens, and the least it can be made (logical px).
@@ -75,12 +77,13 @@ pub struct View {
     pub settings: settings::View,
 }
 
-/// The window's view of `snapshot`; `home` is shown as `~`.
+/// The window's view of `snapshot`; `home` is shown as `~` and `profile` gives
+/// the OS's nouns.
 #[must_use]
-pub fn view(snapshot: &Snapshot, home: &Path) -> View {
+pub fn view(snapshot: &Snapshot, home: &Path, profile: &'static OsProfile) -> View {
     View {
-        images: images::view(snapshot, home),
-        settings: settings::view(snapshot, home),
+        images: images::view(snapshot, home, profile),
+        settings: settings::view(snapshot, home, profile),
     }
 }
 
@@ -93,9 +96,10 @@ pub struct State {
     pub menu: Option<PathBuf>,
     /// The mount sheet, while it is open.
     pub sheet: Option<Sheet>,
-    /// Images the App doesn't know that wait for the sheet, in the order
-    /// they were asked for.
-    queued: VecDeque<PathBuf>,
+    /// Images that wait for the sheet, in the order they were asked for, with
+    /// whether the volume opens once mounted: the ones the App doesn't know,
+    /// and known ones whose saved drive letter is taken.
+    queued: VecDeque<(PathBuf, bool)>,
     /// The Start at login value the user just set, with the time it was set.
     login_toggle: Option<(bool, Duration)>,
     /// Mount at start values the user just set, with the time they were set:
@@ -151,9 +155,14 @@ impl State {
     /// Asks for the mount sheet for an image the App doesn't know; it opens
     /// when the one before it is done.
     pub fn queue_sheet(&mut self, image: PathBuf) {
+        self.queue_sheet_opening(image, true);
+    }
+
+    /// As [`Self::queue_sheet`], saying whether the volume opens once mounted.
+    fn queue_sheet_opening(&mut self, image: PathBuf, open_after: bool) {
         let open = self.sheet.as_ref().is_some_and(|s| s.image == image);
-        if !open && !self.queued.contains(&image) {
-            self.queued.push_back(image);
+        if !open && !self.queued.iter().any(|(queued, _)| *queued == image) {
+            self.queued.push_back((image, open_after));
         }
     }
 
@@ -206,7 +215,7 @@ pub enum Action {
     SetStartAtLogin(bool),
     /// Run the setup check again.
     CheckSetup,
-    /// Open System Settings or macFUSE's site.
+    /// Open one of the OS's settings pages or the mount driver's site.
     OpenUrl(Url),
 }
 
@@ -315,6 +324,11 @@ pub fn draw(ui: &mut Ui<'_>, area: Rect, view: &View, state: &mut State) -> Fram
                 state.menu = None;
                 open_change_sheet(state, &view.images, &image);
             }
+            // A saved drive letter that is taken asks first (D5).
+            Action::Mount(image) if taken_letter(&view.images, &image).is_some() => {
+                state.menu = None;
+                state.queue_sheet_opening(image, false);
+            }
             other => frame.actions.push(other),
         }
     }
@@ -327,7 +341,25 @@ fn sheet_context(view: &images::View) -> sheet::Context<'_> {
     sheet::Context {
         home: &view.home,
         default_folder: view.default_folder.as_deref(),
+        target: view.target,
+        letters_in_use: view.letters_in_use,
     }
+}
+
+/// The saved drive letter of `image` when the image is idle and something else
+/// holds that letter now (D5). Never on folders, and never for a mounted
+/// image: its own mount holds the letter.
+fn taken_letter(view: &images::View, image: &Path) -> Option<char> {
+    if view.target != TargetKind::DriveLetters {
+        return None;
+    }
+    let item = view.items.iter().find(|i| i.image == image)?;
+    let letter = item
+        .stored_location
+        .as_deref()
+        .and_then(mountpoint::letter_of)?;
+    (item.mounted_at.is_none() && mountpoint::letter_in_use(view.letters_in_use, letter))
+        .then_some(letter)
 }
 
 /// Opens the Change location sheet for `image`, if the view has it.
@@ -351,11 +383,36 @@ fn sheet_frame(ui: &mut Ui<'_>, view: &View, state: &mut State, frame: &mut Fram
         return;
     }
     if state.sheet.is_none()
-        && let Some(image) = state.queued.pop_front()
+        && let Some((image, open_after)) = state.queued.pop_front()
     {
-        state.sheet = Some(Sheet::mount(image, &sheet_context(&view.images)));
+        let ctx = sheet_context(&view.images);
+        let known = view.images.items.iter().find(|i| i.image == image);
+        state.sheet = match (known, taken_letter(&view.images, &image)) {
+            (Some(item), Some(taken)) => Some(Sheet::letter_taken(
+                image,
+                taken,
+                item.mount_at_start,
+                open_after,
+                &ctx,
+            )),
+            // The letter came free while it waited: mount as it was asked,
+            // storing what the image has.
+            (Some(item), None) => {
+                frame.actions.push(Action::MountRemembering {
+                    image,
+                    open_after,
+                    remember: Remember {
+                        location: item.stored_location.clone(),
+                        mount_at_start: item.mount_at_start,
+                    },
+                });
+                None
+            }
+            (None, _) => Some(Sheet::mount(image, &ctx)),
+        };
     }
     let Some(open) = &mut state.sheet else { return };
+    open.set_letters_in_use(view.images.letters_in_use);
     let progress = view
         .images
         .items
@@ -501,7 +558,7 @@ pub struct Routing {
 /// the App can't remember (a line break, D28) goes straight to the mount,
 /// which fails with a reason shown on a row.
 #[must_use]
-pub fn route(trigger: Trigger<'_>, snapshot: &Snapshot) -> Routing {
+pub fn route(trigger: Trigger<'_>, snapshot: &Snapshot, target: TargetKind) -> Routing {
     let mut routing = Routing::default();
     match trigger {
         Trigger::Launch {
@@ -511,21 +568,36 @@ pub fn route(trigger: Trigger<'_>, snapshot: &Snapshot) -> Routing {
         Trigger::Reopen | Trigger::OpenWindow => routing.show_window = true,
         Trigger::Documents(paths) => {
             for path in paths {
-                route_image(&mut routing, snapshot, path);
+                route_image(&mut routing, snapshot, target, path);
             }
         }
-        Trigger::PickedImage(path) => route_image(&mut routing, snapshot, path),
+        Trigger::PickedImage(path) => route_image(&mut routing, snapshot, target, path),
     }
     routing
 }
 
-fn route_image(routing: &mut Routing, snapshot: &Snapshot, image: &Path) {
+fn route_image(routing: &mut Routing, snapshot: &Snapshot, target: TargetKind, image: &Path) {
     if routing.mount.iter().any(|m| m.image == image) || routing.sheet.iter().any(|s| s == image) {
         return;
     }
-    let known = snapshot.rows.iter().any(|r| r.image == image)
-        || !ImageRecord::new(image.to_owned(), 0).can_be_remembered();
-    if known {
+    let row = snapshot.rows.iter().find(|r| r.image == image);
+    let known = row.is_some() || !ImageRecord::new(image.to_owned(), 0).can_be_remembered();
+    // On drive letters an idle image whose saved letter is taken asks first
+    // (D5); a mounted or busy one is left to the controller, as always.
+    let letter_taken = target == TargetKind::DriveLetters
+        && row.is_some_and(|r| {
+            matches!(
+                r.state,
+                RowState::NotMounted { .. }
+                    | RowState::Failed { .. }
+                    | RowState::Unconfirmed { .. }
+            ) && r
+                .location
+                .as_deref()
+                .and_then(mountpoint::letter_of)
+                .is_some_and(|l| mountpoint::letter_in_use(snapshot.letters_in_use, l))
+        });
+    if known && !letter_taken {
         routing.mount.push(MountRequest {
             image: image.to_owned(),
             open_after: true,
@@ -538,6 +610,7 @@ fn route_image(routing: &mut Routing, snapshot: &Snapshot, image: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::profile::{MACOS, WINDOWS};
     use lune_ui::access::Role;
     use lune_ui::testing::UiHarness;
 
@@ -561,6 +634,7 @@ mod tests {
                     documents_seen,
                 },
                 &s,
+                TargetKind::Folders,
             )
         };
         assert!(launch(false, false).show_window);
@@ -574,7 +648,7 @@ mod tests {
     fn reopen_and_open_chonkfs_open_the_window() {
         let s = snapshot();
         for trigger in [Trigger::Reopen, Trigger::OpenWindow] {
-            let r = route(trigger, &s);
+            let r = route(trigger, &s, TargetKind::Folders);
             assert!(r.show_window && r.mount.is_empty() && r.sheet.is_empty());
         }
     }
@@ -583,7 +657,11 @@ mod tests {
     fn a_known_image_mounts_and_opens_without_the_window() {
         let s = snapshot();
         let known = PathBuf::from("/Users/me/images/Old laptop backup.chonk");
-        let r = route(Trigger::Documents(std::slice::from_ref(&known)), &s);
+        let r = route(
+            Trigger::Documents(std::slice::from_ref(&known)),
+            &s,
+            TargetKind::Folders,
+        );
         assert_eq!(
             r,
             Routing {
@@ -597,7 +675,11 @@ mod tests {
         );
         // Mounted already: the controller only opens it, still no window.
         let mounted = PathBuf::from("/Users/me/images/Photos 2024.chonk");
-        let r = route(Trigger::Documents(&[mounted.clone(), mounted]), &s);
+        let r = route(
+            Trigger::Documents(&[mounted.clone(), mounted]),
+            &s,
+            TargetKind::Folders,
+        );
         assert_eq!(r.mount.len(), 1);
         assert!(!r.show_window);
     }
@@ -606,21 +688,169 @@ mod tests {
     fn an_unknown_image_asks_for_the_window_and_the_sheet() {
         let s = snapshot();
         let new = PathBuf::from("/Users/me/Downloads/New.chonk");
-        let r = route(Trigger::Documents(std::slice::from_ref(&new)), &s);
+        let r = route(
+            Trigger::Documents(std::slice::from_ref(&new)),
+            &s,
+            TargetKind::Folders,
+        );
         assert!(r.show_window && r.mount.is_empty());
         assert_eq!(r.sheet.as_slice(), std::slice::from_ref(&new));
         // A picked file takes the same road, and a mix splits.
-        assert_eq!(route(Trigger::PickedImage(&new), &s), r);
+        assert_eq!(
+            route(Trigger::PickedImage(&new), &s, TargetKind::Folders),
+            r
+        );
         let known = PathBuf::from("/Users/me/images/Datasets.chonk");
-        let r = route(Trigger::Documents(&[known, new]), &s);
+        let r = route(Trigger::Documents(&[known, new]), &s, TargetKind::Folders);
         assert_eq!((r.mount.len(), r.sheet.len(), r.show_window), (1, 1, true));
+    }
+
+    /// The `Letters` fixture with `in_use` as the letters taken now. Its rows:
+    /// "Photos 2024" mounted at Z:, "Old laptop backup" saved at Y:, and
+    /// "Datasets" with no letter.
+    fn letters(in_use: &str) -> Snapshot {
+        let mut s = WindowFixture::Letters.snapshot();
+        s.letters_in_use = in_use
+            .bytes()
+            .fold(0, |set, l| set | 1 << (l.to_ascii_uppercase() - b'A'));
+        s
+    }
+
+    fn backup() -> PathBuf {
+        PathBuf::from("/Users/me/images/Old laptop backup.chonk")
+    }
+
+    #[test]
+    fn on_drive_letters_a_known_idle_image_whose_letter_is_taken_gets_the_sheet() {
+        let route_of = |s: &Snapshot, target, image: &PathBuf| {
+            route(Trigger::Documents(std::slice::from_ref(image)), s, target)
+        };
+        let taken = letters("CYZ");
+        let r = route_of(&taken, TargetKind::DriveLetters, &backup());
+        assert_eq!(
+            r,
+            Routing {
+                show_window: true,
+                mount: vec![],
+                sheet: vec![backup()],
+            }
+        );
+        assert_eq!(
+            route(
+                Trigger::PickedImage(&backup()),
+                &taken,
+                TargetKind::DriveLetters
+            ),
+            r
+        );
+        // Its letter is free: it mounts directly, as before.
+        let free = letters("CZ");
+        let r = route_of(&free, TargetKind::DriveLetters, &backup());
+        assert_eq!((r.mount.len(), r.sheet.len(), r.show_window), (1, 0, false));
+        // No saved letter: the controller picks one; a live image: Open as
+        // today (its own mount holds Z:).
+        let photos = PathBuf::from("/Users/me/images/Photos 2024.chonk");
+        let datasets = PathBuf::from("/Users/me/images/Datasets.chonk");
+        for image in [photos, datasets] {
+            let r = route_of(&taken, TargetKind::DriveLetters, &image);
+            assert_eq!((r.mount.len(), r.sheet.len()), (1, 0), "{image:?}");
+        }
+        // On folders a letter means nothing.
+        let r = route_of(&taken, TargetKind::Folders, &backup());
+        assert_eq!((r.mount.len(), r.sheet.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_failed_image_whose_letter_is_taken_gets_the_sheet_too() {
+        let mut s = letters("CYZ");
+        s.rows[1].state = RowState::Failed {
+            line: "x".into(),
+            at_start: false,
+        };
+        let r = route(
+            Trigger::Documents(&[backup()]),
+            &s,
+            TargetKind::DriveLetters,
+        );
+        assert_eq!(r.sheet, [backup()]);
+        s.rows[1].state = RowState::Mounting;
+        let r = route(
+            Trigger::Documents(&[backup()]),
+            &s,
+            TargetKind::DriveLetters,
+        );
+        assert_eq!(
+            (r.mount.len(), r.sheet.len()),
+            (1, 0),
+            "a busy row is the controller's"
+        );
+    }
+
+    #[test]
+    fn the_row_button_of_an_image_whose_letter_is_taken_opens_the_sheet_and_mounts_nothing() {
+        let mut w = Win::showing(WindowFixture::Letters, &letters("CYZ"), &WINDOWS);
+        let f = w.click(Role::Button, "Mount");
+        assert!(f.actions.is_empty(), "{:?}", f.actions);
+        let sheet = w.state.sheet.as_mut().expect("the sheet opened");
+        assert_eq!(sheet.image, backup());
+        assert_eq!(sheet.chosen_letter(), Some('X'));
+        assert_eq!(
+            sheet.note(),
+            ("Y: is in use now; chonkfs picked X:.".to_owned(), false)
+        );
+        // Mount mounts at the letter chosen, keeps Mount at start, and the
+        // volume doesn't open (the click didn't ask for it).
+        let o = sheet.confirm(Duration::ZERO, &sheet::Progress::Idle);
+        assert_eq!(
+            o.actions,
+            [Action::MountRemembering {
+                image: backup(),
+                open_after: false,
+                remember: Remember {
+                    location: Some(PathBuf::from("X:\\")),
+                    mount_at_start: false,
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn the_row_button_of_an_image_whose_letter_is_free_mounts_as_before() {
+        let mut w = Win::showing(WindowFixture::Letters, &letters("CZ"), &WINDOWS);
+        let f = w.click(Role::Button, "Mount");
+        assert_eq!(f.actions, [Action::Mount(backup())]);
+        assert!(w.state.sheet.is_none());
+    }
+
+    #[test]
+    fn a_queued_image_whose_letter_came_free_while_it_waited_mounts_without_the_sheet() {
+        let mut w = Win::showing(WindowFixture::Letters, &letters("CZ"), &WINDOWS);
+        w.state.queue_sheet(backup());
+        let f = w.frame(0).0;
+        assert!(w.state.sheet.is_none());
+        assert_eq!(
+            f.actions,
+            [Action::MountRemembering {
+                image: backup(),
+                open_after: true,
+                remember: Remember {
+                    location: Some(PathBuf::from("Y:\\")),
+                    mount_at_start: false,
+                },
+            }],
+            "what the image has is stored again, and the volume opens"
+        );
     }
 
     #[test]
     fn a_path_with_a_line_break_goes_to_the_mount_not_the_sheet() {
         let s = snapshot();
         let odd = PathBuf::from("/Users/me/bad\nname.chonk");
-        let r = route(Trigger::Documents(std::slice::from_ref(&odd)), &s);
+        let r = route(
+            Trigger::Documents(std::slice::from_ref(&odd)),
+            &s,
+            TargetKind::Folders,
+        );
         assert!(!r.show_window && r.sheet.is_empty());
         assert_eq!(r.mount.len(), 1);
     }
@@ -695,11 +925,20 @@ mod tests {
 
     impl Win {
         fn new(fixture: WindowFixture) -> Self {
+            Self::showing(fixture, &fixture.snapshot(), &MACOS)
+        }
+
+        /// The window of `fixture`'s size showing `snapshot` as `profile` draws it.
+        fn showing(
+            fixture: WindowFixture,
+            snapshot: &Snapshot,
+            profile: &'static OsProfile,
+        ) -> Self {
             let (w, h) = fixture.size();
             let size = (w, h);
             let mut h = UiHarness::new(size);
             h.theme = THEME;
-            let view = view(&fixture.snapshot(), Path::new(HOME));
+            let view = view(snapshot, Path::new(HOME), profile);
             Self {
                 h,
                 size,

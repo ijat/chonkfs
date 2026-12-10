@@ -23,10 +23,6 @@ use chonkfs_registry::PREFLIGHT_TIMEOUT_VAR;
 
 use crate::platform;
 
-/// Opens Finder windows and URLs (D42): a child, so a dead mount point can
-/// hang it but never the App.
-pub(crate) const OPEN: &str = "/usr/bin/open";
-
 /// How often a running child is asked whether it has ended.
 const POLL_EVERY: Duration = Duration::from_millis(20);
 /// How long, after the child ended, its stderr gets to reach end of file. The
@@ -94,8 +90,9 @@ pub(crate) struct Ran {
 
 /// A `chonkfs` child: `args`, then `--` and `paths` (D32: a path that starts
 /// with `-` is never taken for an option), with the CLI's own preflight
-/// deadline (D33: the variable removed), `HOME` set, stdin null and both
-/// outputs piped.
+/// deadline (D33: the variable removed), the root variable (`HOME`;
+/// `LOCALAPPDATA` on Windows) set, no console window where there would be
+/// one, stdin null and both outputs piped.
 ///
 /// # Errors
 /// When a path isn't absolute: the App passes absolute paths only (a relative
@@ -117,21 +114,29 @@ pub(crate) fn cli(
     Ok(cmd)
 }
 
-/// `/usr/bin/open <target>` (D42), set up like a CLI child. `target` is an
-/// absolute path or a URL, so it can't be read as an option.
-pub(crate) fn open(home: &Path, target: &OsStr) -> Command {
-    let mut cmd = base(Path::new(OPEN), home);
-    cmd.arg(target);
-    cmd
+/// The OS's opener on `target` (D42: `/usr/bin/open`; File Explorer on
+/// Windows, D10), set up like a CLI child: a child, so a dead mount point can
+/// hang it but never the App. `target` is an absolute path or a URL, so it
+/// can't be read as an option.
+///
+/// # Errors
+/// The words for the log when the platform won't open `target` (on Windows,
+/// anything but a drive root or one of the App's own URLs).
+pub(crate) fn open(home: &Path, target: &OsStr) -> Result<Command, String> {
+    let (program, args) = platform::opener(target)?;
+    let mut cmd = base(&program, home);
+    cmd.args(args);
+    Ok(cmd)
 }
 
 fn base(program: &Path, home: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_remove(PREFLIGHT_TIMEOUT_VAR)
-        .env("HOME", home)
+        .env(platform::ROOT_VAR, home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    platform::configure_child(&mut cmd);
     cmd
 }
 
@@ -272,11 +277,10 @@ fn note(said: Option<&Arc<Mutex<Said>>>, line: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
-    use std::path::PathBuf;
-
     use super::*;
 
+    // only-on: macos, linux: it starts `/bin/sh`
+    #[cfg(unix)]
     fn sh(script: &str) -> Command {
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c")
@@ -287,8 +291,11 @@ mod tests {
         cmd
     }
 
+    // only-on: macos, linux: the test drives `/bin/sh` and Unix paths, and the Unix environment the CLI is given
+    #[cfg(unix)]
     #[test]
     fn the_builder_puts_double_dash_before_the_paths_and_fixes_the_environment() {
+        use std::ffi::OsString;
         let cmd = cli(
             Path::new("/app/chonkfs"),
             Path::new("/h"),
@@ -330,10 +337,39 @@ mod tests {
         assert!(err.contains("mnt"), "{err}");
     }
 
+    // only-on: macos, linux: the Windows CLI child gets LOCALAPPDATA; the twin follows
+    #[cfg(windows)]
+    #[test]
+    fn the_builder_puts_double_dash_before_the_paths_and_fixes_the_environment() {
+        use std::ffi::OsString;
+        let cmd = cli(
+            Path::new(r"C:\app\chonkfs.exe"),
+            Path::new(r"C:\Users\u\AppData\Local"),
+            &["mount"],
+            &[Path::new(r"C:\i\-x.chonk"), Path::new(r"X:\")],
+        )
+        .expect("absolute");
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(args, ["mount", "--", r"C:\i\-x.chonk", r"X:\"]);
+        assert_eq!(cmd.get_program(), r"C:\app\chonkfs.exe");
+        let envs: Vec<(OsString, Option<OsString>)> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_owned(), v.map(OsStr::to_owned)))
+            .collect();
+        assert!(envs.contains(&(PREFLIGHT_TIMEOUT_VAR.into(), None)));
+        assert!(envs.contains(&(
+            "LOCALAPPDATA".into(),
+            Some(r"C:\Users\u\AppData\Local".into())
+        )));
+        assert_eq!(envs.len(), 2, "nothing else is set or removed");
+    }
+
+    // only-on: macos, linux: the test drives `/bin/sh` and Unix paths, and the Unix environment the CLI is given
+    #[cfg(unix)]
     #[test]
     fn open_passes_its_target_alone() {
-        let cmd = open(Path::new("/h"), OsStr::new("/Volumes/a"));
-        assert_eq!(cmd.get_program(), OPEN);
+        let cmd = open(Path::new("/h"), OsStr::new("/Volumes/a")).expect("allowed");
+        assert_eq!(cmd.get_program(), platform::OPEN);
         let args: Vec<&OsStr> = cmd.get_args().collect();
         assert_eq!(args, ["/Volumes/a"]);
         assert!(
@@ -342,6 +378,8 @@ mod tests {
         );
     }
 
+    // only-on: macos, linux: the test drives `/bin/sh` and Unix paths, and the Unix environment the CLI is given
+    #[cfg(unix)]
     #[test]
     fn exit_codes_signals_and_the_lines_said_are_reported() {
         let r = run(
@@ -365,13 +403,20 @@ mod tests {
             "{:?}",
             r.exit
         );
+    }
+
+    #[test]
+    fn a_program_that_cannot_start_is_a_spawn_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
         let r = run(
-            Command::new(PathBuf::from("/nonexistent/chonkfs")),
+            Command::new(dir.path().join("nonexistent").join("chonkfs")),
             Duration::from_secs(1),
         );
         assert!(matches!(r.exit, Exit::SpawnFailed(_)), "{:?}", r.exit);
     }
 
+    // only-on: macos, linux: the test drives `/bin/sh` and Unix paths, and the Unix environment the CLI is given
+    #[cfg(unix)]
     #[test]
     fn a_long_line_is_cut_and_a_flood_of_output_doesnt_block_the_child() {
         let r = run(
@@ -386,6 +431,8 @@ mod tests {
         assert!(last.chars().all(|c| c == 'y'));
     }
 
+    // only-on: macos, linux: the test drives `/bin/sh` and Unix paths, and the Unix environment the CLI is given
+    #[cfg(unix)]
     #[test]
     fn a_child_still_running_at_the_bound_is_abandoned_and_reaped_once_it_ends() {
         let dir = tempfile::tempdir().expect("tempdir");

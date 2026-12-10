@@ -312,6 +312,8 @@ mod tests {
         assert_eq!(FILE_NAME, format!("{LABEL}.plist"));
     }
 
+    // only-on: windows: the rules are macOS bundle paths (/Applications/*.app); Windows has no login bundle until M4 (plan M3 D7)
+    #[cfg(unix)]
     #[test]
     fn a_path_that_cant_be_registered_is_refused() {
         let refused = |p: &str| check_may_write(home(), Some(Path::new(p))).expect_err(p);
@@ -338,6 +340,12 @@ mod tests {
             refused("/Applications/./x.app"),
             Refusal::NotNormalized(_)
         ));
+    }
+
+    // only-on: macos, linux: a Unix path is bytes; the Windows twin below uses an unpaired surrogate
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_is_refused() {
         use std::os::unix::ffi::OsStrExt;
         let bad = Path::new(std::ffi::OsStr::from_bytes(b"/A/\xff.app"));
         assert!(matches!(
@@ -346,6 +354,21 @@ mod tests {
         ));
     }
 
+    // only-on: windows: a Windows path is UTF-16, so the bad path holds an unpaired surrogate
+    #[cfg(windows)]
+    #[test]
+    fn a_path_that_is_not_utf8_is_refused() {
+        use std::os::windows::ffi::OsStringExt;
+        let wide: Vec<u16> = "C:\\A\\".encode_utf16().chain([0xD800]).collect();
+        let bad = std::path::PathBuf::from(std::ffi::OsString::from_wide(&wide));
+        assert!(matches!(
+            check_may_write(home(), Some(&bad)),
+            Err(Refusal::NotUtf8(_))
+        ));
+    }
+
+    // only-on: windows: the rules are macOS bundle paths (/Applications/*.app); Windows has no login bundle until M4 (plan M3 D7)
+    #[cfg(unix)]
     #[test]
     fn only_an_installed_bundle_may_write() {
         let ok = |p: &str| check_may_write(home(), Some(Path::new(p)));

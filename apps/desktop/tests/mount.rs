@@ -13,8 +13,8 @@
 //! killed. Nothing here runs `diskutil`, lists the mount table or reads
 //! inside a mount point.
 
-// only-on: macos: needs a mount (macFUSE); the App runs on macOS only
-#![cfg(target_os = "macos")]
+// only-on: linux: the Linux App has no GUI and no controller mount path; macOS mounts through macFUSE and Windows through Dokany, each in its own test below
+#![cfg(any(target_os = "macos", target_os = "windows"))]
 #![allow(missing_docs)]
 // A test reports failures by panicking.
 #![allow(clippy::expect_used, clippy::panic)]
@@ -22,6 +22,8 @@
 use std::cell::Cell;
 use std::fs;
 use std::io::Read;
+// only-on: windows: the counting wrapper is a /bin/sh script with Unix modes
+#[cfg(target_os = "macos")]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, ExitStatus, Stdio};
@@ -30,9 +32,11 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chonkfs_app::controller::{Command, Config, Controller, Limits};
+use chonkfs_app::controller::{Command, Config, Controller, LettersSource, Limits, Urls};
 use chonkfs_app::login;
 use chonkfs_app::model::{RowState, Setup, Snapshot};
+use chonkfs_app::mountpoint::TargetKind;
+use chonkfs_app::platform;
 use chonkfs_app::state::{self, images::ImageRecord, images::Images};
 use chonkfs_registry::entry::{self, Entry, Liveness};
 
@@ -60,7 +64,7 @@ fn cli() -> PathBuf {
         .parent()
         .and_then(Path::parent)
         .expect("target/<profile>/deps")
-        .join("chonkfs");
+        .join(format!("chonkfs{}", std::env::consts::EXE_SUFFIX));
     assert!(
         cli.is_file(),
         "build chonkfs-cli first (cargo build -p chonkfs-cli): no {}",
@@ -82,7 +86,7 @@ fn fresh_dir(tag: &str) -> PathBuf {
 fn run(cli: &Path, home: &Path, args: &[&std::ffi::OsStr]) -> Option<(ExitStatus, String)> {
     let mut child = Process::new(cli)
         .args(args)
-        .env("HOME", home)
+        .env(platform::ROOT_VAR, home)
         .env_remove(chonkfs_registry::PREFLIGHT_TIMEOUT_VAR)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -115,6 +119,8 @@ fn run(cli: &Path, home: &Path, args: &[&std::ffi::OsStr]) -> Option<(ExitStatus
     }
 }
 
+// only-on: windows: a /bin/sh wrapper counts the mount children; Windows runs the real CLI and counts nothing
+#[cfg(target_os = "macos")]
 /// The CLI the controller runs: a `/bin/sh` wrapper around the real one
 /// that logs `start`/`end` around every `chonkfs mount` (the setup trial's
 /// included), so the test counts mount children, not rows. A row shows
@@ -131,6 +137,8 @@ fi
 exec '@CLI@' "$@"
 "#;
 
+// only-on: windows: a /bin/sh wrapper counts the mount children; Windows runs the real CLI and counts nothing
+#[cfg(target_os = "macos")]
 /// Writes [`COUNTING`] into `dir`; returns the wrapper and its log.
 fn counting_cli(dir: &Path, cli: &Path) -> (PathBuf, PathBuf) {
     let log = dir.join("mount-children.log");
@@ -146,6 +154,8 @@ fn counting_cli(dir: &Path, cli: &Path) -> (PathBuf, PathBuf) {
     (wrapper, log)
 }
 
+// only-on: windows: a /bin/sh wrapper counts the mount children; Windows runs the real CLI and counts nothing
+#[cfg(target_os = "macos")]
 /// From the wrapper's log: how many mount children ran, and the most at once.
 fn mount_children(log: &Path) -> (usize, usize) {
     let text = fs::read_to_string(log).unwrap_or_default();
@@ -168,9 +178,18 @@ struct World {
     dir: tempfile::TempDir,
     home: PathBuf,
     cli: PathBuf,
-    /// The wrapper the controller runs, and its log ([`COUNTING`]).
-    counting: PathBuf,
+    /// The CLI the controller runs: the counting wrapper on macOS
+    /// ([`COUNTING`]), the real one on Windows.
+    controller_cli: PathBuf,
+    /// The wrapper's log.
+    // only-on: windows: the real CLI is not wrapped
+    #[cfg(target_os = "macos")]
     mount_log: PathBuf,
+    /// The drive letters in use before the world began: whatever is in use
+    /// beyond them at the end is this test's and must be gone.
+    // only-on: macos: drive letters are Windows mount points
+    #[cfg(target_os = "windows")]
+    letters_before: u32,
     /// Dirs under `$TMPDIR` (mount points, the trial root), removed at the
     /// end when empty.
     outside: Vec<PathBuf>,
@@ -184,13 +203,23 @@ impl World {
         let home = dir.path().join("home");
         fs::create_dir(&home).expect("home");
         let cli = cli();
-        let (counting, mount_log) = counting_cli(dir.path(), &cli);
+        // only-on: windows: the counting wrapper is a /bin/sh script
+        #[cfg(target_os = "macos")]
+        let (controller_cli, mount_log) = counting_cli(dir.path(), &cli);
+        // only-on: macos: Windows runs the real CLI and counts nothing
+        #[cfg(target_os = "windows")]
+        let controller_cli = cli.clone();
         World {
             dir,
             home,
             cli,
-            counting,
+            controller_cli,
+            // only-on: windows: the real CLI is not wrapped
+            #[cfg(target_os = "macos")]
             mount_log,
+            // only-on: macos: drive letters are Windows mount points
+            #[cfg(target_os = "windows")]
+            letters_before: platform::drive_letters_in_use(),
             outside: Vec::new(),
             rx: None,
             ctl: None,
@@ -213,8 +242,17 @@ impl World {
 
     fn start(&mut self, trial_root: PathBuf) {
         let (tx, rx) = mpsc::channel();
+        // only-on: windows: macOS mounts on folders
+        #[cfg(target_os = "macos")]
+        let (target, letters) = (TargetKind::Folders, LettersSource::new(|| 0));
+        // only-on: macos: Windows mounts on drive letters, with the OS's own answer
+        #[cfg(target_os = "windows")]
+        let (target, letters) = (
+            TargetKind::DriveLetters,
+            LettersSource::new(platform::drive_letters_in_use),
+        );
         let cfg = Config {
-            cli: self.counting.clone(),
+            cli: self.controller_cli.clone(),
             home: self.home.clone(),
             login: true,
             bundle: None,
@@ -225,6 +263,9 @@ impl World {
                 login_retry: RETRY,
                 ..Limits::default()
             },
+            urls: Urls::default(),
+            target,
+            letters,
         };
         self.ctl = Some(Controller::start(
             cfg,
@@ -250,13 +291,74 @@ impl World {
         pred: impl Fn(&Snapshot) -> bool,
     ) -> Arc<Snapshot> {
         let deadline = Instant::now() + STEP;
+        let mut last = None;
         while let Some(s) = self.next(deadline) {
             each(&s);
             if pred(&s) {
                 return s;
             }
+            last = Some(s);
         }
-        panic!("no snapshot where {what} within {STEP:?}");
+        // What the rows said at the end, so a miss says where it stopped.
+        let rows: Vec<_> = last
+            .iter()
+            .flat_map(|s| s.rows.iter().map(|r| (r.name.clone(), r.state.clone())))
+            .collect();
+        let setup = last.as_ref().map(|s| s.setup.clone());
+        panic!("no snapshot where {what} within {STEP:?}; last rows {rows:?}, setup {setup:?}");
+    }
+}
+
+/// Whether a failed eject is worth `--force`: on macOS exit 1 is "busy"; on
+/// Windows only "the serving process can't be reached from this session"
+/// (the CLI's own words), never a process to kill (T1).
+fn needs_force(status: &ExitStatus, said: &str) -> bool {
+    // only-on: windows: exit 1 means busy on macOS
+    #[cfg(target_os = "macos")]
+    {
+        let _ = said;
+        status.code() == Some(1)
+    }
+    // only-on: macos: the unreachable-session words are the Windows CLI's
+    #[cfg(target_os = "windows")]
+    {
+        let _ = status;
+        said.contains("can't be reached from this session")
+    }
+}
+
+// only-on: macos: drive letters are Windows mount points
+#[cfg(target_os = "windows")]
+impl World {
+    /// After the ejects: every letter that wasn't in use when the world began
+    /// (the test's mounts and the setup trial's) must be free within
+    /// [`BOUND`], a bounded poll of the object manager and never a file-system
+    /// call. A letter that is not names itself: the cleanup is `chonkfs eject
+    /// X:`, then the user's bounded `dokanctl /u X:`, never a reboot.
+    fn check_letters_free(&self) {
+        let new = |now: u32| now & !self.letters_before;
+        let deadline = Instant::now() + BOUND;
+        while new(platform::drive_letters_in_use()) != 0 && Instant::now() < deadline {
+            thread::sleep(POLL);
+        }
+        let left: Vec<char> = ('A'..='Z')
+            .filter(|l| {
+                new(platform::drive_letters_in_use()) & (1 << (*l as u32 - 'A' as u32)) != 0
+            })
+            .collect();
+        if left.is_empty() {
+            return;
+        }
+        let names: Vec<String> = left.iter().map(|l| format!("{l}:")).collect();
+        let message = format!(
+            "LEFT BEHIND: {} still in use after the cleanup; run `chonkfs eject X:`, then (bounded, by the user) `dokanctl /u X:`, never a reboot",
+            names.join(", ")
+        );
+        if thread::panicking() {
+            eprintln!("{message}");
+        } else {
+            panic!("{message}");
+        }
     }
 }
 
@@ -281,7 +383,7 @@ impl Drop for World {
                 Some((status, _)) if status.success() => {}
                 Some((status, said)) => {
                     eprintln!("cleanup: eject {} gave {status}: {said}", mp.display());
-                    if status.code() == Some(1) {
+                    if needs_force(&status, &said) {
                         let forced = [
                             "eject".as_ref(),
                             "--force".as_ref(),
@@ -300,6 +402,9 @@ impl Drop for World {
             // Leave every dir as it is: one may still be a mount.
             return;
         }
+        // only-on: macos: a letter is a Windows mount point; a folder that is still a mount is not removed below
+        #[cfg(target_os = "windows")]
+        self.check_letters_free();
         if thread::panicking() {
             let logs = entry::logs_dir_in(&self.home);
             for log in fs::read_dir(logs).into_iter().flatten().flatten() {
@@ -324,6 +429,8 @@ fn row<'a>(s: &'a Snapshot, image: &Path) -> Option<&'a RowState> {
     s.rows.iter().find(|r| r.image == image).map(|r| &r.state)
 }
 
+// only-on: windows: mounts on folders under $TMPDIR through macFUSE
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "mounts a real volume; needs CHONKFS_MOUNT_TESTS=1"]
 fn mount_at_start_retries_a_refused_image_once_at_login_then_setup_and_eject() {
@@ -447,6 +554,176 @@ fn mount_at_start_retries_a_refused_image_once_at_login_then_setup_and_eject() {
     assert!(most <= 1, "{most} mount children ran at once");
 }
 
+/// A free drive letter for the test's own mount, searched from `T:` down so
+/// the setup trial (nearest `Z:`) takes another while this one is held.
+// only-on: macos: drive letters are Windows mount points
+#[cfg(target_os = "windows")]
+fn free_letter() -> char {
+    let in_use = platform::drive_letters_in_use();
+    ('D'..='T')
+        .rev()
+        .find(|l| in_use & (1 << (*l as u32 - 'A' as u32)) == 0)
+        .expect("a free drive letter between D: and T:")
+}
+
+/// The Windows twin of the macOS test: the same controller and the real CLI,
+/// at drive letters. A is saved at a free letter; B is saved at `C:`, which is
+/// always in use, so the CLI refuses it (exit 2) and the login retry tries it
+/// once more. Nothing opens Explorer, nothing is killed.
+// only-on: macos: mounts on drive letters through Dokany
+#[cfg(target_os = "windows")]
+#[test]
+#[ignore = "mounts a real volume; needs CHONKFS_MOUNT_TESTS=1"]
+fn mount_at_start_at_drive_letters_retries_a_refused_image_once_at_login_then_setup_and_eject() {
+    if !enabled() {
+        return;
+    }
+    let mut w = World::new();
+    let images_dir = entry::normalize(w.dir.path()).expect("normalize");
+    let a = images_dir.join("A.chonk");
+    let b = images_dir.join("B.chonk");
+    for image in [&a, &b] {
+        let created = run(
+            &w.cli,
+            &w.home,
+            &["create".as_ref(), "--".as_ref(), image.as_ref()],
+        )
+        .expect("create finished");
+        assert!(
+            created.0.success(),
+            "create {}: {}",
+            image.display(),
+            created.1
+        );
+    }
+    let letter = free_letter();
+    let loc_a = PathBuf::from(format!("{letter}:\\"));
+    let loc_b = PathBuf::from("C:\\");
+    let trial_root = w.outside("trial");
+
+    let mut images = Images::new();
+    for (image, loc, used) in [(&a, &loc_a, 200), (&b, &loc_b, 100)] {
+        let mut r = ImageRecord::new(image.clone(), used);
+        r.location = Some(loc.clone());
+        r.mount_at_start = true;
+        images.put(r).expect("record");
+    }
+    fs::create_dir_all(state::state_dir(&w.home)).expect("state dir");
+    images.save(&state::images_path(&w.home)).expect("save");
+    // The file reads back as the two records the controller will load.
+    let loaded = Images::load(&state::images_path(&w.home), 0);
+    assert_eq!(
+        loaded.iter().count(),
+        2,
+        "the saved images file: {:?}",
+        fs::read_to_string(state::images_path(&w.home))
+    );
+
+    w.start(trial_root.clone());
+    // As the host: Mount at start after the first snapshot.
+    w.wait("the first one", |_| {}, |_| true);
+    w.ctl().send(Command::MountAtStart);
+
+    let b_attempts = Cell::new(0);
+    let b_was_mounting = Cell::new(false);
+    let track = |s: &Snapshot| {
+        let b_mounting = row(s, &b) == Some(&RowState::Mounting);
+        if b_mounting && !b_was_mounting.get() {
+            b_attempts.set(b_attempts.get() + 1);
+        }
+        b_was_mounting.set(b_mounting);
+    };
+    let failed_b =
+        |s: &Snapshot| matches!(row(s, &b), Some(RowState::Failed { at_start: true, .. }));
+    let mounted_a = |s: &Snapshot| matches!(row(s, &a), Some(RowState::Mounted { .. }));
+    // The first pass: A mounts, then B is refused.
+    w.wait("A mounted and B failed", track, |s| {
+        mounted_a(s) && failed_b(s) && b_attempts.get() >= 1
+    });
+    // The retry: B is tried once more, RETRY after the pass ended.
+    let s = w.wait("B tried again", track, |s| {
+        b_attempts.get() == 2 && failed_b(s)
+    });
+    let Some(RowState::Failed { line, .. }) = row(&s, &b) else {
+        unreachable!("failed");
+    };
+    assert!(
+        line.contains("C:") && line.contains("in use"),
+        "the CLI's refusal of the taken letter: {line}"
+    );
+    // Nothing more: no third try within twice the retry delay.
+    let quiet = Instant::now() + RETRY * 2;
+    while let Some(s) = w.next(quiet) {
+        track(&s);
+    }
+    assert_eq!(
+        b_attempts.get(),
+        2,
+        "B was tried {} times",
+        b_attempts.get()
+    );
+
+    // A is mounted at its letter, and nothing else is.
+    let live: Vec<Entry> = w
+        .registry()
+        .into_iter()
+        .filter(|(_, l)| *l == Liveness::Alive)
+        .map(|(e, _)| e)
+        .collect();
+    assert_eq!(live.len(), 1, "{live:?}");
+    assert_eq!(live[0].image, a);
+    assert_eq!(live[0].mountpoint, loc_a);
+
+    // The setup check's trial mount: Ready, its folder gone, and the letter it
+    // used free again (the letters in use are what they were).
+    let before = platform::drive_letters_in_use();
+    w.ctl().send(Command::CheckSetup);
+    let s = w.wait(
+        "setup checked",
+        |_| {},
+        |s| !matches!(s.setup, Setup::NotChecked | Setup::Checking),
+    );
+    assert_eq!(s.setup, Setup::Ready);
+    assert_eq!(
+        fs::read_dir(&trial_root).expect("trial root").count(),
+        0,
+        "the trial folder is removed"
+    );
+    assert_eq!(
+        platform::drive_letters_in_use(),
+        before,
+        "the trial's letter is free again"
+    );
+
+    // Eject A: closed, no entry left, its letter free within the bound.
+    let Some(RowState::Mounted { at, .. }) = row(&s, &a) else {
+        unreachable!("A is mounted: {:?}", row(&s, &a));
+    };
+    assert_eq!(at, &loc_a);
+    w.ctl().send(Command::Eject {
+        mountpoint: at.clone(),
+    });
+    w.wait(
+        "A ejected",
+        |_| {},
+        |s| matches!(row(s, &a), Some(RowState::NotMounted { .. })),
+    );
+    let deadline = Instant::now() + BOUND;
+    while (!w.registry().is_empty() || platform::drive_letters_in_use() != w.letters_before)
+        && Instant::now() < deadline
+    {
+        thread::sleep(POLL);
+    }
+    assert!(w.registry().is_empty(), "{:?}", w.registry());
+    assert_eq!(
+        platform::drive_letters_in_use(),
+        w.letters_before,
+        "drive {letter}: is still in use after the eject"
+    );
+}
+
+// only-on: windows: a /bin/sh wrapper counts the mount children; Windows runs the real CLI and counts nothing
+#[cfg(target_os = "macos")]
 /// The instrument itself, on logs whose answer is known.
 #[test]
 fn mount_children_counts_starts_and_the_most_at_once() {

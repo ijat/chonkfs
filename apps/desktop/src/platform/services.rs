@@ -22,7 +22,6 @@ use winit::window::Window;
 
 use crate::config::LOGIN_ARG;
 use crate::login::{self, LoginItems};
-use crate::state;
 use crate::ui::AppEvent;
 
 /// The id of the one running copy: the bundle id (plan D2), which names the
@@ -66,21 +65,47 @@ pub fn install(proxy: EventLoopProxy<AppEvent>) -> Result<(), ServiceError> {
 }
 
 /// Makes this process the one running copy, or hands a second launch over to
-/// the running one. No launch paths: on macOS documents arrive as open
-/// requests, and the arguments aren't acted on.
+/// the running one, with the launch's `documents`: the first copy gets them as
+/// an open at launch, a running copy as an open request.
 ///
-/// `support_dir` is `<home>/Library/Application Support`: luneui makes its
-/// lock folder inside it without making the folder itself, so it is created
-/// here when it is missing (a new account has none) and nothing else is.
+/// On macOS `documents` is empty (documents arrive as open requests and the
+/// arguments aren't acted on), and `support_dir` is `<home>/Library/Application
+/// Support`: luneui makes its lock folder inside it without making the folder
+/// itself, so it is created here when it is missing (a new account has none)
+/// and nothing else is. On Windows the lock is a mutex, a pipe and a volatile
+/// registry key: nothing is created on disk, and a relative document is made
+/// absolute against the current folder first.
 ///
 /// # Errors
 /// [`ServiceError::HandOff`] when a copy holds the lock but can't be reached;
 /// [`ServiceError::Os`] when the OS refused (a home too long for the socket)
 /// or `support_dir` can't be created.
-pub fn single_instance(support_dir: &Path) -> Result<Instance, ServiceError> {
-    state::ensure_support_dir(support_dir).map_err(|e| ServiceError::Os(e.to_string()))?;
+pub fn single_instance(
+    support_dir: &Path,
+    documents: &[PathBuf],
+) -> Result<Instance, ServiceError> {
+    #[cfg(target_os = "macos")]
+    crate::state::ensure_support_dir(support_dir).map_err(|e| ServiceError::Os(e.to_string()))?;
+    #[cfg(not(target_os = "macos"))]
+    let _ = support_dir;
     let id = AppId::new(INSTANCE_ID)?;
-    lune_ui::services::single_instance(&id, &[])
+    lune_ui::services::single_instance(&id, &absolute(documents))
+}
+
+/// `documents` made absolute against the current folder, as a launch from a
+/// Terminal names them (a relative path means nothing to the running copy).
+/// One that can't be made absolute is dropped with a warning.
+fn absolute(documents: &[PathBuf]) -> Vec<PathBuf> {
+    documents
+        .iter()
+        .filter_map(|path| match std::path::absolute(path) {
+            Ok(path) => Some(path),
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "a document dropped");
+                None
+            }
+        })
+        .collect()
 }
 
 /// Marks the end of the launch. The host calls it at the end of its first
@@ -241,6 +266,26 @@ mod tests {
     #[test]
     fn the_login_item_id_is_the_label() {
         assert!(LoginService::id().is_ok());
+    }
+
+    // only-on: windows: a relative path is made absolute against a Windows current folder; the Mac passes no documents
+    #[cfg(windows)]
+    #[test]
+    fn a_relative_document_is_made_absolute_against_the_current_folder() {
+        let cwd = std::env::current_dir().expect("cwd");
+        let made = absolute(&[
+            PathBuf::from("a.chonk"),
+            PathBuf::from(r"C:\x\b.chonk"),
+            PathBuf::from(r"sub\c.chonk"),
+        ]);
+        assert_eq!(
+            made,
+            [
+                cwd.join("a.chonk"),
+                PathBuf::from(r"C:\x\b.chonk"),
+                cwd.join("sub").join("c.chonk"),
+            ]
+        );
     }
 
     #[test]
