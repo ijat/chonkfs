@@ -242,7 +242,6 @@ pub(crate) fn make_mount_dir(dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     use super::*;
     use crate::controller::child::Said;
@@ -453,7 +452,20 @@ mod tests {
     }
 
     #[test]
-    fn a_mount_dir_is_made_one_level_0755_and_one_already_there_is_fine() {
+    fn a_mount_dir_is_made_one_level_and_one_already_there_is_fine() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("Photos");
+        make_mount_dir(&dir).expect("made");
+        assert!(dir.is_dir());
+        make_mount_dir(&dir).expect("already there");
+        assert!(dir.is_dir());
+    }
+
+    // only-on: macos, linux: file modes are Unix permission bits; Windows has none (plan A5)
+    #[cfg(unix)]
+    #[test]
+    fn a_mount_dir_gets_0755_and_an_existing_one_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("Photos");
         make_mount_dir(&dir).expect("made");

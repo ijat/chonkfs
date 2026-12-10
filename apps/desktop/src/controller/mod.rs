@@ -1213,7 +1213,9 @@ fn unexpected(result: &OpResult) {
     tracing::error!(?result, "a worker answered with the wrong kind of result");
 }
 
+// only-on: macos, linux: the harness is a `/bin/sh` fake CLI and Unix modes; Windows runs the real CLI in tests/mount.rs
 #[cfg(test)]
+#[cfg(unix)]
 mod tests {
     //! The controller driven end to end with a fake `chonkfs`: a `/bin/sh`
     //! script that answers by the image's name (`ok…` exits 0, `refuse…` 2,
@@ -2059,6 +2061,11 @@ exit 1
         assert_eq!(mode, 0o700);
         assert!(s.rows.is_empty(), "the trial image is never remembered");
     }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
 
     #[test]
     fn the_cli_lives_beside_the_app() {

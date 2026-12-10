@@ -84,10 +84,7 @@ pub fn prepare_dir(dir: &Path) -> Result<(), PrepareError> {
         .recursive(true)
         .create(dir)
         .map_err(err)?;
-    let meta = fs::metadata(dir).map_err(err)?;
-    if platform::mode_of(&meta) != DIR_MODE {
-        platform::set_mode(dir, DIR_MODE).map_err(err)?;
-    }
+    platform::repair_dir_mode(dir, DIR_MODE).map_err(err)?;
     Ok(())
 }
 
@@ -234,7 +231,7 @@ pub(crate) fn write_atomic(path: &Path, text: &str, mode: u32) -> Result<(), Wri
         let mut file = platform::with_mode(OpenOptions::new().write(true).create_new(true), mode)
             .open(&tmp)
             .map_err(|e| io_err("write", &tmp, e))?;
-        file.set_permissions(platform::file_permissions(mode))
+        platform::set_file_mode(&file, mode)
             .and_then(|()| file.write_all(text.as_bytes()))
             .and_then(|()| file.sync_all())
             .map_err(|e| io_err("write", &tmp, e))
@@ -276,8 +273,6 @@ pub(crate) fn absolute_path(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
     #[test]
@@ -297,10 +292,6 @@ mod tests {
         );
     }
 
-    fn mode(p: &Path) -> u32 {
-        fs::metadata(p).expect("metadata").permissions().mode() & 0o777
-    }
-
     #[test]
     fn the_support_dir_is_made_with_its_parents_and_left_alone_after() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -308,31 +299,18 @@ mod tests {
         ensure_support_dir(&dir).expect("ensure");
         assert!(dir.is_dir());
         assert!(!state_dir(tmp.path()).exists(), "the state dir isn't made");
-        // A mode the user chose stays, and a second call is not an error.
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+        // A second call is not an error.
         ensure_support_dir(&dir).expect("ensure again");
-        assert_eq!(mode(&dir), 0o700);
     }
 
     #[test]
-    fn the_state_directory_is_made_private_with_its_parents() {
+    fn the_state_directory_is_made_with_its_parents() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("a/b/app");
         prepare_dir(&dir).expect("prepare");
-        assert_eq!(mode(&dir), 0o700);
+        assert!(dir.is_dir());
         // Again: nothing to do, and no error.
         prepare_dir(&dir).expect("prepare again");
-        assert_eq!(mode(&dir), 0o700);
-    }
-
-    #[test]
-    fn an_existing_open_directory_is_made_private() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let dir = tmp.path().join("app");
-        fs::create_dir(&dir).expect("mkdir");
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("chmod");
-        prepare_dir(&dir).expect("prepare");
-        assert_eq!(mode(&dir), 0o700);
     }
 
     #[test]
@@ -341,7 +319,11 @@ mod tests {
         let blocker = tmp.path().join("file");
         fs::write(&blocker, b"x").expect("write");
         let err = prepare_dir(&blocker.join("app")).expect_err("must fail");
-        assert!(err.to_string().contains("file/app"), "{err}");
+        let named = Path::new("file").join("app");
+        assert!(
+            err.to_string().contains(&named.display().to_string()),
+            "{err}"
+        );
     }
 
     #[test]
@@ -389,14 +371,12 @@ mod tests {
     }
 
     #[test]
-    fn writing_is_atomic_private_and_leaves_no_temp_file() {
+    fn writing_is_atomic_and_leaves_no_temp_file() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let file = tmp.path().join("images");
         write_atomic(&file, "a=1\n", FILE_MODE).expect("write");
         write_atomic(&file, "a=2\n", FILE_MODE).expect("rewrite");
         assert_eq!(fs::read_to_string(&file).expect("read"), "a=2\n");
-        let mode = fs::metadata(&file).expect("meta").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
         let names: Vec<_> = fs::read_dir(tmp.path())
             .expect("ls")
             .map(|e| e.expect("entry").file_name())
@@ -405,32 +385,81 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_temp_file_with_another_mode_is_replaced_by_a_private_one() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let stale = tmp.path().join(".images.tmp");
-        fs::write(&stale, b"junk").expect("write");
-        fs::set_permissions(&stale, fs::Permissions::from_mode(0o644)).expect("chmod");
-        let file = tmp.path().join("images");
-        write_atomic(&file, "a=1\n", FILE_MODE).expect("write");
-        assert!(!stale.exists());
-        let mode = fs::metadata(&file).expect("meta").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-    }
-
-    #[test]
-    fn the_mode_is_the_one_asked_for_whatever_the_umask() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let file = tmp.path().join("agent.plist");
-        write_atomic(&file, "x", 0o644).expect("write");
-        let mode = fs::metadata(&file).expect("meta").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o644);
-    }
-
-    #[test]
     fn a_write_into_a_missing_directory_fails_and_names_the_file() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let file = tmp.path().join("gone/images");
         let err = write_atomic(&file, "a=1\n", FILE_MODE).expect_err("must fail");
         assert!(err.to_string().contains("gone"), "{err}");
+    }
+
+    // only-on: macos, linux: file and directory modes are Unix permission bits; Windows has none (plan A5)
+    #[cfg(unix)]
+    mod modes {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::super::*;
+
+        fn mode(p: &Path) -> u32 {
+            fs::metadata(p).expect("metadata").permissions().mode() & 0o777
+        }
+
+        #[test]
+        fn a_support_dir_mode_the_user_chose_stays() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let dir = support_dir(tmp.path());
+            ensure_support_dir(&dir).expect("ensure");
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+            ensure_support_dir(&dir).expect("ensure again");
+            assert_eq!(mode(&dir), 0o700);
+        }
+
+        #[test]
+        fn the_state_directory_is_made_private_with_its_parents() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let dir = tmp.path().join("a/b/app");
+            prepare_dir(&dir).expect("prepare");
+            assert_eq!(mode(&dir), 0o700);
+            prepare_dir(&dir).expect("prepare again");
+            assert_eq!(mode(&dir), 0o700);
+        }
+
+        #[test]
+        fn an_existing_open_directory_is_made_private() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let dir = tmp.path().join("app");
+            fs::create_dir(&dir).expect("mkdir");
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("chmod");
+            prepare_dir(&dir).expect("prepare");
+            assert_eq!(mode(&dir), 0o700);
+        }
+
+        #[test]
+        fn a_written_file_is_private() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let file = tmp.path().join("images");
+            write_atomic(&file, "a=1\n", FILE_MODE).expect("write");
+            write_atomic(&file, "a=2\n", FILE_MODE).expect("rewrite");
+            assert_eq!(mode(&file), 0o600);
+        }
+
+        #[test]
+        fn a_stale_temp_file_with_another_mode_is_replaced_by_a_private_one() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let stale = tmp.path().join(".images.tmp");
+            fs::write(&stale, b"junk").expect("write");
+            fs::set_permissions(&stale, fs::Permissions::from_mode(0o644)).expect("chmod");
+            let file = tmp.path().join("images");
+            write_atomic(&file, "a=1\n", FILE_MODE).expect("write");
+            assert!(!stale.exists());
+            assert_eq!(mode(&file), 0o600);
+        }
+
+        #[test]
+        fn the_mode_is_the_one_asked_for_whatever_the_umask() {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let file = tmp.path().join("agent.plist");
+            write_atomic(&file, "x", 0o644).expect("write");
+            assert_eq!(mode(&file), 0o644);
+        }
     }
 }

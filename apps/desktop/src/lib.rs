@@ -2,8 +2,8 @@
 //!
 //! The crate is split so that what can be tested without a window is: `config`,
 //! `controller`, `glyph`, `login`, `model`, `mountpoint` and `state` are plain Rust and build
-//! on every Unix; `logging` and `ui` need macOS (the GUI toolkit and AppKit) and are compiled
-//! there only. `platform` is the one place that knows the operating system: the other
+//! on every OS the chonkfs CLI runs on; `logging` and `ui` need the GUI toolkit and are
+//! compiled on macOS and Windows only. `platform` is the one place that knows the operating system: the other
 //! modules reach the OS through it (luneui's services are called from
 //! `platform::services` only), and
 //! `crates/chonkfs-cli/tests/platform_seams.rs` fails on an OS name, an OS-only API or
@@ -12,30 +12,25 @@
 
 #![deny(unsafe_code)]
 
-// only-on: macos, linux: the pure modules build on Unix; the App runs on macOS only and builds nowhere else
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod config;
-// only-on: macos, linux: the pure modules build on Unix; the App runs on macOS only and builds nowhere else
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod controller;
-// only-on: macos, linux: the pure modules build on Unix; the App runs on macOS only and builds nowhere else
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod glyph;
-// only-on: macos, linux: the pure modules build on Unix; the App runs on macOS only and builds nowhere else
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod login;
-// only-on: macos, linux: the pure modules build on Unix; the App runs on macOS only and builds nowhere else
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod model;
-// only-on: macos, linux: the pure modules build on Unix; the App runs on macOS only and builds nowhere else
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod mountpoint;
 pub mod platform;
-// only-on: macos, linux: the pure modules build on Unix; the App runs on macOS only and builds nowhere else
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod state;
 
-#[cfg(target_os = "macos")]
+// only-on: linux: the GUI toolkit builds on macOS and Windows only
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod logging;
-#[cfg(target_os = "macos")]
+// only-on: linux: the GUI toolkit builds on macOS and Windows only
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod ui;

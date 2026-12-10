@@ -331,7 +331,6 @@ impl Images {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use proptest::prelude::*;
@@ -540,15 +539,35 @@ mod tests {
     }
 
     #[test]
-    fn put_refuses_a_path_with_a_line_break_or_that_isnt_utf8() {
-        use std::os::unix::ffi::OsStringExt;
+    fn put_refuses_a_path_with_a_line_break() {
         let mut images = Images::new();
         assert!(images.put(rec("/a\nb.chonk", 1)).is_err());
-        let bad = PathBuf::from(std::ffi::OsString::from_vec(b"/a\xffb".to_vec()));
-        assert!(images.put(ImageRecord::new(bad, 1)).is_err());
         let mut r = rec("/ok.chonk", 1);
         r.location = Some("/x\ry".into());
         assert!(images.put(r).is_err());
+        assert!(images.is_empty());
+    }
+
+    // only-on: macos, linux: a Unix path is bytes; the Windows twin below uses an unpaired surrogate
+    #[cfg(unix)]
+    #[test]
+    fn put_refuses_a_path_that_isnt_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+        let mut images = Images::new();
+        let bad = PathBuf::from(std::ffi::OsString::from_vec(b"/a\xffb".to_vec()));
+        assert!(images.put(ImageRecord::new(bad, 1)).is_err());
+        assert!(images.is_empty());
+    }
+
+    // only-on: windows: a Windows path is UTF-16, so the bad path holds an unpaired surrogate
+    #[cfg(windows)]
+    #[test]
+    fn put_refuses_a_path_that_isnt_utf8() {
+        use std::os::windows::ffi::OsStringExt;
+        let wide: Vec<u16> = "C:\\a".encode_utf16().chain([0xD800]).collect();
+        let bad = PathBuf::from(std::ffi::OsString::from_wide(&wide));
+        let mut images = Images::new();
+        assert!(images.put(ImageRecord::new(bad, 1)).is_err());
         assert!(images.is_empty());
     }
 
@@ -570,6 +589,20 @@ mod tests {
         assert!(!images.forget(Path::new("/a.chonk")));
     }
 
+    // only-on: macos, linux: file modes are Unix permission bits; Windows has none (plan A5)
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("images");
+        let mut images = Images::new();
+        images.put(rec("/a.chonk", 1)).expect("put");
+        images.save(&file).expect("save");
+        let mode = std::fs::metadata(&file).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
     #[test]
     fn a_save_applies_the_list_rule_and_reads_back() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -587,8 +620,6 @@ mod tests {
             21,
             "20 newest of the rest plus the pinned one"
         );
-        let mode = std::fs::metadata(&file).expect("meta").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
         assert_eq!(Images::load(&file, 1), images);
         assert!(
             images.get(Path::new("/r/4.chonk")).is_none(),

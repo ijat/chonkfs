@@ -113,10 +113,22 @@ mod tests {
         assert_eq!(l.ignored.len(), 2);
     }
 
+    // only-on: macos, linux: a Unix path is bytes; the Windows twin below uses an unpaired surrogate
+    #[cfg(unix)]
     #[test]
     fn a_non_utf8_argument_is_logged_lossily_and_not_acted_on() {
         use std::os::unix::ffi::OsStringExt;
         let l = Launch::parse([OsString::from_vec(vec![0x66, 0xFF])]);
+        assert!(!l.login);
+        assert_eq!(l.ignored, ["f\u{FFFD}"]);
+    }
+
+    // only-on: windows: a Windows path is UTF-16, so the bad argument is an unpaired surrogate
+    #[cfg(windows)]
+    #[test]
+    fn a_non_utf8_argument_is_logged_lossily_and_not_acted_on() {
+        use std::os::windows::ffi::OsStringExt;
+        let l = Launch::parse([OsString::from_wide(&[0x66, 0xD800])]);
         assert!(!l.login);
         assert_eq!(l.ignored, ["f\u{FFFD}"]);
     }

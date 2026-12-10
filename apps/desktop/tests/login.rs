@@ -9,7 +9,7 @@
 //! a temp dir, and the child refuses to do anything unless `NSHomeDirectory`
 //! says it is there.
 
-// only-on: unix: the App's pure modules build on macOS and Linux only
+// only-on: windows: the flow is tested over macOS bundle paths (/Applications/*.app) and Unix modes; Windows has no login bundle until M4 (plan M3 D7)
 #![cfg(unix)]
 #![allow(missing_docs)]
 // Test helpers (not `#[test]` functions) report failures with `expect` and `panic!`.

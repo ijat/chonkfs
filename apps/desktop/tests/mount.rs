@@ -13,7 +13,7 @@
 //! killed. Nothing here runs `diskutil`, lists the mount table or reads
 //! inside a mount point.
 
-// only-on: macos: needs a mount (macFUSE); the App runs on macOS only
+// only-on: linux, windows: needs a mount (macFUSE) through a macOS App; the Linux App has no GUI, and the Windows arm is plan M3 step 5
 #![cfg(target_os = "macos")]
 #![allow(missing_docs)]
 // A test reports failures by panicking.

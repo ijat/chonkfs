@@ -81,18 +81,27 @@ pub fn init(paths: &Paths) -> Result<(), LogError> {
 #[cfg(test)]
 mod tests {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
 
     use super::*;
 
     #[test]
-    fn the_log_is_appended_to_and_private() {
+    fn the_log_is_appended_to() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("Logs/chonkfs");
         let file = dir.join("app.log");
         writeln!(open(&dir, &file).expect("open"), "one").expect("write");
         writeln!(open(&dir, &file).expect("reopen"), "two").expect("write");
         assert_eq!(std::fs::read_to_string(&file).expect("read"), "one\ntwo\n");
+    }
+
+    // only-on: macos, linux: file modes are Unix permission bits; Windows has none (plan A5)
+    #[cfg(unix)]
+    #[test]
+    fn the_log_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file = tmp.path().join("Logs/chonkfs/app.log");
+        drop(open(file.parent().expect("parent"), &file).expect("open"));
         let mode = std::fs::metadata(&file).expect("meta").permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
