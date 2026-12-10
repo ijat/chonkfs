@@ -52,6 +52,7 @@ use super::{AppEvent, Choice, FolderPurpose, fonts, images, settings};
 use crate::config::{Launch, Paths};
 use crate::controller::{self, Command, Config, Controller, LettersSource, Limits};
 use crate::glyph::{self, GlyphForm, Ink};
+use crate::lifecycle;
 use crate::login;
 use crate::model::{Menu, Setup, Snapshot};
 use crate::mountpoint::TargetKind;
@@ -200,6 +201,7 @@ fn controller_config(launch: &Launch) -> Result<Config, HostError> {
         home: home.map(PathBuf::from).unwrap_or_default(),
         login: launch.login,
         bundle: platform::bundle_path(),
+        login_rule: platform::PROFILE.login_rule,
         login_items: Arc::new(platform::services::LoginService),
         trial_root: std::env::temp_dir(),
         limits: Limits::default(),
@@ -317,6 +319,9 @@ impl App {
         )
         .map_err(|e| format!("status item: {e}"))?;
         tracing::info!("tray placed");
+        // The App is up: tells lunepack this version works (once; a dev run has
+        // nothing to tell).
+        lifecycle::confirm_healthy_once();
         Ok(Running {
             main: None,
             popover,
@@ -1327,12 +1332,16 @@ impl StatusItem {
     }
 
     /// Puts the picture right: the form asked for, in the ink of the bar once
-    /// the item can say what it is.
+    /// the item can say what it is, and, where the profile says the look
+    /// follows a live switch, in the bar's ink of now.
     fn sync(&mut self, event_loop: &ActiveEventLoop, form: GlyphForm) {
         let mut ink = self.shown.1;
-        if self.wants_poll() {
+        let polling = self.wants_poll();
+        if polling {
             self.polls += 1;
             self.observe(event_loop);
+        }
+        if polling || self.profile.tone_follows_switch {
             // Where the bar's look doesn't need the item's rect it is read at once.
             let dark = if self.profile.tone_waits_for_rect {
                 self.settled.and_then(|_| self.tray.bar_is_dark())

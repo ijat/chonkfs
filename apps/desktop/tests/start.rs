@@ -95,7 +95,7 @@ mod windows {
     }
 
     /// The first copy: becomes the running copy and reports what a second
-    /// launch hands over, until it has seen the reopen (or 20 s pass).
+    /// launch hands over, until it has seen the reopen (or `PRIMARY_LIFE`, 45 s, passes).
     pub fn primary() {
         let mut event_loop = platform::event_loop::<AppEvent>().expect("build the event loop");
         services::install(event_loop.create_proxy()).expect("install the handler");

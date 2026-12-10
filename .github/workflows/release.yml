@@ -1,0 +1,162 @@
+name: release
+
+# A version tag builds the Windows BUILD INPUT and creates a DRAFT release. A build input is not a
+# user download: it is the app plus lunepack's runtime for the target, in the layout
+# scripts/make-build-input.py and scripts/package-windows.ps1 write (BUILD-INFO.txt names the
+# parts). The owner then adds the macOS build input on a Mac (scripts/package-macos.sh <tag>: the
+# mount layer needs macFUSE, there is no macOS runner for it), checks the draft and publishes it;
+# publishing starts the publish-updates workflow, which packs the inputs (the pack job), waits for
+# the owner's approval of the push, publishes them to the signed update feed with `lunepack publish`
+# and attaches the installers. The runbook is packaging/README.md.
+#
+# No secret is used here: the release signing key and the R2 tokens belong to the environments of
+# the publish-updates workflow only.
+#
+# NOT LIVE until the owner says so: every job runs only when the repository variable PUBLISH_READY
+# is 'true', so a tag pushed before the key ceremony builds nothing (packaging/README.md, "One-time
+# setup"). The owner's go-live step is the last one.
+#
+# v<version> is the release, v<version>-rc.<N> a rehearsal of the same path (a prerelease draft).
+# The jobs run on GitHub-hosted runners (chonkfs has no self-hosted one).
+on:
+  push:
+    tags: ["v[0-9]*"]
+
+# Only the publish job can write.
+permissions:
+  contents: read
+
+env:
+  # The tag, through the environment only: never put into a script's text.
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  verify:
+    if: vars.PUBLISH_READY == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The tag names this version and a commit on main (main or develop for an rc)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            echo "tag $TAG is not v<major>.<minor>.<patch> or v<major>.<minor>.<patch>-rc.<N>" >&2
+            exit 1
+          fi
+          version="${TAG#v}"
+          version="${version%%-rc.*}"
+          cargo_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if [ "$version" != "$cargo_version" ]; then
+            echo "tag $TAG does not match the workspace version $cargo_version in Cargo.toml" >&2
+            exit 1
+          fi
+          # A branch counts only when its remote-tracking ref exists and HEAD (the tagged commit) is an
+          # ancestor of it: a missing ref is "not on it", never a pass.
+          on_branch() {
+            git rev-parse --verify --quiet "refs/remotes/origin/$1" > /dev/null \
+              && git merge-base --is-ancestor HEAD "refs/remotes/origin/$1"
+          }
+          if [[ "$TAG" == *-rc.* ]]; then
+            if ! on_branch main && ! on_branch develop; then
+              echo "tag $TAG is a release candidate and must be on main or develop; it is on neither (checked origin/main and origin/develop)" >&2
+              exit 1
+            fi
+          elif ! on_branch main; then
+            echo "tag $TAG is a stable release and must be on main; it is not (checked origin/main)" >&2
+            exit 1
+          fi
+
+  # The Windows build input: chonkfs-app.exe and chonkfs.exe with the REAL Dokany adapter (the build
+  # fails rather than make the stub, and the script checks the CLI holds the shim's marker), plus
+  # lunepack's runtime, stub and update window built from the pinned source.
+  windows:
+    if: vars.PUBLISH_READY == 'true'
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = Join-Path $HOME ".cargo\bin"
+          $env:PATH = "$bin;$env:PATH"
+          rustup toolchain install
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install failed" }
+      # Dokany's headers come from its source at the release tag, pinned by commit: the build needs
+      # only dokan.h, fileinfo.h and public.h (no driver, no library: the shim loads dokan2.dll at run
+      # time). The commit is checked, so a moved tag fails here.
+      - name: Dokany headers
+        shell: powershell
+        env:
+          DOKANY_TAG: v2.3.1.1000
+          DOKANY_COMMIT: f1d5de68ff459af94e309cfdd171e4b8ca2af4dd
+        run: |
+          $ErrorActionPreference = "Stop"
+          $src = Join-Path $env:RUNNER_TEMP "dokany-src"
+          git clone --quiet --depth 1 --branch $env:DOKANY_TAG https://github.com/dokan-dev/dokany $src
+          if ($LASTEXITCODE -ne 0) { throw "git clone failed" }
+          $head = (git -C $src rev-parse HEAD).Trim()
+          if ($head -ne $env:DOKANY_COMMIT) { throw "Dokany $env:DOKANY_TAG is at $head, not the pinned $env:DOKANY_COMMIT" }
+          $dest = Join-Path $env:RUNNER_TEMP "dokany-sdk\include\dokan"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Copy-Item (Join-Path $src "dokan\dokan.h"), (Join-Path $src "dokan\fileinfo.h"), (Join-Path $src "sys\public.h") -Destination $dest
+          foreach ($h in "dokan.h", "fileinfo.h", "public.h") {
+            if (-not (Test-Path -LiteralPath (Join-Path $dest $h) -PathType Leaf)) { throw "$h was not staged" }
+          }
+          "DOKANY_SDK=$(Join-Path $env:RUNNER_TEMP 'dokany-sdk')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Build the Windows build input
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:PATH = "$(Join-Path $HOME '.cargo\bin');$env:PATH"
+          $version = $env:TAG.Substring(1)
+          .\scripts\package-windows.ps1 -Version $version -DokanyDir $env:DOKANY_SDK -OutDir dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-windows
+          path: dist
+          retention-days: 7
+          if-no-files-found: error
+
+  # The only job with a write token. It holds no other secret and runs the project's code never: it
+  # runs scripts/publish-release.py (standard library only) over the files the Windows job built.
+  publish:
+    if: vars.PUBLISH_READY == 'true'
+    needs: [verify, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # v8.0.2 or newer, not v4: v4's unzip-stream lets an entry like a/../../../x escape the path and
+      # replace files this job then runs with the write token. A build job controls these zips.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows
+          path: dist/windows
+      # The draft holds only build inputs (and their checksums); the macOS one is added by
+      # scripts/package-macos.sh on the owner's Mac. Publishing the draft starts publish-updates
+      # (release-pack.py checks each input against its BUILD-INFO there).
+      - name: Create the draft release
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes="$RUNNER_TEMP/release-notes.md"
+          cat > "$notes" <<'NOTES'
+          chonkfs {version}
+
+          Build inputs for the update feed (not a user download). Publishing this draft starts the
+          publish-updates workflow; the installers are attached to this release when it finishes.
+          NOTES
+          python3 scripts/publish-release.py "$TAG" dist "$notes"

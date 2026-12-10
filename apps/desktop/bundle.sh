@@ -2,6 +2,9 @@
 # Builds, assembles and ad-hoc signs chonkfs.app; installs or removes it.
 #
 #   apps/desktop/bundle.sh              build target/chonkfs.app (writes nothing outside target/)
+#   apps/desktop/bundle.sh --unsigned   build target/lunepack/chonkfs.app with no signature: the
+#                                       input of scripts/package-macos.sh, which lets lunepack
+#                                       place its runtime and then signs inner code first
 #   apps/desktop/bundle.sh --install    copy it to ~/Applications/chonkfs.app and register it
 #   apps/desktop/bundle.sh --uninstall  unregister and delete that copy and the login item's plist
 #   apps/desktop/bundle.sh --help
@@ -10,6 +13,8 @@
 # in Contents/MacOS, the icon, NOTICE and the license texts in Resources. The
 # build is the normal release profile (never `panic = "abort"`, D10) with
 # CHONKFS_REQUIRE_FUSE=1: a missing libfuse3 is then a build error, not a stub.
+# `--unsigned` makes the same bundle, builds with `--locked` (a release input
+# must match the committed Cargo.lock) and never calls `codesign`.
 #
 # Neither --install nor --uninstall touches a mount: they never run `chonkfs`.
 set -euo pipefail
@@ -146,6 +151,7 @@ make_icns() {
 }
 
 build() {
+  local unsigned=${1:-}
   command -v jq >/dev/null || die "jq is needed (it ships with macOS 15 and later)"
   cd "$ROOT"
   local meta target version app work
@@ -154,9 +160,19 @@ build() {
   version=$(jq -r '.packages[] | select(.name == "chonkfs-app") | .version' <<<"$meta")
   [ -n "$target" ] && [ -n "$version" ] || die "cargo metadata gave no target directory or version"
 
-  CHONKFS_REQUIRE_FUSE=1 cargo build --release -p chonkfs-cli -p chonkfs-app
+  # A release input builds only from the committed Cargo.lock (as the Windows input does):
+  # a stale lock then fails here instead of being re-resolved silently.
+  if [ "$unsigned" = unsigned ]; then
+    CHONKFS_REQUIRE_FUSE=1 cargo build --locked --release -p chonkfs-cli -p chonkfs-app
+  else
+    CHONKFS_REQUIRE_FUSE=1 cargo build --release -p chonkfs-cli -p chonkfs-app
+  fi
 
-  app="$target/chonkfs.app"
+  if [ "$unsigned" = unsigned ]; then
+    app="$target/lunepack/chonkfs.app"
+  else
+    app="$target/chonkfs.app"
+  fi
   work="$target/chonkfs-bundle-work"
   rm -rf "$app" "$work"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/licenses" "$work"
@@ -172,6 +188,10 @@ build() {
     "$app/Contents/Resources/licenses/"
   rm -rf "$work"
 
+  if [ "$unsigned" = unsigned ]; then
+    echo "built $app (version $version, unsigned)"
+    return
+  fi
   # Ad hoc: no Developer ID. The helper first, then the bundle (which seals the rest).
   codesign --force -s - "$app/Contents/MacOS/chonkfs"
   codesign --force -s - "$app"
@@ -181,6 +201,7 @@ build() {
 
 case "${1:-}" in
   "") build ;;
+  --unsigned) build unsigned ;;
   --install)
     command -v jq >/dev/null || die "jq is needed (it ships with macOS 15 and later)"
     install_app "$(cd "$ROOT" && cargo metadata --no-deps --format-version 1 | jq -r '.target_directory')/chonkfs.app"

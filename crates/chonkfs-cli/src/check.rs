@@ -119,9 +119,8 @@ pub(crate) fn run(path: &Path, rollback: usize) -> Result<bool> {
     );
     crate::out!("features  {}", header.features.describe());
     crate::out!(
-        "versions  created by {}, last written by {}",
-        header.creator_version,
-        header.writer_version
+        "{}",
+        versions_line(&header.creator_version, &header.writer_version)
     );
     crate::out!("roots     {} kept for rollback", header.roots.len());
 
@@ -281,6 +280,22 @@ fn recovery_line(s: &FsStats) -> String {
     )
 }
 
+/// The header's version line. The two strings are image-controlled text (any
+/// UTF-8 the header decoder accepts), so control characters print as `?`, as
+/// the fsck paths do: a crafted image must not write terminal escapes.
+pub(crate) fn versions_line(creator: &str, writer: &str) -> String {
+    let plain = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect()
+    };
+    format!(
+        "versions  created by {}, last written by {}",
+        plain(creator),
+        plain(writer)
+    )
+}
+
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -304,6 +319,18 @@ mod tests {
             recovery_line(&s),
             "recovery  3 of 4 packs protected, 4096 bytes parity (10.0% of stored pack bytes), \
              700 bytes of rows (both copies)"
+        );
+    }
+
+    #[test]
+    fn the_versions_line_maps_control_characters_to_question_marks() {
+        assert_eq!(
+            versions_line("0.4.0", "0.4.0"),
+            "versions  created by 0.4.0, last written by 0.4.0"
+        );
+        assert_eq!(
+            versions_line("\x1b]52;c;x\x07", "a\r\x1b[2K\u{9b}b"),
+            "versions  created by ?]52;c;x?, last written by a??[2K?b"
         );
     }
 

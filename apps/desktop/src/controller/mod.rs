@@ -98,8 +98,11 @@ pub struct Config {
     /// Started by the login item (`--login`): Mount at start's first pass
     /// gets one retry (D23).
     pub login: bool,
-    /// The running bundle, when the App runs from one (for Start at login).
+    /// The running bundle (macOS) or launcher (Windows), when the App runs
+    /// from one (for Start at login).
     pub bundle: Option<PathBuf>,
+    /// Which program may own the login item on this OS, from the OS profile.
+    pub login_rule: login::Rule,
     /// The OS's record of Start at login (luneui's login item service in the
     /// App).
     pub login_items: Arc<dyn LoginItems>,
@@ -432,7 +435,7 @@ impl State {
         let images = Images::load(&state::images_path(&cfg.home), now);
         let settings = Settings::load(&state::settings_path(&cfg.home), now);
         let autostart = AutoStart::new(cfg.login);
-        let login = match login::check_may_write(&cfg.home, cfg.bundle.as_deref()) {
+        let login = match login::check_may_write(cfg.login_rule, &cfg.home, cfg.bundle.as_deref()) {
             Err(why) => login::State::Unavailable(why.to_string()),
             Ok(()) => login::State::Off,
         };
@@ -958,13 +961,14 @@ impl State {
     fn read_login(&mut self, set: Option<bool>) {
         let home = self.cfg.home.clone();
         let bundle = self.cfg.bundle.clone();
+        let rule = self.cfg.login_rule;
         let items = Arc::clone(&self.cfg.login_items);
         self.launch(OpKind::Login, self.cfg.limits.short, move |_| {
             let bundle = bundle.as_deref();
             let changed = match set {
-                Some(true) => login::enable(&*items, &home, bundle).map(drop),
+                Some(true) => login::enable(&*items, rule, &home, bundle).map(drop),
                 Some(false) => login::disable(&*items),
-                None => login::refresh_on_start(&*items, &home, bundle).map(drop),
+                None => login::refresh_on_start(&*items, rule, &home, bundle).map(drop),
             };
             // Only a change the user asked for has an error to show.
             let error = match changed {
@@ -974,7 +978,7 @@ impl State {
                 }
                 Ok(()) => None,
             };
-            OpResult::Login(login::state(&*items, &home, bundle), error)
+            OpResult::Login(login::state(&*items, rule, &home, bundle), error)
         });
     }
 
@@ -1459,6 +1463,7 @@ exit 1
                 home: home.clone(),
                 login,
                 bundle: None,
+                login_rule: login::Rule::MacBundle,
                 login_items: Arc::new(login::MemoryItems::new()),
                 trial_root: dir.path().join("trial"),
                 limits,
@@ -2170,6 +2175,7 @@ exit 1
             home: dir.path().join("home"),
             login: false,
             bundle: None,
+            login_rule: login::Rule::MacBundle,
             login_items: Arc::new(login::MemoryItems::new()),
             trial_root: dir.path().join("trial"),
             limits: test_limits(),

@@ -17,7 +17,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chonkfs_app::login::{self, Error, LoginItems, MemoryItems, Refusal, State};
+use chonkfs_app::login::{self, Error, LoginItems, MemoryItems, Refusal, Rule, State};
 
 fn home() -> &'static Path {
     Path::new("/Users/me")
@@ -33,7 +33,8 @@ fn a_path_with_a_control_character_is_refused_and_nothing_is_written() {
         "/Applications/a\u{1}b.app",
         "/Applications/a\u{7f}.app",
     ] {
-        let err = login::enable(&items, home(), Some(Path::new(bad))).expect_err("must refuse");
+        let err = login::enable(&items, Rule::MacBundle, home(), Some(Path::new(bad)))
+            .expect_err("must refuse");
         assert!(
             matches!(err, Error::Refused(Refusal::ControlCharacter(_))),
             "{err}"
@@ -47,20 +48,23 @@ fn a_path_with_a_control_character_is_refused_and_nothing_is_written() {
 fn a_build_outside_applications_is_unavailable_and_nothing_is_written() {
     let items = MemoryItems::new();
     let bundle = PathBuf::from("/Users/me/src/chonkfs/target/debug/chonkfs.app");
-    let State::Unavailable(why) = login::state(&items, home(), Some(&bundle)) else {
+    let State::Unavailable(why) = login::state(&items, Rule::MacBundle, home(), Some(&bundle))
+    else {
         unreachable!("a target/ build must be unavailable");
     };
     assert!(why.contains("/Applications"), "{why}");
-    assert!(login::enable(&items, home(), Some(&bundle)).is_err());
-    assert!(!login::refresh_on_start(&items, home(), Some(&bundle)).expect("refresh"));
-    assert!(login::state(&items, home(), None) != State::On);
+    assert!(login::enable(&items, Rule::MacBundle, home(), Some(&bundle)).is_err());
+    assert!(
+        !login::refresh_on_start(&items, Rule::MacBundle, home(), Some(&bundle)).expect("refresh")
+    );
+    assert!(login::state(&items, Rule::MacBundle, home(), None) != State::On);
     assert_eq!(items.registrations(), 0);
 }
 
 #[test]
 fn no_bundle_is_refused_with_its_words() {
     let items = MemoryItems::new();
-    let err = login::enable(&items, home(), None).expect_err("no bundle");
+    let err = login::enable(&items, Rule::MacBundle, home(), None).expect_err("no bundle");
     assert!(err.to_string().contains("app bundle"), "{err}");
     assert_eq!(items.registrations(), 0);
 }
@@ -69,12 +73,21 @@ fn no_bundle_is_refused_with_its_words() {
 fn the_state_follows_the_record() {
     let items = MemoryItems::new();
     let bundle = Path::new(BUNDLE);
-    assert_eq!(login::state(&items, home(), Some(bundle)), State::Off);
-    login::enable(&items, home(), Some(bundle)).expect("enable");
+    assert_eq!(
+        login::state(&items, Rule::MacBundle, home(), Some(bundle)),
+        State::Off
+    );
+    login::enable(&items, Rule::MacBundle, home(), Some(bundle)).expect("enable");
     assert_eq!(items.program().as_deref(), Some(bundle));
-    assert_eq!(login::state(&items, home(), Some(bundle)), State::On);
+    assert_eq!(
+        login::state(&items, Rule::MacBundle, home(), Some(bundle)),
+        State::On
+    );
     login::disable(&items).expect("disable");
-    assert_eq!(login::state(&items, home(), Some(bundle)), State::Off);
+    assert_eq!(
+        login::state(&items, Rule::MacBundle, home(), Some(bundle)),
+        State::Off
+    );
     login::disable(&items).expect("a missing record is fine");
 }
 
@@ -82,8 +95,11 @@ fn the_state_follows_the_record() {
 fn a_bundle_under_the_homes_applications_folder_may_write() {
     let items = MemoryItems::new();
     let bundle = home().join("Applications/chonkfs.app");
-    login::enable(&items, home(), Some(&bundle)).expect("enable");
-    assert_eq!(login::state(&items, home(), Some(&bundle)), State::On);
+    login::enable(&items, Rule::MacBundle, home(), Some(&bundle)).expect("enable");
+    assert_eq!(
+        login::state(&items, Rule::MacBundle, home(), Some(&bundle)),
+        State::On
+    );
 }
 
 #[test]
@@ -91,21 +107,21 @@ fn refresh_rewrites_only_for_an_installed_path_that_differs() {
     let items = MemoryItems::new();
     let old = Path::new("/Applications/old.app");
     let new = Path::new("/Applications/new.app");
-    login::enable(&items, home(), Some(old)).expect("enable");
+    login::enable(&items, Rule::MacBundle, home(), Some(old)).expect("enable");
     assert_eq!(items.registrations(), 1);
     // The same path: left alone.
-    assert!(!login::refresh_on_start(&items, home(), Some(old)).expect("refresh"));
+    assert!(!login::refresh_on_start(&items, Rule::MacBundle, home(), Some(old)).expect("refresh"));
     assert_eq!(items.registrations(), 1);
     // A moved App: rewritten.
-    assert!(login::refresh_on_start(&items, home(), Some(new)).expect("refresh"));
+    assert!(login::refresh_on_start(&items, Rule::MacBundle, home(), Some(new)).expect("refresh"));
     assert_eq!(items.program().as_deref(), Some(new));
     // A build that may not write leaves the installed one's record as it is.
     let dev = Path::new("/Users/me/src/target/debug/chonkfs.app");
-    assert!(!login::refresh_on_start(&items, home(), Some(dev)).expect("refresh"));
+    assert!(!login::refresh_on_start(&items, Rule::MacBundle, home(), Some(dev)).expect("refresh"));
     assert_eq!(items.program().as_deref(), Some(new));
     // Toggle off: nothing is created by a refresh.
     login::disable(&items).expect("disable");
-    assert!(!login::refresh_on_start(&items, home(), Some(new)).expect("refresh"));
+    assert!(!login::refresh_on_start(&items, Rule::MacBundle, home(), Some(new)).expect("refresh"));
     assert_eq!(items.program(), None);
 }
 
@@ -115,8 +131,13 @@ fn a_record_that_cant_be_read_back_counts_as_on_and_is_rewritten() {
     items.set_unreadable();
     assert!(items.registered().is_err());
     let bundle = Path::new(BUNDLE);
-    assert_eq!(login::state(&items, home(), Some(bundle)), State::On);
-    assert!(login::refresh_on_start(&items, home(), Some(bundle)).expect("refresh"));
+    assert_eq!(
+        login::state(&items, Rule::MacBundle, home(), Some(bundle)),
+        State::On
+    );
+    assert!(
+        login::refresh_on_start(&items, Rule::MacBundle, home(), Some(bundle)).expect("refresh")
+    );
     assert_eq!(items.program().as_deref(), Some(bundle));
 }
 
@@ -135,7 +156,8 @@ fn the_os_words_of_a_failed_change_reach_the_caller() {
             Err("cannot remove /x".to_owned())
         }
     }
-    let err = login::enable(&Failing, home(), Some(Path::new(BUNDLE))).expect_err("fails");
+    let err = login::enable(&Failing, Rule::MacBundle, home(), Some(Path::new(BUNDLE)))
+        .expect_err("fails");
     assert_eq!(err.to_string(), "cannot write /x");
     let err = login::disable(&Failing).expect_err("fails");
     assert_eq!(err.to_string(), "cannot remove /x");
@@ -151,7 +173,7 @@ mod golden {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use chonkfs_app::login::{self, LoginItems, State};
+    use chonkfs_app::login::{self, LoginItems, Rule, State};
     use chonkfs_app::platform::services::LoginService;
 
     /// Set only by the parent test; the child does nothing without it.
@@ -287,14 +309,22 @@ mod golden {
         let bundle = bundle_in(&home);
         let service = LoginService;
         match stage.as_str() {
-            "write" => login::enable(&service, &home, Some(&bundle)).expect("enable"),
+            "write" => {
+                login::enable(&service, Rule::MacBundle, &home, Some(&bundle)).expect("enable")
+            }
             "read" => {
                 assert_eq!(service.registered().expect("read back"), Some(bundle));
             }
             "refresh" => {
                 assert!(service.registered().is_err(), "the garbage must not read");
-                assert_eq!(login::state(&service, &home, Some(&bundle)), State::On);
-                assert!(login::refresh_on_start(&service, &home, Some(&bundle)).expect("refresh"));
+                assert_eq!(
+                    login::state(&service, Rule::MacBundle, &home, Some(&bundle)),
+                    State::On
+                );
+                assert!(
+                    login::refresh_on_start(&service, Rule::MacBundle, &home, Some(&bundle))
+                        .expect("refresh")
+                );
             }
             "remove" => {
                 login::disable(&service).expect("disable");

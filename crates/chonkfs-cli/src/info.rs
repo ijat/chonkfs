@@ -23,7 +23,7 @@ use chonkfs_meta::Meta;
 use chonkfs_registry::entry::{self as registry, Entry, Liveness};
 use chonkfs_registry::status as file;
 
-use crate::check::{crashed, hex};
+use crate::check::{crashed, hex, versions_line};
 use crate::preflight::{self, Ended, Verdict};
 use crate::status::{contents_line, totals_line, unix};
 use crate::ui::Verbosity;
@@ -121,9 +121,8 @@ pub(crate) fn run_child(image: &Path) -> Result<u8> {
     crate::out!("uuid      {}", hex(&header.image_uuid));
     crate::out!("features  {}", header.features.describe());
     crate::out!(
-        "versions  created by {}, last written by {}",
-        header.creator_version,
-        header.writer_version
+        "{}",
+        versions_line(&header.creator_version, &header.writer_version)
     );
     let volume = Volume::open(Meta::open(Arc::new(store))?, VolumeOptions::default())?;
     let counted = volume.totals(&AtomicBool::new(false));
