@@ -1,0 +1,83 @@
+# lunepack configuration for chonkfs: the one file for every OS and for `lunepack publish`. It
+# holds public keys, the names of environment variables and where to find signers, never a key or
+# a value. Per-OS differences are `[install.<os>]` (entry and icon); the channel is chosen at pack
+# time (`lunepack pack --channel beta` for a release candidate), not here.
+#
+# There is NO `[root]` here on purpose: the root of trust is the owner's, made at the key ceremony
+# (packaging/README.md, "One-time setup"), and its public keys are added to this file by the owner.
+# Until then `scripts/release-pack.py check-root` refuses this file, so no release can be packed
+# with it. Test builds never use it as it stands: they use a work copy with a throwaway root, made
+# outside the repository, with `release-pack.py ... --local-test` (packaging/README.md).
+#
+# Used by scripts/package-macos.sh and scripts/package-windows.ps1 (the build inputs) and by
+# .github/workflows/publish-updates.yml (scripts/release-pack.py and `lunepack publish`):
+#   lunepack pack --config packaging/lunepack.toml ...
+app_id = "dev.izzat.chonkfs.app"
+
+# The release key is a GitHub secret (PKCS#8 PEM) of the release-pack, release-push and
+# release-refresh environments; the root key stays offline and is not named here.
+[signers.release]
+env = "LUNEPACK_RELEASE_KEY"
+
+# Where an installed copy looks. The channel written here is the default; a pack of a release
+# candidate (listed in the beta feed only) overrides it with `pack --channel beta`.
+[update]
+feed = "https://updates.izzat.dev/chonkfs/"
+channel = "stable"
+# Off explicitly: with a `[codesign.macos]` section lunepack would default to "enforce", which
+# refuses an update to an ad-hoc signed install (it has no publisher to compare). No Developer ID
+# or Authenticode certificate exists yet; turn this on when one does.
+publisher_check = "off"
+
+[install]
+entry = "chonkfs-app"
+name = "chonkfs"
+comment = "Mount compressed chonkfs images"
+terminal = false
+
+# The file type the Windows installer registers as an "Open with" entry (ProgID plus
+# OpenWithProgids; nothing is made the default). macOS declares it in the app's Info.plist
+# (apps/desktop/bundle.sh), so lunepack applies no file type there.
+[[install.file_types]]
+ext = "chonk"
+mime = "application/x-chonkfs-image"
+name = "chonkfs image"
+
+# An `[install] icon` is checked against the tree of every target, so the Windows icon (a 256 px
+# PNG, a file of the Windows tree) is set here, and macOS has none.
+[install.windows]
+entry = "chonkfs-app.exe"
+icon = "chonkfs.png"
+
+[install.macos]
+entry = "Contents/MacOS/chonkfs-app"
+
+# The icon of the update window's helper app (the app's own is Contents/Resources/AppIcon.icns).
+[macos]
+icon = "chonkfs.icns"
+
+# How `lunepack setup` signs the macOS installer app and the .dmg: ad hoc, no Developer ID and no
+# notarization. (The bundle itself is signed by scripts/package-macos.sh, inner code first.)
+[codesign.macos]
+sign = ["/usr/bin/codesign", "--force", "--sign", "-", "{path}"]
+verify = ["/usr/bin/codesign", "--verify", "--deep", "--strict", "{path}"]
+
+# Where and how `lunepack publish` ships releases (packaging/README.md). Names of environment
+# variables only. The public pair signs for the public bucket, the private pair for the state
+# bucket. push and drop set both pairs to the push token; refresh sets them to its two tokens.
+[publish]
+prefix = "chonkfs"
+store = "r2"
+account_id_env = "R2_ACCOUNT_ID"
+access_key_env = "R2_ACCESS_KEY_ID"
+secret_key_env = "R2_SECRET_ACCESS_KEY"
+private_access_key_env = "R2_PRIVATE_ACCESS_KEY_ID"
+private_secret_key_env = "R2_PRIVATE_SECRET_ACCESS_KEY"
+public_bucket = "izzat-updates"
+private_bucket = "izzat-updates-publisher"
+keep = 10
+deltas = 3
+feed_days = 90
+channels = ["stable", "beta"]
+prerelease_channels = ["beta"]
+require_targets = ["windows-x86_64", "macos-aarch64"]
