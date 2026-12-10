@@ -7,13 +7,13 @@
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Mutex;
 
 use tracing::Level;
 
 use crate::config::Paths;
+use crate::platform;
 
 /// The size over which the log is emptied at the next start (1 MiB).
 pub const MAX_BYTES: u64 = 1024 * 1024;
@@ -47,19 +47,18 @@ pub fn open(dir: &Path, file: &Path) -> Result<File, LogError> {
     };
     std::fs::create_dir_all(dir).map_err(err)?;
     let too_big = std::fs::metadata(file).is_ok_and(|m| m.len() > MAX_BYTES);
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .truncate(false)
-        .mode(FILE_MODE)
-        .open(file)
-        .and_then(|f| {
-            if too_big {
-                f.set_len(0)?;
-            }
-            Ok(f)
-        })
-        .map_err(err)
+    platform::with_mode(
+        OpenOptions::new().create(true).append(true).truncate(false),
+        FILE_MODE,
+    )
+    .open(file)
+    .and_then(|f| {
+        if too_big {
+            f.set_len(0)?;
+        }
+        Ok(f)
+    })
+    .map_err(err)
 }
 
 /// Sends `tracing` events at info and above to the log under `paths`. Call once.

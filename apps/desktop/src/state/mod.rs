@@ -3,7 +3,7 @@
 //!
 //! The App's own files live in one directory (mode 0700, files 0600: they list
 //! the user's image paths): [`images`] (the recent images and their choices),
-//! [`settings`] and [`lock`]. This module names them and holds the two file
+//! and [`settings`]. This module names them and holds the two file
 //! rules every one of them follows:
 //!
 //! - **Reading** never loses a file: one that isn't UTF-8, is over
@@ -14,13 +14,13 @@
 //!
 //! Nothing here reads the environment; callers hand in `home` and the time.
 
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use crate::platform;
+
 pub mod images;
-pub mod lock;
 pub mod settings;
 
 /// The largest state file the App reads (D22); a bigger one is set aside.
@@ -29,11 +29,21 @@ pub const MAX_BYTES: usize = 1024 * 1024;
 /// The mode of the App's files (D47).
 pub(crate) const FILE_MODE: u32 = 0o600;
 
+/// The state directory's mode (D47): it lists the user's image paths.
+const DIR_MODE: u32 = 0o700;
+
+/// `<home>/Library/Application Support`: the folder every App keeps its files
+/// in, and the one luneui's single-instance lock lives under.
+#[must_use]
+pub fn support_dir(home: &Path) -> PathBuf {
+    home.join("Library/Application Support")
+}
+
 /// `<home>/Library/Application Support/chonkfs/app`: the App's state
 /// directory, beside the CLI's registry.
 #[must_use]
 pub fn state_dir(home: &Path) -> PathBuf {
-    home.join("Library/Application Support/chonkfs/app")
+    support_dir(home).join("chonkfs/app")
 }
 
 /// The recent-images file.
@@ -48,10 +58,61 @@ pub fn settings_path(home: &Path) -> PathBuf {
     state_dir(home).join("settings")
 }
 
-/// The single-instance lock file.
-#[must_use]
-pub fn lock_path(home: &Path) -> PathBuf {
-    state_dir(home).join("lock")
+/// Why the state directory couldn't be prepared.
+#[derive(Debug, thiserror::Error)]
+#[error("can't prepare {path}: {source}")]
+pub struct PrepareError {
+    /// The directory.
+    pub path: String,
+    /// What failed.
+    #[source]
+    pub source: io::Error,
+}
+
+/// Creates the state directory `dir` (and its parents) with mode 0700, and
+/// makes it 0700 if it already exists with another mode. The App calls it once
+/// at start, after it has become the one running copy.
+///
+/// # Errors
+/// [`PrepareError`] when the directory can't be created or made private.
+pub fn prepare_dir(dir: &Path) -> Result<(), PrepareError> {
+    let err = |source| PrepareError {
+        path: dir.display().to_string(),
+        source,
+    };
+    platform::dir_builder(DIR_MODE)
+        .recursive(true)
+        .create(dir)
+        .map_err(err)?;
+    let meta = fs::metadata(dir).map_err(err)?;
+    if platform::mode_of(&meta) != DIR_MODE {
+        platform::set_mode(dir, DIR_MODE).map_err(err)?;
+    }
+    Ok(())
+}
+
+/// The mode a created Application Support folder gets: what the OS gives it.
+const SUPPORT_DIR_MODE: u32 = 0o755;
+
+/// Creates the Application Support folder `dir` (and its parents) when it is
+/// missing, and touches nothing else: the mode of one that exists is left as it
+/// is, and the App's own state directory isn't made.
+///
+/// luneui's single-instance service makes only its own folder inside it and
+/// fails when `dir` isn't there, as on a user whose `~/Library` is new. The
+/// App calls this before the service, so a second copy still writes nothing of
+/// its own.
+///
+/// # Errors
+/// [`PrepareError`] when the directory can't be created.
+pub fn ensure_support_dir(dir: &Path) -> Result<(), PrepareError> {
+    platform::dir_builder(SUPPORT_DIR_MODE)
+        .recursive(true)
+        .create(dir)
+        .map_err(|source| PrepareError {
+            path: dir.display().to_string(),
+            source,
+        })
 }
 
 /// Why a state file couldn't be written.
@@ -170,13 +231,10 @@ pub(crate) fn write_atomic(path: &Path, text: &str, mode: u32) -> Result<(), Wri
         Err(e) => return Err(io_err("remove", &tmp, e)),
     }
     let written = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
+        let mut file = platform::with_mode(OpenOptions::new().write(true).create_new(true), mode)
             .open(&tmp)
             .map_err(|e| io_err("write", &tmp, e))?;
-        file.set_permissions(Permissions::from_mode(mode))
+        file.set_permissions(platform::file_permissions(mode))
             .and_then(|()| file.write_all(text.as_bytes()))
             .and_then(|()| file.sync_all())
             .map_err(|e| io_err("write", &tmp, e))
@@ -218,6 +276,8 @@ pub(crate) fn absolute_path(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     #[test]
@@ -235,10 +295,53 @@ mod tests {
             settings_path(home),
             Path::new("/h/Library/Application Support/chonkfs/app/settings")
         );
-        assert_eq!(
-            lock_path(home),
-            Path::new("/h/Library/Application Support/chonkfs/app/lock")
-        );
+    }
+
+    fn mode(p: &Path) -> u32 {
+        fs::metadata(p).expect("metadata").permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn the_support_dir_is_made_with_its_parents_and_left_alone_after() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = support_dir(tmp.path());
+        ensure_support_dir(&dir).expect("ensure");
+        assert!(dir.is_dir());
+        assert!(!state_dir(tmp.path()).exists(), "the state dir isn't made");
+        // A mode the user chose stays, and a second call is not an error.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+        ensure_support_dir(&dir).expect("ensure again");
+        assert_eq!(mode(&dir), 0o700);
+    }
+
+    #[test]
+    fn the_state_directory_is_made_private_with_its_parents() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("a/b/app");
+        prepare_dir(&dir).expect("prepare");
+        assert_eq!(mode(&dir), 0o700);
+        // Again: nothing to do, and no error.
+        prepare_dir(&dir).expect("prepare again");
+        assert_eq!(mode(&dir), 0o700);
+    }
+
+    #[test]
+    fn an_existing_open_directory_is_made_private() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("app");
+        fs::create_dir(&dir).expect("mkdir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("chmod");
+        prepare_dir(&dir).expect("prepare");
+        assert_eq!(mode(&dir), 0o700);
+    }
+
+    #[test]
+    fn a_directory_that_cant_be_made_is_an_error_naming_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let blocker = tmp.path().join("file");
+        fs::write(&blocker, b"x").expect("write");
+        let err = prepare_dir(&blocker.join("app")).expect_err("must fail");
+        assert!(err.to_string().contains("file/app"), "{err}");
     }
 
     #[test]

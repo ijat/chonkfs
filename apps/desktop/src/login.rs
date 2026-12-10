@@ -1,48 +1,68 @@
-//! Start at login: the LaunchAgent the App writes (D24, D31).
+//! Start at login: the policy and the flow of the toggle (D24, D31).
 //!
-//! The toggle only writes or removes one file,
-//! `~/Library/LaunchAgents/dev.izzat.chonkfs.login.plist`, and never runs
-//! `launchctl`: the plist runs `/usr/bin/open -a <this bundle> --args --login`
-//! at the next login, so the App is an ordinary LaunchServices app and not a
-//! child of the launchd job (P-AGENT). macOS's own "Allow in the Background"
-//! switch can't be read without SMAppService, which the App doesn't use.
+//! Whether the App starts at login is one record the OS keeps (on macOS a
+//! LaunchAgent, `~/Library/LaunchAgents/dev.izzat.chonkfs.login.plist`, that
+//! runs `/usr/bin/open -a <this bundle> --args --login` at the next login, so
+//! the App is an ordinary LaunchServices app and not a child of the launchd
+//! job: P-AGENT). This module doesn't touch the record: [`LoginItems`] does,
+//! and its one real implementation is luneui's login item service
+//! (`platform::services::LoginService`, `AppId` [`LABEL`], so the file, label
+//! and bytes are what earlier versions of the App wrote). macOS's own "Allow in
+//! the Background" switch can't be read without SMAppService, which the App
+//! doesn't use.
 //!
-//! Only a bundle installed under `/Applications/` or `<home>/Applications/`
-//! may write the file (D31): a build in `target/` or a smoke copy never points
-//! the login item at itself. The bundle path comes from the caller (the
-//! running bundle, [`crate::appkit::bundle_path`]), never from argv or the
-//! environment, and is checked before it goes into the plist.
-//!
-//! Pure file work: reads and writes under the `home` it is given.
+//! What stays here is the App's policy and flow. Only a bundle installed under
+//! `/Applications/` or `<home>/Applications/` may register (D31): a build in
+//! `target/` or a smoke copy never points the login item at itself. The bundle
+//! path comes from the caller (the running bundle,
+//! [`crate::platform::bundle_path`]), never from argv or the environment, and
+//! is checked before the record is touched. No file work and no OS call:
+//! everything goes through the [`LoginItems`] it is given.
 
-use std::fs::{self, DirBuilder, File};
-use std::io::{self, Read};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
-use crate::state::{WriteError, write_atomic};
-
-/// The job's label.
+/// The job's label, and the `AppId` of the login item.
 pub const LABEL: &str = "dev.izzat.chonkfs.login";
 
-/// The App's bundle id, named in `AssociatedBundleIdentifiers` so macOS lists
-/// the login item under the App.
+/// The App's bundle id, which the login item's record names so macOS lists the
+/// login item under the App (luneui reads it from the bundle's Info.plist).
 pub const BUNDLE_ID: &str = "dev.izzat.chonkfs.app";
 
-/// The plist's file name in `~/Library/LaunchAgents`.
+/// The record's file name in `~/Library/LaunchAgents`: `<LABEL>.plist`.
 pub const FILE_NAME: &str = "dev.izzat.chonkfs.login.plist";
 
-/// The mode of the plist (D24, D47).
-const PLIST_MODE: u32 = 0o644;
-/// The mode of `~/Library/LaunchAgents` when this creates it.
-const DIR_MODE: u32 = 0o755;
-/// The most of the plist read back to find its bundle path.
-const READ_LIMIT: u64 = 64 * 1024;
+/// The record of "start at login", kept by the OS.
+///
+/// Errors are the words for the toggle's error line. Every call may touch the
+/// disk: never on the main thread.
+pub trait LoginItems: Send + Sync + fmt::Debug {
+    /// The program the record starts: `None` when there is no record, an error
+    /// when there is one that can't be read.
+    ///
+    /// # Errors
+    /// The reason the record can't be read.
+    fn registered(&self) -> Result<Option<PathBuf>, String>;
+
+    /// Registers `program` to start at login with the `--login` argument,
+    /// replacing any record.
+    ///
+    /// # Errors
+    /// The reason the record can't be written.
+    fn register(&self, program: &Path) -> Result<(), String>;
+
+    /// Removes the record; none there is fine.
+    ///
+    /// # Errors
+    /// The reason the record can't be removed.
+    fn unregister(&self) -> Result<(), String>;
+}
 
 /// Whether the App starts at login, as the Settings toggle shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
-    /// The login plist is there.
+    /// The login item is registered.
     On,
     /// It isn't.
     Off,
@@ -50,7 +70,7 @@ pub enum State {
     Unavailable(String),
 }
 
-/// Why a bundle path can't go into the plist.
+/// Why a bundle path can't be the login item.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
     /// The App isn't running from an application bundle (a bare cargo build).
@@ -65,7 +85,7 @@ pub enum Refusal {
     /// The path isn't UTF-8.
     #[error("the app's path {0:?} isn't UTF-8")]
     NotUtf8(PathBuf),
-    /// The path holds a control character or a character XML can't carry.
+    /// The path holds a control character or a character the record can't carry.
     #[error("the app's path {0:?} holds a control character")]
     ControlCharacter(PathBuf),
     /// The path has `.` or `..` parts, so where it points isn't what it says.
@@ -80,37 +100,14 @@ pub enum Refusal {
 }
 
 /// Why the login item couldn't be changed.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
     /// The bundle may not own the login item.
     #[error(transparent)]
     Refused(#[from] Refusal),
-    /// The plist couldn't be written.
-    #[error(transparent)]
-    Write(#[from] WriteError),
-    /// A file operation failed.
-    #[error("can't {what} {path}: {source}")]
-    Io {
-        /// The verb.
-        what: &'static str,
-        /// The path acted on.
-        path: String,
-        /// What failed.
-        #[source]
-        source: io::Error,
-    },
-}
-
-/// `<home>/Library/LaunchAgents`.
-#[must_use]
-pub fn agents_dir(home: &Path) -> PathBuf {
-    home.join("Library/LaunchAgents")
-}
-
-/// The login plist's path.
-#[must_use]
-pub fn plist_path(home: &Path) -> PathBuf {
-    agents_dir(home).join(FILE_NAME)
+    /// The OS refused to change the record; the words are its own.
+    #[error("{0}")]
+    Os(String),
 }
 
 /// Checks the form of a bundle path: absolute, normalized, UTF-8, ending in
@@ -154,162 +151,150 @@ pub fn check_may_write(home: &Path, bundle: Option<&Path>) -> Result<(), Refusal
     }
 }
 
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-fn unescape(text: &str) -> String {
-    text.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-}
-
-/// The plist for `bundle`: Apple's XML plist 1.0, the path escaped.
-///
-/// # Errors
-/// [`Refusal`] when the path is relative, isn't an `.app`, isn't UTF-8 or holds
-/// a control character (nothing is produced).
-pub fn encode(bundle: &Path) -> Result<String, Refusal> {
-    let path = escape(checked_text(bundle)?);
-    Ok(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-<plist version=\"1.0\">\n\
-<dict>\n\
-\t<key>Label</key>\n\
-\t<string>{LABEL}</string>\n\
-\t<key>ProgramArguments</key>\n\
-\t<array>\n\
-\t\t<string>/usr/bin/open</string>\n\
-\t\t<string>-a</string>\n\
-\t\t<string>{path}</string>\n\
-\t\t<string>--args</string>\n\
-\t\t<string>--login</string>\n\
-\t</array>\n\
-\t<key>RunAtLoad</key>\n\
-\t<true/>\n\
-\t<key>LimitLoadToSessionType</key>\n\
-\t<string>Aqua</string>\n\
-\t<key>ProcessType</key>\n\
-\t<string>Interactive</string>\n\
-\t<key>AssociatedBundleIdentifiers</key>\n\
-\t<array>\n\
-\t\t<string>{BUNDLE_ID}</string>\n\
-\t</array>\n\
-</dict>\n\
-</plist>\n"
-    ))
-}
-
-fn io_err(what: &'static str, path: &Path, source: io::Error) -> Error {
-    Error::Io {
-        what,
-        path: path.display().to_string(),
-        source,
-    }
-}
-
-/// Writes the login plist for `bundle`: creates `~/Library/LaunchAgents`
-/// (mode 0755) if missing, writes a temp file in it (0644) and renames it over
-/// the plist. Never runs `launchctl`: the job loads at the next login.
+/// Registers the login item for `bundle`. The record is replaced; nothing runs
+/// until the next login.
 ///
 /// # Errors
 /// [`Error::Refused`] when `bundle` may not own the login item (nothing is
-/// written), else the file error.
-pub fn enable(home: &Path, bundle: Option<&Path>) -> Result<(), Error> {
+/// written), else [`Error::Os`].
+pub fn enable(items: &dyn LoginItems, home: &Path, bundle: Option<&Path>) -> Result<(), Error> {
     check_may_write(home, bundle)?;
     let bundle = bundle.ok_or(Refusal::NoBundle)?;
-    let text = encode(bundle)?;
-    let dir = agents_dir(home);
-    if !dir.exists() {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(DIR_MODE)
-            .create(&dir)
-            .map_err(|e| io_err("create", &dir, e))?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(DIR_MODE))
-            .map_err(|e| io_err("create", &dir, e))?;
-    }
-    write_atomic(&plist_path(home), &text, PLIST_MODE)?;
-    Ok(())
+    items.register(bundle).map_err(Error::Os)
 }
 
-/// Removes the login plist; one that isn't there is fine. Any build may
-/// remove it.
+/// Removes the login item; one that isn't there is fine. Any build may remove
+/// it.
 ///
 /// # Errors
-/// [`Error::Io`] when the file is there and can't be removed.
-pub fn disable(home: &Path) -> Result<(), Error> {
-    let path = plist_path(home);
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(io_err("remove", &path, e)),
-    }
+/// [`Error::Os`] when the record is there and can't be removed.
+pub fn disable(items: &dyn LoginItems) -> Result<(), Error> {
+    items.unregister().map_err(Error::Os)
 }
 
 /// What the toggle shows: [`State::Unavailable`] (with the reason) when this
-/// bundle may not own the login item, else On when the plist exists and Off
-/// when it doesn't.
+/// bundle may not own the login item, else On when there is a record and Off
+/// when there isn't. A record that can't be read counts as On: it is there, and
+/// the label is the App's own.
 ///
-/// Stats a file: never on the main thread.
+/// May touch the disk: never on the main thread.
 #[must_use]
-pub fn state(home: &Path, bundle: Option<&Path>) -> State {
+pub fn state(items: &dyn LoginItems, home: &Path, bundle: Option<&Path>) -> State {
     if let Err(why) = check_may_write(home, bundle) {
         return State::Unavailable(why.to_string());
     }
-    if plist_path(home).symlink_metadata().is_ok() {
-        State::On
-    } else {
-        State::Off
+    match items.registered() {
+        Ok(None) => State::Off,
+        Ok(Some(_)) | Err(_) => State::On,
     }
 }
 
-/// The bundle path the plist at `path` opens, read back from the plist this
-/// module writes (the string after `-a`); `None` when it can't be told.
-fn named_bundle(path: &Path) -> Option<String> {
-    let mut text = String::new();
-    File::open(path)
-        .ok()?
-        .take(READ_LIMIT)
-        .read_to_string(&mut text)
-        .ok()?;
-    let after = text.split_once("<string>-a</string>")?.1;
-    let value = after
-        .trim_start()
-        .strip_prefix("<string>")?
-        .split_once("</string>")?
-        .0;
-    Some(unescape(value))
-}
-
-/// At App start, with the toggle on: when the plist names another bundle path
+/// At App start, with the toggle on: when the record names another bundle path
 /// (the App was moved) and this bundle may own the login item, rewrites it;
 /// otherwise leaves it. Returns whether it rewrote.
 ///
-/// A plist that can't be read back counts as naming another path: the label is
-/// the App's own.
+/// A record that can't be read back counts as naming another path: the label is
+/// the App's own. No record means the toggle is off: nothing is created.
 ///
 /// # Errors
-/// The write error when the rewrite fails.
-pub fn refresh_on_start(home: &Path, bundle: Option<&Path>) -> Result<bool, Error> {
+/// The error when the rewrite fails.
+pub fn refresh_on_start(
+    items: &dyn LoginItems,
+    home: &Path,
+    bundle: Option<&Path>,
+) -> Result<bool, Error> {
     if check_may_write(home, bundle).is_err() {
         return Ok(false);
     }
     let Some(bundle) = bundle else {
         return Ok(false);
     };
-    let path = plist_path(home);
-    if path.symlink_metadata().is_err() {
-        return Ok(false);
+    match items.registered() {
+        Ok(None) => return Ok(false),
+        Ok(Some(current)) if current == bundle => return Ok(false),
+        Ok(Some(_)) | Err(_) => {}
     }
-    if named_bundle(&path).as_deref() == bundle.to_str() {
-        return Ok(false);
-    }
-    enable(home, Some(bundle))?;
+    enable(items, home, Some(bundle))?;
     Ok(true)
+}
+
+/// A login item kept in memory, for tests and for builds with no login item
+/// service: what [`LoginItems`] promises, with nothing on disk.
+#[derive(Debug, Default)]
+pub struct MemoryItems {
+    memory: Mutex<Memory>,
+}
+
+#[derive(Debug, Default)]
+struct Memory {
+    program: Option<PathBuf>,
+    unreadable: bool,
+    registrations: usize,
+}
+
+impl MemoryItems {
+    /// An empty record.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Makes the record a program (as if registered earlier), without counting a registration.
+    pub fn set(&self, program: &Path) {
+        let mut memory = self.lock();
+        memory.program = Some(program.to_owned());
+        memory.unreadable = false;
+    }
+
+    /// Makes the record one that is there but can't be read back.
+    pub fn set_unreadable(&self) {
+        let mut memory = self.lock();
+        memory.program = None;
+        memory.unreadable = true;
+    }
+
+    /// The program the record starts, when it is readable.
+    #[must_use]
+    pub fn program(&self) -> Option<PathBuf> {
+        self.lock().program.clone()
+    }
+
+    /// How many times [`LoginItems::register`] has been called.
+    #[must_use]
+    pub fn registrations(&self) -> usize {
+        self.lock().registrations
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Memory> {
+        self.memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl LoginItems for MemoryItems {
+    fn registered(&self) -> Result<Option<PathBuf>, String> {
+        let memory = self.lock();
+        if memory.unreadable {
+            return Err("the record can't be read".to_owned());
+        }
+        Ok(memory.program.clone())
+    }
+
+    fn register(&self, program: &Path) -> Result<(), String> {
+        let mut memory = self.lock();
+        memory.registrations += 1;
+        memory.program = Some(program.to_owned());
+        memory.unreadable = false;
+        Ok(())
+    }
+
+    fn unregister(&self) -> Result<(), String> {
+        let mut memory = self.lock();
+        memory.program = None;
+        memory.unreadable = false;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -323,33 +308,13 @@ mod tests {
     }
 
     #[test]
-    fn the_plist_names_the_label_arguments_and_session() {
-        let text = encode(Path::new("/Applications/chonkfs.app")).expect("encode");
-        assert!(text.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\""));
-        for want in [
-            "<key>Label</key>\n\t<string>dev.izzat.chonkfs.login</string>",
-            "<string>/usr/bin/open</string>\n\t\t<string>-a</string>\n\t\t<string>/Applications/chonkfs.app</string>\n\t\t<string>--args</string>\n\t\t<string>--login</string>",
-            "<key>RunAtLoad</key>\n\t<true/>",
-            "<string>Aqua</string>",
-            "<string>Interactive</string>",
-            "<string>dev.izzat.chonkfs.app</string>",
-        ] {
-            assert!(text.contains(want), "missing {want:?} in\n{text}");
-        }
-        assert!(!text.contains("KeepAlive"));
+    fn the_file_name_is_the_label_and_plist() {
+        assert_eq!(FILE_NAME, format!("{LABEL}.plist"));
     }
 
     #[test]
-    fn the_path_is_escaped_and_read_back() {
-        let bundle = Path::new("/Applications/a&b<c>.app");
-        let text = encode(bundle).expect("encode");
-        assert!(text.contains("<string>/Applications/a&amp;b&lt;c&gt;.app</string>"));
-        assert_eq!(unescape(&escape("a&lt;b&amp;&gt;")), "a&lt;b&amp;&gt;");
-    }
-
-    #[test]
-    fn a_path_that_cant_go_into_the_plist_is_refused() {
-        let refused = |p: &str| encode(Path::new(p)).expect_err(p);
+    fn a_path_that_cant_be_registered_is_refused() {
+        let refused = |p: &str| check_may_write(home(), Some(Path::new(p))).expect_err(p);
         assert!(matches!(refused("a/b.app"), Refusal::NotAbsolute(_)));
         assert!(matches!(refused("/A/b"), Refusal::NotAnApp(_)));
         assert!(matches!(refused("/A/b.app/"), Refusal::NotAnApp(_)));
@@ -375,7 +340,10 @@ mod tests {
         ));
         use std::os::unix::ffi::OsStrExt;
         let bad = Path::new(std::ffi::OsStr::from_bytes(b"/A/\xff.app"));
-        assert!(matches!(encode(bad), Err(Refusal::NotUtf8(_))));
+        assert!(matches!(
+            check_may_write(home(), Some(bad)),
+            Err(Refusal::NotUtf8(_))
+        ));
     }
 
     #[test]
@@ -396,26 +364,10 @@ mod tests {
     }
 
     #[test]
-    fn the_plist_path_is_under_launch_agents() {
+    fn an_os_error_keeps_its_words() {
         assert_eq!(
-            plist_path(home()),
-            Path::new("/Users/me/Library/LaunchAgents/dev.izzat.chonkfs.login.plist")
+            Error::Os("cannot write /x".into()).to_string(),
+            "cannot write /x"
         );
-    }
-
-    #[test]
-    fn named_bundle_reads_back_what_encode_wrote() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let file = tmp.path().join("p.plist");
-        for p in [
-            "/Applications/a.app",
-            "/Applications/a&b<c>.app",
-            "/Applications/&amp;.app",
-        ] {
-            fs::write(&file, encode(Path::new(p)).expect("encode")).expect("write");
-            assert_eq!(named_bundle(&file).as_deref(), Some(p));
-        }
-        fs::write(&file, "junk").expect("write");
-        assert_eq!(named_bundle(&file), None);
     }
 }

@@ -24,31 +24,29 @@ tracing.workspace = true
 # test on every platform.
 [target.'cfg(target_os = "macos")'.dependencies]
 anyhow.workspace = true
-# luneui-rs v0.8.2 (tag v0.8.2), pinned by commit (D4 rev 1). `accesskit`
+# luneui-rs v0.8.3 (tag v0.8.3), pinned by commit (D4 rev 1). `accesskit`
 # lets VoiceOver read the surfaces (D45).
-lune-ui = { git = "https://github.com/lune-rs/luneui-rs", rev = "638703cb8d6dd0ffc6ef9c3069c32a21b725d63e", features = ["accesskit"] }
+lune-ui = { git = "https://github.com/lune-rs/luneui-rs", rev = "889d2af8822dac85e9fa8d666815f71f5de7e57c", features = ["accesskit"] }
 # The AppKit stack is pinned exactly: these are the versions every App probe ran on (D43).
 winit = "=0.30.13"
-# The AppKit glue (`src/appkit.rs`): Apple Events, the activation policy, open
-# panels and the bundle path. Only the features it uses.
+# The AppKit leftovers (`src/platform/macos.rs`): the activation policy, the
+# folder panel and the bundle path. Documents, the image panel, the single
+# instance and the login item come from luneui's services. Only the features
+# it uses.
 objc2 = "=0.6.5"
 block2 = "=0.6.2"
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "std",
     "block2",
-    "NSAppleEventDescriptor",
-    "NSAppleEventManager",
     "NSArray",
     "NSBundle",
-    "NSNotification",
-    "NSOperation",
+    "NSPathUtilities",
     "NSString",
     "NSURL",
 ] }
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
     "std",
     "block2",
-    "objc2-uniform-type-identifiers",
     "NSApplication",
     "NSOpenPanel",
     "NSPanel",
@@ -56,11 +54,6 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
     "NSRunningApplication",
     "NSSavePanel",
     "NSWindow",
-] }
-# The open panel's `.chonk` filter: a type from the filename extension (D41).
-objc2-uniform-type-identifiers = { version = "=0.3.2", default-features = false, features = [
-    "std",
-    "UTType",
 ] }
 wgpu = "30"
 pollster = "0.4"
@@ -71,6 +64,12 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
+
+# No libtest harness: luneui's services handler must be set on the main thread
+# (see tests/start.rs).
+[[test]]
+name = "start"
+harness = false
 
 [lints.rust]
 missing_docs = "warn"

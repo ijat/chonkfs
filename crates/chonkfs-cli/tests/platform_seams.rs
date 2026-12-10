@@ -49,6 +49,29 @@ const CFG_OS_WORDS: [&str; 3] = ["unix", "windows", "target_family"];
 /// the scan below can see them.
 const KNOWN_POSITIVES: [&str; 3] = ["target_os", "target_vendor", "cfg(windows)"];
 
+/// Text that marks an OS specific in the App's shared modules (`apps/desktop`):
+/// OS names, the OS-only std modules, the Win32 crate, and the toolkit's and
+/// the Objective-C bindings' OS layers. The App reaches the OS through its one
+/// `platform` module (plan M2 D1).
+const APP_FORBIDDEN: [&str; 8] = [
+    "target_os",
+    "target_vendor",
+    "std::os::unix",
+    "std::os::windows",
+    "windows_sys",
+    "winit::platform",
+    "objc2",
+    "block2",
+];
+
+/// What the App's crate roots (`lib.rs`, `main.rs`) may name: they choose which
+/// modules build and which `main` runs, so `cfg` OS words and the OS names in
+/// those `cfg`s are theirs. The API tokens are not.
+const APP_ROOT_ALLOWED: [&str; 2] = ["target_os", "target_vendor"];
+
+/// The patterns the App's platform files are known to contain somewhere.
+const APP_KNOWN_POSITIVES: [&str; 3] = ["objc2", "std::os::unix", "target_os"];
+
 fn workspace_crates() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -180,15 +203,65 @@ fn cfg_os_hits(text: &str) -> Vec<usize> {
     found
 }
 
-fn hits(source: &str) -> Vec<(usize, String)> {
+/// The production lines of `source` that name a `forbidden` text or, when
+/// `cfg_words` is set, a `cfg` OS word.
+fn scan(source: &str, forbidden: &[&str], cfg_words: bool) -> Vec<(usize, String)> {
     let production = production_lines(source);
     let text: Vec<&str> = production.iter().map(|(_, l)| *l).collect();
-    let cfg_lines = cfg_os_hits(&text.join("\n"));
+    let cfg_lines = if cfg_words {
+        cfg_os_hits(&text.join("\n"))
+    } else {
+        Vec::new()
+    };
     production
         .into_iter()
-        .filter(|(n, line)| cfg_lines.contains(n) || FORBIDDEN.iter().any(|p| line.contains(p)))
+        .filter(|(n, line)| cfg_lines.contains(n) || forbidden.iter().any(|p| line.contains(p)))
         .map(|(n, line)| (n, line.trim().to_owned()))
         .collect()
+}
+
+fn hits(source: &str) -> Vec<(usize, String)> {
+    scan(source, &FORBIDDEN, true)
+}
+
+/// [`hits`] for the App: a crate root only has to keep the API tokens out.
+fn app_hits(source: &str, root: bool) -> Vec<(usize, String)> {
+    if root {
+        let forbidden: Vec<&str> = APP_FORBIDDEN
+            .into_iter()
+            .filter(|p| !APP_ROOT_ALLOWED.contains(p))
+            .collect();
+        scan(source, &forbidden, false)
+    } else {
+        scan(source, &APP_FORBIDDEN, true)
+    }
+}
+
+/// The App's source files, split into platform files, crate roots and the rest.
+fn app_files() -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+    let src = workspace_crates()
+        .parent()
+        .unwrap()
+        .join("apps")
+        .join("desktop")
+        .join("src");
+    let mut platform = Vec::new();
+    let mut roots = Vec::new();
+    let mut other = Vec::new();
+    for path in rust_files(&src) {
+        if is_platform(&path) {
+            platform.push(path);
+        } else if path.parent() == Some(src.as_path())
+            && path
+                .file_name()
+                .is_some_and(|n| n == "lib.rs" || n == "main.rs")
+        {
+            roots.push(path);
+        } else {
+            other.push(path);
+        }
+    }
+    (platform, roots, other)
 }
 
 #[test]
@@ -303,4 +376,86 @@ fn the_crates_with_os_specifics_have_a_platform_module_with_a_windows_arm() {
              another system's"
         );
     }
+}
+
+#[test]
+fn the_app_scan_finds_what_it_looks_for() {
+    // Each token, in the form it takes in code, is found in a shared module.
+    for (line, token) in [
+        ("use std::os::unix::fs::PermissionsExt;", "std::os::unix"),
+        ("use std::os::windows::io::AsRawHandle;", "std::os::windows"),
+        ("use windows_sys::Win32::Foundation;", "windows_sys"),
+        (
+            "use winit::platform::macos::EventLoopBuilderExtMacOS;",
+            "winit::platform",
+        ),
+        ("use objc2_app_kit::NSApplication;", "objc2"),
+        ("use block2::RcBlock;", "block2"),
+        ("#[cfg(target_os = \"macos\")]", "target_os"),
+        ("#[cfg(target_vendor = \"apple\")]", "target_vendor"),
+    ] {
+        assert!(APP_FORBIDDEN.contains(&token), "{token} is not scanned for");
+        assert_eq!(app_hits(line, false).len(), 1, "{line} was not found");
+    }
+    assert_eq!(app_hits("#[cfg(unix)]", false).len(), 1);
+    assert_eq!(app_hits("#[cfg(not(windows))]", false).len(), 1);
+    // A crate root may carry the OS cfgs, not the API tokens.
+    for line in ["#[cfg(unix)]", "#[cfg(target_os = \"macos\")]"] {
+        assert!(
+            app_hits(line, true).is_empty(),
+            "{line} was found in a root"
+        );
+    }
+    for line in [
+        "use objc2::rc::Retained;",
+        "use std::os::unix::fs::MetadataExt;",
+    ] {
+        assert_eq!(
+            app_hits(line, true).len(),
+            1,
+            "{line} was not found in a root"
+        );
+    }
+    // The test module is not scanned.
+    assert!(
+        app_hits(
+            "fn a() {}\n#[cfg(test)]\nmod tests {\n    use std::os::unix::fs::MetadataExt;\n}\n",
+            false
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn only_the_apps_platform_module_knows_the_operating_system() {
+    let (platform, roots, other) = app_files();
+    assert!(
+        !roots.is_empty() && !other.is_empty(),
+        "found no App sources to scan"
+    );
+    // The scan must be able to see what the platform files hold.
+    let text: String = platform
+        .iter()
+        .map(|p| fs::read_to_string(p).unwrap())
+        .collect();
+    assert!(
+        APP_KNOWN_POSITIVES.iter().all(|p| text.contains(p)),
+        "the App's platform files don't name {APP_KNOWN_POSITIVES:?}, so the scan can't be trusted"
+    );
+    let root = workspace_crates().parent().unwrap().to_owned();
+    let mut problems = Vec::new();
+    for (files, is_root) in [(&roots, true), (&other, false)] {
+        for path in files {
+            let source = fs::read_to_string(path).unwrap();
+            for (line, text) in app_hits(&source, is_root) {
+                let rel = path.strip_prefix(&root).unwrap();
+                problems.push(format!("{}:{line}: {text}", rel.display()));
+            }
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "OS specifics outside the App's platform module (move them into `platform`):\n{}",
+        problems.join("\n")
+    );
 }

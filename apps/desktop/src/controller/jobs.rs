@@ -6,15 +6,14 @@
 //! answers doesn't stall the rest (D34).
 
 use std::collections::VecDeque;
-use std::fs::{self, DirBuilder};
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use chonkfs_registry::{EJECT_EXIT_BUSY, MOUNT_EXIT_UNCONFIRMED};
 
 use super::child::Exit;
 use crate::model::{Activity, EjectNote};
+use crate::platform;
 
 /// The mode of a mount directory the App creates in the default folder (D47).
 const MOUNT_DIR_MODE: u32 = 0o755;
@@ -227,9 +226,9 @@ pub(crate) fn eject_outcome(exit: &Exit) -> EjectOutcome {
 /// The words for the row: the default folder doesn't exist, or why `dir`
 /// couldn't be made.
 pub(crate) fn make_mount_dir(dir: &Path) -> Result<(), String> {
-    match DirBuilder::new().mode(MOUNT_DIR_MODE).create(dir) {
+    match platform::dir_builder(MOUNT_DIR_MODE).create(dir) {
         // Set again: the umask may have narrowed it.
-        Ok(()) => fs::set_permissions(dir, fs::Permissions::from_mode(MOUNT_DIR_MODE))
+        Ok(()) => platform::set_mode(dir, MOUNT_DIR_MODE)
             .map_err(|e| format!("can't create {}: {e}", dir.display())),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Err(format!(
@@ -242,6 +241,9 @@ pub(crate) fn make_mount_dir(dir: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use crate::controller::child::Said;
 

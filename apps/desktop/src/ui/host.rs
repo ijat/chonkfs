@@ -42,20 +42,19 @@ use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState};
-use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 use winit::window::{Window, WindowId};
 
 use super::menubar::{self, Action};
 use super::render::{BLUR_SATURATION, BLUR_SIGMA};
 use super::theme::{MATERIAL, THEME};
 use super::window::{self, Routing, Trigger};
-use super::{AppEvent, fonts, images, settings};
-use crate::appkit::{self, Choice, FolderPurpose};
+use super::{AppEvent, Choice, FolderPurpose, fonts, images, settings};
 use crate::config::{Launch, Paths};
 use crate::controller::{self, Command, Config, Controller, Limits};
 use crate::glyph::{self, GlyphForm, Ink};
 use crate::login;
 use crate::model::{Menu, Setup, Snapshot};
+use crate::platform;
 
 /// Why the host stopped with an error.
 #[derive(Debug, thiserror::Error)]
@@ -82,28 +81,42 @@ const GLASS_RADIUS: f64 = 9.0;
 /// The popover window's size before the surface sizes it.
 const INITIAL_SIZE: (f64, f64) = (340.0, 120.0);
 
-/// Runs the App until it quits.
+/// The event loop with every handler that must exist before the loop runs:
+/// the start-up order's first two steps. [`run`] takes it once the process has
+/// become the one running copy.
+pub struct Prepared {
+    event_loop: EventLoop<AppEvent>,
+}
+
+/// Builds the event loop and sets the services' and the status item's handlers.
+///
+/// This comes before `platform::services::single_instance` (luneui refuses it
+/// without the services handler) and before `run`: the launch's open request
+/// comes during the run.
 ///
 /// # Errors
-/// [`HostError`] when there is no session to run in or the status item or its
-/// window can't be made.
-pub fn run(launch: &Launch) -> Result<(), HostError> {
-    let mut builder = EventLoop::<AppEvent>::with_user_event();
-    builder
-        .with_activation_policy(ActivationPolicy::Accessory)
-        // The first window must not take the front from the user's app.
-        .with_activate_ignoring_other_apps(false)
-        .with_default_menu(true);
-    let event_loop = builder
-        .build()
-        .map_err(|e| HostError::EventLoop(e.to_string()))?;
-    // Before `run_app`: the launch's open-documents event comes during it.
-    appkit::install(event_loop.create_proxy());
+/// [`HostError`] when there is no session to run in or the services handler
+/// can't be set.
+pub fn prepare() -> Result<Prepared, HostError> {
+    let event_loop =
+        platform::event_loop::<AppEvent>().map_err(|e| HostError::EventLoop(e.to_string()))?;
+    platform::services::install(event_loop.create_proxy())
+        .map_err(|e| HostError::Setup(format!("the services handler: {e}")))?;
     // Only the first call takes effect, and it must come before the first `Tray::new`.
     let proxy = event_loop.create_proxy();
     set_event_handler(move |event| {
         let _ = proxy.send_event(AppEvent::Tray(event));
     });
+    Ok(Prepared { event_loop })
+}
+
+/// Runs the App until it quits.
+///
+/// # Errors
+/// [`HostError`] when there is no session to run in or the status item or its
+/// window can't be made.
+pub fn run(prepared: Prepared, launch: &Launch) -> Result<(), HostError> {
+    let Prepared { event_loop } = prepared;
     let proxy = event_loop.create_proxy();
     let controller = Controller::start(
         controller_config(launch)?,
@@ -174,7 +187,8 @@ fn controller_config(launch: &Launch) -> Result<Config, HostError> {
         cli,
         home: home.map(PathBuf::from).unwrap_or_default(),
         login: launch.login,
-        bundle: appkit::bundle_path(),
+        bundle: platform::bundle_path(),
+        login_items: Arc::new(platform::services::LoginService),
         trial_root: std::env::temp_dir(),
         limits: Limits::default(),
     })
@@ -334,7 +348,7 @@ impl App {
                 }
             }
         }
-        appkit::set_regular(true);
+        platform::set_regular(true);
         if let Some(main) = &mut r.main {
             main.show();
             tracing::info!("window shown");
@@ -349,7 +363,7 @@ impl App {
         if let Some(main) = self.running.as_mut().and_then(|r| r.main.as_mut()) {
             main.hide();
         }
-        appkit::set_regular(false);
+        platform::set_regular(false);
     }
 
     /// Asks for an open panel unless one is on screen. Returns whether it was shown.
@@ -360,8 +374,23 @@ impl App {
         }
         self.panel_open = true;
         // A panel opened from an accessory app can appear behind others.
-        appkit::set_regular(true);
-        appkit::choose(kind);
+        platform::set_regular(true);
+        let proxy = self.proxy.clone();
+        match kind {
+            Choice::Image => {
+                let shown = platform::services::choose_image(None, move |path| {
+                    let _ = proxy.send_event(AppEvent::Picked(kind, path));
+                });
+                if let Err(why) = shown {
+                    self.panel_open = false;
+                    tracing::warn!(?kind, %why, "the image panel could not be shown");
+                    return false;
+                }
+            }
+            Choice::Folder(_) => platform::choose_folder(move |path| {
+                let _ = proxy.send_event(AppEvent::Picked(kind, path));
+            }),
+        }
         true
     }
 
@@ -463,8 +492,8 @@ impl ApplicationHandler<AppEvent> for App {
             Ok(running) => {
                 // The launch's open-documents event, if any, came before this
                 // first `resumed`; its user event comes after.
-                let documents = appkit::launch_documents_seen();
-                appkit::launch_finished();
+                let documents = platform::services::opened_at_launch();
+                platform::services::launch_finished();
                 tracing::info!(login = self.login, documents, "running");
                 self.running = Some(running);
                 self.route(

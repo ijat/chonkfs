@@ -7,9 +7,8 @@
 //! the folder: the one way to learn that macFUSE's file-system extension is on.
 
 use std::collections::hash_map::RandomState;
-use std::fs::{self, DirBuilder};
+use std::fs;
 use std::hash::{BuildHasher, Hasher};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::Duration;
@@ -17,6 +16,7 @@ use std::time::Duration;
 use super::child::{self, Exit};
 use super::jobs::{EjectOutcome, MountOutcome, eject_outcome, mount_outcome};
 use crate::model::Setup;
+use crate::platform;
 
 /// The trial folder's mode: private, like the App's own files (D47).
 const TRIAL_DIR_MODE: u32 = 0o700;
@@ -71,7 +71,7 @@ impl Trial {
     /// child that didn't answer, to be reaped later.
     pub(crate) fn run(&self, abandon: &dyn Fn(Child)) -> Setup {
         let dir = self.root.join(format!("{TRIAL_PREFIX}{:016x}", random()));
-        if let Err(e) = DirBuilder::new().mode(TRIAL_DIR_MODE).create(&dir) {
+        if let Err(e) = platform::dir_builder(TRIAL_DIR_MODE).create(&dir) {
             return Setup::TrialFailed(format!("can't create {}: {e}", dir.display()));
         }
         let left = |line: String| {
@@ -88,7 +88,7 @@ impl Trial {
             Exit::NoAnswer => return no_answer(&dir),
             other => return left(failure_line(&other)),
         }
-        if let Err(e) = DirBuilder::new().mode(TRIAL_DIR_MODE).create(&mnt) {
+        if let Err(e) = platform::dir_builder(TRIAL_DIR_MODE).create(&mnt) {
             return left(format!("can't create {}: {e}", mnt.display()));
         }
         match mount_outcome(&self.child(&["mount"], &[&image, &mnt], self.mount, abandon)) {
