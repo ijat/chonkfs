@@ -201,6 +201,8 @@ mod tests {
         assert_eq!(p.log_file, p.logs_dir.join(LOG_FILE_NAME));
     }
 
+    // only-on: windows: HOME and any non-empty root are a Unix rule; the Windows twin is below
+    #[cfg(unix)]
     #[test]
     fn home_unset_or_empty_is_an_error() {
         assert_eq!(Paths::from_home(None), Err(ConfigError::HomeNotSet));

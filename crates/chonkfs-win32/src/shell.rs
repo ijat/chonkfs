@@ -24,10 +24,11 @@ const MAX_AUMID_UNITS: usize = 128;
 /// grows it.
 const FIRST_BUFFER: usize = 260;
 
-/// `HRESULT_FROM_WIN32(ERROR_NOT_FOUND)`: what the shell answers when the
-/// process has no explicit id.
+/// What the shell answers when the process has no explicit id: `E_FAIL`
+/// (read on Windows 11; `HRESULT_FROM_WIN32(ERROR_NOT_FOUND)` is accepted too,
+/// as the documentation leaves the code open).
 #[allow(clippy::cast_possible_wrap)]
-const NOT_SET: i32 = 0x8007_0490_u32 as i32;
+const NOT_SET: [i32; 2] = [0x8000_4005_u32 as i32, 0x8007_0490_u32 as i32];
 
 /// Whether `value` is an HRESULT that says success.
 fn succeeded(value: i32) -> bool {
@@ -87,7 +88,7 @@ pub fn app_user_model_id() -> io::Result<Option<String>> {
     let mut out: *mut u16 = std::ptr::null_mut();
     // SAFETY: `out` is a valid place for the callee to store an owned pointer.
     let hr = unsafe { GetCurrentProcessExplicitAppUserModelID(&raw mut out) };
-    if hr == NOT_SET {
+    if NOT_SET.contains(&hr) {
         return Ok(None);
     }
     if !succeeded(hr) {
