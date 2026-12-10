@@ -10,16 +10,16 @@
 //! Only a bundle installed under `/Applications/` or `<home>/Applications/`
 //! may write the file (D31): a build in `target/` or a smoke copy never points
 //! the login item at itself. The bundle path comes from the caller (the
-//! running bundle, [`crate::appkit::bundle_path`]), never from argv or the
+//! running bundle, [`crate::platform::bundle_path`]), never from argv or the
 //! environment, and is checked before it goes into the plist.
 //!
 //! Pure file work: reads and writes under the `home` it is given.
 
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use crate::platform;
 use crate::state::{WriteError, write_atomic};
 
 /// The job's label.
@@ -224,13 +224,11 @@ pub fn enable(home: &Path, bundle: Option<&Path>) -> Result<(), Error> {
     let text = encode(bundle)?;
     let dir = agents_dir(home);
     if !dir.exists() {
-        DirBuilder::new()
+        platform::dir_builder(DIR_MODE)
             .recursive(true)
-            .mode(DIR_MODE)
             .create(&dir)
             .map_err(|e| io_err("create", &dir, e))?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(DIR_MODE))
-            .map_err(|e| io_err("create", &dir, e))?;
+        platform::set_mode(&dir, DIR_MODE).map_err(|e| io_err("create", &dir, e))?;
     }
     write_atomic(&plist_path(home), &text, PLIST_MODE)?;
     Ok(())

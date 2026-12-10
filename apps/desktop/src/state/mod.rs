@@ -14,10 +14,11 @@
 //!
 //! Nothing here reads the environment; callers hand in `home` and the time.
 
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+
+use crate::platform;
 
 pub mod images;
 pub mod lock;
@@ -170,13 +171,10 @@ pub(crate) fn write_atomic(path: &Path, text: &str, mode: u32) -> Result<(), Wri
         Err(e) => return Err(io_err("remove", &tmp, e)),
     }
     let written = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
+        let mut file = platform::with_mode(OpenOptions::new().write(true).create_new(true), mode)
             .open(&tmp)
             .map_err(|e| io_err("write", &tmp, e))?;
-        file.set_permissions(Permissions::from_mode(mode))
+        file.set_permissions(platform::file_permissions(mode))
             .and_then(|()| file.write_all(text.as_bytes()))
             .and_then(|()| file.sync_all())
             .map_err(|e| io_err("write", &tmp, e))
@@ -218,6 +216,8 @@ pub(crate) fn absolute_path(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     #[test]

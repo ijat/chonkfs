@@ -29,7 +29,7 @@ anyhow.workspace = true
 lune-ui = { git = "https://github.com/lune-rs/luneui-rs", rev = "889d2af8822dac85e9fa8d666815f71f5de7e57c", features = ["accesskit"] }
 # The AppKit stack is pinned exactly: these are the versions every App probe ran on (D43).
 winit = "=0.30.13"
-# The AppKit glue (`src/appkit.rs`): Apple Events, the activation policy, open
+# The AppKit glue (`src/platform/macos.rs`): Apple Events, the activation policy, open
 # panels and the bundle path. Only the features it uses.
 objc2 = "=0.6.5"
 block2 = "=0.6.2"

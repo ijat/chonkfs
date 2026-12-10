@@ -13,7 +13,6 @@
 
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Read};
-use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -21,6 +20,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chonkfs_registry::PREFLIGHT_TIMEOUT_VAR;
+
+use crate::platform;
 
 /// Opens Finder windows and URLs (D42): a child, so a dead mount point can
 /// hang it but never the App.
@@ -189,7 +190,7 @@ pub(crate) fn run(mut cmd: Command, bound: Duration) -> Ran {
 }
 
 fn exit_of(status: ExitStatus, said: Said) -> Exit {
-    match (status.code(), status.signal()) {
+    match (status.code(), platform::exit_signal(&status)) {
         (Some(code), _) => Exit::Code { code, said },
         (None, Some(signal)) => Exit::Signal { signal, said },
         // Neither: not possible on Unix; read as a failure.

@@ -1,5 +1,5 @@
 //! The App's windows and status item: everything that links the toolkit and
-//! AppKit. macOS only; the pure modules around it build everywhere.
+//! AppKit (through `platform`). macOS only; the pure modules around it build everywhere.
 
 pub mod fixtures;
 pub mod fonts;
@@ -18,11 +18,28 @@ use std::sync::Arc;
 
 use lune_ui::tray::TrayEvent;
 
-use crate::appkit::Choice;
 use crate::model::Snapshot;
 
+/// What a panel picks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// One `.chonk` file, to mount.
+    Image,
+    /// One folder, for the purpose given.
+    Folder(FolderPurpose),
+}
+
+/// What a picked folder is for, so the answer goes back to the field that asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderPurpose {
+    /// An image's own mount location (the mount sheet).
+    Location,
+    /// The folder images without a location mount in (Settings).
+    DefaultFolder,
+}
+
 /// What the event loop is woken with from outside its own handler: the status
-/// item, the AppKit glue and the controller post these through the loop's
+/// item, the platform glue and the controller post these through the loop's
 /// proxy, so none of them ever re-enters the handler.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppEvent {

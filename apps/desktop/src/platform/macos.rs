@@ -1,8 +1,10 @@
-//! The AppKit glue: the one module of the crate allowed to hold `unsafe`.
+//! The macOS arm of `platform`: the AppKit glue, the one module of the crate
+//! allowed to hold `unsafe`.
 //!
-//! It covers what winit and the toolkit don't: the Apple Events a document
-//! open and a Dock reopen arrive as, the switch between accessory and regular
-//! activation policy, the open panels, and the path of the running bundle.
+//! It covers what winit and the toolkit don't: the event loop's macOS
+//! options, the Apple Events a document open and a Dock reopen arrive as, the
+//! switch between accessory and regular activation policy, the open panels,
+//! and the path of the running bundle.
 //!
 //! Everything here runs on the main thread, inside AppKit's own dispatch, and
 //! often while winit is already handling an event. winit panics when its
@@ -30,9 +32,11 @@ use objc2_foundation::{
     NSNotificationCenter, NSString,
 };
 use objc2_uniform_type_identifiers::UTType;
-use winit::event_loop::EventLoopProxy;
+use winit::error::EventLoopError;
+use winit::event_loop::{EventLoop, EventLoopProxy};
+use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 
-use crate::ui::AppEvent;
+use crate::ui::{AppEvent, Choice};
 
 /// A four-character code as the Apple Event Manager stores it: the four ASCII
 /// bytes read as one big-endian `u32`.
@@ -61,22 +65,20 @@ static LAUNCH_DOCUMENTS: AtomicBool = AtomicBool::new(false);
 /// An open panel is on screen; a second one is refused until it closes.
 static PANEL_OPEN: AtomicBool = AtomicBool::new(false);
 
-/// What a panel picks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Choice {
-    /// One `.chonk` file, to mount.
-    Image,
-    /// One folder, for the purpose given.
-    Folder(FolderPurpose),
-}
-
-/// What a picked folder is for, so the answer goes back to the field that asked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FolderPurpose {
-    /// An image's own mount location (the mount sheet).
-    Location,
-    /// The folder images without a location mount in (Settings).
-    DefaultFolder,
+/// The event loop with the App's macOS options: an accessory app until a
+/// window is shown, a first window that doesn't take the front from the
+/// user's app, and the default menu.
+///
+/// # Errors
+/// The loop could not be built: there is no window server session to run in.
+pub fn event_loop<T: 'static>() -> Result<EventLoop<T>, EventLoopError> {
+    let mut builder = EventLoop::<T>::with_user_event();
+    builder
+        .with_activation_policy(ActivationPolicy::Accessory)
+        // The first window must not take the front from the user's app.
+        .with_activate_ignoring_other_apps(false)
+        .with_default_menu(true);
+    builder.build()
 }
 
 /// Hands the glue the loop's proxy and arranges for the Apple Event handlers

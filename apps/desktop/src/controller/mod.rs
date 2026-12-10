@@ -21,8 +21,6 @@ mod setup;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::DirBuilder;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ChildCommand};
 use std::sync::Arc;
@@ -41,6 +39,7 @@ use self::setup::Trial;
 use crate::login;
 use crate::model::{self, Activity, Inputs, Live, Setup, Snapshot};
 use crate::mountpoint::{self, Target};
+use crate::platform;
 use crate::state;
 use crate::state::images::{ImageRecord, Images, Totals};
 use crate::state::settings::Settings;
@@ -1143,9 +1142,8 @@ impl State {
 
     fn ensure_state_dir(&self) -> bool {
         let dir = state::state_dir(&self.cfg.home);
-        match DirBuilder::new()
+        match platform::dir_builder(STATE_DIR_MODE)
             .recursive(true)
-            .mode(STATE_DIR_MODE)
             .create(&dir)
         {
             Ok(()) => true,

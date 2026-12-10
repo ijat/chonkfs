@@ -6,10 +6,11 @@
 //! held for the life of the process. The kernel drops it when the process ends,
 //! however it ends, so a crash leaves nothing to clean up.
 
-use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+
+use crate::platform;
 
 /// The state directory's mode (D47): it lists the user's image paths.
 const DIR_MODE: u32 = 0o700;
@@ -70,23 +71,20 @@ pub fn acquire(dir: &Path, file: &Path) -> Result<Acquired, LockError> {
         path: file.display().to_string(),
         source,
     };
-    DirBuilder::new()
+    platform::dir_builder(DIR_MODE)
         .recursive(true)
-        .mode(DIR_MODE)
         .create(dir)
         .map_err(dir_err)?;
     let meta = std::fs::metadata(dir).map_err(dir_err)?;
-    if meta.permissions().mode() & 0o777 != DIR_MODE {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(DIR_MODE))
-            .map_err(dir_err)?;
+    if platform::mode_of(&meta) != DIR_MODE {
+        platform::set_mode(dir, DIR_MODE).map_err(dir_err)?;
     }
-    let handle = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(FILE_MODE)
-        .open(file)
-        .map_err(file_err)?;
+    let handle = platform::with_mode(
+        OpenOptions::new().create(true).truncate(false).write(true),
+        FILE_MODE,
+    )
+    .open(file)
+    .map_err(file_err)?;
     match handle.try_lock() {
         Ok(()) => Ok(Acquired::Held(InstanceLock { _file: handle })),
         Err(TryLockError::WouldBlock) => Ok(Acquired::AlreadyRunning),
@@ -96,6 +94,8 @@ pub fn acquire(dir: &Path, file: &Path) -> Result<Acquired, LockError> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     fn mode(p: &Path) -> u32 {
