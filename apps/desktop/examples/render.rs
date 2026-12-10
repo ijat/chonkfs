@@ -285,7 +285,7 @@ mod pictures {
     }
 
     pub fn sheet(dir: &std::path::Path, look: Look) -> Result<()> {
-        for fixture in SheetFixture::ALL {
+        for fixture in SheetFixture::for_target(look.profile.target) {
             let view = window::view(
                 &fixture.snapshot(),
                 std::path::Path::new(HOME),

@@ -505,6 +505,13 @@ fn letters() -> Vec<Row> {
     rows
 }
 
+/// The drive letters named in `taken` as the bit set of letters in use.
+fn letters_set(taken: &str) -> u32 {
+    taken
+        .bytes()
+        .fold(0, |set, l| set | 1 << (l.to_ascii_uppercase() - b'A'))
+}
+
 fn twenty_five() -> Vec<Row> {
     let mut rows = vec![
         photos_in_window(),
@@ -624,6 +631,19 @@ pub enum SheetFixture {
     NoDefault,
     /// S7: S3 at the least window size.
     Narrow,
+    /// S8: a new image on drive letters, `Z:` chosen, the list closed.
+    LettersNew,
+    /// S9: S8 with the list open: seven free letters, so no scrolling.
+    LettersOpen,
+    /// S10: a known image whose saved letter `Y:` is taken: the note, `Z:`
+    /// picked for it.
+    LettersTaken,
+    /// S11: S8 after something else took `Z:`: the error, Mount disabled.
+    LettersBecameTaken,
+    /// S12: every letter taken: the control is disabled.
+    LettersNone,
+    /// S13: S8 with the list open and 22 free letters, so it scrolls.
+    LettersScroll,
 }
 
 impl SheetFixture {
@@ -638,10 +658,47 @@ impl SheetFixture {
         SheetFixture::Narrow,
     ];
 
+    /// The fixtures drawn where mount points are `target`: [`Self::ALL`], and on
+    /// drive letters the ones that only exist there.
+    #[must_use]
+    pub fn for_target(target: TargetKind) -> Vec<SheetFixture> {
+        let mut all = Self::ALL.to_vec();
+        if target == TargetKind::DriveLetters {
+            all.extend([
+                SheetFixture::LettersNew,
+                SheetFixture::LettersOpen,
+                SheetFixture::LettersTaken,
+                SheetFixture::LettersBecameTaken,
+                SheetFixture::LettersNone,
+                SheetFixture::LettersScroll,
+            ]);
+        }
+        all
+    }
+
+    /// The drive letters in use behind a letter fixture (a string of letters);
+    /// `None` for a folder fixture.
+    fn taken_letters(self) -> Option<&'static str> {
+        Some(match self {
+            SheetFixture::LettersNew | SheetFixture::LettersScroll => "CW",
+            SheetFixture::LettersOpen => "CDEFGHIJKLMNOPQRSTW",
+            SheetFixture::LettersTaken => "CWY",
+            SheetFixture::LettersBecameTaken => "CWZ",
+            SheetFixture::LettersNone => "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            _ => return None,
+        })
+    }
+
     /// A file-name-safe name.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
+            SheetFixture::LettersNew => "letters-new",
+            SheetFixture::LettersOpen => "letters-open",
+            SheetFixture::LettersTaken => "letters-taken",
+            SheetFixture::LettersBecameTaken => "letters-became-taken",
+            SheetFixture::LettersNone => "letters-none",
+            SheetFixture::LettersScroll => "letters-scroll",
             SheetFixture::New => "new",
             SheetFixture::InputError => "input-error",
             SheetFixture::Refused => "refused",
@@ -665,6 +722,9 @@ impl SheetFixture {
     /// mount gave its image when it has started one.
     #[must_use]
     pub fn snapshot(self) -> Snapshot {
+        if let Some(taken) = self.taken_letters() {
+            return self.letter_snapshot(taken);
+        }
         let mut rows = three();
         match self {
             SheetFixture::Refused | SheetFixture::Narrow => rows.push(sheet_row(
@@ -689,9 +749,58 @@ impl SheetFixture {
         s
     }
 
+    /// The snapshot behind a drive-letter sheet: W12's rows with the mounted
+    /// image on `W:`, no default folder, and `taken` as the letters in use.
+    /// (`Z:` and `Y:` stay free unless the state says otherwise.)
+    fn letter_snapshot(self, taken: &str) -> Snapshot {
+        let mut rows = letters();
+        if let RowState::Mounted { at, .. } = &mut rows[0].state {
+            *at = PathBuf::from("W:\\");
+        }
+        rows[0].location = Some(PathBuf::from("W:\\"));
+        let mut s = snapshot(rows, Vec::new());
+        s.letters_in_use = letters_set(taken);
+        s
+    }
+
+    /// The sheet of a drive-letter fixture; `None` for the others.
+    fn letter_sheet(self) -> Option<Sheet> {
+        let taken = self.taken_letters()?;
+        // The sheet starts from what was in use when it opened; "became
+        // taken" is the snapshot's set, which already holds `Z:`.
+        let opened_with = match self {
+            SheetFixture::LettersBecameTaken => "CW",
+            _ => taken,
+        };
+        let ctx = Context {
+            home: Path::new(HOME),
+            default_folder: None,
+            target: TargetKind::DriveLetters,
+            letters_in_use: letters_set(opened_with),
+        };
+        let mut sheet = match self {
+            SheetFixture::LettersTaken => Sheet::letter_taken(
+                PathBuf::from("/Users/me/images/Old laptop backup.chonk"),
+                'Y',
+                false,
+                false,
+                &ctx,
+            ),
+            _ => Sheet::mount(PathBuf::from("/Users/me/Downloads/Photos 2024.chonk"), &ctx),
+        };
+        sheet.letter_open = matches!(
+            self,
+            SheetFixture::LettersOpen | SheetFixture::LettersScroll
+        );
+        Some(sheet)
+    }
+
     /// The open sheet.
     #[must_use]
     pub fn sheet(self) -> Sheet {
+        if let Some(sheet) = self.letter_sheet() {
+            return sheet;
+        }
         let snapshot = self.snapshot();
         let ctx = Context {
             home: Path::new(HOME),
@@ -714,6 +823,12 @@ impl SheetFixture {
                 false,
                 &ctx,
             ),
+            SheetFixture::LettersNew
+            | SheetFixture::LettersOpen
+            | SheetFixture::LettersTaken
+            | SheetFixture::LettersBecameTaken
+            | SheetFixture::LettersNone
+            | SheetFixture::LettersScroll => unreachable!("answered by letter_sheet"),
             SheetFixture::NoDefault => Sheet::mount(
                 PathBuf::from(
                     "/Users/me/Documents/Projects/Clients/2019/Archive/Scans/Family archive \u{2013} scanned letters and photographs 1962\u{2013}1998.chonk",

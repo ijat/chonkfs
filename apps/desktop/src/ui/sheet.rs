@@ -15,6 +15,7 @@ use lune_ui::text::Spec;
 use lune_ui::ui::Ui;
 use lune_ui::widgets::button::{ButtonKind, ButtonOptions, button_width_with};
 use lune_ui::widgets::dialog::{Cancel, Dialog, DialogGlass, DialogOptions, DialogWidth};
+use lune_ui::widgets::dropdown::DropdownOptions;
 use lune_ui::widgets::field::FieldOptions;
 use lune_ui::widgets::form_field::{self, FormField};
 
@@ -51,6 +52,8 @@ const START_TITLE: &str = "Mount at start";
 const START_NOTE: &str = "Mount this image when chonkfs starts, also at login.";
 /// The Choose… button.
 const CHOOSE: &str = "Choose\u{2026}";
+/// How many letters the list shows before it scrolls.
+const LETTER_ROWS: usize = 8;
 /// The hint under the letter control while there is nothing to complain about.
 const LETTER_HINT: &str = "Pick a free drive letter.";
 /// Under the letter control when no letter is free.
@@ -155,6 +158,9 @@ pub struct Sheet {
     /// On drive letters: the saved letter that was taken, and the letter
     /// chonkfs picked instead.
     moved: Option<(char, char)>,
+    /// On drive letters: the list of free letters is showing under the
+    /// control. The drawing keeps it; a fixture may open it.
+    pub letter_open: bool,
 }
 
 /// What a frame of the sheet reports.
@@ -214,6 +220,7 @@ impl Sheet {
             picked: false,
             own_letter: None,
             moved: None,
+            letter_open: false,
         }
     }
 
@@ -663,74 +670,172 @@ pub fn placeholder<H: Copy + PartialEq>(
     format!("\u{2026}{SUFFIX}")
 }
 
-/// The body: the field with Choose…, the note, the Mount at start line.
-/// Returns whether Enter was pressed in the field.
-fn body(ui: &mut Ui<'_>, sheet: &mut Sheet, at: Rect, asks: &mut Vec<Action>) -> bool {
-    let t = *ui.theme();
-    let (note, is_error) = sheet.note();
-    let choose_w = button_width_with(ui.painter(), CHOOSE, &CHOOSE_OPTIONS);
-    let control_w = at.w - GAP - choose_w;
-    let mut entered = false;
-    let mut edited = false;
-    let mut focus = std::mem::take(&mut sheet.focus_field);
+/// The rows of the list under the letter control and the index of the one
+/// selected: the free letters, plus the chosen letter as a row that can't be
+/// picked when something else took it while the sheet was open (the control
+/// still shows it, D5'). Nothing is selected when no letter is chosen.
+fn letter_rows(sheet: &Sheet) -> (Vec<(char, bool)>, usize) {
+    let mut rows: Vec<(char, bool)> = sheet
+        .letter_options()
+        .into_iter()
+        .map(|l| (l, true))
+        .collect();
+    let Some(chosen) = sheet.chosen_letter() else {
+        return (rows, 0);
+    };
+    if !rows.iter().any(|(l, _)| *l == chosen) {
+        // The list's own order: `Z:` down to `D:`, then `B:` and `A:`.
+        let order = mountpoint::free_letters(0);
+        let rank = |l: char| order.iter().position(|o| *o == l).unwrap_or(usize::MAX);
+        let at = rows
+            .iter()
+            .position(|(l, _)| rank(*l) > rank(chosen))
+            .unwrap_or(rows.len());
+        rows.insert(at, (chosen, false));
+    }
+    let selected = rows.iter().position(|(l, _)| *l == chosen).unwrap_or(0);
+    (rows, selected)
+}
 
-    // The placeholder says where the default puts the image; it loses its
-    // middle before it is cut.
-    let placeholder = placeholder(
-        ui.painter(),
-        style(t.font_base, 20.0, t.fg_tertiary),
-        &sheet.default_path,
-        (control_w - 2.0 * FIELD_INSET).max(0.0),
-    );
-
-    let hint = (!is_error).then_some(note.as_str());
-    let error = is_error.then_some(note.as_str());
+/// The location row on drive letters (D4'): a combo showing the chosen letter
+/// over the list of the free ones. Returns the row's height.
+fn letter_row(
+    ui: &mut Ui<'_>,
+    sheet: &mut Sheet,
+    at: Rect,
+    note: (&str, bool),
+    focus: &mut bool,
+) -> f32 {
+    let none_free = sheet.chosen_letter().is_none();
+    let value = sheet
+        .chosen_letter()
+        .map_or_else(|| NO_LETTER_VALUE.to_owned(), |l| format!("{l}:"));
+    // A sheet whose mount is running, or with nothing to choose, has no list.
+    let mut open = sheet.letter_open && !none_free && !sheet.is_submitted();
+    let mut anchor = None;
+    let (note, is_error) = note;
     let field_h = ui.form_field(
         "location",
         at,
         &FormField {
             label: LABEL,
-            hint,
-            error,
+            hint: (!is_error).then_some(note),
+            error: is_error.then_some(note),
             inline: false,
-            control_size: (control_w, FIELD_HEIGHT),
+            control_size: (at.w, FIELD_HEIGHT),
         },
         |ui, rect| {
-            let resp = ui.text_field_with(
-                "location-text",
-                rect,
-                &mut sheet.location,
-                &FieldOptions {
-                    placeholder: &placeholder,
-                    error: is_error,
-                    label: Some(LABEL),
-                    ..FieldOptions::default()
-                },
-            );
-            entered = resp.submitted;
-            edited = resp.response.changed;
-            if focus {
-                ui.request_focus(resp.response.id);
-                focus = false;
+            let combo = ui.with_enabled(!none_free, |ui| {
+                ui.combo("location-letter", rect, &value, &mut open, LABEL)
+            });
+            if std::mem::take(focus) {
+                ui.request_focus(combo.id);
             }
-            resp.response.id
+            anchor = Some((combo.rect, combo.id));
+            combo.id
         },
     );
-    if edited {
-        sheet.edited();
+    if open && let Some((rect, id)) = anchor {
+        let (rows, selected) = letter_rows(sheet);
+        let options: Vec<(String, bool)> = rows
+            .iter()
+            .map(|(letter, free)| (format!("{letter}:"), *free))
+            .collect();
+        let answer = ui.dropdown_with(
+            "location-letters",
+            rect,
+            id,
+            &options,
+            selected,
+            &DropdownOptions {
+                max_rows: Some(LETTER_ROWS),
+            },
+        );
+        if let Some(picked) = answer.picked {
+            sheet.choose_letter(rows[picked].0);
+            open = false;
+        } else if answer.dismissed {
+            open = false;
+        }
     }
-    let choose = Rect::new(
-        at.x + at.w - choose_w,
-        at.y + form_field::LABEL_LINE + form_field::GAP,
-        choose_w,
-        FIELD_HEIGHT,
-    );
-    if ui
-        .button_with("choose", choose, CHOOSE, &CHOOSE_OPTIONS)
-        .clicked
-    {
-        asks.push(Action::ChooseLocation);
-    }
+    sheet.letter_open = open;
+    field_h
+}
+
+/// The body: the field with Choose…, the note, the Mount at start line.
+/// Returns whether Enter was pressed in the field.
+fn body(ui: &mut Ui<'_>, sheet: &mut Sheet, at: Rect, asks: &mut Vec<Action>) -> bool {
+    let t = *ui.theme();
+    let (note, is_error) = sheet.note();
+    let mut entered = false;
+    let mut focus = std::mem::take(&mut sheet.focus_field);
+
+    let field_h = if sheet.on_letters() {
+        letter_row(ui, sheet, at, (&note, is_error), &mut focus)
+    } else {
+        let choose_w = button_width_with(ui.painter(), CHOOSE, &CHOOSE_OPTIONS);
+        let control_w = at.w - GAP - choose_w;
+        let mut edited = false;
+
+        // The placeholder says where the default puts the image; it loses its
+        // middle before it is cut.
+        let placeholder = placeholder(
+            ui.painter(),
+            style(t.font_base, 20.0, t.fg_tertiary),
+            &sheet.default_path,
+            (control_w - 2.0 * FIELD_INSET).max(0.0),
+        );
+
+        let hint = (!is_error).then_some(note.as_str());
+        let error = is_error.then_some(note.as_str());
+        let field_h = ui.form_field(
+            "location",
+            at,
+            &FormField {
+                label: LABEL,
+                hint,
+                error,
+                inline: false,
+                control_size: (control_w, FIELD_HEIGHT),
+            },
+            |ui, rect| {
+                let resp = ui.text_field_with(
+                    "location-text",
+                    rect,
+                    &mut sheet.location,
+                    &FieldOptions {
+                        placeholder: &placeholder,
+                        error: is_error,
+                        label: Some(LABEL),
+                        ..FieldOptions::default()
+                    },
+                );
+                entered = resp.submitted;
+                edited = resp.response.changed;
+                if focus {
+                    ui.request_focus(resp.response.id);
+                    focus = false;
+                }
+                resp.response.id
+            },
+        );
+        if edited {
+            sheet.edited();
+        }
+        let choose = Rect::new(
+            at.x + at.w - choose_w,
+            at.y + form_field::LABEL_LINE + form_field::GAP,
+            choose_w,
+            FIELD_HEIGHT,
+        );
+        if ui
+            .button_with("choose", choose, CHOOSE, &CHOOSE_OPTIONS)
+            .clicked
+        {
+            asks.push(Action::ChooseLocation);
+        }
+        field_h
+    };
 
     // Mount at start: the words at the left, the toggle at the right.
     let y = at.y + field_h + START_GAP;
@@ -1382,6 +1487,282 @@ mod tests {
         assert_eq!(
             r.sheet.note().0,
             "Didn't mount: mount point /Users/me/chonk/Music is not empty"
+        );
+    }
+
+    // ---- the drawn drop-down (drive letters) -------------------------------------------
+
+    use lune_ui::access::Action as Access;
+
+    fn combo(nodes: &[Node]) -> &Node {
+        let all: Vec<&Node> = nodes.iter().filter(|n| n.role == Role::ComboBox).collect();
+        assert_eq!(all.len(), 1, "exactly one combo: {all:?}");
+        all[0]
+    }
+
+    fn items(nodes: &[Node]) -> Vec<&Node> {
+        nodes.iter().filter(|n| n.role == Role::ListItem).collect()
+    }
+
+    fn press(r: &mut Rig, key: NamedKey, ms: u64) -> Outcome {
+        r.h.input.key_down(Key::Named(key), None);
+        r.frame(ms).0
+    }
+
+    #[test]
+    fn closed_the_letter_row_is_one_combo_with_the_chosen_letter_and_no_choose_button() {
+        let mut r = Rig::new(letter_sheet("C"));
+        let nodes = r.settle();
+        let c = combo(&nodes);
+        assert_eq!(c.name, LABEL);
+        assert_eq!(c.value, Some(lune_ui::access::Value::Text("Z:".into())));
+        assert!(c.states.contains(State::Focusable) && !c.states.contains(State::Expanded));
+        assert!(!c.states.contains(State::Disabled));
+        assert!(c.actions.contains(Access::Expand) && c.actions.contains(Access::Default));
+        assert!(items(&nodes).is_empty(), "the list is closed");
+        assert!(
+            !nodes.iter().any(|n| n.name == CHOOSE),
+            "no Choose\u{2026} button on letters"
+        );
+        assert!(
+            !nodes.iter().any(|n| n.role == Role::TextInput),
+            "no text field either"
+        );
+        // Mount, Cancel and the toggle are there as before.
+        assert!(!disabled(&nodes, Role::Button, "Mount"));
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.role == Role::Switch && n.name == START_TITLE)
+        );
+    }
+
+    #[test]
+    fn a_click_opens_the_list_of_free_letters_with_the_chosen_one_selected() {
+        let mut r = Rig::new(letter_sheet("CY"));
+        r.click(Role::ComboBox, LABEL);
+        assert!(r.sheet.letter_open);
+        let nodes = r.settle();
+        assert!(combo(&nodes).states.contains(State::Expanded));
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.role == Role::List && n.name == LABEL),
+            "a list named for the combo"
+        );
+        let rows = items(&nodes);
+        let names: Vec<&str> = rows.iter().map(|n| n.name.as_str()).collect();
+        let free: Vec<String> = r
+            .sheet
+            .letter_options()
+            .iter()
+            .map(|l| format!("{l}:"))
+            .collect();
+        assert_eq!(names, free.iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(
+            !names.contains(&"Y:") && !names.contains(&"C:"),
+            "taken ones aren't offered"
+        );
+        assert_eq!(names.first(), Some(&"Z:"));
+        let selected: Vec<&str> = rows
+            .iter()
+            .filter(|n| n.states.contains(State::Selected))
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(selected, ["Z:"]);
+    }
+
+    #[test]
+    fn picking_a_row_chooses_that_letter_closes_the_list_and_mount_sends_it() {
+        let mut r = Rig::new(letter_sheet("C"));
+        r.click(Role::ComboBox, LABEL);
+        r.click(Role::ListItem, "W:");
+        assert_eq!(r.sheet.chosen_letter(), Some('W'));
+        assert!(!r.sheet.letter_open, "closed by the pick");
+        let nodes = r.settle();
+        assert_eq!(
+            combo(&nodes).value,
+            Some(lune_ui::access::Value::Text("W:".into()))
+        );
+        assert!(items(&nodes).is_empty());
+        let out = r.click(Role::Button, "Mount");
+        assert_eq!(location_sent(&out), Some(PathBuf::from("W:\\")));
+    }
+
+    #[test]
+    fn the_keyboard_opens_the_list_and_down_then_enter_picks_the_next_free_letter() {
+        let mut r = Rig::new(letter_sheet("CY"));
+        r.settle();
+        // The combo has the focus when the sheet opens; Enter opens it and
+        // does not confirm the sheet.
+        let out = press(&mut r, NamedKey::Enter, 900);
+        assert!(out.actions.is_empty() && !out.close, "{out:?}");
+        assert!(r.sheet.letter_open, "Enter opened the list");
+        assert!(!r.sheet.is_submitted());
+        r.h.input.key_up(Key::Named(NamedKey::Enter));
+        r.frame(950);
+        // Down moves the highlight from Z: to X: (Y: is taken); Enter picks it.
+        press(&mut r, NamedKey::ArrowDown, 1000);
+        r.h.input.key_up(Key::Named(NamedKey::ArrowDown));
+        r.frame(1050);
+        let out = press(&mut r, NamedKey::Enter, 1100);
+        assert!(
+            out.actions.is_empty() && !out.close,
+            "the pick isn't a confirm: {out:?}"
+        );
+        assert_eq!(r.sheet.chosen_letter(), Some('X'));
+        assert!(!r.sheet.letter_open && !r.sheet.is_submitted());
+    }
+
+    #[test]
+    fn space_and_down_open_the_list_too() {
+        for key in [NamedKey::Space, NamedKey::ArrowDown] {
+            let mut r = Rig::new(letter_sheet("C"));
+            r.settle();
+            let out = press(&mut r, key, 900);
+            assert!(out.actions.is_empty() && !out.close, "{key:?}: {out:?}");
+            assert!(r.sheet.letter_open, "{key:?} opened the list");
+        }
+    }
+
+    #[test]
+    fn escape_closes_the_list_without_a_change_and_does_not_cancel_the_sheet() {
+        let mut r = Rig::new(letter_sheet("C"));
+        r.click(Role::ComboBox, LABEL);
+        r.settle();
+        assert!(r.sheet.letter_open);
+        let out = press(&mut r, NamedKey::Escape, 1500);
+        assert!(
+            !out.close && out.actions.is_empty(),
+            "the dialog stayed: {out:?}"
+        );
+        r.h.input.key_up(Key::Named(NamedKey::Escape));
+        r.frame(1550);
+        assert!(!r.sheet.letter_open, "the list closed");
+        assert_eq!(r.sheet.chosen_letter(), Some('Z'), "no change");
+        assert!(!r.closed);
+        // A second Escape, with the list closed, cancels the sheet as before.
+        let out = press(&mut r, NamedKey::Escape, 1600);
+        assert!(
+            out.close || r.closed,
+            "Escape on the closed sheet cancels it"
+        );
+    }
+
+    #[test]
+    fn a_press_outside_the_list_closes_it_without_a_change() {
+        let mut r = Rig::new(letter_sheet("C"));
+        r.click(Role::ComboBox, LABEL);
+        r.settle();
+        r.h.input.pointer_to(5.0, 5.0);
+        r.frame(2000);
+        r.h.input.click(PointerButton::Primary);
+        r.frame(2100);
+        r.frame(2200);
+        assert!(!r.sheet.letter_open);
+        assert_eq!(r.sheet.chosen_letter(), Some('Z'));
+    }
+
+    #[test]
+    fn with_no_free_letter_the_combo_is_disabled_and_shows_its_words_and_cannot_open() {
+        let mut r = Rig::new(letter_sheet("DEFGHIJKLMNOPQRSTUVWXYZ"));
+        let nodes = r.settle();
+        let c = combo(&nodes);
+        assert!(c.states.contains(State::Disabled));
+        assert_eq!(
+            c.value,
+            Some(lune_ui::access::Value::Text(NO_LETTER_VALUE.into()))
+        );
+        assert!(disabled(&nodes, Role::Button, "Mount"));
+        r.sheet.letter_open = true;
+        let nodes = r.settle();
+        assert!(
+            items(&nodes).is_empty() && !r.sheet.letter_open,
+            "nothing to open"
+        );
+        let out = press(&mut r, NamedKey::Enter, 2000);
+        assert!(out.actions.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn a_chosen_letter_that_became_taken_shows_in_the_combo_with_its_error_and_a_row_that_cannot_be_picked()
+     {
+        let mut r = Rig::new(letter_sheet("C"));
+        r.sheet.set_letters_in_use(letters("CZ"));
+        let nodes = r.settle();
+        assert_eq!(
+            combo(&nodes).value,
+            Some(lune_ui::access::Value::Text("Z:".into()))
+        );
+        assert!(disabled(&nodes, Role::Button, "Mount"));
+        assert_eq!(r.sheet.note(), ("Z: is in use now.".to_owned(), true));
+        r.sheet.letter_open = true;
+        let nodes = r.settle();
+        let rows = items(&nodes);
+        let z = rows
+            .iter()
+            .find(|n| n.name == "Z:")
+            .expect("the chosen row");
+        assert!(z.states.contains(State::Disabled) && z.states.contains(State::Selected));
+        assert_eq!(
+            rows.first().map(|n| n.name.as_str()),
+            Some("Z:"),
+            "in its place"
+        );
+        assert!(
+            rows.iter()
+                .filter(|n| n.name != "Z:")
+                .all(|n| !n.states.contains(State::Disabled))
+        );
+    }
+
+    #[test]
+    fn the_folder_sheet_is_unchanged_it_has_a_text_field_and_choose_and_no_combo() {
+        let mut r = Rig::new(new_sheet());
+        let nodes = r.settle();
+        assert!(!nodes.iter().any(|n| n.role == Role::ComboBox));
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.role == Role::Button && n.name == CHOOSE)
+        );
+    }
+
+    #[test]
+    fn the_letter_fixtures_are_the_states_they_are_named_for() {
+        use SheetFixture as F;
+        let sheet = |f: F| {
+            let mut s = f.sheet();
+            s.set_letters_in_use(f.snapshot().letters_in_use);
+            s
+        };
+        assert_eq!(sheet(F::LettersNew).chosen_letter(), Some('Z'));
+        assert!(!sheet(F::LettersNew).letter_open);
+        let open = sheet(F::LettersOpen);
+        assert!(
+            open.letter_open && open.letter_options().len() <= 8,
+            "{:?}",
+            open.letter_options()
+        );
+        let scroll = sheet(F::LettersScroll);
+        assert!(scroll.letter_open && scroll.letter_options().len() > 8);
+        assert!(
+            sheet(F::LettersTaken)
+                .note()
+                .0
+                .starts_with("Y: is in use now; chonkfs picked Z:")
+        );
+        let late = sheet(F::LettersBecameTaken);
+        assert_eq!(
+            (late.chosen_letter(), late.note().1, late.can_confirm()),
+            (Some('Z'), true, false)
+        );
+        let none = sheet(F::LettersNone);
+        assert_eq!((none.chosen_letter(), none.can_confirm()), (None, false));
+        assert_eq!(F::for_target(TargetKind::Folders), F::ALL.to_vec());
+        assert_eq!(
+            F::for_target(TargetKind::DriveLetters).len(),
+            F::ALL.len() + 6
         );
     }
 }
