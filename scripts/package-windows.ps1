@@ -10,7 +10,7 @@
 #   -Version     the version the input is for; default the workspace version. A release passes the
 #                tag's (without the v), so a release candidate says -rc.N.
 #   -OutDir      where the zip and its .sha256 go (must not exist or be empty); default
-#                target\package-windows\dist.
+#                target\package-windows\dist, which is emptied with the scratch folder on each run.
 #   -DokanyDir   a folder holding include\dokan\{dokan.h,fileinfo.h,public.h}: the installed SDK
 #                (the DokanLibrary2 variable, the default) or the three headers staged from Dokany's
 #                source at the pinned commit (the workflow). The build fails without them: it never
@@ -66,9 +66,12 @@ if (($Version -replace '-rc\.[0-9]+$', '') -ne $workspace) { throw "version $Ver
 $channel = if ($Version -like '*-rc.*') { 'beta' } else { 'stable' }
 
 $scratch = Join-Path $root 'target\package-windows'
-if ($OutDir -eq '') { $OutDir = Join-Path $scratch 'dist' }
+$defaultOut = Join-Path $scratch 'dist'
+if ($OutDir -eq '') { $OutDir = $defaultOut }
 $OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
-if (Test-Path -LiteralPath $OutDir) {
+# The default OutDir lies inside the scratch folder, which is removed below before anything is
+# written, so a rerun may find the last run's zip there; any other OutDir must be new or empty.
+if ($OutDir -ne $defaultOut -and (Test-Path -LiteralPath $OutDir)) {
     if (-not (Test-Path -LiteralPath $OutDir -PathType Container) -or @(Get-ChildItem -Force -LiteralPath $OutDir).Count -ne 0) {
         throw "$OutDir exists and is not an empty directory"
     }
