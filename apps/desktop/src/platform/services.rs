@@ -1,6 +1,6 @@
 //! The OS services the App uses through luneui-rs: documents opened and the
-//! reopen request, the one-running-copy lock with its hand-off, and the image
-//! open panel. This is the one place the App calls `lune_ui::services` (plan
+//! reopen request, the one-running-copy lock with its hand-off, the image open
+//! panel and the start-at-login record. This is the one place the App calls `lune_ui::services` (plan
 //! M2 C2), so the rest of the crate names no OS.
 //!
 //! The order of a start is binding (luneui's `services` docs): build the event
@@ -9,14 +9,19 @@
 //! thread (paths from a second launch), so it only posts an [`AppEvent`]
 //! through the loop's proxy; nothing here re-enters the event loop.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use lune_ui::services::{AppId, OpenFiles, ServiceEvent, open_files, set_event_handler};
+use lune_ui::services::{
+    AppId, LoginItem, OpenFiles, ServiceEvent, login_item, open_files, set_event_handler,
+    set_login_item,
+};
 pub use lune_ui::services::{Instance, ServiceError};
 use winit::event_loop::EventLoopProxy;
 use winit::window::Window;
 
+use crate::config::LOGIN_ARG;
+use crate::login::{self, LoginItems};
 use crate::ui::AppEvent;
 
 /// The id of the one running copy: the bundle id (plan D2), which names the
@@ -124,6 +129,46 @@ pub fn choose_image(
     }
 }
 
+/// The words of a services error for the toggle's error line: the OS's own text
+/// for a refusal, else the error as luneui words it.
+fn error_text(error: &ServiceError) -> String {
+    match error {
+        ServiceError::Os(text) | ServiceError::Invalid(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Start at login through luneui's login item service, under the `AppId`
+/// [`login::LABEL`]: on macOS the LaunchAgent `<LABEL>.plist`, so the file, the
+/// label and the bytes are what earlier versions of the App wrote. The item
+/// is the bundle opened with [`LOGIN_ARG`].
+///
+/// Its calls act on the user's real home (`NSHomeDirectory`, which ignores
+/// `HOME`): no test may call them in-process.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoginService;
+
+impl LoginService {
+    fn id() -> Result<AppId, String> {
+        AppId::new(login::LABEL).map_err(|e| error_text(&e))
+    }
+}
+
+impl LoginItems for LoginService {
+    fn registered(&self) -> Result<Option<PathBuf>, String> {
+        login_item(&Self::id()?).map_err(|e| error_text(&e))
+    }
+
+    fn register(&self, program: &Path) -> Result<(), String> {
+        let item = LoginItem::new(program).arg(LOGIN_ARG);
+        set_login_item(&Self::id()?, Some(&item)).map_err(|e| error_text(&e))
+    }
+
+    fn unregister(&self) -> Result<(), String> {
+        set_login_item(&Self::id()?, None).map_err(|e| error_text(&e))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +213,27 @@ mod tests {
         for id in [INSTANCE_ID, "dev.izzat.chonkfs.login"] {
             assert!(AppId::new(id).is_ok(), "{id}");
         }
+    }
+
+    #[test]
+    fn a_services_error_is_worded_by_its_text() {
+        assert_eq!(
+            error_text(&ServiceError::Os("cannot write /x".into())),
+            "cannot write /x"
+        );
+        assert_eq!(
+            error_text(&ServiceError::Invalid("not absolute".into())),
+            "not absolute"
+        );
+        assert_eq!(
+            error_text(&ServiceError::Busy),
+            ServiceError::Busy.to_string()
+        );
+    }
+
+    #[test]
+    fn the_login_item_id_is_the_label() {
+        assert!(LoginService::id().is_ok());
     }
 
     #[test]

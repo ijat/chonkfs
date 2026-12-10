@@ -31,6 +31,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chonkfs_app::controller::{Command, Config, Controller, Limits};
+use chonkfs_app::login;
 use chonkfs_app::model::{RowState, Setup, Snapshot};
 use chonkfs_app::state::{self, images::ImageRecord, images::Images};
 use chonkfs_registry::entry::{self, Entry, Liveness};
@@ -217,6 +218,7 @@ impl World {
             home: self.home.clone(),
             login: true,
             bundle: None,
+            login_items: Arc::new(login::MemoryItems::new()),
             trial_root,
             limits: Limits {
                 poll: Duration::from_millis(250),

@@ -188,6 +188,7 @@ fn controller_config(launch: &Launch) -> Result<Config, HostError> {
         home: home.map(PathBuf::from).unwrap_or_default(),
         login: launch.login,
         bundle: platform::bundle_path(),
+        login_items: Arc::new(platform::services::LoginService),
         trial_root: std::env::temp_dir(),
         limits: Limits::default(),
     })

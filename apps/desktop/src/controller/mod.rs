@@ -36,7 +36,7 @@ use self::child::Exit;
 use self::jobs::{EjectOutcome, MountJob, MountOutcome, Queue, Work};
 use self::poller::Polled;
 use self::setup::Trial;
-use crate::login;
+use crate::login::{self, LoginItems};
 use crate::model::{self, Activity, Inputs, Live, Setup, Snapshot};
 use crate::mountpoint::{self, Target};
 use crate::platform;
@@ -104,6 +104,9 @@ pub struct Config {
     pub login: bool,
     /// The running bundle, when the App runs from one (for Start at login).
     pub bundle: Option<PathBuf>,
+    /// The OS's record of Start at login (luneui's login item service in the
+    /// App).
+    pub login_items: Arc<dyn LoginItems>,
     /// The setup check makes its trial folder in here; registry entries under
     /// it are not the user's.
     pub trial_root: PathBuf,
@@ -882,12 +885,13 @@ impl State {
     fn read_login(&mut self, set: Option<bool>) {
         let home = self.cfg.home.clone();
         let bundle = self.cfg.bundle.clone();
+        let items = Arc::clone(&self.cfg.login_items);
         self.launch(OpKind::Login, self.cfg.limits.short, move |_| {
             let bundle = bundle.as_deref();
             let changed = match set {
-                Some(true) => login::enable(&home, bundle).map(drop),
-                Some(false) => login::disable(&home),
-                None => login::refresh_on_start(&home, bundle).map(drop),
+                Some(true) => login::enable(&*items, &home, bundle).map(drop),
+                Some(false) => login::disable(&*items),
+                None => login::refresh_on_start(&*items, &home, bundle).map(drop),
             };
             // Only a change the user asked for has an error to show.
             let error = match changed {
@@ -897,7 +901,7 @@ impl State {
                 }
                 Ok(()) => None,
             };
-            OpResult::Login(login::state(&home, bundle), error)
+            OpResult::Login(login::state(&*items, &home, bundle), error)
         });
     }
 
@@ -1338,6 +1342,7 @@ exit 1
                 home: home.clone(),
                 login,
                 bundle: None,
+                login_items: Arc::new(login::MemoryItems::new()),
                 trial_root: dir.path().join("trial"),
                 limits,
             };
@@ -1932,6 +1937,7 @@ exit 1
             home: dir.path().join("home"),
             login: false,
             bundle: None,
+            login_items: Arc::new(login::MemoryItems::new()),
             trial_root: dir.path().join("trial"),
             limits: test_limits(),
         };
@@ -2007,7 +2013,7 @@ exit 1
             "{:?}",
             s.login_error
         );
-        // Turning it off removes a file that isn't there: that works.
+        // Turning it off removes a record that isn't there: that works.
         h.ctl().send(Command::SetStartAtLogin(false));
         h.wait("the error gone", |s| s.login_error.is_none());
     }

@@ -1,240 +1,367 @@
-//! The login plist, written into a temp home and read back with macOS's own
-//! `plutil` (never the real `~/Library/LaunchAgents`, never `launchctl`).
+//! Start at login. The flow (policy, refusals, refresh) runs over an in-memory
+//! record, so it needs no OS and writes nothing. One golden test, macOS only,
+//! checks the bytes of the real record luneui's login item service writes
+//! against the plist the App wrote itself before it used luneui.
+//!
+//! luneui finds the home through `NSHomeDirectory`, which ignores `HOME`: any
+//! in-process call of `LoginService` acts on the user's real home. So the real
+//! service runs only in a child process started with `CFFIXED_USER_HOME` set to
+//! a temp dir, and the child refuses to do anything unless `NSHomeDirectory`
+//! says it is there.
 
-// only-on: macos: reads the plist with macOS's plutil
-#![cfg(target_os = "macos")]
+// only-on: unix: the App's pure modules build on macOS and Linux only
+#![cfg(unix)]
 #![allow(missing_docs)]
-// Test helpers (not `#[test]` functions) report failures with `expect`.
-#![allow(clippy::expect_used)]
+// Test helpers (not `#[test]` functions) report failures with `expect` and `panic!`.
+#![allow(clippy::expect_used, clippy::panic)]
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use chonkfs_app::login::{self, Error, Refusal, State};
+use chonkfs_app::login::{self, Error, LoginItems, MemoryItems, Refusal, State};
 
-fn plutil(args: &[&str], file: &Path) -> String {
-    let out = Command::new("/usr/bin/plutil")
-        .args(args)
-        .arg(file)
-        .output()
-        .expect("run plutil");
-    assert!(
-        out.status.success(),
-        "plutil {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).expect("utf-8")
+fn home() -> &'static Path {
+    Path::new("/Users/me")
 }
 
-/// The top-level keys of the plist, as `plutil -p` lists them, sorted (the
-/// order of `-convert json` isn't stable, so nothing here depends on it).
-fn keys(file: &Path) -> Vec<String> {
-    let mut keys: Vec<String> = plutil(&["-p"], file)
-        .lines()
-        .filter_map(|line| line.strip_prefix("  \""))
-        .filter_map(|rest| rest.split_once("\" => "))
-        .map(|(key, _)| key.to_owned())
-        .collect();
-    keys.sort();
-    keys
-}
-
-/// One top-level value: scalars as plutil's `raw`, arrays as JSON (`/`
-/// escaped as plutil does; JSON can't have a bare scalar at the top).
-fn value(file: &Path, key: &str, kind: &str) -> String {
-    plutil(&["-extract", key, kind, "-o", "-"], file)
-        .trim_end_matches('\n')
-        .to_owned()
-}
-
-/// Checks the whole plist of `bundle` the way plutil reads it: exactly these
-/// keys and these values.
-fn assert_plist(file: &Path, bundle: &str) {
-    let slash = |s: &str| s.replace('/', "\\/");
-    assert_eq!(
-        keys(file),
-        [
-            "AssociatedBundleIdentifiers",
-            "Label",
-            "LimitLoadToSessionType",
-            "ProcessType",
-            "ProgramArguments",
-            "RunAtLoad"
-        ]
-    );
-    assert_eq!(value(file, "Label", "raw"), "dev.izzat.chonkfs.login");
-    assert_eq!(value(file, "RunAtLoad", "raw"), "true");
-    assert_eq!(value(file, "LimitLoadToSessionType", "raw"), "Aqua");
-    assert_eq!(value(file, "ProcessType", "raw"), "Interactive");
-    assert_eq!(
-        value(file, "AssociatedBundleIdentifiers", "json"),
-        "[\"dev.izzat.chonkfs.app\"]"
-    );
-    assert_eq!(
-        value(file, "ProgramArguments", "json"),
-        format!(
-            "[\"{}\",\"-a\",\"{}\",\"--args\",\"--login\"]",
-            slash("/usr/bin/open"),
-            slash(bundle)
-        )
-    );
-    // And the whole file converts to JSON with the argument in it.
-    let json = plutil(&["-convert", "json", "-o", "-"], file);
-    assert!(
-        json.contains(&format!("\"-a\",\"{}\"", slash(bundle))),
-        "{json}"
-    );
-    // The same argument as a raw string: no escaping left to hide a mistake.
-    assert_eq!(
-        plutil(&["-extract", "ProgramArguments.2", "raw", "-o", "-"], file).trim_end_matches('\n'),
-        bundle
-    );
-}
-
-fn home() -> tempfile::TempDir {
-    tempfile::tempdir().expect("tempdir")
-}
-
-fn listing(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .expect("ls")
-        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
-}
-
-fn mode(path: &Path) -> u32 {
-    fs::metadata(path).expect("metadata").permissions().mode() & 0o777
-}
-
-#[test]
-fn the_written_plist_reads_back_with_the_exact_keys_and_arguments() {
-    let h = home();
-    let bundle = Path::new("/Applications/chonkfs.app");
-    login::enable(h.path(), Some(bundle)).expect("enable");
-    let file = login::plist_path(h.path());
-    plutil(&["-lint"], &file);
-    assert_plist(&file, "/Applications/chonkfs.app");
-}
-
-#[test]
-fn a_path_with_xml_characters_round_trips_through_plutil() {
-    let h = home();
-    let bundle = "/Applications/a&b<c>.app";
-    login::enable(h.path(), Some(Path::new(bundle))).expect("enable");
-    let file = login::plist_path(h.path());
-    plutil(&["-lint"], &file);
-    assert_plist(&file, bundle);
-}
+const BUNDLE: &str = "/Applications/chonkfs.app";
 
 #[test]
 fn a_path_with_a_control_character_is_refused_and_nothing_is_written() {
-    let h = home();
+    let items = MemoryItems::new();
     for bad in [
         "/Applications/a\nb.app",
         "/Applications/a\u{1}b.app",
         "/Applications/a\u{7f}.app",
     ] {
-        let err = login::enable(h.path(), Some(Path::new(bad))).expect_err("must refuse");
+        let err = login::enable(&items, home(), Some(Path::new(bad))).expect_err("must refuse");
         assert!(
             matches!(err, Error::Refused(Refusal::ControlCharacter(_))),
             "{err}"
         );
     }
-    assert!(!h.path().join("Library").exists(), "not even the directory");
+    assert_eq!(items.registrations(), 0);
+    assert_eq!(items.program(), None);
 }
 
 #[test]
 fn a_build_outside_applications_is_unavailable_and_nothing_is_written() {
-    let h = home();
+    let items = MemoryItems::new();
     let bundle = PathBuf::from("/Users/me/src/chonkfs/target/debug/chonkfs.app");
-    let State::Unavailable(why) = login::state(h.path(), Some(&bundle)) else {
+    let State::Unavailable(why) = login::state(&items, home(), Some(&bundle)) else {
         unreachable!("a target/ build must be unavailable");
     };
     assert!(why.contains("/Applications"), "{why}");
-    assert!(login::enable(h.path(), Some(&bundle)).is_err());
-    assert!(!login::refresh_on_start(h.path(), Some(&bundle)).expect("refresh"));
-    assert!(login::state(h.path(), None) != State::On);
-    assert!(!h.path().join("Library").exists());
+    assert!(login::enable(&items, home(), Some(&bundle)).is_err());
+    assert!(!login::refresh_on_start(&items, home(), Some(&bundle)).expect("refresh"));
+    assert!(login::state(&items, home(), None) != State::On);
+    assert_eq!(items.registrations(), 0);
 }
 
 #[test]
-fn the_state_follows_the_file() {
-    let h = home();
-    let bundle = Path::new("/Applications/chonkfs.app");
-    assert_eq!(login::state(h.path(), Some(bundle)), State::Off);
-    login::enable(h.path(), Some(bundle)).expect("enable");
-    assert_eq!(login::state(h.path(), Some(bundle)), State::On);
-    login::disable(h.path()).expect("disable");
-    assert_eq!(login::state(h.path(), Some(bundle)), State::Off);
-    login::disable(h.path()).expect("a missing file is fine");
+fn no_bundle_is_refused_with_its_words() {
+    let items = MemoryItems::new();
+    let err = login::enable(&items, home(), None).expect_err("no bundle");
+    assert!(err.to_string().contains("app bundle"), "{err}");
+    assert_eq!(items.registrations(), 0);
+}
+
+#[test]
+fn the_state_follows_the_record() {
+    let items = MemoryItems::new();
+    let bundle = Path::new(BUNDLE);
+    assert_eq!(login::state(&items, home(), Some(bundle)), State::Off);
+    login::enable(&items, home(), Some(bundle)).expect("enable");
+    assert_eq!(items.program().as_deref(), Some(bundle));
+    assert_eq!(login::state(&items, home(), Some(bundle)), State::On);
+    login::disable(&items).expect("disable");
+    assert_eq!(login::state(&items, home(), Some(bundle)), State::Off);
+    login::disable(&items).expect("a missing record is fine");
 }
 
 #[test]
 fn a_bundle_under_the_homes_applications_folder_may_write() {
-    let h = home();
-    let bundle = h.path().join("Applications/chonkfs.app");
-    login::enable(h.path(), Some(&bundle)).expect("enable");
-    assert_eq!(login::state(h.path(), Some(&bundle)), State::On);
+    let items = MemoryItems::new();
+    let bundle = home().join("Applications/chonkfs.app");
+    login::enable(&items, home(), Some(&bundle)).expect("enable");
+    assert_eq!(login::state(&items, home(), Some(&bundle)), State::On);
 }
 
 #[test]
 fn refresh_rewrites_only_for_an_installed_path_that_differs() {
-    let h = home();
+    let items = MemoryItems::new();
     let old = Path::new("/Applications/old.app");
     let new = Path::new("/Applications/new.app");
-    login::enable(h.path(), Some(old)).expect("enable");
-    let file = login::plist_path(h.path());
-    // The same path: left alone (same file, same contents).
-    let before = fs::read(&file).expect("read");
-    assert!(!login::refresh_on_start(h.path(), Some(old)).expect("refresh"));
-    assert_eq!(fs::read(&file).expect("read"), before);
+    login::enable(&items, home(), Some(old)).expect("enable");
+    assert_eq!(items.registrations(), 1);
+    // The same path: left alone.
+    assert!(!login::refresh_on_start(&items, home(), Some(old)).expect("refresh"));
+    assert_eq!(items.registrations(), 1);
     // A moved App: rewritten.
-    assert!(login::refresh_on_start(h.path(), Some(new)).expect("refresh"));
-    assert_plist(&file, "/Applications/new.app");
-    // A build that may not write leaves the installed one's file as it is.
+    assert!(login::refresh_on_start(&items, home(), Some(new)).expect("refresh"));
+    assert_eq!(items.program().as_deref(), Some(new));
+    // A build that may not write leaves the installed one's record as it is.
     let dev = Path::new("/Users/me/src/target/debug/chonkfs.app");
-    assert!(!login::refresh_on_start(h.path(), Some(dev)).expect("refresh"));
-    assert_plist(&file, "/Applications/new.app");
+    assert!(!login::refresh_on_start(&items, home(), Some(dev)).expect("refresh"));
+    assert_eq!(items.program().as_deref(), Some(new));
     // Toggle off: nothing is created by a refresh.
-    login::disable(h.path()).expect("disable");
-    assert!(!login::refresh_on_start(h.path(), Some(new)).expect("refresh"));
-    assert!(!file.exists());
+    login::disable(&items).expect("disable");
+    assert!(!login::refresh_on_start(&items, home(), Some(new)).expect("refresh"));
+    assert_eq!(items.program(), None);
 }
 
 #[test]
-fn the_plist_is_0644_the_directory_0755_and_no_temp_file_is_left() {
-    let h = home();
-    login::enable(h.path(), Some(Path::new("/Applications/chonkfs.app"))).expect("enable");
-    login::enable(h.path(), Some(Path::new("/Applications/chonkfs.app"))).expect("again");
-    let dir = login::agents_dir(h.path());
-    assert_eq!(mode(&login::plist_path(h.path())), 0o644);
-    assert_eq!(mode(&dir), 0o755);
-    assert_eq!(listing(&dir), [login::FILE_NAME]);
+fn a_record_that_cant_be_read_back_counts_as_on_and_is_rewritten() {
+    let items = MemoryItems::new();
+    items.set_unreadable();
+    assert!(items.registered().is_err());
+    let bundle = Path::new(BUNDLE);
+    assert_eq!(login::state(&items, home(), Some(bundle)), State::On);
+    assert!(login::refresh_on_start(&items, home(), Some(bundle)).expect("refresh"));
+    assert_eq!(items.program().as_deref(), Some(bundle));
 }
 
 #[test]
-fn an_existing_launch_agents_directory_keeps_its_mode_and_its_other_files() {
-    let h = home();
-    let dir = login::agents_dir(h.path());
-    fs::create_dir_all(&dir).expect("mkdir");
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod");
-    fs::write(dir.join("other.plist"), "x").expect("write");
-    login::enable(h.path(), Some(Path::new("/Applications/chonkfs.app"))).expect("enable");
-    assert_eq!(mode(&dir), 0o700);
-    assert_eq!(listing(&dir), [login::FILE_NAME, "other.plist"]);
+fn the_os_words_of_a_failed_change_reach_the_caller() {
+    #[derive(Debug)]
+    struct Failing;
+    impl LoginItems for Failing {
+        fn registered(&self) -> Result<Option<PathBuf>, String> {
+            Ok(None)
+        }
+        fn register(&self, _: &Path) -> Result<(), String> {
+            Err("cannot write /x".to_owned())
+        }
+        fn unregister(&self) -> Result<(), String> {
+            Err("cannot remove /x".to_owned())
+        }
+    }
+    let err = login::enable(&Failing, home(), Some(Path::new(BUNDLE))).expect_err("fails");
+    assert_eq!(err.to_string(), "cannot write /x");
+    let err = login::disable(&Failing).expect_err("fails");
+    assert_eq!(err.to_string(), "cannot remove /x");
 }
 
-#[test]
-fn a_plist_that_cant_be_read_back_is_rewritten() {
-    let h = home();
-    let dir = login::agents_dir(h.path());
-    fs::create_dir_all(&dir).expect("mkdir");
-    fs::write(login::plist_path(h.path()), [0xff, 0xfe]).expect("write");
-    let bundle = Path::new("/Applications/chonkfs.app");
-    assert!(login::refresh_on_start(h.path(), Some(bundle)).expect("refresh"));
-    plutil(&["-lint"], &login::plist_path(h.path()));
+// The golden test: macOS's real login item service in a child process.
+
+// only-on: macos: luneui's login item service writes a LaunchAgent, and the test reads it with plutil
+#[cfg(target_os = "macos")]
+mod golden {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use chonkfs_app::login::{self, LoginItems, State};
+    use chonkfs_app::platform::services::LoginService;
+
+    /// Set only by the parent test; the child does nothing without it.
+    const CHILD: &str = "CHONKFS_LOGIN_CHILD";
+    /// What the child does: write, read, refresh or remove.
+    const STAGE: &str = "CHONKFS_LOGIN_STAGE";
+    /// The bundle's name: it holds a `&` and a `<` and `>`, which the plist escapes.
+    const BUNDLE_NAME: &str = "chonkfs & <co>.app";
+
+    /// The plist the App wrote before it used luneui, kept as it was: the
+    /// reference the real writer's bytes must equal.
+    fn reference(bundle: &Path) -> String {
+        let escape = |text: &str| {
+            text.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        };
+        let path = escape(bundle.to_str().expect("utf-8"));
+        let (label, bundle_id) = (login::LABEL, login::BUNDLE_ID);
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+\t<key>Label</key>\n\
+\t<string>{label}</string>\n\
+\t<key>ProgramArguments</key>\n\
+\t<array>\n\
+\t\t<string>/usr/bin/open</string>\n\
+\t\t<string>-a</string>\n\
+\t\t<string>{path}</string>\n\
+\t\t<string>--args</string>\n\
+\t\t<string>--login</string>\n\
+\t</array>\n\
+\t<key>RunAtLoad</key>\n\
+\t<true/>\n\
+\t<key>LimitLoadToSessionType</key>\n\
+\t<string>Aqua</string>\n\
+\t<key>ProcessType</key>\n\
+\t<string>Interactive</string>\n\
+\t<key>AssociatedBundleIdentifiers</key>\n\
+\t<array>\n\
+\t\t<string>{bundle_id}</string>\n\
+\t</array>\n\
+</dict>\n\
+</plist>\n"
+        )
+    }
+
+    fn bundle_in(home: &Path) -> PathBuf {
+        home.join("Applications").join(BUNDLE_NAME)
+    }
+
+    fn make_bundle(home: &Path) {
+        let contents = bundle_in(home).join("Contents");
+        fs::create_dir_all(&contents).expect("bundle dir");
+        let info = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\
+\t<key>CFBundleIdentifier</key>\n\t<string>{}</string>\n</dict>\n</plist>\n",
+            login::BUNDLE_ID
+        );
+        fs::write(contents.join("Info.plist"), info).expect("Info.plist");
+    }
+
+    fn agents(home: &Path) -> PathBuf {
+        home.join("Library/LaunchAgents")
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+    }
+
+    fn real_plist() -> Option<Vec<u8>> {
+        let home = std::env::var_os("HOME").expect("HOME is set");
+        let file = agents(Path::new(&home)).join(login::FILE_NAME);
+        match fs::read(file) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => panic!("the real plist can't be read: {e}"),
+        }
+    }
+
+    /// Runs this test binary's `login_child` with the temp dir as the home and
+    /// returns what it printed. It must have said it ran.
+    fn child(home: &Path, stage: &str) -> String {
+        let exe = std::env::current_exe().expect("current_exe");
+        let out = Command::new(exe)
+            .args(["--exact", "golden::login_child", "--ignored", "--nocapture"])
+            .env("CFFIXED_USER_HOME", home)
+            .env(CHILD, "1")
+            .env(STAGE, stage)
+            .output()
+            .expect("run the child");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        println!("login child ({stage}): {}", out.status);
+        assert!(
+            out.status.success(),
+            "the child failed at {stage}: {}\n{stdout}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            stdout.contains(&format!("login-child-ran: {stage}")),
+            "the child didn't run {stage}:\n{stdout}"
+        );
+        stdout
+    }
+
+    /// The child: the only place the real `LoginService` is called. It fails
+    /// closed: no home from the parent, or a home `NSHomeDirectory` doesn't
+    /// agree with, and it panics before touching anything.
+    #[test]
+    #[ignore = "run by the golden parent in a child process with CFFIXED_USER_HOME set"]
+    fn login_child() {
+        if std::env::var_os(CHILD).is_none_or(|v| v != "1") {
+            return;
+        }
+        let home = PathBuf::from(
+            std::env::var_os("CFFIXED_USER_HOME").expect("CFFIXED_USER_HOME is set by the parent"),
+        );
+        let stage = std::env::var(STAGE).expect("a stage");
+        let seen = objc2_foundation::NSHomeDirectory().to_string();
+        assert_eq!(
+            Path::new(&seen),
+            home,
+            "NSHomeDirectory is not the temp home: refusing to touch it"
+        );
+        assert!(
+            home.starts_with(std::env::temp_dir().canonicalize().expect("temp dir"))
+                || home.starts_with(std::env::temp_dir()),
+            "the home isn't under the temp dir: {}",
+            home.display()
+        );
+        let bundle = bundle_in(&home);
+        let service = LoginService;
+        match stage.as_str() {
+            "write" => login::enable(&service, &home, Some(&bundle)).expect("enable"),
+            "read" => {
+                assert_eq!(service.registered().expect("read back"), Some(bundle));
+            }
+            "refresh" => {
+                assert!(service.registered().is_err(), "the garbage must not read");
+                assert_eq!(login::state(&service, &home, Some(&bundle)), State::On);
+                assert!(login::refresh_on_start(&service, &home, Some(&bundle)).expect("refresh"));
+            }
+            "remove" => {
+                login::disable(&service).expect("disable");
+                assert_eq!(service.registered().expect("read"), None);
+                login::disable(&service).expect("a missing record is fine");
+            }
+            other => panic!("unknown stage {other}"),
+        }
+        println!("login-child-ran: {stage}");
+    }
+
+    fn plutil_lint(file: &Path) {
+        let out = Command::new("/usr/bin/plutil")
+            .arg("-lint")
+            .arg(file)
+            .output()
+            .expect("run plutil");
+        assert!(
+            out.status.success(),
+            "plutil -lint failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn the_real_service_writes_the_bytes_the_app_always_wrote() {
+        let before = real_plist();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().to_owned();
+        make_bundle(&home);
+        let bundle = bundle_in(&home);
+        let dir = agents(&home);
+        let file = dir.join(login::FILE_NAME);
+
+        child(&home, "write");
+        assert_eq!(
+            fs::read_to_string(&file).expect("the plist"),
+            reference(&bundle),
+            "the real writer's bytes differ from the App's own plist"
+        );
+        plutil_lint(&file);
+        assert_eq!(mode(&file), 0o644);
+        assert_eq!(mode(&dir), 0o755);
+        let names: Vec<_> = fs::read_dir(&dir)
+            .expect("ls")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [login::FILE_NAME], "no temp file is left");
+
+        child(&home, "read");
+
+        // A record that can't be read back is rewritten by the refresh.
+        fs::write(&file, [0xff, 0xfe]).expect("garbage");
+        child(&home, "refresh");
+        assert_eq!(
+            fs::read_to_string(&file).expect("the plist"),
+            reference(&bundle)
+        );
+
+        child(&home, "remove");
+        assert!(!file.exists());
+
+        assert_eq!(
+            real_plist(),
+            before,
+            "the real login plist changed: the test touched the real home"
+        );
+    }
 }
