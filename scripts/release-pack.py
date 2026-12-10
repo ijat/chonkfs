@@ -201,7 +201,7 @@ def local_config_text(committed_text, keys_dir):
         if not os.path.isfile(os.path.join(keys_dir, name)):
             raise Abort("%s has no %s" % (keys_dir, name))
     old = '[signers.release]\nenv = "LUNEPACK_RELEASE_KEY"\n'
-    if committed_text.count(old) != 1 or "[root]" in committed_text:
+    if committed_text.count(old) != 1 or "root" in tomllib.loads(committed_text):
         raise Abort("the committed config is not in the shape local-config expects")
     text = committed_text.replace(old, '[signers.release]\nfile = "%s"\n' % os.path.join(keys_dir, "release.key"))
     icon = 'icon = "chonkfs.icns"'

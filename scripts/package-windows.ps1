@@ -103,7 +103,7 @@ foreach ($name in 'chonkfs-app.exe', 'chonkfs.exe') {
 
 # 2. The real adapter, not the stub.
 if (-not (Has-Marker (Join-Path $exe 'chonkfs.exe'))) {
-    throw "chonkfs.exe does not hold $Marker: this is the stub adapter, not a release"
+    throw "chonkfs.exe does not hold ${Marker}: this is the stub adapter, not a release"
 }
 Write-Output "real adapter: chonkfs.exe holds $Marker"
 if ($ProveMarker) {
@@ -113,7 +113,7 @@ if ($ProveMarker) {
     Remove-Item Env:CHONKFS_REQUIRE_DOKANY
     $stubTarget = Join-Path $root 'target\stub-control'
     Run 'the stub control build' { cargo build --locked --release -p chonkfs-cli --target-dir $stubTarget }
-    if (Has-Marker (Join-Path $stubTarget 'release\chonkfs.exe')) { throw "the stub chonkfs.exe holds $Marker: the check proves nothing" }
+    if (Has-Marker (Join-Path $stubTarget 'release\chonkfs.exe')) { throw "the stub chonkfs.exe holds ${Marker}: the check proves nothing" }
     Write-Output "stub control: the stub chonkfs.exe does not hold $Marker"
     $env:CHONKFS_DOKANY_DIR = $DokanyDir
     $env:CHONKFS_REQUIRE_DOKANY = '1'
