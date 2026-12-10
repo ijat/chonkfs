@@ -291,13 +291,21 @@ impl World {
         pred: impl Fn(&Snapshot) -> bool,
     ) -> Arc<Snapshot> {
         let deadline = Instant::now() + STEP;
+        let mut last = None;
         while let Some(s) = self.next(deadline) {
             each(&s);
             if pred(&s) {
                 return s;
             }
+            last = Some(s);
         }
-        panic!("no snapshot where {what} within {STEP:?}");
+        // What the rows said at the end, so a miss says where it stopped.
+        let rows: Vec<_> = last
+            .iter()
+            .flat_map(|s| s.rows.iter().map(|r| (r.name.clone(), r.state.clone())))
+            .collect();
+        let setup = last.as_ref().map(|s| s.setup.clone());
+        panic!("no snapshot where {what} within {STEP:?}; last rows {rows:?}, setup {setup:?}");
     }
 }
 
@@ -602,6 +610,14 @@ fn mount_at_start_at_drive_letters_retries_a_refused_image_once_at_login_then_se
     }
     fs::create_dir_all(state::state_dir(&w.home)).expect("state dir");
     images.save(&state::images_path(&w.home)).expect("save");
+    // The file reads back as the two records the controller will load.
+    let loaded = Images::load(&state::images_path(&w.home), 0);
+    assert_eq!(
+        loaded.iter().count(),
+        2,
+        "the saved images file: {:?}",
+        fs::read_to_string(state::images_path(&w.home))
+    );
 
     w.start(trial_root.clone());
     // As the host: Mount at start after the first snapshot.

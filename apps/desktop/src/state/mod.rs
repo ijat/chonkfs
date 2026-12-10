@@ -266,7 +266,7 @@ pub(crate) fn absolute_path(
 ) -> Result<Option<PathBuf>, String> {
     match fields.get(key) {
         None => Ok(None),
-        Some(v) if v.starts_with('/') => Ok(Some(PathBuf::from(v))),
+        Some(v) if v.starts_with('/') || Path::new(v).is_absolute() => Ok(Some(PathBuf::from(v))),
         Some(_) => Err(format!("{key} is not an absolute path")),
     }
 }
@@ -274,6 +274,38 @@ pub(crate) fn absolute_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stored_path_must_be_absolute_on_this_os() {
+        let get = |text: &str| {
+            let fields = chonkfs_registry::kv::decode(text).expect("decode");
+            absolute_path(&fields, "p")
+        };
+        assert_eq!(get("p=/x/y\n"), Ok(Some(PathBuf::from("/x/y"))));
+        assert_eq!(get("q=1\n"), Ok(None));
+        assert!(get("p=rel/x\n").is_err());
+        assert!(get("p=Y:\n").is_err());
+    }
+
+    // only-on: macos, linux: a drive path is absolute on Windows only
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_drive_path_is_absolute() {
+        let get = |text: &str| {
+            let fields = chonkfs_registry::kv::decode(text).expect("decode");
+            absolute_path(&fields, "p")
+        };
+        assert_eq!(
+            get("p=C:\\Users\\me\\A.chonk\n"),
+            Ok(Some(PathBuf::from("C:\\Users\\me\\A.chonk")))
+        );
+        assert_eq!(get("p=T:\\\n"), Ok(Some(PathBuf::from("T:\\"))));
+        assert!(get("p=rel\\x\n").is_err());
+        assert!(
+            get("p=T:\n").is_err(),
+            "a drive-relative path is not absolute"
+        );
+    }
 
     // only-on: windows: the macOS layout under ~/Library; the Windows twin follows
     #[cfg(unix)]
