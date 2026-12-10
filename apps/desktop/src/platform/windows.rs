@@ -25,7 +25,11 @@ use chonkfs_registry::entry::drive_root;
 use winit::error::EventLoopError;
 use winit::event_loop::EventLoop;
 
+use super::profile::{self, DOKANY_URL, OsProfile, STARTUP_APPS_URL};
 use super::services::INSTANCE_ID;
+
+/// What this OS differs in: the one place the host reads (plan M3 D9).
+pub const PROFILE: &OsProfile = &profile::WINDOWS;
 
 /// The variable that names the root of the App's files and the CLI's registry:
 /// the user's local application data folder.
@@ -41,10 +45,7 @@ pub const OPENER_STATUS_IS_JUDGED: bool = false;
 
 /// The pages the App opens from its own words (plan M3 D10): the Dokany
 /// releases and the Startup Apps pane of Settings.
-pub const OPENABLE_URLS: [&str; 2] = [
-    "https://github.com/dokan-dev/dokany/releases",
-    "ms-settings:startupapps",
-];
+pub const OPENABLE_URLS: [&str; 2] = [DOKANY_URL, STARTUP_APPS_URL];
 
 /// `CREATE_NO_WINDOW`: a console program started by a GUI program gets no
 /// console window (plan D11, A2).
@@ -248,6 +249,21 @@ mod tests {
         use std::os::windows::ffi::OsStringExt;
         let bad = OsString::from_wide(&[0x58, 0x3A, 0x5C, 0xD800]);
         assert!(opener(&bad).is_err());
+    }
+
+    #[test]
+    fn every_page_of_the_profile_is_one_the_opener_allows() {
+        let urls = PROFILE.urls;
+        for page in [urls.login_settings, urls.driver_site] {
+            assert!(allowed(page), "{page}");
+        }
+        assert_eq!(urls.driver_settings, None);
+        for page in OPENABLE_URLS {
+            assert!(
+                page == urls.login_settings || page == urls.driver_site,
+                "{page}"
+            );
+        }
     }
 
     #[test]

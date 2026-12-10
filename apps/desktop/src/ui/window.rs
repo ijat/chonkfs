@@ -24,6 +24,7 @@ use super::settings;
 use super::sheet::{self, Sheet};
 use crate::controller::{Command, Remember, Url};
 use crate::model::Snapshot;
+use crate::platform::profile::OsProfile;
 use crate::state::images::ImageRecord;
 
 /// The window's size when it opens, and the least it can be made (logical px).
@@ -75,12 +76,13 @@ pub struct View {
     pub settings: settings::View,
 }
 
-/// The window's view of `snapshot`; `home` is shown as `~`.
+/// The window's view of `snapshot`; `home` is shown as `~` and `profile` gives
+/// the OS's nouns.
 #[must_use]
-pub fn view(snapshot: &Snapshot, home: &Path) -> View {
+pub fn view(snapshot: &Snapshot, home: &Path, profile: &'static OsProfile) -> View {
     View {
-        images: images::view(snapshot, home),
-        settings: settings::view(snapshot, home),
+        images: images::view(snapshot, home, profile),
+        settings: settings::view(snapshot, home, profile),
     }
 }
 
@@ -206,7 +208,7 @@ pub enum Action {
     SetStartAtLogin(bool),
     /// Run the setup check again.
     CheckSetup,
-    /// Open System Settings or macFUSE's site.
+    /// Open one of the OS's settings pages or the mount driver's site.
     OpenUrl(Url),
 }
 
@@ -538,6 +540,7 @@ fn route_image(routing: &mut Routing, snapshot: &Snapshot, image: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::profile::MACOS;
     use lune_ui::access::Role;
     use lune_ui::testing::UiHarness;
 
@@ -699,7 +702,7 @@ mod tests {
             let size = (w, h);
             let mut h = UiHarness::new(size);
             h.theme = THEME;
-            let view = view(&fixture.snapshot(), Path::new(HOME));
+            let view = view(&fixture.snapshot(), Path::new(HOME), &MACOS);
             Self {
                 h,
                 size,

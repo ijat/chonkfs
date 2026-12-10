@@ -13,6 +13,17 @@ use std::path::{Path, PathBuf};
 
 use chonkfs_registry::names;
 
+/// What a mount point is on this OS: a folder (macOS), or a drive letter
+/// (Windows: DECISIONS.md D96, the CLI takes no other).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    /// A folder; the CLI has a default place for an image without one.
+    Folders,
+    /// A drive letter, `X:\`; there is no default place, so the App picks a
+    /// free letter.
+    DriveLetters,
+}
+
 /// Where one mount goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {

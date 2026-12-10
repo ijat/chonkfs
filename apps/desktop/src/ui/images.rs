@@ -29,6 +29,7 @@ use super::sheet::Progress;
 use super::window::{Action, State};
 use super::words::{self, Line};
 use crate::model::{RowState, Snapshot};
+use crate::platform::profile::OsProfile;
 
 /// Padding inside a row, left and right (the text inset) and top and bottom.
 const PAD: f32 = 12.0;
@@ -171,6 +172,9 @@ pub struct View {
     pub home: PathBuf,
     /// The default folder from Settings.
     pub default_folder: Option<PathBuf>,
+    /// What the empty list says under its title (the OS's file manager is in
+    /// it).
+    pub empty_subtitle: String,
 }
 
 impl View {
@@ -184,6 +188,7 @@ impl View {
             items: Vec::new(),
             home: PathBuf::new(),
             default_folder: None,
+            empty_subtitle: String::new(),
         }
     }
 }
@@ -202,11 +207,12 @@ pub fn tilde(path: &Path, home: &Path) -> String {
 }
 
 /// The notice the setup state asks for.
-fn notice(setup: &crate::model::Setup) -> Option<String> {
+fn notice(setup: &crate::model::Setup, profile: &OsProfile) -> Option<String> {
     use crate::model::Setup;
     match setup {
         Setup::CantStart(line) => Some(format!(
-            "chonkfs can't mount images yet: its mount tool doesn't start, most often because macFUSE isn't installed. It said: {line}"
+            "chonkfs can't mount images yet: its mount tool doesn't start, most often because {} isn't installed. It said: {line}",
+            profile.words.driver
         )),
         Setup::CliMissing => Some(
             "chonkfs can't mount images: its command-line tool is missing from the app. Reinstall chonkfs."
@@ -241,7 +247,11 @@ pub fn actions(state: &RowState, known: bool) -> (Vec<Button>, Vec<MenuAction>) 
     }
 }
 
-fn location_words(row: &crate::model::Row, show: &dyn Fn(&Path) -> String) -> Place {
+fn location_words(
+    row: &crate::model::Row,
+    show: &dyn Fn(&Path) -> String,
+    profile: &OsProfile,
+) -> Place {
     let place = |prefix: &str, path: String, suffix: &str| Place {
         prefix: prefix.to_owned(),
         path,
@@ -253,7 +263,11 @@ fn location_words(row: &crate::model::Row, show: &dyn Fn(&Path) -> String) -> Pl
     match (&row.location, &row.default_target) {
         (Some(location), _) => place("Mounts at ", show(location), ""),
         (None, Some(target)) => place("Mounts at ", show(target), " (default)"),
-        (None, None) => place("Mounts under /Volumes (default)", String::new(), ""),
+        (None, None) => place(
+            &format!("Mounts {} (default)", profile.words.default_place),
+            String::new(),
+            "",
+        ),
     }
 }
 
@@ -267,9 +281,10 @@ fn progress_of(state: &RowState) -> Progress {
     }
 }
 
-/// The section's rows and words for `snapshot`; `home` is shown as `~`.
+/// The section's rows and words for `snapshot`; `home` is shown as `~` and
+/// `profile` gives the OS's nouns.
 #[must_use]
-pub fn view(snapshot: &Snapshot, home: &Path) -> View {
+pub fn view(snapshot: &Snapshot, home: &Path, profile: &OsProfile) -> View {
     let items = snapshot
         .rows
         .iter()
@@ -280,8 +295,8 @@ pub fn view(snapshot: &Snapshot, home: &Path) -> View {
                 name: row.name.clone(),
                 path: row.image.display().to_string(),
                 state: words::row_state(&row.state),
-                location: location_words(row, &|p| tilde(p, home)),
-                location_full: location_words(row, &|p| p.display().to_string()).words(),
+                location: location_words(row, &|p| tilde(p, home), profile),
+                location_full: location_words(row, &|p| p.display().to_string(), profile).words(),
                 mount_at_start: row.mount_at_start,
                 buttons,
                 menu,
@@ -297,10 +312,14 @@ pub fn view(snapshot: &Snapshot, home: &Path) -> View {
     View {
         loaded: true,
         subtitle: words::header_status(&snapshot.menu),
-        notice: notice(&snapshot.setup),
+        notice: notice(&snapshot.setup, profile),
         items,
         home: home.to_owned(),
         default_folder: snapshot.default_folder.clone(),
+        empty_subtitle: format!(
+            "Double-click a .chonk file in {} to mount it, or choose one here.",
+            profile.words.file_manager
+        ),
     }
 }
 
@@ -586,7 +605,7 @@ pub fn draw(
             &EmptyState {
                 image: None,
                 title: "No images yet",
-                subtitle: "Double-click a .chonk file in Finder to mount it, or choose one here.",
+                subtitle: &view.empty_subtitle,
                 actions: &["Mount a file\u{2026}"],
             },
         );
@@ -882,6 +901,7 @@ fn menu(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::profile::{MACOS, WINDOWS};
     use chonkfs_registry::status::Squeeze;
 
     use crate::model::{EjectNote, Setup};
@@ -891,7 +911,7 @@ mod tests {
     const HOME: &str = "/Users/me";
 
     fn view_of(f: WindowFixture) -> View {
-        view(&f.snapshot(), Path::new(HOME))
+        view(&f.snapshot(), Path::new(HOME), &MACOS)
     }
 
     fn state_of(f: WindowFixture, name: &str) -> RowState {
@@ -1021,6 +1041,7 @@ mod tests {
                 s
             },
             Path::new(HOME),
+            &MACOS,
         );
         assert_eq!(
             none.items[2].location.words(),
@@ -1041,7 +1062,7 @@ mod tests {
         let mut s = WindowFixture::Empty.snapshot();
         s.setup = Setup::CliMissing;
         assert_eq!(
-            view(&s, Path::new(HOME)).notice.as_deref(),
+            view(&s, Path::new(HOME), &MACOS).notice.as_deref(),
             Some(
                 "chonkfs can't mount images: its command-line tool is missing from the app. Reinstall chonkfs."
             )
@@ -1054,7 +1075,7 @@ mod tests {
             Setup::NoAnswer,
         ] {
             s.setup = ok;
-            assert_eq!(view(&s, Path::new(HOME)).notice, None);
+            assert_eq!(view(&s, Path::new(HOME), &MACOS).notice, None);
         }
         assert!(!View::loading().loaded);
     }
@@ -1261,5 +1282,32 @@ mod tests {
         // The More slot is the column's last 24 px, 8 after the buttons.
         assert_eq!(c.buttons_right, c.actions_x + 150.0 - 24.0 - 8.0);
         assert_eq!(cols(10.0, 80.0, 200.0).text_w, 0.0);
+    }
+
+    #[test]
+    fn the_windows_words_name_file_explorer_dokany_and_the_drive_letter() {
+        let mut s = WindowFixture::Three.snapshot();
+        s.rows[2].default_target = None;
+        let v = view(&s, Path::new(HOME), &WINDOWS);
+        assert_eq!(
+            v.items[2].location.words(),
+            "Mounts at a free drive letter, nearest Z: (default)"
+        );
+        assert_eq!(
+            v.empty_subtitle,
+            "Double-click a .chonk file in File Explorer to mount it, or choose one here."
+        );
+        let mut s = WindowFixture::Three.snapshot();
+        s.setup = crate::model::Setup::CantStart("x".into());
+        let notice = view(&s, Path::new(HOME), &WINDOWS).notice.expect("notice");
+        assert!(
+            notice.contains("most often because Dokany 2 isn't installed"),
+            "{notice}"
+        );
+        // And the Mac's are what they were.
+        assert_eq!(
+            view(&WindowFixture::Three.snapshot(), Path::new(HOME), &MACOS).empty_subtitle,
+            "Double-click a .chonk file in Finder to mount it, or choose one here."
+        );
     }
 }

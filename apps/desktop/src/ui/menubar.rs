@@ -26,6 +26,7 @@ use super::words::{self, Line};
 use crate::controller::Command;
 use crate::glyph::GlyphForm;
 use crate::model::{RowState, Snapshot};
+use crate::platform::profile::OsProfile;
 
 /// The card's width.
 pub const WIDTH: f32 = 340.0;
@@ -53,8 +54,6 @@ const NAME_LINE: f32 = 20.0;
 const DETAIL_LINE: f32 = 16.0;
 const LINE_GAP: f32 = 2.0;
 
-/// The line that stands where the image rows would be when there are none.
-const HINT: &str = "Double-click a .chonk file in Finder to mount it.";
 /// What "Quit chonkfs" says beside it while something is mounted.
 const QUIT_NOTE: &str = "Mounted images stay mounted";
 
@@ -84,6 +83,8 @@ pub struct View {
     pub attention: Option<String>,
     /// Something is mounted, so Quit says the mounts stay.
     pub quit_note: bool,
+    /// The line that stands where the image rows would be when there are none.
+    pub hint: String,
 }
 
 /// What a click on the surface asks for.
@@ -117,9 +118,10 @@ impl Action {
 
 /// The surface's rows and words for `snapshot`: the mounted images and the
 /// ones being mounted or ejected (so a double-click shows progress), in the
-/// model's order. Every other row state belongs to the window.
+/// model's order. Every other row state belongs to the window. `profile`
+/// names the OS's file manager.
 #[must_use]
-pub fn view(snapshot: &Snapshot) -> View {
+pub fn view(snapshot: &Snapshot, profile: &OsProfile) -> View {
     let rows = snapshot
         .rows
         .iter()
@@ -146,6 +148,10 @@ pub fn view(snapshot: &Snapshot) -> View {
         rows,
         attention: words::attention_line(snapshot),
         quit_note: snapshot.menu.mounted > 0,
+        hint: format!(
+            "Double-click a .chonk file in {} to mount it.",
+            profile.words.file_manager
+        ),
     }
 }
 
@@ -292,7 +298,7 @@ fn content(ui: &mut Ui<'_>, rect: Rect, view: &View) -> Option<Action> {
 
     // The image rows, or the hint where they would be.
     if view.rows.is_empty() {
-        let hint = Spec::plain(HINT, style(t.font_s, DETAIL_LINE, t.fg_tertiary));
+        let hint = Spec::plain(&view.hint, style(t.font_s, DETAIL_LINE, t.fg_tertiary));
         let id = ui.id("hint");
         let (hw, hh) = ui.painter().text_in(
             &hint,
@@ -302,7 +308,7 @@ fn content(ui: &mut Ui<'_>, rect: Rect, view: &View) -> Option<Action> {
         ui.node(Node::new(
             id,
             Role::StaticText,
-            HINT,
+            &view.hint,
             Rect::new(x + TEXT_INSET, y, hw, hh),
         ));
     } else {
@@ -533,6 +539,7 @@ fn menu_row(
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::profile::{MACOS, WINDOWS};
     use lune_ui::input::PointerButton;
     use lune_ui::testing::UiHarness;
     use lune_ui::widgets::tone::Tone;
@@ -542,7 +549,7 @@ mod tests {
     use crate::ui::theme::THEME;
 
     fn view_of(fixture: Fixture) -> View {
-        view(&fixture.snapshot())
+        view(&fixture.snapshot(), &MACOS)
     }
 
     fn names(view: &View) -> Vec<&str> {
@@ -659,7 +666,7 @@ mod tests {
             at_start: false,
         };
         s.rows.extend([mounting, ejecting, failed]);
-        let v = view(&s);
+        let v = view(&s, &MACOS);
         assert_eq!(
             names(&v),
             ["Photos 2024", "New", "Old"],
@@ -931,7 +938,20 @@ mod tests {
     fn the_buttons_of_a_row_being_ejected_do_nothing() {
         let mut s = Fixture::One.snapshot();
         s.rows[0].state = RowState::Ejecting;
-        let v = view(&s);
+        let v = view(&s, &MACOS);
         assert_eq!(click(&v, Role::Button, "Eject", 0).action, None);
+    }
+
+    #[test]
+    fn the_hint_names_the_file_manager_of_the_os() {
+        let s = Fixture::Nothing.snapshot();
+        assert_eq!(
+            view(&s, &MACOS).hint,
+            "Double-click a .chonk file in Finder to mount it."
+        );
+        assert_eq!(
+            view(&s, &WINDOWS).hint,
+            "Double-click a .chonk file in File Explorer to mount it."
+        );
     }
 }

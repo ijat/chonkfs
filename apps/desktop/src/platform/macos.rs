@@ -29,6 +29,11 @@ use winit::error::EventLoopError;
 use winit::event_loop::EventLoop;
 use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 
+use super::profile::{self, OsProfile};
+
+/// What this OS differs in: the one place the host reads (plan M3 D9).
+pub const PROFILE: &OsProfile = &profile::MACOS;
+
 /// Nothing to do at the start of the process on macOS: the bundle id is the
 /// App's identity.
 pub fn startup() {}

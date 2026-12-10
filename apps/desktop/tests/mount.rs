@@ -30,7 +30,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chonkfs_app::controller::{Command, Config, Controller, Limits};
+use chonkfs_app::controller::{Command, Config, Controller, Limits, Urls};
 use chonkfs_app::login;
 use chonkfs_app::model::{RowState, Setup, Snapshot};
 use chonkfs_app::state::{self, images::ImageRecord, images::Images};
@@ -225,6 +225,7 @@ impl World {
                 login_retry: RETRY,
                 ..Limits::default()
             },
+            urls: Urls::default(),
         };
         self.ctl = Some(Controller::start(
             cfg,

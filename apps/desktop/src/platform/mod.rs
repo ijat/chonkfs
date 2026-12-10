@@ -32,3 +32,6 @@ pub use macos::*;
 // only-on: linux: luneui's services are used by the GUI, which builds on macOS and Windows only
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod services;
+// only-on: linux: the profile names the toolkit's tray rules; the GUI builds on macOS and Windows only
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub mod profile;

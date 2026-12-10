@@ -57,10 +57,6 @@ const WORKER_GRACE: Duration = Duration::from_secs(2);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 /// The state directory's mode (D47).
 const STATE_DIR_MODE: u32 = 0o700;
-/// The Login Items pane of System Settings (A1).
-const SETTINGS_PANE_URL: &str = "x-apple.systempreferences:com.apple.LoginItems-Settings.extension";
-/// Where macFUSE comes from.
-const MACFUSE_URL: &str = "https://macfuse.github.io/";
 
 /// How long the App waits for each kind of work (D33). Tests shrink them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +108,8 @@ pub struct Config {
     pub trial_root: PathBuf,
     /// The bounds.
     pub limits: Limits,
+    /// The pages [`Command::OpenUrl`] opens, from the OS profile.
+    pub urls: Urls,
 }
 
 /// The CLI beside the executable `exe` (D35): `Contents/MacOS/chonkfs` in the
@@ -135,19 +133,39 @@ pub struct Remember {
 /// A page [`Command::OpenUrl`] opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Url {
-    /// System Settings at Login Items & Extensions, where macFUSE's
-    /// file-system extension is turned on.
-    SettingsPane,
-    /// macFUSE's site.
-    MacfuseSite,
+    /// Where the mount driver is turned on (macOS: System Settings at Login
+    /// Items & Extensions, for macFUSE's file-system extension). Not every OS
+    /// has one.
+    DriverSettings,
+    /// Where Start at login is switched off behind the App's back (macOS:
+    /// Login Items & Extensions; Windows: the Startup apps page).
+    LoginSettings,
+    /// Where the mount driver comes from (macFUSE's site, Dokany's releases).
+    DriverSite,
 }
 
-impl Url {
-    fn as_str(self) -> &'static str {
-        match self {
-            Url::SettingsPane => SETTINGS_PANE_URL,
-            Url::MacfuseSite => MACFUSE_URL,
-        }
+/// The address behind each [`Url`] on this OS. The host fills it from the OS
+/// profile; an empty address opens nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Urls {
+    /// [`Url::DriverSettings`]; `None` where the OS has no such page.
+    pub driver_settings: Option<&'static str>,
+    /// [`Url::LoginSettings`].
+    pub login_settings: &'static str,
+    /// [`Url::DriverSite`].
+    pub driver_site: &'static str,
+}
+
+impl Urls {
+    /// The address `url` stands for, if there is one.
+    #[must_use]
+    pub fn get(&self, url: Url) -> Option<&'static str> {
+        let address = match url {
+            Url::DriverSettings => self.driver_settings?,
+            Url::LoginSettings => self.login_settings,
+            Url::DriverSite => self.driver_site,
+        };
+        (!address.is_empty()).then_some(address)
     }
 }
 
@@ -718,7 +736,10 @@ impl State {
                     self.queue.push_user(Work::Trial);
                 }
             }
-            Command::OpenUrl(url) => self.open(OsStr::new(url.as_str())),
+            Command::OpenUrl(url) => match self.cfg.urls.get(url) {
+                Some(address) => self.open(OsStr::new(address)),
+                None => tracing::warn!(?url, "no page for it on this system"),
+            },
             Command::MountAtStart => self.autostart.ask(),
         }
     }
@@ -1358,6 +1379,7 @@ exit 1
                 login_items: Arc::new(login::MemoryItems::new()),
                 trial_root: dir.path().join("trial"),
                 limits,
+                urls: Urls::default(),
             };
             let ctl = Controller::start(
                 cfg,
@@ -1953,6 +1975,7 @@ exit 1
             login_items: Arc::new(login::MemoryItems::new()),
             trial_root: dir.path().join("trial"),
             limits: test_limits(),
+            urls: Urls::default(),
         };
         let (tx, _rx) = mpsc::channel();
         // Not run: no thread, no worker, no child; only accept_mount is called.
@@ -2077,6 +2100,26 @@ exit 1
 #[cfg(test)]
 mod portable_tests {
     use super::*;
+
+    #[test]
+    fn a_page_is_the_profiles_address_and_a_missing_one_opens_nothing() {
+        let urls = Urls {
+            driver_settings: None,
+            login_settings: "login:",
+            driver_site: "https://driver.example/",
+        };
+        assert_eq!(urls.get(Url::DriverSettings), None);
+        assert_eq!(urls.get(Url::LoginSettings), Some("login:"));
+        assert_eq!(urls.get(Url::DriverSite), Some("https://driver.example/"));
+        let with = Urls {
+            driver_settings: Some("settings:"),
+            ..urls
+        };
+        assert_eq!(with.get(Url::DriverSettings), Some("settings:"));
+        for url in [Url::DriverSettings, Url::LoginSettings, Url::DriverSite] {
+            assert_eq!(Urls::default().get(url), None, "{url:?}");
+        }
+    }
 
     // only-on: macos, linux: the Windows CLI is `chonkfs.exe` beside the exe
     #[cfg(windows)]

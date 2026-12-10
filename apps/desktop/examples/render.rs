@@ -15,6 +15,7 @@
 #[cfg(target_os = "macos")]
 mod pictures {
     use chonkfs_app::glyph::{self, GlyphForm, Ink};
+    use chonkfs_app::platform::profile::OsProfile;
     use chonkfs_app::ui::fixtures::{Fixture, SettingsFixture, SheetFixture, WindowFixture};
     use chonkfs_app::ui::menubar;
     use chonkfs_app::ui::render::{self, Located, encode_png};
@@ -33,17 +34,32 @@ mod pictures {
     const BAR_HEIGHT: u32 = 24;
     const BAR_GAP: u32 = 16;
     const BAR_PAD: u32 = 16;
-    /// The glyph's side in pixels at 1x and 2x.
-    const GLYPH_PX: u32 = 18;
-
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-    pub fn forms(dir: &std::path::Path) -> Result<()> {
+    /// Which OS's pictures are drawn, and the prefix of their file names (none
+    /// for the Mac's, `win-` for Windows').
+    #[derive(Clone, Copy)]
+    pub struct Look {
+        pub profile: &'static OsProfile,
+        pub prefix: &'static str,
+    }
+
+    impl Look {
+        /// The glyph's side in pixels at 1x: the profile's small icon.
+        fn glyph_px(self) -> u32 {
+            self.profile.tray_icon.at(1.0)
+        }
+    }
+
+    pub fn forms(dir: &std::path::Path, look: Look) -> Result<()> {
         for form in GlyphForm::ALL {
-            for (n, px) in [(1u32, 18u32), (2, 36)] {
+            for (n, px) in [
+                (1u32, look.profile.tray_icon.at(1.0)),
+                (2, look.profile.tray_icon.at(2.0)),
+            ] {
                 // White on a dark bar is the usual look; black is the light bar's.
                 let g = glyph::render(form, px, Ink::White);
-                let name = format!("glyph-{}@{n}x.png", form.name());
+                let name = format!("{}glyph-{}@{n}x.png", look.prefix, form.name());
                 std::fs::write(dir.join(&name), encode_png((g.width, g.height), &g.rgba)?)?;
                 eprintln!("wrote {name}");
             }
@@ -52,20 +68,21 @@ mod pictures {
     }
 
     /// The three forms side by side on a bar strip, in the ink of that bar.
-    fn bar(dark: bool, scale: u32) -> Result<Vec<u8>> {
+    fn bar(look: Look, dark: bool, scale: u32) -> Result<Vec<u8>> {
+        let glyph_px = look.glyph_px();
         let ink = Ink::for_bar(Some(dark));
         let bg = if dark { BAR_DARK } else { BAR_LIGHT };
         let forms = GlyphForm::ALL.len() as u32;
-        let width = (2 * BAR_PAD + forms * GLYPH_PX + (forms - 1) * BAR_GAP) * scale;
+        let width = (2 * BAR_PAD + forms * glyph_px + (forms - 1) * BAR_GAP) * scale;
         let height = BAR_HEIGHT * scale;
         let mut rgba = Vec::with_capacity((width * height * 4) as usize);
         for _ in 0..width * height {
             rgba.extend_from_slice(&[bg[0], bg[1], bg[2], 0xFF]);
         }
-        let px = GLYPH_PX * scale;
+        let px = glyph_px * scale;
         let top = (height - px) / 2;
         for (i, form) in GlyphForm::ALL.into_iter().enumerate() {
-            let left = (BAR_PAD + i as u32 * (GLYPH_PX + BAR_GAP)) * scale;
+            let left = (BAR_PAD + i as u32 * (glyph_px + BAR_GAP)) * scale;
             let g = glyph::render(form, px, ink);
             for y in 0..px {
                 for x in 0..px {
@@ -83,9 +100,9 @@ mod pictures {
         Ok(encode_png((width, height), &rgba)?)
     }
 
-    pub fn menubar(dir: &std::path::Path) -> Result<()> {
+    pub fn menubar(dir: &std::path::Path, look: Look) -> Result<()> {
         for fixture in Fixture::ALL {
-            let view = menubar::view(&fixture.snapshot());
+            let view = menubar::view(&fixture.snapshot(), look.profile);
             let size = menubar::size(&view);
             for scale in [1u32, 2] {
                 let png = render::png(size, scale as f32, |ui| {
@@ -94,15 +111,15 @@ mod pictures {
                     ui.painter().fill(window, 0.0, BACKDROP);
                     menubar::draw(ui, window, &view);
                 })?;
-                let name = format!("menubar-{}@{scale}x.png", fixture.name());
+                let name = format!("{}menubar-{}@{scale}x.png", look.prefix, fixture.name());
                 std::fs::write(dir.join(&name), png)?;
                 eprintln!("wrote {name}");
             }
         }
         for (name, dark) in [("dark", true), ("light", false)] {
             for scale in [1u32, 2] {
-                let file = format!("glyph-bar-{name}@{scale}x.png");
-                std::fs::write(dir.join(&file), bar(dark, scale)?)?;
+                let file = format!("{}glyph-bar-{name}@{scale}x.png", look.prefix);
+                std::fs::write(dir.join(&file), bar(look, dark, scale)?)?;
                 eprintln!("wrote {file}");
             }
         }
@@ -151,10 +168,14 @@ mod pictures {
         Ok(encode_png(((x1 - x0) as u32, (y1 - y0) as u32), &out)?)
     }
 
-    pub fn window(dir: &std::path::Path) -> Result<()> {
+    pub fn window(dir: &std::path::Path, look: Look) -> Result<()> {
         for fixture in WindowFixture::ALL {
             let size = fixture.size();
-            let view = window::view(&fixture.snapshot(), std::path::Path::new(HOME));
+            let view = window::view(
+                &fixture.snapshot(),
+                std::path::Path::new(HOME),
+                look.profile,
+            );
             for scale in [1u32, 2] {
                 let mut state = window::State::default();
                 if fixture == WindowFixture::Settings {
@@ -193,7 +214,7 @@ mod pictures {
                     8,
                     script,
                 )?;
-                let name = format!("window-{}@{scale}x.png", fixture.name());
+                let name = format!("{}window-{}@{scale}x.png", look.prefix, fixture.name());
                 std::fs::write(dir.join(&name), &cap.png)?;
                 eprintln!("wrote {name}");
                 if scale == 2 && ROW_CROPS.contains(&fixture) {
@@ -207,7 +228,7 @@ mod pictures {
                             eprintln!("no row node for {} in {}", item.name, fixture.name());
                             continue;
                         };
-                        let file = format!("row-{}-{i}@2x.png", fixture.name());
+                        let file = format!("{}row-{}-{i}@2x.png", look.prefix, fixture.name());
                         match crop(&cap.png, rect, 2.0) {
                             Ok(bytes) => {
                                 std::fs::write(dir.join(&file), bytes)?;
@@ -263,14 +284,18 @@ mod pictures {
         Ok(())
     }
 
-    pub fn sheet(dir: &std::path::Path) -> Result<()> {
+    pub fn sheet(dir: &std::path::Path, look: Look) -> Result<()> {
         for fixture in SheetFixture::ALL {
-            let view = window::view(&fixture.snapshot(), std::path::Path::new(HOME));
+            let view = window::view(
+                &fixture.snapshot(),
+                std::path::Path::new(HOME),
+                look.profile,
+            );
             let mut state = window::State::default();
             state.sheet = Some(fixture.sheet());
             picture(
                 dir,
-                &format!("sheet-{}", fixture.name()),
+                &format!("{}sheet-{}", look.prefix, fixture.name()),
                 fixture.size(),
                 |ui| {
                     let area = ui.painter().window;
@@ -292,14 +317,18 @@ mod pictures {
         Ok(())
     }
 
-    pub fn settings(dir: &std::path::Path) -> Result<()> {
+    pub fn settings(dir: &std::path::Path, look: Look) -> Result<()> {
         for fixture in SettingsFixture::ALL {
-            let view = window::view(&fixture.snapshot(), std::path::Path::new(HOME));
+            let view = window::view(
+                &fixture.snapshot(),
+                std::path::Path::new(HOME),
+                look.profile,
+            );
             let mut state = window::State::default();
             state.section = Section::Settings;
             picture(
                 dir,
-                &format!("settings-{}", fixture.name()),
+                &format!("{}settings-{}", look.prefix, fixture.name()),
                 fixture.size(),
                 |ui| {
                     let area = ui.painter().window;
@@ -321,13 +350,35 @@ mod pictures {
 
 #[cfg(target_os = "macos")]
 fn main() -> std::process::ExitCode {
+    use chonkfs_app::platform::profile;
+
     let mut args = std::env::args_os().skip(1);
     let Some(dir) = args.next() else {
-        eprintln!("usage: render <dir> [menubar|window|sheet|settings]...");
+        eprintln!("usage: render <dir> [--profile windows] [menubar|window|sheet|settings]...");
         return std::process::ExitCode::from(2);
     };
     let dir = std::path::PathBuf::from(dir);
-    let sets: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+    let mut sets: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+    // `--profile windows` draws the Windows words and tray rules into `win-` files.
+    let mut look = pictures::Look {
+        profile: &profile::MACOS,
+        prefix: "",
+    };
+    if let Some(at) = sets.iter().position(|s| s == "--profile") {
+        match sets.get(at + 1).map(String::as_str) {
+            Some("windows") => {
+                look = pictures::Look {
+                    profile: &profile::WINDOWS,
+                    prefix: "win-",
+                };
+                sets.drain(at..=at + 1);
+            }
+            other => {
+                eprintln!("render: --profile takes windows, not {other:?}");
+                return std::process::ExitCode::from(2);
+            }
+        }
+    }
     if let Some(bad) = sets
         .iter()
         .find(|s| !matches!(s.as_str(), "menubar" | "window" | "sheet" | "settings"))
@@ -337,13 +388,13 @@ fn main() -> std::process::ExitCode {
     }
     let run = || -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(&dir)?;
-        pictures::forms(&dir)?;
+        pictures::forms(&dir, look)?;
         for set in &sets {
             match set.as_str() {
-                "menubar" => pictures::menubar(&dir)?,
-                "window" => pictures::window(&dir)?,
-                "sheet" => pictures::sheet(&dir)?,
-                _ => pictures::settings(&dir)?,
+                "menubar" => pictures::menubar(&dir, look)?,
+                "window" => pictures::window(&dir, look)?,
+                "sheet" => pictures::sheet(&dir, look)?,
+                _ => pictures::settings(&dir, look)?,
             }
         }
         Ok(())
