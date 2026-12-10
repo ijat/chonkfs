@@ -3,7 +3,7 @@
 //!
 //! The App's own files live in one directory (mode 0700, files 0600: they list
 //! the user's image paths): [`images`] (the recent images and their choices),
-//! [`settings`] and [`lock`]. This module names them and holds the two file
+//! and [`settings`]. This module names them and holds the two file
 //! rules every one of them follows:
 //!
 //! - **Reading** never loses a file: one that isn't UTF-8, is over
@@ -21,7 +21,6 @@ use std::path::{Path, PathBuf};
 use crate::platform;
 
 pub mod images;
-pub mod lock;
 pub mod settings;
 
 /// The largest state file the App reads (D22); a bigger one is set aside.
@@ -29,6 +28,9 @@ pub const MAX_BYTES: usize = 1024 * 1024;
 
 /// The mode of the App's files (D47).
 pub(crate) const FILE_MODE: u32 = 0o600;
+
+/// The state directory's mode (D47): it lists the user's image paths.
+const DIR_MODE: u32 = 0o700;
 
 /// `<home>/Library/Application Support/chonkfs/app`: the App's state
 /// directory, beside the CLI's registry.
@@ -49,10 +51,37 @@ pub fn settings_path(home: &Path) -> PathBuf {
     state_dir(home).join("settings")
 }
 
-/// The single-instance lock file.
-#[must_use]
-pub fn lock_path(home: &Path) -> PathBuf {
-    state_dir(home).join("lock")
+/// Why the state directory couldn't be prepared.
+#[derive(Debug, thiserror::Error)]
+#[error("can't prepare {path}: {source}")]
+pub struct PrepareError {
+    /// The directory.
+    pub path: String,
+    /// What failed.
+    #[source]
+    pub source: io::Error,
+}
+
+/// Creates the state directory `dir` (and its parents) with mode 0700, and
+/// makes it 0700 if it already exists with another mode. The App calls it once
+/// at start, after it has become the one running copy.
+///
+/// # Errors
+/// [`PrepareError`] when the directory can't be created or made private.
+pub fn prepare_dir(dir: &Path) -> Result<(), PrepareError> {
+    let err = |source| PrepareError {
+        path: dir.display().to_string(),
+        source,
+    };
+    platform::dir_builder(DIR_MODE)
+        .recursive(true)
+        .create(dir)
+        .map_err(err)?;
+    let meta = fs::metadata(dir).map_err(err)?;
+    if platform::mode_of(&meta) != DIR_MODE {
+        platform::set_mode(dir, DIR_MODE).map_err(err)?;
+    }
+    Ok(())
 }
 
 /// Why a state file couldn't be written.
@@ -235,10 +264,40 @@ mod tests {
             settings_path(home),
             Path::new("/h/Library/Application Support/chonkfs/app/settings")
         );
-        assert_eq!(
-            lock_path(home),
-            Path::new("/h/Library/Application Support/chonkfs/app/lock")
-        );
+    }
+
+    fn mode(p: &Path) -> u32 {
+        fs::metadata(p).expect("metadata").permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn the_state_directory_is_made_private_with_its_parents() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("a/b/app");
+        prepare_dir(&dir).expect("prepare");
+        assert_eq!(mode(&dir), 0o700);
+        // Again: nothing to do, and no error.
+        prepare_dir(&dir).expect("prepare again");
+        assert_eq!(mode(&dir), 0o700);
+    }
+
+    #[test]
+    fn an_existing_open_directory_is_made_private() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("app");
+        fs::create_dir(&dir).expect("mkdir");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("chmod");
+        prepare_dir(&dir).expect("prepare");
+        assert_eq!(mode(&dir), 0o700);
+    }
+
+    #[test]
+    fn a_directory_that_cant_be_made_is_an_error_naming_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let blocker = tmp.path().join("file");
+        fs::write(&blocker, b"x").expect("write");
+        let err = prepare_dir(&blocker.join("app")).expect_err("must fail");
+        assert!(err.to_string().contains("file/app"), "{err}");
     }
 
     #[test]

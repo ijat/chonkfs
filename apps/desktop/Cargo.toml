@@ -29,26 +29,23 @@ anyhow.workspace = true
 lune-ui = { git = "https://github.com/lune-rs/luneui-rs", rev = "889d2af8822dac85e9fa8d666815f71f5de7e57c", features = ["accesskit"] }
 # The AppKit stack is pinned exactly: these are the versions every App probe ran on (D43).
 winit = "=0.30.13"
-# The AppKit glue (`src/platform/macos.rs`): Apple Events, the activation policy, open
-# panels and the bundle path. Only the features it uses.
+# The AppKit leftovers (`src/platform/macos.rs`): the activation policy, the
+# folder panel and the bundle path. Documents, the image panel, the single
+# instance and the login item come from luneui's services. Only the features
+# it uses.
 objc2 = "=0.6.5"
 block2 = "=0.6.2"
 objc2-foundation = { version = "=0.3.2", default-features = false, features = [
     "std",
     "block2",
-    "NSAppleEventDescriptor",
-    "NSAppleEventManager",
     "NSArray",
     "NSBundle",
-    "NSNotification",
-    "NSOperation",
     "NSString",
     "NSURL",
 ] }
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
     "std",
     "block2",
-    "objc2-uniform-type-identifiers",
     "NSApplication",
     "NSOpenPanel",
     "NSPanel",
@@ -56,11 +53,6 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
     "NSRunningApplication",
     "NSSavePanel",
     "NSWindow",
-] }
-# The open panel's `.chonk` filter: a type from the filename extension (D41).
-objc2-uniform-type-identifiers = { version = "=0.3.2", default-features = false, features = [
-    "std",
-    "UTType",
 ] }
 wgpu = "30"
 pollster = "0.4"

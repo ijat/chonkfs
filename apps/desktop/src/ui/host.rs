@@ -40,7 +40,7 @@ use lune_ui::window::{glass_attributes, popover_attributes};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, StartCause, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState};
 use winit::window::{Window, WindowId};
 
@@ -81,21 +81,42 @@ const GLASS_RADIUS: f64 = 9.0;
 /// The popover window's size before the surface sizes it.
 const INITIAL_SIZE: (f64, f64) = (340.0, 120.0);
 
-/// Runs the App until it quits.
+/// The event loop with every handler that must exist before the loop runs:
+/// the start-up order's first two steps. [`run`] takes it once the process has
+/// become the one running copy.
+pub struct Prepared {
+    event_loop: EventLoop<AppEvent>,
+}
+
+/// Builds the event loop and sets the services' and the status item's handlers.
+///
+/// This comes before `platform::services::single_instance` (luneui refuses it
+/// without the services handler) and before `run`: the launch's open request
+/// comes during the run.
 ///
 /// # Errors
-/// [`HostError`] when there is no session to run in or the status item or its
-/// window can't be made.
-pub fn run(launch: &Launch) -> Result<(), HostError> {
+/// [`HostError`] when there is no session to run in or the services handler
+/// can't be set.
+pub fn prepare() -> Result<Prepared, HostError> {
     let event_loop =
         platform::event_loop::<AppEvent>().map_err(|e| HostError::EventLoop(e.to_string()))?;
-    // Before `run_app`: the launch's open-documents event comes during it.
-    platform::install(event_loop.create_proxy());
+    platform::services::install(event_loop.create_proxy())
+        .map_err(|e| HostError::Setup(format!("the services handler: {e}")))?;
     // Only the first call takes effect, and it must come before the first `Tray::new`.
     let proxy = event_loop.create_proxy();
     set_event_handler(move |event| {
         let _ = proxy.send_event(AppEvent::Tray(event));
     });
+    Ok(Prepared { event_loop })
+}
+
+/// Runs the App until it quits.
+///
+/// # Errors
+/// [`HostError`] when there is no session to run in or the status item or its
+/// window can't be made.
+pub fn run(prepared: Prepared, launch: &Launch) -> Result<(), HostError> {
+    let Prepared { event_loop } = prepared;
     let proxy = event_loop.create_proxy();
     let controller = Controller::start(
         controller_config(launch)?,
@@ -353,7 +374,22 @@ impl App {
         self.panel_open = true;
         // A panel opened from an accessory app can appear behind others.
         platform::set_regular(true);
-        platform::choose(kind);
+        let proxy = self.proxy.clone();
+        match kind {
+            Choice::Image => {
+                let shown = platform::services::choose_image(None, move |path| {
+                    let _ = proxy.send_event(AppEvent::Picked(kind, path));
+                });
+                if let Err(why) = shown {
+                    self.panel_open = false;
+                    tracing::warn!(?kind, %why, "the image panel could not be shown");
+                    return false;
+                }
+            }
+            Choice::Folder(_) => platform::choose_folder(move |path| {
+                let _ = proxy.send_event(AppEvent::Picked(kind, path));
+            }),
+        }
         true
     }
 
@@ -455,8 +491,8 @@ impl ApplicationHandler<AppEvent> for App {
             Ok(running) => {
                 // The launch's open-documents event, if any, came before this
                 // first `resumed`; its user event comes after.
-                let documents = platform::launch_documents_seen();
-                platform::launch_finished();
+                let documents = platform::services::opened_at_launch();
+                platform::services::launch_finished();
                 tracing::info!(login = self.login, documents, "running");
                 self.running = Some(running);
                 self.route(

@@ -3,9 +3,9 @@
 //! The crate is split so that what can be tested without a window is: `config`,
 //! `controller`, `glyph`, `login`, `model`, `mountpoint` and `state` are plain Rust and build
 //! on every Unix; `logging` and `ui` need macOS (the GUI toolkit and AppKit) and are compiled
-//! there only. `platform` is the one place that knows the operating system and the
-//! only one allowed to hold FFI code (its macOS arm; the crate root forbids it everywhere
-//! else): the other modules reach the OS through it, and
+//! there only. `platform` is the one place that knows the operating system: the other
+//! modules reach the OS through it (luneui's services are called from
+//! `platform::services` only), and
 //! `crates/chonkfs-cli/tests/platform_seams.rs` fails on an OS name, an OS-only API or
 //! the toolkit's or Objective-C's OS layers anywhere else. The crate roots (this file and
 //! `main.rs`) only choose which modules build and which `main` runs.

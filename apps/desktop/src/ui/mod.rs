@@ -39,7 +39,7 @@ pub enum FolderPurpose {
 }
 
 /// What the event loop is woken with from outside its own handler: the status
-/// item, the platform glue and the controller post these through the loop's
+/// item, the OS services (`platform::services`) and the controller post these through the loop's
 /// proxy, so none of them ever re-enters the handler.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppEvent {

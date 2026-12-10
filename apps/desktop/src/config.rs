@@ -57,8 +57,6 @@ pub struct Paths {
     /// `<home>/Library/Application Support/chonkfs/app`: the App's state
     /// (mode 0700, its files 0600: they list your image paths).
     pub state_dir: PathBuf,
-    /// The single-instance lock, in [`Self::state_dir`].
-    pub lock_file: PathBuf,
     /// `<home>/Library/Logs/chonkfs`, beside the mount logs.
     pub logs_dir: PathBuf,
     /// The App's own log, in [`Self::logs_dir`].
@@ -72,7 +70,6 @@ impl Paths {
         let state_dir = state::state_dir(home);
         let logs_dir = logs_dir_in(home);
         Paths {
-            lock_file: state::lock_path(home),
             log_file: logs_dir.join(LOG_FILE_NAME),
             state_dir,
             logs_dir,
@@ -129,10 +126,6 @@ mod tests {
             p.state_dir,
             Path::new("/h/Library/Application Support/chonkfs/app")
         );
-        assert_eq!(
-            p.lock_file,
-            Path::new("/h/Library/Application Support/chonkfs/app/lock")
-        );
         assert_eq!(p.logs_dir, Path::new("/h/Library/Logs/chonkfs"));
         assert_eq!(p.log_file, Path::new("/h/Library/Logs/chonkfs/app.log"));
     }
@@ -143,7 +136,6 @@ mod tests {
         let p = Paths::in_home(home);
         assert_eq!(p.logs_dir, chonkfs_registry::entry::logs_dir_in(home));
         assert_eq!(p.log_file, p.logs_dir.join(LOG_FILE_NAME));
-        assert!(p.lock_file.starts_with(&p.state_dir));
     }
 
     #[test]
