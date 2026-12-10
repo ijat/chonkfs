@@ -125,7 +125,7 @@ pub fn run(prepared: Prepared, launch: &Launch) -> Result<(), HostError> {
         }),
     );
     let snapshot = Arc::new(empty_snapshot());
-    let home = std::env::var_os("HOME")
+    let home = std::env::var_os(platform::ROOT_VAR)
         .map(PathBuf::from)
         .unwrap_or_default();
     let mut app = App {
@@ -172,7 +172,7 @@ fn empty_snapshot() -> Snapshot {
 /// own executable (D35), the user's home, the running bundle and the system's
 /// temp folder for the setup trial.
 fn controller_config(launch: &Launch) -> Result<Config, HostError> {
-    let home = std::env::var_os("HOME");
+    let home = std::env::var_os(platform::ROOT_VAR);
     // Checked the same way as the App's own paths (main already did).
     Paths::from_home(home.clone()).map_err(|e| HostError::Setup(e.to_string()))?;
     let cli = match std::env::current_exe() {

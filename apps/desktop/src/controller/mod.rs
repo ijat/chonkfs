@@ -97,7 +97,7 @@ pub struct Config {
     /// The `chonkfs` executable (D35: see [`cli_beside`]).
     pub cli: PathBuf,
     /// The home directory: the App's files, the CLI's registry and every
-    /// child's `HOME`.
+    /// child's root variable (`HOME`; `LOCALAPPDATA` on Windows).
     pub home: PathBuf,
     /// Started by the login item (`--login`): Mount at start's first pass
     /// gets one retry (D23).
@@ -115,10 +115,12 @@ pub struct Config {
 }
 
 /// The CLI beside the executable `exe` (D35): `Contents/MacOS/chonkfs` in the
-/// bundle, `target/<profile>/chonkfs` in a cargo build.
+/// bundle, `target/<profile>/chonkfs` in a cargo build, `chonkfs.exe` beside
+/// `chonkfs-app.exe` on Windows. Not canonicalized (C3): `exe` is the App's own
+/// resolved executable, never a launcher stub's.
 #[must_use]
 pub fn cli_beside(exe: &Path) -> PathBuf {
-    exe.with_file_name(CLI_NAME)
+    exe.with_file_name(format!("{CLI_NAME}{}", std::env::consts::EXE_SUFFIX))
 }
 
 /// What the mount sheet decided for the image it mounts.
@@ -596,6 +598,11 @@ impl State {
             }
             OpKind::Open { what } => match result {
                 Ok(OpResult::Child(Exit::Code { code: 0, .. })) => {}
+                // File Explorer answers 1 even when it opened the folder:
+                // the status is only logged there, never judged (plan A1).
+                other if !platform::OPENER_STATUS_IS_JUDGED => {
+                    tracing::debug!(%what, result = ?other, "the opener ended");
+                }
                 other => tracing::warn!(%what, result = ?other, "open failed"),
             },
             OpKind::Version => {
@@ -863,10 +870,14 @@ impl State {
     }
 
     fn open(&mut self, target: &OsStr) {
-        let cmd = child::open(&self.cfg.home, target);
         let what = target.to_string_lossy().into_owned();
-        let bound = self.cfg.limits.short;
-        self.launch_child(OpKind::Open { what }, cmd, bound);
+        match child::open(&self.cfg.home, target) {
+            Ok(cmd) => {
+                let bound = self.cfg.limits.short;
+                self.launch_child(OpKind::Open { what }, cmd, bound);
+            }
+            Err(why) => tracing::warn!(%what, %why, "not opened"),
+        }
     }
 
     fn check_version(&mut self) {
@@ -2067,11 +2078,24 @@ exit 1
 mod portable_tests {
     use super::*;
 
+    // only-on: macos, linux: the Windows CLI is `chonkfs.exe` beside the exe
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_cli_is_chonkfs_exe_beside_the_app() {
+        assert_eq!(
+            cli_beside(Path::new(r"C:\Program Files\chonkfs\chonkfs-app.exe")),
+            Path::new(r"C:\Program Files\chonkfs\chonkfs.exe")
+        );
+    }
+
     #[test]
     fn the_cli_lives_beside_the_app() {
         assert_eq!(
             cli_beside(Path::new("/A/chonkfs.app/Contents/MacOS/chonkfs-app")),
-            Path::new("/A/chonkfs.app/Contents/MacOS/chonkfs")
+            Path::new(&format!(
+                "/A/chonkfs.app/Contents/MacOS/chonkfs{}",
+                std::env::consts::EXE_SUFFIX
+            ))
         );
         let d = Limits::default();
         assert_eq!(d.mount, Duration::from_secs(120));

@@ -10,14 +10,119 @@
 //! here (plan M3 D2) and there is no bundle (plan M3 D7). Documents, the image
 //! panel, the single instance and the login item come from luneui's services
 //! (`platform::services`).
+//!
+//! The Win32 calls themselves live in `chonkfs-win32`, so the App has no
+//! `unsafe` (plan M3 D1).
 
+use std::ffi::{OsStr, OsString};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
+use std::process::{Command, ExitStatus};
 
+use chonkfs_registry::entry::drive_root;
 use winit::error::EventLoopError;
 use winit::event_loop::EventLoop;
+
+use super::services::INSTANCE_ID;
+
+/// The variable that names the root of the App's files and the CLI's registry:
+/// the user's local application data folder.
+pub const ROOT_VAR: &str = "LOCALAPPDATA";
+
+/// A launch from a file type or a Terminal passes the document as an argument
+/// (plan M3 D6).
+pub const DOCUMENTS_IN_ARGV: bool = true;
+
+/// Whether the opener's exit status says if it worked. `explorer.exe` answers
+/// 1 even when it opened the folder, so the status is only logged (plan A1).
+pub const OPENER_STATUS_IS_JUDGED: bool = false;
+
+/// The pages the App opens from its own words (plan M3 D10): the Dokany
+/// releases and the Startup Apps pane of Settings.
+pub const OPENABLE_URLS: [&str; 2] = [
+    "https://github.com/dokan-dev/dokany/releases",
+    "ms-settings:startupapps",
+];
+
+/// `CREATE_NO_WINDOW`: a console program started by a GUI program gets no
+/// console window (plan D11, A2).
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// The App's own state lives under `%LOCALAPPDATA%`, which must be an absolute
+/// path (the registry's rule too).
+#[must_use]
+pub fn root_is_usable(root: &Path) -> bool {
+    root.is_absolute()
+}
+
+/// The root itself (`%LOCALAPPDATA%`): nothing has to exist under it for the
+/// single-instance service, which keeps its state in the registry and a pipe.
+#[must_use]
+pub fn support_dir(root: &Path) -> PathBuf {
+    root.to_owned()
+}
+
+/// `%LOCALAPPDATA%\chonkfs\app`: the App's state, beside the CLI's registry.
+/// The folder inherits the profile's owner-only access rules (plan A5).
+#[must_use]
+pub fn state_dir(root: &Path) -> PathBuf {
+    root.join("chonkfs").join("app")
+}
+
+/// Whether the opener may be asked for `target`: a drive root exactly as the
+/// registry spells it (`X:\`, upper case) or one of the App's own pages. The
+/// mount point comes from a registry file, so anything else fails closed:
+/// File Explorer would take a folder, a share, a program or a switch.
+fn opener_allows(target: &str) -> bool {
+    OPENABLE_URLS.contains(&target)
+        || drive_root(Path::new(target)).is_some_and(|root| root.to_str() == Some(target))
+}
+
+/// The opener's program and arguments for `target` (plan D10):
+/// `<Windows folder>\explorer.exe <target>`, by absolute path, so Rust's
+/// program search never runs a lookalike from the App's own folder.
+///
+/// # Errors
+/// The words for the log when `target` isn't a drive root or an App page, or
+/// the Windows folder can't be found.
+pub fn opener(target: &OsStr) -> Result<(PathBuf, Vec<OsString>), String> {
+    let allowed = target.to_str().filter(|t| opener_allows(t));
+    if allowed.is_none() {
+        return Err(format!(
+            "{} is not a drive root or a page the App opens",
+            Path::new(target).display()
+        ));
+    }
+    let dir = chonkfs_win32::windows_dir().map_err(|e| format!("no Windows folder: {e}"))?;
+    Ok((dir.join("explorer.exe"), vec![target.to_owned()]))
+}
+
+/// Starts a console program (the CLI) without a console window of its own.
+/// Stdio stays whatever the caller set: `std::process::Command` passes the
+/// handles explicitly, so piped output still works.
+pub fn configure_child(cmd: &mut Command) {
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+/// First thing the process does (plan D8): names the App for the taskbar
+/// before any window or tray icon exists. A refusal only changes how the
+/// taskbar groups, so it is reported and the App goes on.
+pub fn startup() {
+    if let Err(e) = chonkfs_win32::set_app_user_model_id(INSTANCE_ID) {
+        eprintln!("chonkfs-app: can't set the AppUserModelID: {e}");
+    }
+}
+
+/// Before a launch is handed to a running copy: lets that copy bring its
+/// window to the front (plan A4). A refusal is only logged: the hand-off
+/// itself still works.
+pub fn allow_hand_off() {
+    if let Err(e) = chonkfs_win32::allow_any_foreground() {
+        tracing::debug!(error = %e, "can't grant the foreground right");
+    }
+}
 
 /// A directory builder. `mode` is not applied: the new folder gets the access
 /// rules of the folder it is made in.
@@ -86,4 +191,68 @@ pub fn choose_folder(done: impl FnOnce(Option<PathBuf>) + 'static) {
 #[must_use]
 pub fn bundle_path() -> Option<PathBuf> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn allowed(text: &str) -> bool {
+        opener_allows(text)
+    }
+
+    #[test]
+    fn the_opener_takes_a_drive_root_and_the_apps_own_pages() {
+        for letter in 'A'..='Z' {
+            assert!(allowed(&format!("{letter}:\\")), "{letter}:\\");
+        }
+        assert!(allowed("https://github.com/dokan-dev/dokany/releases"));
+        assert!(allowed("ms-settings:startupapps"));
+    }
+
+    #[test]
+    fn the_opener_refuses_everything_else() {
+        for bad in [
+            "X:",
+            "X:/",
+            "x:\\",
+            "X:\\dir",
+            "X:\\dir\\",
+            r"\\server\share",
+            r"\\?\X:\",
+            r"C:\Windows\System32",
+            "/root,C:\\",
+            "mnt",
+            "",
+            "https://example.com/",
+            "https://github.com/dokan-dev/dokany/releases/",
+            "ms-settings:",
+            "ms-settings:startupapps /x",
+        ] {
+            assert!(!allowed(bad), "{bad:?}");
+            assert!(opener(OsStr::new(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_allowed_target_is_opened_by_explorer_in_the_windows_folder() {
+        let (program, args) = opener(OsStr::new("Z:\\")).expect("allowed");
+        assert!(program.is_absolute(), "{program:?}");
+        assert_eq!(program.file_name(), Some(OsStr::new("explorer.exe")));
+        assert!(program.is_file(), "{program:?}");
+        assert_eq!(args, [OsString::from("Z:\\")]);
+    }
+
+    #[test]
+    fn a_non_utf8_target_is_refused() {
+        use std::os::windows::ffi::OsStringExt;
+        let bad = OsString::from_wide(&[0x58, 0x3A, 0x5C, 0xD800]);
+        assert!(opener(&bad).is_err());
+    }
+
+    #[test]
+    fn the_aumid_is_the_instance_id() {
+        assert_eq!(INSTANCE_ID, "dev.izzat.chonkfs.app");
+        assert!(INSTANCE_ID.len() <= 128 && !INSTANCE_ID.contains(' '));
+    }
 }

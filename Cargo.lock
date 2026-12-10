@@ -691,6 +691,7 @@ dependencies = [
  "anyhow",
  "block2 0.6.2",
  "chonkfs-registry",
+ "chonkfs-win32",
  "lune-ui",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

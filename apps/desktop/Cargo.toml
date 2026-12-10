@@ -35,6 +35,11 @@ pollster = "0.4"
 png = "0.18"
 tracing-subscriber.workspace = true
 
+# The Win32 calls the Windows arm needs (the AppUserModelID, the Windows
+# folder, the foreground right): the App itself stays free of `unsafe`.
+[target.'cfg(windows)'.dependencies]
+chonkfs-win32.workspace = true
+
 # Objective-C is macOS only: `cargo tree -p chonkfs-app --target
 # x86_64-pc-windows-msvc` must list none of it. The AppKit leftovers
 # (`src/platform/macos.rs`): the activation policy, the folder panel and the

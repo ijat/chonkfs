@@ -3,12 +3,61 @@
 //! where Windows has no such thing. The pure modules (state, login,
 //! controller) call these instead of `std::os::unix`.
 
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
-use std::process::ExitStatus;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
+
+/// The variable that names the root of the App's files and the CLI's registry:
+/// the home directory.
+pub const ROOT_VAR: &str = "HOME";
+
+/// Documents come as open requests (Apple Events), not on the command line:
+/// the arguments aren't acted on (plan M2 D3).
+pub const DOCUMENTS_IN_ARGV: bool = false;
+
+/// Whether the opener's exit status says if it worked (`/usr/bin/open`: 0).
+pub const OPENER_STATUS_IS_JUDGED: bool = true;
+
+/// Opens Finder windows and URLs (D42): a child, so a dead mount point can
+/// hang it but never the App.
+pub const OPEN: &str = "/usr/bin/open";
+
+/// Any non-empty `HOME` is a root; the caller checked that.
+#[must_use]
+pub fn root_is_usable(_root: &Path) -> bool {
+    true
+}
+
+/// `<home>/Library/Application Support`: the folder every App keeps its files
+/// in, and the one luneui's single-instance lock lives under.
+#[must_use]
+pub fn support_dir(root: &Path) -> PathBuf {
+    root.join("Library/Application Support")
+}
+
+/// `<home>/Library/Application Support/chonkfs/app`: the App's state
+/// directory, beside the CLI's registry.
+#[must_use]
+pub fn state_dir(root: &Path) -> PathBuf {
+    support_dir(root).join("chonkfs/app")
+}
+
+/// The opener's program and arguments for `target` (D42): `/usr/bin/open
+/// <target>`. `target` is an absolute path or a URL, so it can't be read as
+/// an option.
+///
+/// # Errors
+/// Never: what is opened is the caller's rule on this OS.
+pub fn opener(target: &OsStr) -> Result<(PathBuf, Vec<OsString>), String> {
+    Ok((PathBuf::from(OPEN), vec![target.to_owned()]))
+}
+
+/// Nothing to set: a child of a Unix process has no console window.
+pub fn configure_child(_cmd: &mut Command) {}
 
 /// A directory builder that creates with `mode` (before the umask).
 #[must_use]
@@ -57,4 +106,31 @@ pub fn repair_dir_mode(dir: &Path, mode: u32) -> io::Result<()> {
 #[must_use]
 pub fn exit_signal(status: &ExitStatus) -> Option<i32> {
     status.signal()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_layout_is_the_one_the_app_always_had() {
+        let home = Path::new("/Users/me");
+        assert_eq!(
+            support_dir(home),
+            Path::new("/Users/me/Library/Application Support")
+        );
+        assert_eq!(
+            state_dir(home),
+            Path::new("/Users/me/Library/Application Support/chonkfs/app")
+        );
+        assert_eq!(ROOT_VAR, "HOME");
+        assert!(root_is_usable(Path::new("relative")));
+    }
+
+    #[test]
+    fn the_opener_is_usr_bin_open_with_the_target_alone() {
+        let (program, args) = opener(OsStr::new("/Volumes/a")).expect("always");
+        assert_eq!(program, Path::new("/usr/bin/open"));
+        assert_eq!(args, [OsString::from("/Volumes/a")]);
+    }
 }

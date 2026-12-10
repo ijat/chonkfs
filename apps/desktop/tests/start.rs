@@ -50,7 +50,7 @@ fn child() {
     // luneui refuses `single_instance` without a handler.
     lune_ui::services::set_event_handler(|_| {}).expect("set the handler");
     let support = chonkfs_app::state::support_dir(&home);
-    match services::single_instance(&support) {
+    match services::single_instance(&support, &[]) {
         Ok(Instance::Primary(guard)) => drop(guard),
         Ok(Instance::HandedOff) => panic!("handed off in an empty home"),
         Err(e) => panic!("can't become the running copy: {e}"),

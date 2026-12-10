@@ -32,18 +32,18 @@ pub(crate) const FILE_MODE: u32 = 0o600;
 /// The state directory's mode (D47): it lists the user's image paths.
 const DIR_MODE: u32 = 0o700;
 
-/// `<home>/Library/Application Support`: the folder every App keeps its files
-/// in, and the one luneui's single-instance lock lives under.
+/// The folder every App keeps its files in (`<home>/Library/Application
+/// Support` on macOS, the `%LOCALAPPDATA%` root on Windows), and the one
+/// luneui's single-instance lock lives under on macOS.
 #[must_use]
 pub fn support_dir(home: &Path) -> PathBuf {
-    home.join("Library/Application Support")
+    platform::support_dir(home)
 }
 
-/// `<home>/Library/Application Support/chonkfs/app`: the App's state
-/// directory, beside the CLI's registry.
+/// The App's state directory, beside the CLI's registry (`…/chonkfs/app`).
 #[must_use]
 pub fn state_dir(home: &Path) -> PathBuf {
-    support_dir(home).join("chonkfs/app")
+    platform::state_dir(home)
 }
 
 /// The recent-images file.
@@ -275,6 +275,8 @@ pub(crate) fn absolute_path(
 mod tests {
     use super::*;
 
+    // only-on: windows: the macOS layout under ~/Library; the Windows twin follows
+    #[cfg(unix)]
     #[test]
     fn the_paths_hang_off_the_home_dir() {
         let home = Path::new("/h");
@@ -289,6 +291,26 @@ mod tests {
         assert_eq!(
             settings_path(home),
             Path::new("/h/Library/Application Support/chonkfs/app/settings")
+        );
+    }
+
+    // only-on: macos, linux: the Windows layout under %LOCALAPPDATA%; the macOS one is the test above
+    #[cfg(windows)]
+    #[test]
+    fn the_paths_hang_off_the_local_app_data_root() {
+        let root = Path::new(r"C:\Users\u\AppData\Local");
+        assert_eq!(support_dir(root), root);
+        assert_eq!(
+            state_dir(root),
+            Path::new(r"C:\Users\u\AppData\Local\chonkfs\app")
+        );
+        assert_eq!(
+            images_path(root),
+            Path::new(r"C:\Users\u\AppData\Local\chonkfs\app\images")
+        );
+        assert_eq!(
+            settings_path(root),
+            Path::new(r"C:\Users\u\AppData\Local\chonkfs\app\settings")
         );
     }
 

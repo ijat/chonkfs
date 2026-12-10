@@ -29,6 +29,14 @@ use winit::error::EventLoopError;
 use winit::event_loop::EventLoop;
 use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 
+/// Nothing to do at the start of the process on macOS: the bundle id is the
+/// App's identity.
+pub fn startup() {}
+
+/// Nothing to do before a launch is handed to a running copy: Apple Events
+/// bring the running App forward.
+pub fn allow_hand_off() {}
+
 /// The event loop with the App's macOS options: an accessory app until a
 /// window is shown, a first window that doesn't take the front from the
 /// user's app, and the default menu.
