@@ -87,6 +87,10 @@ apps/desktop/bundle.sh --uninstall # unregisters and deletes that copy and the l
 - **Quit.** *Quit chonkfs* in the menu bar item ends only the App: volumes stay mounted, each served by its own daemon. Closing the window keeps the App in the menu bar. Eject from the App, or `chonkfs eject`, as usual.
 - **Uninstall.** `bundle.sh --uninstall` removes the installed App, its Launch Services registration and the login plist. It leaves your images, the App's own state (the list of images and settings, in `~/Library/Application Support/chonkfs/app/`), its log (`~/Library/Logs/chonkfs/app.log`) and any mounts.
 
+### Installers
+
+The repository can build a [lunepack](https://github.com/lune-rs/lunepack) installer for each system: a Windows setup `.exe` and a macOS `.dmg`. Each installs the App and the command-line tool beside it for the current user (no administrator rights); neither installs macFUSE or Dokany, which you still install yourself. On Windows it also adds a Start menu entry and `.chonk` as an "Open with" choice (nothing is made the default), and *Start at login* works from an installed copy. Both were built from this repository and tried once: the `.dmg` installed on a Mac, passed the App's live smoke test and uninstalled cleanly, and the setup `.exe` installed, started from the Start menu, mounted an image by double-click, started at login and uninstalled on a Windows 11 desktop. Uninstalling does not remove the *Start at login* entry (seen on Windows); switch it off in *Settings* first. **These are test builds:** they are signed with a throwaway key made for the check, nothing has been published, and the release workflows in `.github/workflows/` are switched off until the owner finishes the one-time setup. How the installers are built and how a release will reach users: [`packaging/README.md`](packaging/README.md).
+
 ## Building and using
 
 ```sh
@@ -188,6 +192,7 @@ First measurement against APFS (a 36,069-file React/Vite tree, 325 MB, copied in
 - [`DESIGN.md`](DESIGN.md): the full design (format, compression, safety, UX, risks).
 - [`DECISIONS.md`](DECISIONS.md): every decision and spike finding, with reasons.
 - [`FORMAT.md`](FORMAT.md): the on-disk format spec.
+- [`packaging/README.md`](packaging/README.md): the installers and the release flow (test-keyed until the owner's first release).
 - [`licenses/dokany/`](licenses/dokany/): the licence texts and notice for the Dokany library the Windows mount uses.
 - [`STATE.md`](STATE.md): where development is and what's next.
 - [`spikes/`](spikes/): experiments behind the mount-layer choice.
