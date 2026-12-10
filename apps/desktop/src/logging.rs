@@ -46,18 +46,20 @@ pub fn open(dir: &Path, file: &Path) -> Result<File, LogError> {
         source,
     };
     std::fs::create_dir_all(dir).map_err(err)?;
-    let too_big = std::fs::metadata(file).is_ok_and(|m| m.len() > MAX_BYTES);
+    // Emptied through a plain write handle: an append handle can't be
+    // truncated on Windows (it has no write-data access).
+    if std::fs::metadata(file).is_ok_and(|m| m.len() > MAX_BYTES) {
+        OpenOptions::new()
+            .write(true)
+            .open(file)
+            .and_then(|f| f.set_len(0))
+            .map_err(err)?;
+    }
     platform::with_mode(
         OpenOptions::new().create(true).append(true).truncate(false),
         FILE_MODE,
     )
     .open(file)
-    .and_then(|f| {
-        if too_big {
-            f.set_len(0)?;
-        }
-        Ok(f)
-    })
     .map_err(err)
 }
 
@@ -125,7 +127,11 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let blocker = tmp.path().join("file");
         std::fs::write(&blocker, b"x").expect("write");
-        let err = open(&blocker.join("dir"), &blocker.join("dir/app.log")).expect_err("fails");
-        assert!(err.to_string().contains("file/dir/app.log"), "{err}");
+        let log = blocker.join("dir").join("app.log");
+        let err = open(&blocker.join("dir"), &log).expect_err("fails");
+        assert!(
+            err.to_string().contains(&log.display().to_string()),
+            "{err}"
+        );
     }
 }

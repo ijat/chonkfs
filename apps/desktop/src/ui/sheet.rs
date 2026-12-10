@@ -632,6 +632,8 @@ mod tests {
         }
     }
 
+    // only-on: windows: the sheet's Mac words (~/chonk, /Volumes); the Windows sheet takes drive letters (plan M3 steps 3-4)
+    #[cfg(unix)]
     #[test]
     fn an_empty_field_is_the_default_and_its_placeholder_says_where() {
         let s = new_sheet();
@@ -793,6 +795,8 @@ mod tests {
         assert_eq!(s.location, "/Volumes/else");
     }
 
+    // only-on: windows: the sheet's Mac words (~/chonk, /Volumes); the Windows sheet takes drive letters (plan M3 steps 3-4)
+    #[cfg(unix)]
     #[test]
     fn a_long_placeholder_loses_its_middle_then_its_end_and_keeps_default_whole() {
         let mut text = crate::ui::fonts::text_cache();

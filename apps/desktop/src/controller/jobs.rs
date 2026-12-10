@@ -241,8 +241,6 @@ pub(crate) fn make_mount_dir(dir: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use super::*;
     use crate::controller::child::Said;
 
@@ -465,6 +463,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_mount_dir_gets_0755_and_an_existing_one_keeps_its_mode() {
+        use std::fs;
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("Photos");
@@ -489,8 +488,11 @@ mod tests {
         assert!(!folder.exists());
     }
 
+    // only-on: windows: a path below a file is "not found" there, not an mkdir error; the Windows App makes no folders
+    #[cfg(unix)]
     #[test]
     fn another_mkdir_error_names_the_dir() {
+        use std::fs;
         let tmp = tempfile::tempdir().expect("tempdir");
         let file = tmp.path().join("file");
         fs::write(&file, b"").expect("write");

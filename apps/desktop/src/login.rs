@@ -312,6 +312,8 @@ mod tests {
         assert_eq!(FILE_NAME, format!("{LABEL}.plist"));
     }
 
+    // only-on: windows: the rules are macOS bundle paths (/Applications/*.app); Windows has no login bundle until M4 (plan M3 D7)
+    #[cfg(unix)]
     #[test]
     fn a_path_that_cant_be_registered_is_refused() {
         let refused = |p: &str| check_may_write(home(), Some(Path::new(p))).expect_err(p);
@@ -365,6 +367,8 @@ mod tests {
         ));
     }
 
+    // only-on: windows: the rules are macOS bundle paths (/Applications/*.app); Windows has no login bundle until M4 (plan M3 D7)
+    #[cfg(unix)]
     #[test]
     fn only_an_installed_bundle_may_write() {
         let ok = |p: &str| check_may_write(home(), Some(Path::new(p)));

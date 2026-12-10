@@ -111,7 +111,12 @@ mod tests {
         .expect("encode");
         let path = dir.join(format!("{id}.mount"));
         fs::write(&path, text).expect("write");
+        // Unix locks the entry itself; Windows locks the empty `<id>.lock`
+        // beside it (the registry's sidecar).
+        #[cfg(unix)]
         let file = File::open(&path).expect("open");
+        #[cfg(windows)]
+        let file = File::create(path.with_extension("lock")).expect("sidecar");
         file.lock().expect("lock");
         file
     }
@@ -166,7 +171,7 @@ mod tests {
         fs::create_dir(&root).expect("mkdir");
         let roots = trial_roots(&root);
         assert_eq!(roots[0], root);
-        let canonical = root.canonicalize().expect("canonical");
-        assert!(roots.contains(&canonical), "{roots:?}");
+        let spelled = entry::normalize(&root).expect("normalize");
+        assert!(roots.contains(&spelled), "{roots:?}");
     }
 }
