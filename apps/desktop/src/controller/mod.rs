@@ -436,6 +436,13 @@ impl State {
             Err(why) => login::State::Unavailable(why.to_string()),
             Ok(()) => login::State::Off,
         };
+        // The first snapshot is published before the poller's first answer is
+        // handled, and the host routes the documents it held back on it: it
+        // must already say which letters are in use (a non-blocking query, T3).
+        let letters_in_use = match cfg.target {
+            TargetKind::DriveLetters => cfg.letters.read(),
+            TargetKind::Folders => 0,
+        };
         State {
             cfg,
             sink,
@@ -461,7 +468,7 @@ impl State {
             abandoned: Vec::new(),
             last_published: None,
             poll_error: None,
-            letters_in_use: 0,
+            letters_in_use,
         }
     }
 
@@ -1858,6 +1865,21 @@ exit 1
             0,
             "nothing was mounted, so the trial folder is removed"
         );
+    }
+
+    #[test]
+    fn the_first_snapshot_already_carries_the_letters_in_use() {
+        let (dir, cli) = Harness::prepare(FAKE);
+        let h = Harness::start_on(
+            dir,
+            cli,
+            test_limits(),
+            false,
+            TargetKind::DriveLetters,
+            0b1010,
+        );
+        let first = h.rx.recv_timeout(WAIT).expect("a first snapshot");
+        assert_eq!(first.letters_in_use, 0b1010);
     }
 
     #[test]
