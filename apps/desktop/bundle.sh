@@ -13,7 +13,8 @@
 # in Contents/MacOS, the icon, NOTICE and the license texts in Resources. The
 # build is the normal release profile (never `panic = "abort"`, D10) with
 # CHONKFS_REQUIRE_FUSE=1: a missing libfuse3 is then a build error, not a stub.
-# `--unsigned` makes the same bundle and never calls `codesign`.
+# `--unsigned` makes the same bundle, builds with `--locked` (a release input
+# must match the committed Cargo.lock) and never calls `codesign`.
 #
 # Neither --install nor --uninstall touches a mount: they never run `chonkfs`.
 set -euo pipefail
@@ -159,7 +160,13 @@ build() {
   version=$(jq -r '.packages[] | select(.name == "chonkfs-app") | .version' <<<"$meta")
   [ -n "$target" ] && [ -n "$version" ] || die "cargo metadata gave no target directory or version"
 
-  CHONKFS_REQUIRE_FUSE=1 cargo build --release -p chonkfs-cli -p chonkfs-app
+  # A release input builds only from the committed Cargo.lock (as the Windows input does):
+  # a stale lock then fails here instead of being re-resolved silently.
+  if [ "$unsigned" = unsigned ]; then
+    CHONKFS_REQUIRE_FUSE=1 cargo build --locked --release -p chonkfs-cli -p chonkfs-app
+  else
+    CHONKFS_REQUIRE_FUSE=1 cargo build --release -p chonkfs-cli -p chonkfs-app
+  fi
 
   if [ "$unsigned" = unsigned ]; then
     app="$target/lunepack/chonkfs.app"
