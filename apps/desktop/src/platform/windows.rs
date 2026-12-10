@@ -107,6 +107,16 @@ pub fn configure_child(cmd: &mut Command) {
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
+/// The drive letters in use now, as a bit set (bit 0 = `A:`): each letter is
+/// asked from the object manager, never from a file system, so a dead mount
+/// can't hang it (T3). Fails closed: a letter that can't be checked is in use.
+#[must_use]
+pub fn drive_letters_in_use() -> u32 {
+    (b'A'..=b'Z')
+        .filter(|letter| chonkfs_win32::drive_letter_in_use(*letter))
+        .fold(0, |set, letter| set | 1 << (letter - b'A'))
+}
+
 /// First thing the process does (plan D8): names the App for the taskbar
 /// before any window or tray icon exists. A refusal only changes how the
 /// taskbar groups, so it is reported and the App goes on.
@@ -200,6 +210,19 @@ mod tests {
 
     fn allowed(text: &str) -> bool {
         opener_allows(text)
+    }
+
+    #[test]
+    fn the_letters_in_use_hold_the_system_drive_and_nothing_beyond_z() {
+        let set = drive_letters_in_use();
+        let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let letter = system.as_bytes()[0].to_ascii_uppercase();
+        assert_ne!(
+            set & (1 << (letter - b'A')),
+            0,
+            "the system drive is in use"
+        );
+        assert!(set < 1 << 26, "no bit beyond Z:");
     }
 
     #[test]

@@ -9,6 +9,7 @@ use chonkfs_registry::status::Squeeze;
 
 use crate::login;
 use crate::model::{Attention, EjectNote, Row, RowState, Setup, Snapshot, SqueezeView, menu_of};
+use crate::mountpoint::TargetKind;
 use crate::state::images::Totals;
 use crate::ui::sheet::{Context, Progress, Sheet};
 
@@ -141,6 +142,7 @@ fn snapshot(rows: Vec<Row>, attention: Vec<Attention>) -> Snapshot {
         login_error: None,
         attention,
         default_folder: None,
+        letters_in_use: 0,
     }
 }
 
@@ -294,6 +296,10 @@ pub enum WindowFixture {
     Narrow,
     /// W11: W3, Settings selected (the render selects it).
     Settings,
+    /// W12: W3 on drive letters, as the Windows App draws it: one mounted at
+    /// `Z:`, one saved at `Y:`, one with no letter. Not among [`Self::ALL`]:
+    /// it is drawn only with the Windows profile ([`Self::for_target`]).
+    Letters,
 }
 
 impl WindowFixture {
@@ -312,6 +318,17 @@ impl WindowFixture {
         WindowFixture::Settings,
     ];
 
+    /// The fixtures drawn where mount points are `target`: [`Self::ALL`], and on
+    /// drive letters the ones that only exist there.
+    #[must_use]
+    pub fn for_target(target: TargetKind) -> Vec<WindowFixture> {
+        let mut all = Self::ALL.to_vec();
+        if target == TargetKind::DriveLetters {
+            all.push(WindowFixture::Letters);
+        }
+        all
+    }
+
     /// A file-name-safe name.
     #[must_use]
     pub fn name(self) -> &'static str {
@@ -327,6 +344,7 @@ impl WindowFixture {
             WindowFixture::RowMenu => "row-menu",
             WindowFixture::Narrow => "narrow",
             WindowFixture::Settings => "settings",
+            WindowFixture::Letters => "letters",
         }
     }
 
@@ -349,6 +367,7 @@ impl WindowFixture {
             WindowFixture::Three | WindowFixture::RowMenu | WindowFixture::Settings => {
                 snapshot(three(), Vec::new())
             }
+            WindowFixture::Letters => snapshot(letters(), Vec::new()),
             WindowFixture::StartFailed => snapshot(
                 vec![photos_in_window(), music_failed()],
                 vec![Attention::StartFailures { count: 1 }],
@@ -369,7 +388,13 @@ impl WindowFixture {
                 snapshot(rows, vec![Attention::StartFailures { count: 1 }])
             }
         };
-        s.default_folder = Some(PathBuf::from("/Users/me/chonk"));
+        if self == WindowFixture::Letters {
+            // C: and Z: are in use (Z: is the mounted image's); there is no
+            // default folder on drive letters.
+            s.letters_in_use = (1 << 2) | (1 << 25);
+        } else {
+            s.default_folder = Some(PathBuf::from("/Users/me/chonk"));
+        }
         if self == WindowFixture::FirstRun {
             s.setup = Setup::CantStart(
                 "dyld[812]: Library not loaded: /usr/local/lib/libfuse3.4.dylib".to_owned(),
@@ -462,6 +487,22 @@ fn three() -> Vec<Row> {
         ),
         idle("Datasets", None, None, false),
     ]
+}
+
+/// W3's rows as the Windows App has them: the mounted one at `Z:`, the second
+/// saved at `Y:`, the third with no letter (it mounts at a free one), and no
+/// default place for any.
+fn letters() -> Vec<Row> {
+    let mut rows = three();
+    for row in &mut rows {
+        row.default_target = None;
+    }
+    if let RowState::Mounted { at, .. } = &mut rows[0].state {
+        *at = PathBuf::from("Z:\\");
+    }
+    rows[0].location = Some(PathBuf::from("Z:\\"));
+    rows[1].location = Some(PathBuf::from("Y:\\"));
+    rows
 }
 
 fn twenty_five() -> Vec<Row> {
@@ -655,6 +696,8 @@ impl SheetFixture {
         let ctx = Context {
             home: Path::new(HOME),
             default_folder: snapshot.default_folder.as_deref(),
+            target: TargetKind::Folders,
+            letters_in_use: 0,
         };
         let downloads = || PathBuf::from("/Users/me/Downloads/Photos 2024.chonk");
         let mut sheet = match self {

@@ -29,6 +29,7 @@ use super::sheet::Progress;
 use super::window::{Action, State};
 use super::words::{self, Line};
 use crate::model::{RowState, Snapshot};
+use crate::mountpoint::{self, LettersInUse, TargetKind};
 use crate::platform::profile::OsProfile;
 
 /// Padding inside a row, left and right (the text inset) and top and bottom.
@@ -172,6 +173,11 @@ pub struct View {
     pub home: PathBuf,
     /// The default folder from Settings.
     pub default_folder: Option<PathBuf>,
+    /// What a mount point is on this OS.
+    pub target: TargetKind,
+    /// The drive letters in use now (the snapshot's); 0 where mount points
+    /// are folders.
+    pub letters_in_use: LettersInUse,
     /// What the empty list says under its title (the OS's file manager is in
     /// it).
     pub empty_subtitle: String,
@@ -188,6 +194,8 @@ impl View {
             items: Vec::new(),
             home: PathBuf::new(),
             default_folder: None,
+            target: TargetKind::Folders,
+            letters_in_use: 0,
             empty_subtitle: String::new(),
         }
     }
@@ -257,6 +265,11 @@ fn location_words(
         path,
         suffix: suffix.to_owned(),
     };
+    // A drive root reads `X:`: the backslash is the spelling of the registry.
+    let show = |path: &Path| match mountpoint::letter_of(path) {
+        Some(letter) if profile.target == TargetKind::DriveLetters => format!("{letter}:"),
+        _ => show(path),
+    };
     if let RowState::Mounted { at, .. } = &row.state {
         return place("Mounted at ", show(at), "");
     }
@@ -316,6 +329,8 @@ pub fn view(snapshot: &Snapshot, home: &Path, profile: &OsProfile) -> View {
         items,
         home: home.to_owned(),
         default_folder: snapshot.default_folder.clone(),
+        target: profile.target,
+        letters_in_use: snapshot.letters_in_use,
         empty_subtitle: format!(
             "Double-click a .chonk file in {} to mount it, or choose one here.",
             profile.words.file_manager
@@ -1270,6 +1285,32 @@ mod tests {
         };
         let line = fit_place(&mut p, st, &default, 190.0);
         assert!(line.ends_with("Datasets (default)"), "{line}");
+    }
+
+    #[test]
+    fn on_drive_letters_a_saved_letter_reads_x_and_none_reads_the_default_words() {
+        let s = WindowFixture::Letters.snapshot();
+        let v = view(&s, Path::new(HOME), &WINDOWS);
+        assert_eq!(v.target, TargetKind::DriveLetters);
+        assert_eq!(v.letters_in_use, s.letters_in_use);
+        // Mounted at Z:, saved at Y:, and no letter.
+        assert_eq!(v.items[0].location.words(), "Mounted at Z:");
+        assert_eq!(v.items[1].location.words(), "Mounts at Y:");
+        assert_eq!(
+            v.items[2].location.words(),
+            "Mounts at a free drive letter, nearest Z: (default)"
+        );
+        // What the tooltip says is the registry's spelling.
+        assert_eq!(v.items[1].location_full, "Mounts at Y:");
+        assert_eq!(
+            v.items[1].stored_location.as_deref(),
+            Some(Path::new("Y:\\")),
+            "the stored location is the drive root"
+        );
+        // A folder is shown as before, on the Mac's profile.
+        let v = view(&WindowFixture::Three.snapshot(), Path::new(HOME), &MACOS);
+        assert_eq!(v.target, TargetKind::Folders);
+        assert_eq!(v.items[1].location.words(), "Mounts at ~/Mounts/backup");
     }
 
     #[test]

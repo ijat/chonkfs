@@ -50,7 +50,7 @@ use super::theme::{MATERIAL, THEME};
 use super::window::{self, Routing, Trigger};
 use super::{AppEvent, Choice, FolderPurpose, fonts, images, settings};
 use crate::config::{Launch, Paths};
-use crate::controller::{self, Command, Config, Controller, Limits};
+use crate::controller::{self, Command, Config, Controller, LettersSource, Limits};
 use crate::glyph::{self, GlyphForm, Ink};
 use crate::login;
 use crate::model::{Menu, Setup, Snapshot};
@@ -170,6 +170,7 @@ fn empty_snapshot() -> Snapshot {
         login_error: None,
         attention: Vec::new(),
         default_folder: None,
+        letters_in_use: 0,
     }
 }
 
@@ -197,6 +198,8 @@ fn controller_config(launch: &Launch) -> Result<Config, HostError> {
         trial_root: std::env::temp_dir(),
         limits: Limits::default(),
         urls: platform::PROFILE.urls,
+        target: platform::PROFILE.target,
+        letters: LettersSource::new(platform::drive_letters_in_use),
     })
 }
 
@@ -319,7 +322,7 @@ impl App {
     /// Does what `trigger` decides (D20, D21): mounts the known images, shows
     /// the window, and notes the images that need the mount sheet.
     fn route(&mut self, event_loop: &ActiveEventLoop, trigger: Trigger<'_>) {
-        let routing = window::route(trigger, &self.snapshot);
+        let routing = window::route(trigger, &self.snapshot, self.profile.target);
         self.apply(event_loop, routing);
     }
 

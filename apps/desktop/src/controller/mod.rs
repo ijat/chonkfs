@@ -38,7 +38,7 @@ use self::poller::Polled;
 use self::setup::Trial;
 use crate::login::{self, LoginItems};
 use crate::model::{self, Activity, Inputs, Live, Setup, Snapshot};
-use crate::mountpoint::{self, Target};
+use crate::mountpoint::{self, LettersInUse, ResolveError, Target, TargetKind};
 use crate::platform;
 use crate::state;
 use crate::state::images::{ImageRecord, Images, Totals};
@@ -110,6 +110,36 @@ pub struct Config {
     pub limits: Limits,
     /// The pages [`Command::OpenUrl`] opens, from the OS profile.
     pub urls: Urls,
+    /// What a mount point is on this OS, from the OS profile.
+    pub target: TargetKind,
+    /// Which drive letters are in use now (only asked when `target` is
+    /// [`TargetKind::DriveLetters`]).
+    pub letters: LettersSource,
+}
+
+/// Where the controller and the poller learn which drive letters are in use:
+/// the OS's answer in the App, a fake in tests. It must not block: the OS
+/// answers from its own tables, never from a volume (T3).
+#[derive(Clone)]
+pub struct LettersSource(Arc<dyn Fn() -> LettersInUse + Send + Sync>);
+
+impl LettersSource {
+    /// A source that asks `read` each time.
+    pub fn new(read: impl Fn() -> LettersInUse + Send + Sync + 'static) -> Self {
+        Self(Arc::new(read))
+    }
+
+    /// The letters in use now.
+    #[must_use]
+    pub fn read(&self) -> LettersInUse {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for LettersSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LettersSource")
+    }
 }
 
 /// The CLI beside the executable `exe` (D35): `Contents/MacOS/chonkfs` in the
@@ -378,6 +408,8 @@ struct State {
     abandoned: Vec<Child>,
     last_published: Option<Arc<Snapshot>>,
     poll_error: Option<String>,
+    /// The drive letters in use at the poller's last reading.
+    letters_in_use: LettersInUse,
 }
 
 fn unix_now() -> u64 {
@@ -429,6 +461,7 @@ impl State {
             abandoned: Vec::new(),
             last_published: None,
             poll_error: None,
+            letters_in_use: 0,
         }
     }
 
@@ -466,6 +499,7 @@ impl State {
             &self.cfg.home,
             &self.cfg.trial_root,
             self.cfg.limits.poll,
+            (self.cfg.target == TargetKind::DriveLetters).then(|| self.cfg.letters.clone()),
             move |polled| tx.send(Msg::Polled(polled)).is_ok(),
         );
         match spawned {
@@ -1023,8 +1057,15 @@ impl State {
         }
         self.activity.insert(job.image.clone(), Activity::Mounting);
         let location = self.images.get(&job.image).and_then(|r| r.location.clone());
-        let target = mountpoint::resolve(
-            &job.image,
+        // Read fresh: the snapshot's set is up to a poll old.
+        let in_use = match self.cfg.target {
+            TargetKind::DriveLetters => self.cfg.letters.read(),
+            TargetKind::Folders => 0,
+        };
+        let target = job_target(
+            self.cfg.target,
+            in_use,
+            &job,
             location.as_deref(),
             self.settings.default_folder.as_deref(),
         );
@@ -1065,6 +1106,8 @@ impl State {
             short: self.cfg.limits.short,
             mount: self.cfg.limits.mount,
             eject: self.cfg.limits.eject,
+            target: self.cfg.target,
+            letters: self.cfg.letters.clone(),
         };
         let longest = trial.longest();
         let id = self.launch(OpKind::Trial, longest, move |tx| {
@@ -1114,6 +1157,7 @@ impl State {
     // ---- the registry --------------------------------------------------------------------
 
     fn polled(&mut self, polled: Polled) {
+        self.letters_in_use = polled.letters;
         let live = match polled.live {
             Ok(live) => {
                 self.poll_error = None;
@@ -1229,6 +1273,8 @@ impl State {
                 setup: &self.setup,
                 login: &self.login,
                 login_error: self.login_error.as_deref(),
+                target: self.cfg.target,
+                letters_in_use: self.letters_in_use,
             },
             unix_now(),
         );
@@ -1239,6 +1285,23 @@ impl State {
         self.last_published = Some(Arc::clone(&snapshot));
         (self.sink)(snapshot);
     }
+}
+
+/// The mount point of `job`. A user-started mount (a click, a document) of an
+/// image whose saved drive letter is taken is an error: the sheet asks first
+/// and nothing mounts on another letter by itself (D5). A Mount at start never
+/// moves a saved letter either: it goes to the CLI as it is, and the CLI's
+/// refusal of a taken letter is the failure the row shows (D5, F5).
+fn job_target(
+    kind: TargetKind,
+    in_use: LettersInUse,
+    job: &MountJob,
+    location: Option<&Path>,
+    default_folder: Option<&Path>,
+) -> Result<Target, ResolveError> {
+    let keeps_saved_letter = job.at_start && location.and_then(mountpoint::letter_of).is_some();
+    let in_use = if keeps_saved_letter { 0 } else { in_use };
+    mountpoint::resolve_for(kind, in_use, &job.image, location, default_folder)
 }
 
 fn unexpected(result: &OpResult) {
@@ -1369,6 +1432,19 @@ exit 1
         }
 
         fn start(dir: tempfile::TempDir, cli: PathBuf, limits: Limits, login: bool) -> Harness {
+            Self::start_on(dir, cli, limits, login, TargetKind::Folders, 0)
+        }
+
+        /// As [`Self::start`], on `target`, with `in_use` as the letters the
+        /// fake OS reports.
+        fn start_on(
+            dir: tempfile::TempDir,
+            cli: PathBuf,
+            limits: Limits,
+            login: bool,
+            target: TargetKind,
+            in_use: LettersInUse,
+        ) -> Harness {
             let home = dir.path().join("home");
             let (tx, rx) = mpsc::channel();
             let cfg = Config {
@@ -1380,6 +1456,8 @@ exit 1
                 trial_root: dir.path().join("trial"),
                 limits,
                 urls: Urls::default(),
+                target,
+                letters: LettersSource::new(move || in_use),
             };
             let ctl = Controller::start(
                 cfg,
@@ -1703,6 +1781,104 @@ exit 1
         );
     }
 
+    /// Bit set of the letters `D:`..`Z:` in use.
+    const D_TO_Z: LettersInUse = (1 << 26) - (1 << 3);
+
+    /// Sends a mount of image `name` on a controller that mounts on drive
+    /// letters with `in_use` taken, remembering `location`, and waits for its
+    /// row to fail. Returns the harness and the row's line.
+    fn refused_on_letters(
+        name: &str,
+        location: Option<&str>,
+        in_use: LettersInUse,
+    ) -> (Harness, String) {
+        let (dir, cli) = Harness::prepare(FAKE);
+        let h = Harness::start_on(
+            dir,
+            cli,
+            test_limits(),
+            false,
+            TargetKind::DriveLetters,
+            in_use,
+        );
+        h.wait("first snapshot", |_| true);
+        h.ctl().send(Command::Mount {
+            image: h.image(name),
+            open_after: false,
+            remember: Some(Remember {
+                location: location.map(PathBuf::from),
+                mount_at_start: false,
+            }),
+        });
+        let s = h.wait("refused", |s| {
+            matches!(row(s, name), Some(RowState::Failed { .. }))
+        });
+        let Some(RowState::Failed { line, at_start }) = row(&s, name) else {
+            unreachable!("failed");
+        };
+        assert!(!at_start);
+        let line = line.clone();
+        (h, line)
+    }
+
+    #[test]
+    fn a_taken_saved_letter_refuses_the_row_with_its_words_and_starts_no_child() {
+        let (h, line) = refused_on_letters("ok-t", Some("Y:\\"), 1 << 24);
+        assert_eq!(line, "drive Y: is in use now");
+        thread::sleep(Duration::from_millis(300));
+        assert!(h.mount_calls().is_empty(), "{:?}", h.calls());
+    }
+
+    #[test]
+    fn no_free_letter_refuses_the_row_with_its_words_and_starts_no_child() {
+        let (h, line) = refused_on_letters("ok-n", None, D_TO_Z);
+        assert_eq!(line, "no free drive letter");
+        thread::sleep(Duration::from_millis(300));
+        assert!(h.mount_calls().is_empty(), "{:?}", h.calls());
+    }
+
+    #[test]
+    fn the_trial_with_no_free_letter_fails_in_the_setups_words_and_leaves_no_files() {
+        let (dir, cli) = Harness::prepare(FAKE);
+        let h = Harness::start_on(
+            dir,
+            cli,
+            test_limits(),
+            false,
+            TargetKind::DriveLetters,
+            D_TO_Z,
+        );
+        h.wait("first snapshot", |_| true);
+        h.ctl().send(Command::CheckSetup);
+        let s = h.wait("failed", |s| matches!(s.setup, Setup::TrialFailed(_)));
+        assert_eq!(s.setup, Setup::TrialFailed("no free drive letter".into()));
+        assert!(h.mount_calls().is_empty(), "{:?}", h.calls());
+        assert_eq!(
+            fs::read_dir(h.path("trial")).expect("ls").count(),
+            0,
+            "nothing was mounted, so the trial folder is removed"
+        );
+    }
+
+    #[test]
+    fn the_snapshot_carries_the_letters_the_poller_read_and_folders_never_ask() {
+        let (dir, cli) = Harness::prepare(FAKE);
+        let h = Harness::start_on(
+            dir,
+            cli,
+            test_limits(),
+            false,
+            TargetKind::DriveLetters,
+            0b1010,
+        );
+        h.wait("the letters arrive", |s| s.letters_in_use == 0b1010);
+        let (dir, cli) = Harness::prepare(FAKE);
+        let h = Harness::start_on(dir, cli, test_limits(), false, TargetKind::Folders, 0b1010);
+        thread::sleep(Duration::from_millis(400));
+        h.wait("a snapshot", |_| true);
+        assert_eq!(h.latest().letters_in_use, 0, "never consulted on Folders");
+    }
+
     /// Registers a live mount of `image` held by this test process.
     fn register(home: &Path, image: &Path, status: &str) -> File {
         let dir = entry::dir_in(home);
@@ -1976,6 +2152,8 @@ exit 1
             trial_root: dir.path().join("trial"),
             limits: test_limits(),
             urls: Urls::default(),
+            target: TargetKind::Folders,
+            letters: LettersSource::new(|| 0),
         };
         let (tx, _rx) = mpsc::channel();
         // Not run: no thread, no worker, no child; only accept_mount is called.
@@ -2100,6 +2278,65 @@ exit 1
 #[cfg(test)]
 mod portable_tests {
     use super::*;
+
+    fn job(at_start: bool) -> MountJob {
+        MountJob {
+            image: "/i/Photos.chonk".into(),
+            open_after: false,
+            at_start,
+        }
+    }
+
+    /// Bit set of the letters named in `letters`.
+    fn used(letters: &str) -> LettersInUse {
+        letters
+            .bytes()
+            .fold(0, |set, l| set | 1 << (l.to_ascii_uppercase() - b'A'))
+    }
+
+    #[test]
+    fn a_user_mount_of_a_taken_saved_letter_is_refused_but_a_mount_at_start_goes_to_the_cli() {
+        let saved = Some(Path::new("Y:\\"));
+        let target = |at_start| {
+            job_target(
+                TargetKind::DriveLetters,
+                used("ZY"),
+                &job(at_start),
+                saved,
+                None,
+            )
+        };
+        assert_eq!(target(false), Err(ResolveError::LetterInUse('Y')));
+        assert_eq!(
+            target(true),
+            Ok(Target::Explicit("Y:\\".into())),
+            "the CLI refuses the taken letter: no other letter, no sheet"
+        );
+    }
+
+    #[test]
+    fn a_mount_at_start_without_a_saved_letter_takes_the_nearest_free_one_or_none() {
+        let target = |in_use| {
+            job_target(
+                TargetKind::DriveLetters,
+                in_use,
+                &job(true),
+                None,
+                Some(Path::new("/ignored")),
+            )
+        };
+        assert_eq!(target(used("Z")), Ok(Target::Explicit("Y:\\".into())));
+        assert_eq!(
+            target(used("DEFGHIJKLMNOPQRSTUVWXYZ")),
+            Err(ResolveError::NoFreeLetter)
+        );
+    }
+
+    #[test]
+    fn on_folders_the_letters_are_never_looked_at() {
+        let target = job_target(TargetKind::Folders, !0, &job(false), None, None);
+        assert_eq!(target, Ok(Target::CliDefault));
+    }
 
     #[test]
     fn a_page_is_the_profiles_address_and_a_missing_one_opens_nothing() {

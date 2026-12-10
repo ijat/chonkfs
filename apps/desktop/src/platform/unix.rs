@@ -59,6 +59,13 @@ pub fn opener(target: &OsStr) -> Result<(PathBuf, Vec<OsString>), String> {
 /// Nothing to set: a child of a Unix process has no console window.
 pub fn configure_child(_cmd: &mut Command) {}
 
+/// The drive letters in use: none, because a mount point here is a folder
+/// (`TargetKind::Folders`) and nothing asks.
+#[must_use]
+pub fn drive_letters_in_use() -> u32 {
+    0
+}
+
 /// A directory builder that creates with `mode` (before the umask).
 #[must_use]
 pub fn dir_builder(mode: u32) -> DirBuilder {

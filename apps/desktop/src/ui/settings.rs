@@ -25,6 +25,7 @@ use super::words::Line;
 use crate::controller::Url;
 use crate::login;
 use crate::model::{Setup, Snapshot};
+use crate::mountpoint::TargetKind;
 use crate::platform::profile::OsProfile;
 
 /// The most lines a detail or an error takes before it is cut with an ellipsis.
@@ -85,8 +86,9 @@ pub struct View {
     pub setup: SetupView,
     /// Start at login.
     pub login: LoginView,
-    /// The default folder.
-    pub folder: FolderView,
+    /// The default folder; `None` where mount points are drive letters (the
+    /// App picks the letter, so there is no folder to set: M3 D3).
+    pub folder: Option<FolderView>,
     /// The OS's nouns, for the words the drawing adds (the instructions, the
     /// buttons, the login settings row).
     pub profile: &'static OsProfile,
@@ -171,8 +173,11 @@ fn login_view(snapshot: &Snapshot, profile: &OsProfile) -> LoginView {
     }
 }
 
-fn folder_view(snapshot: &Snapshot, home: &Path, profile: &OsProfile) -> FolderView {
-    match &snapshot.default_folder {
+fn folder_view(snapshot: &Snapshot, home: &Path, profile: &OsProfile) -> Option<FolderView> {
+    if profile.target == TargetKind::DriveLetters {
+        return None;
+    }
+    Some(match &snapshot.default_folder {
         Some(folder) => FolderView {
             description: format!(
                 "Images without a location of their own mount in {}, in a folder named after the image.",
@@ -187,7 +192,7 @@ fn folder_view(snapshot: &Snapshot, home: &Path, profile: &OsProfile) -> FolderV
             ),
             set: false,
         },
-    }
+    })
 }
 
 /// The section's rows and words for `snapshot`; `home` is shown as `~` and
@@ -575,39 +580,40 @@ fn general(
 
         // The default folder. The control is sized for both buttons whether
         // or not Clear is there, so the description doesn't change width.
-        hairline(ui, body, y);
-        y += 1.0;
-        let (choose, clear) = ("Choose\u{2026}", "Clear");
-        let folder = &view.folder;
-        let spec = RowSpec {
-            title: "Default folder",
-            title_color: t.fg_primary,
-            description: &folder.description,
-            error: None,
-            control_w: small_width(ui, choose, &SMALL)
-                + BUTTON_GAP
-                + small_width(ui, clear, &SMALL),
-            enabled: true,
-        };
-        y += setting_row(
-            ui,
-            "folder",
-            Rect::new(body.x, y, body.w, 0.0),
-            &spec,
-            |ui, slot| {
-                let (left, picked) = button_right(ui, slot, slot.right(), choose, &SMALL, true);
-                if picked {
-                    out.push(Action::ChooseDefaultFolder);
-                }
-                if folder.set {
-                    let (_, cleared) =
-                        button_right(ui, slot, left - BUTTON_GAP, clear, &SMALL, true);
-                    if cleared {
-                        out.push(Action::SetDefaultFolder(None));
+        if let Some(folder) = &view.folder {
+            hairline(ui, body, y);
+            y += 1.0;
+            let (choose, clear) = ("Choose\u{2026}", "Clear");
+            let spec = RowSpec {
+                title: "Default folder",
+                title_color: t.fg_primary,
+                description: &folder.description,
+                error: None,
+                control_w: small_width(ui, choose, &SMALL)
+                    + BUTTON_GAP
+                    + small_width(ui, clear, &SMALL),
+                enabled: true,
+            };
+            y += setting_row(
+                ui,
+                "folder",
+                Rect::new(body.x, y, body.w, 0.0),
+                &spec,
+                |ui, slot| {
+                    let (left, picked) = button_right(ui, slot, slot.right(), choose, &SMALL, true);
+                    if picked {
+                        out.push(Action::ChooseDefaultFolder);
                     }
-                }
-            },
-        );
+                    if folder.set {
+                        let (_, cleared) =
+                            button_right(ui, slot, left - BUTTON_GAP, clear, &SMALL, true);
+                        if cleared {
+                            out.push(Action::SetDefaultFolder(None));
+                        }
+                    }
+                },
+            );
+        }
         y - body.y
     })
 }
@@ -702,17 +708,18 @@ mod tests {
     fn start_at_login_the_default_folder_and_the_login_error_follow_the_snapshot() {
         let off = view_of(SettingsFixture::Ready);
         assert!(!off.login.on && off.login.enabled && off.login.error.is_none());
+        let folder = off.folder.as_ref().expect("the Mac has the row");
         assert!(
-            off.folder.set
-                && off
-                    .folder
+            folder.set
+                && folder
                     .description
                     .contains("~/chonk, in a folder named after the image")
         );
         let on = view_of(SettingsFixture::NotChecked);
-        assert!(on.login.on && !on.folder.set);
+        let folder = on.folder.as_ref().expect("the Mac has the row");
+        assert!(on.login.on && !folder.set);
         assert_eq!(
-            on.folder.description,
+            folder.description,
             "Not set. Images without a location of their own mount under /Volumes."
         );
         let off = view_of(SettingsFixture::Unavailable).login;
@@ -848,7 +855,7 @@ mod tests {
     fn clear_is_there_exactly_when_a_default_folder_is_set() {
         for f in SettingsFixture::ALL {
             let nodes = Rig::new(f).settle();
-            let set = view_of(f).folder.set;
+            let set = view_of(f).folder.is_some_and(|folder| folder.set);
             assert_eq!(has(&nodes, Role::Button, "Clear"), set, "{f:?}");
             assert!(has(&nodes, Role::Button, "Choose\u{2026}"), "{f:?}");
         }
@@ -929,7 +936,7 @@ mod tests {
             v.login.description,
             "Opens chonkfs in the notification area when you sign in, so images set to mount at start mount."
         );
-        assert!(!v.folder.description.is_empty());
+        assert_eq!(v.folder, None, "no default folder on drive letters");
         let off = view(
             &SettingsFixture::Unavailable.snapshot(),
             Path::new(HOME),
@@ -943,14 +950,22 @@ mod tests {
     }
 
     #[test]
-    fn the_windows_default_place_is_a_drive_letter() {
-        let mut snapshot = SettingsFixture::Ready.snapshot();
-        snapshot.default_folder = None;
-        let v = view(&snapshot, Path::new(HOME), &WINDOWS);
-        assert_eq!(
-            v.folder.description,
-            "Not set. Images without a location of their own mount at a free drive letter, nearest Z:."
-        );
+    fn windows_has_no_default_folder_row_even_with_a_folder_in_the_settings_file() {
+        for f in SettingsFixture::ALL {
+            let snapshot = f.snapshot();
+            assert_eq!(
+                view(&snapshot, Path::new(HOME), &WINDOWS).folder,
+                None,
+                "{f:?}"
+            );
+            let nodes = Rig::with_profile(f, &WINDOWS).settle();
+            assert!(!has(&nodes, Role::Group, "Default folder"), "{f:?}");
+            assert!(!has(&nodes, Role::Button, "Choose\u{2026}"), "{f:?}");
+            assert!(!has(&nodes, Role::Button, "Clear"), "{f:?}");
+        }
+        // The Mac still has it, with the same words.
+        let nodes = Rig::new(SettingsFixture::Ready).settle();
+        assert!(has(&nodes, Role::Group, "Default folder"));
     }
 
     #[test]

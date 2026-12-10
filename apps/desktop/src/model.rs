@@ -17,7 +17,7 @@ use chonkfs_registry::names;
 use chonkfs_registry::status::{self, Squeeze, Status};
 
 use crate::login;
-use crate::mountpoint::default_target;
+use crate::mountpoint::{LettersInUse, TargetKind, default_target};
 use crate::state::images::{ImageRecord, Images, Totals};
 
 /// A status file older than this many seconds is stale: the daemon stopped
@@ -278,6 +278,9 @@ pub struct Snapshot {
     pub attention: Vec<Attention>,
     /// The default folder from Settings.
     pub default_folder: Option<PathBuf>,
+    /// The drive letters in use when the registry was last read; 0 where
+    /// mount points are folders.
+    pub letters_in_use: LettersInUse,
 }
 
 /// What [`build`] reads.
@@ -297,6 +300,11 @@ pub struct Inputs<'a> {
     pub login: &'a login::State,
     /// Why the last change of Start at login failed.
     pub login_error: Option<&'a str>,
+    /// What a mount point is on this OS: where it is drive letters there is no
+    /// default folder and no default place to show.
+    pub target: TargetKind,
+    /// The drive letters in use (the poller's reading).
+    pub letters_in_use: LettersInUse,
 }
 
 fn totals_of(status: &Status) -> Option<Totals> {
@@ -437,6 +445,7 @@ pub fn build(inputs: &Inputs<'_>, now: u64) -> Snapshot {
         login: inputs.login.clone(),
         login_error: inputs.login_error.map(str::to_owned),
         default_folder: inputs.default_folder.map(Path::to_owned),
+        letters_in_use: inputs.letters_in_use,
     }
 }
 
@@ -451,7 +460,11 @@ fn row_base(
         name: names::mount_name(image).unwrap_or_else(|| image.display().to_string()),
         state,
         location: record.and_then(|r| r.location.clone()),
-        default_target: default_target(image, inputs.default_folder),
+        default_target: match inputs.target {
+            TargetKind::Folders => default_target(image, inputs.default_folder),
+            // The App picks a free letter at each mount: nothing is "the default".
+            TargetKind::DriveLetters => None,
+        },
         mount_at_start: record.is_some_and(|r| r.mount_at_start),
         last_used: record.map_or(0, |r| r.last_used),
         remembered: record.is_some(),
@@ -636,6 +649,8 @@ mod tests {
                     setup: &Setup::NotChecked,
                     login: &login::State::Off,
                     login_error: None,
+                    target: TargetKind::Folders,
+                    letters_in_use: 0,
                 },
                 now,
             )
@@ -1202,6 +1217,34 @@ mod tests {
     }
 
     #[test]
+    fn on_drive_letters_a_row_has_no_default_target_and_the_snapshot_carries_the_letters() {
+        let mut images = Images::new();
+        images
+            .put(ImageRecord::new("/i/Photos.chonk".into(), 5))
+            .expect("put");
+        let activity = HashMap::new();
+        let inputs = |target| Inputs {
+            images: &images,
+            live: &[],
+            activity: &activity,
+            default_folder: Some(Path::new("/vols")),
+            setup: &Setup::NotChecked,
+            login: &login::State::Off,
+            login_error: None,
+            target,
+            letters_in_use: 0b1100,
+        };
+        let on_folders = build(&inputs(TargetKind::Folders), base());
+        assert_eq!(
+            on_folders.rows[0].default_target.as_deref(),
+            Some(Path::new("/vols/Photos"))
+        );
+        let on_letters = build(&inputs(TargetKind::DriveLetters), base());
+        assert_eq!(on_letters.rows[0].default_target, None);
+        assert_eq!(on_letters.letters_in_use, 0b1100);
+    }
+
+    #[test]
     fn setup_and_login_pass_through() {
         let images = Images::new();
         let activity = HashMap::new();
@@ -1216,6 +1259,8 @@ mod tests {
                 setup: &setup,
                 login: &login,
                 login_error: Some("can't write the plist"),
+                target: TargetKind::Folders,
+                letters_in_use: 0,
             },
             base(),
         );

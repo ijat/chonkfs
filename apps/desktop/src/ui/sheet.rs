@@ -22,7 +22,7 @@ use super::images::{Place, fit_place, tilde};
 use super::menubar::style;
 use super::window::Action;
 use crate::controller::Remember;
-use crate::mountpoint::{self, LocationError};
+use crate::mountpoint::{self, LettersInUse, LocationError, TargetKind};
 
 /// How long a submitted Mount waits for the controller to show it before the
 /// sheet lets the user try again.
@@ -51,6 +51,12 @@ const START_TITLE: &str = "Mount at start";
 const START_NOTE: &str = "Mount this image when chonkfs starts, also at login.";
 /// The Choose… button.
 const CHOOSE: &str = "Choose\u{2026}";
+/// The hint under the letter control while there is nothing to complain about.
+const LETTER_HINT: &str = "Pick a free drive letter.";
+/// Under the letter control when no letter is free.
+const NO_LETTER_NOTE: &str = "No free drive letter. Eject a drive first.";
+/// The letter control's value when no letter is free.
+pub const NO_LETTER_VALUE: &str = "No free drive letter";
 
 /// What the sheet is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +103,11 @@ pub struct Context<'a> {
     pub home: &'a Path,
     /// The default folder from Settings.
     pub default_folder: Option<&'a Path>,
+    /// What a mount point is on this OS: a folder (the text field) or a drive
+    /// letter (the free letters, chosen from a list).
+    pub target: TargetKind,
+    /// The drive letters in use now (the snapshot's).
+    pub letters_in_use: LettersInUse,
 }
 
 /// The sheet's state.
@@ -127,6 +138,23 @@ pub struct Sheet {
     phase: Phase,
     refusal: Option<String>,
     focus_field: bool,
+    /// What the location is: a folder typed in the field, or a drive letter
+    /// chosen from the free ones.
+    target: TargetKind,
+    /// On drive letters: the drive letters in use now, kept current by
+    /// [`Self::set_letters_in_use`].
+    letters_in_use: LettersInUse,
+    /// On drive letters: the letter chosen; `None` when none is free.
+    letter: Option<char>,
+    /// On drive letters: the user picked a letter from the list (so Save
+    /// stores it).
+    picked: bool,
+    /// On drive letters: the image's own mounted letter. The snapshot counts
+    /// it as in use, but this sheet may keep it.
+    own_letter: Option<char>,
+    /// On drive letters: the saved letter that was taken, and the letter
+    /// chonkfs picked instead.
+    moved: Option<(char, char)>,
 }
 
 /// What a frame of the sheet reports.
@@ -154,9 +182,13 @@ fn input_words(why: &LocationError) -> &'static str {
 
 impl Sheet {
     fn new(image: PathBuf, kind: Kind, ctx: &Context<'_>) -> Self {
-        let default_path = match mountpoint::default_target(&image, ctx.default_folder) {
-            Some(target) => tilde(&target, ctx.home),
-            None => "/Volumes".to_owned(),
+        let default_path = match (
+            ctx.target,
+            mountpoint::default_target(&image, ctx.default_folder),
+        ) {
+            (TargetKind::DriveLetters, _) => String::new(),
+            (TargetKind::Folders, Some(target)) => tilde(&target, ctx.home),
+            (TargetKind::Folders, None) => "/Volumes".to_owned(),
         };
         Self {
             name: name_of(&image),
@@ -173,6 +205,15 @@ impl Sheet {
             phase: Phase::Editing,
             refusal: None,
             focus_field: true,
+            target: ctx.target,
+            letters_in_use: ctx.letters_in_use,
+            letter: match ctx.target {
+                TargetKind::Folders => None,
+                TargetKind::DriveLetters => mountpoint::nearest_free_letter(ctx.letters_in_use),
+            },
+            picked: false,
+            own_letter: None,
+            moved: None,
         }
     }
 
@@ -183,6 +224,26 @@ impl Sheet {
     pub fn mount(image: PathBuf, ctx: &Context<'_>) -> Self {
         let mut sheet = Self::new(image, Kind::Mount, ctx);
         sheet.open_after = true;
+        sheet
+    }
+
+    /// The sheet for a known image whose saved drive letter `taken` is in use
+    /// now (D5): chonkfs picked the nearest free letter instead and says so;
+    /// nothing mounts until Mount is pressed. It keeps the image's Mount at
+    /// start. `open_after` is what the mount that sent it here would have done.
+    #[must_use]
+    pub fn letter_taken(
+        image: PathBuf,
+        taken: char,
+        mount_at_start: bool,
+        open_after: bool,
+        ctx: &Context<'_>,
+    ) -> Self {
+        let mut sheet = Self::new(image, Kind::Mount, ctx);
+        sheet.open_after = open_after;
+        sheet.mount_at_start = mount_at_start;
+        sheet.original.1 = mount_at_start;
+        sheet.moved = sheet.letter.map(|picked| (taken, picked));
         sheet
     }
 
@@ -201,7 +262,96 @@ impl Sheet {
         sheet.mount_at_start = mount_at_start;
         sheet.mounted_now = mounted_now;
         sheet.original = (location.map(Path::to_owned), mount_at_start);
+        if sheet.on_letters()
+            && let Some(saved) = location.and_then(mountpoint::letter_of)
+        {
+            // Its own volume holds the letter; that is not "taken".
+            sheet.own_letter = mounted_now.then_some(saved);
+            if sheet.letter_is_free(saved) {
+                sheet.letter = Some(saved);
+            } else {
+                sheet.moved = sheet.letter.map(|picked| (saved, picked));
+            }
+        }
         sheet
+    }
+
+    // ---- drive letters --------------------------------------------------------------------
+
+    /// This sheet picks a drive letter from a list; a folder is not typed.
+    #[must_use]
+    pub fn on_letters(&self) -> bool {
+        self.target == TargetKind::DriveLetters
+    }
+
+    /// Whether `letter` is free for this sheet: free in the snapshot, or the
+    /// image's own mounted letter.
+    fn letter_is_free(&self, letter: char) -> bool {
+        self.own_letter == Some(letter) || !mountpoint::letter_in_use(self.letters_in_use, letter)
+    }
+
+    /// The letter chosen; `None` when no letter is free.
+    #[must_use]
+    pub fn chosen_letter(&self) -> Option<char> {
+        self.letter
+    }
+
+    /// The letters the list offers: the free ones, `Z:` down, plus the image's
+    /// own mounted letter.
+    #[must_use]
+    pub fn letter_options(&self) -> Vec<char> {
+        let in_use = match self.own_letter {
+            Some(own) => mountpoint::without_letter(self.letters_in_use, own),
+            None => self.letters_in_use,
+        };
+        mountpoint::free_letters(in_use)
+    }
+
+    /// The user picked `letter` from the list. A letter that isn't free now is
+    /// ignored.
+    pub fn choose_letter(&mut self, letter: char) {
+        if self.letter_is_free(letter) {
+            self.letter = Some(letter);
+            self.picked = true;
+            self.refusal = None;
+        }
+    }
+
+    /// The snapshot's drive letters in use changed. The chosen letter stays
+    /// where it is, so a letter that became taken shows as an error rather than
+    /// being swapped for another behind the user's back (D5'). With no letter
+    /// chosen yet and one free now, the nearest free one is chosen.
+    pub fn set_letters_in_use(&mut self, in_use: LettersInUse) {
+        self.letters_in_use = in_use;
+        if self.on_letters() && self.letter.is_none() {
+            self.letter = mountpoint::nearest_free_letter(in_use);
+        }
+    }
+
+    /// The location a confirm stores: the chosen letter for a new image or one
+    /// the user picked; what the image had otherwise.
+    fn letter_location(&self) -> Option<PathBuf> {
+        let letter = self.letter?;
+        let original = self.original.0.as_deref().and_then(mountpoint::letter_of);
+        let stores = self.kind == Kind::Mount
+            || self.picked
+            || self.moved.is_some()
+            || original == Some(letter);
+        stores
+            .then(|| mountpoint::letter_root(letter))
+            .or_else(|| self.original.0.clone())
+    }
+
+    /// What a confirm stores as the location, when the sheet may be confirmed:
+    /// `None` when it can't be.
+    fn pending_location(&self) -> Option<Option<PathBuf>> {
+        match self.target {
+            TargetKind::Folders => self.input().ok(),
+            TargetKind::DriveLetters => self
+                .letter
+                .filter(|l| self.letter_is_free(*l))
+                .map(|_| self.letter_location()),
+        }
     }
 
     /// What the field's text means (D32): the location typed, `None` for the
@@ -226,6 +376,10 @@ impl Sheet {
     #[must_use]
     pub fn message(&self) -> String {
         match self.kind {
+            Kind::Mount if self.moved.is_some() => format!(
+                "{} can't mount at its usual drive letter. Choose a letter; chonkfs remembers the choice.",
+                self.path_words
+            ),
             Kind::Mount => format!(
                 "{} is new to chonkfs. Choose where it mounts; chonkfs remembers the choice.",
                 self.path_words
@@ -259,6 +413,9 @@ impl Sheet {
     /// hint.
     #[must_use]
     pub fn note(&self) -> (String, bool) {
+        if self.on_letters() {
+            return self.letter_note();
+        }
         if let Err(why) = self.input() {
             return (input_words(&why).to_owned(), true);
         }
@@ -268,11 +425,33 @@ impl Sheet {
         }
     }
 
-    /// The confirm button can be used: the field says something acceptable and
-    /// no mount from this sheet is running.
+    /// The note under the letter control and whether it is an error, most
+    /// urgent first (D5'): no letter free; the chosen letter taken since; the
+    /// CLI's refusal of the last mount; the saved letter that was taken and the
+    /// one chonkfs picked; else the hint.
+    fn letter_note(&self) -> (String, bool) {
+        match self.letter {
+            None => (NO_LETTER_NOTE.to_owned(), true),
+            Some(letter) if !self.letter_is_free(letter) => {
+                (format!("{letter}: is in use now."), true)
+            }
+            Some(letter) => match (&self.refusal, self.moved) {
+                (Some(line), _) => (format!("Didn't mount: {line}"), true),
+                (None, Some((taken, picked))) if picked == letter => (
+                    format!("{taken}: is in use now; chonkfs picked {picked}:."),
+                    false,
+                ),
+                _ => (LETTER_HINT.to_owned(), false),
+            },
+        }
+    }
+
+    /// The confirm button can be used: the field says something acceptable (on
+    /// drive letters: the chosen letter is free now) and no mount from this
+    /// sheet is running.
     #[must_use]
     pub fn can_confirm(&self) -> bool {
-        self.input().is_ok() && !self.is_submitted()
+        self.pending_location().is_some() && !self.is_submitted()
     }
 
     /// Sets the field to a folder the panel returned.
@@ -290,7 +469,7 @@ impl Sheet {
     /// The confirm: what to send, and whether the sheet closes now. A Mount
     /// stays open, submitted, until its outcome is seen ([`Self::follow`]).
     pub fn confirm(&mut self, now: Duration, progress: &Progress) -> Outcome {
-        let Ok(location) = self.input() else {
+        let Some(location) = self.pending_location() else {
             return Outcome::default();
         };
         if self.is_submitted() {
@@ -601,6 +780,8 @@ mod tests {
         Context {
             home: Path::new(HOME),
             default_folder,
+            target: TargetKind::Folders,
+            letters_in_use: 0,
         }
     }
 
@@ -646,6 +827,247 @@ mod tests {
         assert_eq!(s.default_path, "~/chonk/Photos 2024");
         let s = Sheet::mount(PathBuf::from("/Users/me/Datasets.chonk"), &ctx(None));
         assert_eq!(s.default_path, "/Volumes/Datasets");
+    }
+
+    // ---- drive letters ----------------------------------------------------------------
+
+    /// A context on drive letters with `taken` in use (a string of letters).
+    fn lctx(taken: &str) -> Context<'static> {
+        Context {
+            home: Path::new(HOME),
+            default_folder: None,
+            target: TargetKind::DriveLetters,
+            letters_in_use: letters(taken),
+        }
+    }
+
+    fn letters(taken: &str) -> LettersInUse {
+        taken
+            .bytes()
+            .fold(0, |set, l| set | 1 << (l.to_ascii_uppercase() - b'A'))
+    }
+
+    const IMAGE: &str = "C:/Users/me/Downloads/Photos 2024.chonk";
+
+    fn letter_sheet(taken: &str) -> Sheet {
+        Sheet::mount(PathBuf::from(IMAGE), &lctx(taken))
+    }
+
+    fn location_sent(o: &Outcome) -> Option<PathBuf> {
+        match o.actions.as_slice() {
+            [Action::MountRemembering { remember, .. }] => remember.location.clone(),
+            [Action::SetLocation(_, location)] => location.clone(),
+            other => panic!("not one location action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_new_image_on_letters_starts_at_the_nearest_free_letter_and_mount_stores_it() {
+        let mut s = letter_sheet("CZ");
+        assert!(s.on_letters());
+        assert_eq!(s.chosen_letter(), Some('Y'));
+        assert_eq!(s.letter_options().first(), Some(&'Y'));
+        assert!(!s.letter_options().contains(&'Z') && !s.letter_options().contains(&'C'));
+        assert_eq!(s.note(), (LETTER_HINT.to_owned(), false));
+        assert!(s.can_confirm());
+        let o = s.confirm(at(0), &Progress::Idle);
+        assert_eq!(location_sent(&o), Some(PathBuf::from("Y:\\")));
+        assert!(!o.close && s.is_submitted());
+        match &o.actions[..] {
+            [
+                Action::MountRemembering {
+                    open_after,
+                    remember,
+                    ..
+                },
+            ] => assert!(*open_after && !remember.mount_at_start),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn picking_a_letter_chooses_it_and_a_taken_one_is_ignored() {
+        let mut s = letter_sheet("CZ");
+        s.choose_letter('M');
+        assert_eq!(s.chosen_letter(), Some('M'));
+        s.choose_letter('Z');
+        assert_eq!(s.chosen_letter(), Some('M'), "Z: is taken");
+        s.choose_letter('A');
+        assert_eq!(s.chosen_letter(), Some('A'), "a free A: is accepted");
+        let o = s.confirm(at(0), &Progress::Idle);
+        assert_eq!(location_sent(&o), Some(PathBuf::from("A:\\")));
+    }
+
+    #[test]
+    fn a_chosen_letter_that_becomes_taken_is_an_error_and_is_not_swapped() {
+        let mut s = letter_sheet("C");
+        assert_eq!(s.chosen_letter(), Some('Z'));
+        s.set_letters_in_use(letters("CZ"));
+        assert_eq!(s.chosen_letter(), Some('Z'), "no silent switch");
+        assert_eq!(s.note(), ("Z: is in use now.".to_owned(), true));
+        assert!(!s.can_confirm());
+        assert_eq!(s.confirm(at(0), &Progress::Idle), Outcome::default());
+        assert!(!s.is_submitted());
+        s.choose_letter('Y');
+        assert!(s.can_confirm() && !s.note().1);
+        // And it frees up again: the same letter is fine without a new pick.
+        let mut s = letter_sheet("C");
+        s.set_letters_in_use(letters("CZ"));
+        s.set_letters_in_use(letters("C"));
+        assert!(s.can_confirm());
+    }
+
+    #[test]
+    fn with_no_free_letter_the_sheet_says_so_and_cannot_mount_until_one_frees() {
+        let mut s = letter_sheet("DEFGHIJKLMNOPQRSTUVWXYZ");
+        assert_eq!(s.chosen_letter(), None);
+        assert_eq!(s.letter_options(), ['B', 'A'], "A: and B: stay, C: never");
+        assert_eq!(s.note(), (NO_LETTER_NOTE.to_owned(), true));
+        assert!(!s.can_confirm());
+        assert_eq!(s.confirm(at(0), &Progress::Idle), Outcome::default());
+        s.set_letters_in_use(letters("DEFGHIJKLMNOPQRSTUVWXZ"));
+        assert_eq!(s.chosen_letter(), Some('Y'), "a letter freed up");
+        assert!(s.can_confirm());
+    }
+
+    #[test]
+    fn a_known_image_whose_letter_is_taken_opens_with_the_note_and_the_suggestion() {
+        let mut s = Sheet::letter_taken(PathBuf::from(IMAGE), 'Y', true, false, &lctx("CYZ"));
+        assert_eq!(s.chosen_letter(), Some('X'));
+        assert_eq!(
+            s.note(),
+            ("Y: is in use now; chonkfs picked X:.".to_owned(), false)
+        );
+        assert!(
+            s.message().contains("usual drive letter"),
+            "{}",
+            s.message()
+        );
+        assert!(
+            !s.letter_options().contains(&'Y'),
+            "the taken one isn't offered"
+        );
+        // Mount keeps Mount at start, doesn't open, and confirms the letter.
+        let o = s.confirm(at(0), &Progress::Idle);
+        match &o.actions[..] {
+            [
+                Action::MountRemembering {
+                    open_after,
+                    remember,
+                    ..
+                },
+            ] => {
+                assert!(!open_after);
+                assert!(remember.mount_at_start);
+                assert_eq!(remember.location, Some(PathBuf::from("X:\\")));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Picking another letter drops the note.
+        let mut s = Sheet::letter_taken(PathBuf::from(IMAGE), 'Y', false, true, &lctx("CYZ"));
+        s.choose_letter('W');
+        assert_eq!(s.note(), (LETTER_HINT.to_owned(), false));
+    }
+
+    #[test]
+    fn a_refusal_of_a_letter_mount_comes_back_under_the_control() {
+        let mut s = letter_sheet("C");
+        s.confirm(at(0), &Progress::Idle);
+        assert!(!s.follow(
+            at(1),
+            &Progress::Failed("drive Z: is already in use".into())
+        ));
+        assert_eq!(
+            s.note(),
+            ("Didn't mount: drive Z: is already in use".to_owned(), true)
+        );
+        s.choose_letter('Y');
+        assert!(!s.note().1, "a new pick clears it");
+    }
+
+    #[test]
+    fn change_on_letters_keeps_a_free_saved_letter_and_sends_only_what_changed() {
+        let change = |saved: Option<&str>, mounted_now: bool, taken: &str| {
+            Sheet::change(
+                PathBuf::from(IMAGE),
+                saved.map(Path::new),
+                false,
+                mounted_now,
+                &lctx(taken),
+            )
+        };
+        // Free saved letter, nothing touched: nothing to save.
+        let mut s = change(Some("Y:\\"), false, "C");
+        assert_eq!(s.chosen_letter(), Some('Y'));
+        let o = s.confirm(at(0), &Progress::Idle);
+        assert!(o.actions.is_empty() && o.close, "{o:?}");
+        // Picked another: SetLocation with it.
+        let mut s = change(Some("Y:\\"), false, "C");
+        s.choose_letter('K');
+        assert_eq!(
+            location_sent(&s.confirm(at(0), &Progress::Idle)),
+            Some(PathBuf::from("K:\\"))
+        );
+        // No saved letter: the suggestion is only shown until one is picked.
+        let mut s = change(None, false, "C");
+        assert_eq!(s.chosen_letter(), Some('Z'));
+        assert!(s.confirm(at(0), &Progress::Idle).actions.is_empty());
+        let mut s = change(None, false, "C");
+        s.choose_letter('Z');
+        assert_eq!(
+            location_sent(&s.confirm(at(0), &Progress::Idle)),
+            Some(PathBuf::from("Z:\\"))
+        );
+    }
+
+    #[test]
+    fn change_on_letters_for_a_mounted_image_keeps_its_own_letter() {
+        // Y: is in use because this image is mounted there.
+        let mut s = Sheet::change(
+            PathBuf::from(IMAGE),
+            Some(Path::new("Y:\\")),
+            false,
+            true,
+            &lctx("CY"),
+        );
+        assert_eq!(s.chosen_letter(), Some('Y'));
+        assert!(s.can_confirm() && !s.note().1);
+        assert!(s.letter_options().contains(&'Y'), "it can go back to it");
+        s.choose_letter('K');
+        s.choose_letter('Y');
+        assert_eq!(s.chosen_letter(), Some('Y'));
+    }
+
+    #[test]
+    fn change_on_letters_with_a_taken_saved_letter_says_so_and_saves_the_suggestion() {
+        let mut s = Sheet::change(
+            PathBuf::from(IMAGE),
+            Some(Path::new("Y:\\")),
+            false,
+            false,
+            &lctx("CYZ"),
+        );
+        assert_eq!(s.chosen_letter(), Some('X'));
+        assert_eq!(
+            s.note(),
+            ("Y: is in use now; chonkfs picked X:.".to_owned(), false)
+        );
+        assert_eq!(
+            location_sent(&s.confirm(at(0), &Progress::Idle)),
+            Some(PathBuf::from("X:\\"))
+        );
+    }
+
+    #[test]
+    fn a_folder_saved_on_letters_is_kept_unless_a_letter_is_picked() {
+        let mut s = Sheet::change(
+            PathBuf::from(IMAGE),
+            Some(Path::new("/mnt/old")),
+            false,
+            false,
+            &lctx("C"),
+        );
+        assert!(s.confirm(at(0), &Progress::Idle).actions.is_empty());
     }
 
     #[test]

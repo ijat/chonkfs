@@ -169,7 +169,7 @@ mod pictures {
     }
 
     pub fn window(dir: &std::path::Path, look: Look) -> Result<()> {
-        for fixture in WindowFixture::ALL {
+        for fixture in WindowFixture::for_target(look.profile.target) {
             let size = fixture.size();
             let view = window::view(
                 &fixture.snapshot(),
