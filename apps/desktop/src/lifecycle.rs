@@ -122,7 +122,8 @@ pub fn confirm_healthy_once() {
 /// install lives, or when the stub isn't a regular file at the install root.
 /// The root comes from lunepack and is never built from a data folder here
 /// (RUNTIME.md "Locating the runtime"); the stub carries the entry's own file
-/// name.
+/// name. The path is given in its plain drive form (see [`plain_drive_path`]);
+/// the login rule (M4 D3) still checks it before anything is registered.
 #[must_use]
 pub fn launcher_stub() -> Option<PathBuf> {
     let installation = Installation::from_current_exe().ok()?;
@@ -130,7 +131,47 @@ pub fn launcher_stub() -> Option<PathBuf> {
         return None;
     }
     let root = installation.install_root().ok()?;
-    stub_in(&root, &installation.entry_path())
+    stub_in(&root, &installation.entry_path()).map(plain_drive_path)
+}
+
+/// The verbatim prefix Windows' path canonicalisation puts in front of a path.
+const VERBATIM: &str = r"\\?\";
+
+/// `path` without the verbatim prefix when it is a plain verbatim drive path
+/// (`\\?\X:\...`), else `path` unchanged.
+///
+/// lunepack finds the install root through the canonical path of the running
+/// exe, and on Windows that is the verbatim form, which the login rule refuses
+/// (it takes only `X:\` paths) and which a `Run` value should not carry. Only
+/// the plain drive form is unwrapped: `\\?\UNC\...`, `\\?\Volume{...}\...`,
+/// `\\.\...` and every other form stay as they are, so the rule refuses them. A
+/// verbatim path keeps names that Windows would read differently in the plain
+/// form (an empty part, a part ending in `.` or a space, a `/`, which only the
+/// plain form splits on): such a path stays verbatim too, because without the
+/// prefix it could name another file.
+fn plain_drive_path(path: PathBuf) -> PathBuf {
+    let plain = path
+        .to_str()
+        .and_then(|text| text.strip_prefix(VERBATIM))
+        .filter(|rest| is_plain_drive_text(rest))
+        .map(PathBuf::from);
+    plain.unwrap_or(path)
+}
+
+/// Whether `text` is `X:\` followed by parts that mean the same file with or
+/// without the verbatim prefix: none empty, none ending in `.` or a space, no
+/// `/`.
+fn is_plain_drive_text(text: &str) -> bool {
+    let b = text.as_bytes();
+    let drive = b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+    // The first three bytes are ASCII, so 3 is a character boundary.
+    drive
+        && text.get(3..).is_some_and(|parts| {
+            !parts.contains('/')
+                && parts
+                    .split('\\')
+                    .all(|part| !part.is_empty() && !part.ends_with(['.', ' ']))
+        })
 }
 
 /// `root`'s stub for the entry `entry`: `root/<entry's file name>`, when it is
@@ -233,6 +274,64 @@ mod tests {
         std::os::unix::fs::symlink(&real, root.join("chonkfs-app.exe")).expect("link");
         let entry = root.join("app").join("0.4.0").join("chonkfs-app.exe");
         assert_eq!(stub_in(root, &entry), None);
+    }
+
+    const PLAIN_STUB: &str = r"C:\Users\u\AppData\Local\Programs\chonkfs\chonkfs-app.exe";
+
+    fn plain(text: &str) -> PathBuf {
+        plain_drive_path(PathBuf::from(text))
+    }
+
+    fn windows_rule(program: &Path) -> Result<(), crate::login::Refusal> {
+        crate::login::check_may_write(
+            crate::login::Rule::WindowsProgram,
+            Path::new(r"C:\Users\u\AppData\Local"),
+            Some(program),
+        )
+    }
+
+    #[test]
+    fn a_verbatim_drive_path_loses_its_prefix_and_passes_the_login_rule() {
+        let verbatim = format!(r"\\?\{PLAIN_STUB}");
+        // The form lunepack gives on Windows is refused as it is...
+        assert!(windows_rule(Path::new(&verbatim)).is_err());
+        // ...and its plain form is the installer's stub, which the rule takes.
+        let stripped = plain(&verbatim);
+        assert_eq!(stripped, PathBuf::from(PLAIN_STUB));
+        assert_eq!(windows_rule(&stripped), Ok(()));
+        // A plain path, and a macOS one, are left as they are.
+        assert_eq!(plain(PLAIN_STUB), PathBuf::from(PLAIN_STUB));
+        let mac = "/Users/u/Applications/chonkfs.app";
+        assert_eq!(plain(mac), PathBuf::from(mac));
+        // Only one prefix comes off: the rule still sees the second.
+        let twice = format!(r"\\?\\\?\{PLAIN_STUB}");
+        assert_eq!(plain(&twice), PathBuf::from(&twice));
+        assert!(windows_rule(&plain(&twice)).is_err());
+    }
+
+    #[test]
+    fn every_other_verbatim_form_stays_and_the_login_rule_refuses_it() {
+        for text in [
+            r"\\?\UNC\server\share\Programs\chonkfs\chonkfs-app.exe",
+            r"\\?\Volume{0b1c2d3e-0000-0000-0000-100000000000}\Programs\chonkfs-app.exe",
+            r"\\.\C:\Users\u\AppData\Local\Programs\chonkfs\chonkfs-app.exe",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume3\chonkfs-app.exe",
+            r"\\?\C:Users\u\AppData\Local\Programs\chonkfs\chonkfs-app.exe",
+            r"\\?\C:\",
+            r"\\?\1:\Users\u\AppData\Local\Programs\chonkfs\chonkfs-app.exe",
+            // Names the plain form would read as another file.
+            r"\\?\C:\Users\u\AppData\Local\Programs\chonkfs.\chonkfs-app.exe",
+            r"\\?\C:\Users\u\AppData\Local\Programs\chonkfs \chonkfs-app.exe",
+            r"\\?\C:\Users\u\AppData\Local\Programs\chonkfs\chonkfs-app.exe.",
+            r"\\?\C:\Users\u\AppData\Local\Programs\\chonkfs\chonkfs-app.exe",
+            r"\\?\C:\Users\u\AppData\Local\Programs\chonkfs\..\chonkfs-app.exe",
+            r"\\?\C:\Users\u\AppData\Local\Programs\chonkfs\x/..\chonkfs-app.exe",
+            r"\\?\C:\Users\u\AppData\Local\Programs\chonkfs\chonkfs-app.exe\",
+        ] {
+            let kept = plain(text);
+            assert_eq!(kept, PathBuf::from(text), "{text}");
+            assert!(windows_rule(&kept).is_err(), "{text}");
+        }
     }
 
     #[test]
