@@ -54,6 +54,9 @@ pub enum ConfigError {
 /// The folders and files the App owns, under one home directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
+    /// `<home>/Library/Application Support`: the parent of the state folder,
+    /// which must exist before the single-instance service runs.
+    pub support_dir: PathBuf,
     /// `<home>/Library/Application Support/chonkfs/app`: the App's state
     /// (mode 0700, its files 0600: they list your image paths).
     pub state_dir: PathBuf,
@@ -70,6 +73,7 @@ impl Paths {
         let state_dir = state::state_dir(home);
         let logs_dir = logs_dir_in(home);
         Paths {
+            support_dir: state::support_dir(home),
             log_file: logs_dir.join(LOG_FILE_NAME),
             state_dir,
             logs_dir,

@@ -32,7 +32,7 @@ fn start() -> anyhow::Result<std::process::ExitCode> {
     let paths = Paths::from_home(std::env::var_os("HOME"))?;
     let prepared = ui::host::prepare().context("the App could not start")?;
     // Held until `run` has returned: dropping it ends the hand-off.
-    let _instance = match services::single_instance() {
+    let _instance = match services::single_instance(&paths.support_dir) {
         Ok(Instance::Primary(guard)) => guard,
         Ok(Instance::HandedOff) => {
             eprintln!("chonkfs is already running");

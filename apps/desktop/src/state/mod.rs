@@ -32,11 +32,18 @@ pub(crate) const FILE_MODE: u32 = 0o600;
 /// The state directory's mode (D47): it lists the user's image paths.
 const DIR_MODE: u32 = 0o700;
 
+/// `<home>/Library/Application Support`: the folder every App keeps its files
+/// in, and the one luneui's single-instance lock lives under.
+#[must_use]
+pub fn support_dir(home: &Path) -> PathBuf {
+    home.join("Library/Application Support")
+}
+
 /// `<home>/Library/Application Support/chonkfs/app`: the App's state
 /// directory, beside the CLI's registry.
 #[must_use]
 pub fn state_dir(home: &Path) -> PathBuf {
-    home.join("Library/Application Support/chonkfs/app")
+    support_dir(home).join("chonkfs/app")
 }
 
 /// The recent-images file.
@@ -82,6 +89,30 @@ pub fn prepare_dir(dir: &Path) -> Result<(), PrepareError> {
         platform::set_mode(dir, DIR_MODE).map_err(err)?;
     }
     Ok(())
+}
+
+/// The mode a created Application Support folder gets: what the OS gives it.
+const SUPPORT_DIR_MODE: u32 = 0o755;
+
+/// Creates the Application Support folder `dir` (and its parents) when it is
+/// missing, and touches nothing else: the mode of one that exists is left as it
+/// is, and the App's own state directory isn't made.
+///
+/// luneui's single-instance service makes only its own folder inside it and
+/// fails when `dir` isn't there, as on a user whose `~/Library` is new. The
+/// App calls this before the service, so a second copy still writes nothing of
+/// its own.
+///
+/// # Errors
+/// [`PrepareError`] when the directory can't be created.
+pub fn ensure_support_dir(dir: &Path) -> Result<(), PrepareError> {
+    platform::dir_builder(SUPPORT_DIR_MODE)
+        .recursive(true)
+        .create(dir)
+        .map_err(|source| PrepareError {
+            path: dir.display().to_string(),
+            source,
+        })
 }
 
 /// Why a state file couldn't be written.
@@ -268,6 +299,19 @@ mod tests {
 
     fn mode(p: &Path) -> u32 {
         fs::metadata(p).expect("metadata").permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn the_support_dir_is_made_with_its_parents_and_left_alone_after() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = support_dir(tmp.path());
+        ensure_support_dir(&dir).expect("ensure");
+        assert!(dir.is_dir());
+        assert!(!state_dir(tmp.path()).exists(), "the state dir isn't made");
+        // A mode the user chose stays, and a second call is not an error.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+        ensure_support_dir(&dir).expect("ensure again");
+        assert_eq!(mode(&dir), 0o700);
     }
 
     #[test]

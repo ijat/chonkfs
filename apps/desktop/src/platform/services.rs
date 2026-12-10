@@ -22,6 +22,7 @@ use winit::window::Window;
 
 use crate::config::LOGIN_ARG;
 use crate::login::{self, LoginItems};
+use crate::state;
 use crate::ui::AppEvent;
 
 /// The id of the one running copy: the bundle id (plan D2), which names the
@@ -68,10 +69,16 @@ pub fn install(proxy: EventLoopProxy<AppEvent>) -> Result<(), ServiceError> {
 /// the running one. No launch paths: on macOS documents arrive as open
 /// requests, and the arguments aren't acted on.
 ///
+/// `support_dir` is `<home>/Library/Application Support`: luneui makes its
+/// lock folder inside it without making the folder itself, so it is created
+/// here when it is missing (a new account has none) and nothing else is.
+///
 /// # Errors
 /// [`ServiceError::HandOff`] when a copy holds the lock but can't be reached;
-/// [`ServiceError::Os`] when the OS refused (a home too long for the socket).
-pub fn single_instance() -> Result<Instance, ServiceError> {
+/// [`ServiceError::Os`] when the OS refused (a home too long for the socket)
+/// or `support_dir` can't be created.
+pub fn single_instance(support_dir: &Path) -> Result<Instance, ServiceError> {
+    state::ensure_support_dir(support_dir).map_err(|e| ServiceError::Os(e.to_string()))?;
     let id = AppId::new(INSTANCE_ID)?;
     lune_ui::services::single_instance(&id, &[])
 }

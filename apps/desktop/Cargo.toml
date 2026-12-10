@@ -65,6 +65,12 @@ tracing-subscriber.workspace = true
 proptest.workspace = true
 tempfile.workspace = true
 
+# No libtest harness: luneui's services handler must be set on the main thread
+# (see tests/start.rs).
+[[test]]
+name = "start"
+harness = false
+
 [lints.rust]
 missing_docs = "warn"
 unsafe_op_in_unsafe_fn = "deny"
