@@ -20,7 +20,8 @@ fn main() -> std::process::ExitCode {
 ///
 /// The order matters. The process is named for the OS first (the taskbar's
 /// AppUserModelID on Windows) so every window and the tray icon belong to it.
-/// The loop and the services handler come next (luneui refuses
+/// lunepack's start-up call comes second: a rollback ends the process before
+/// it opens anything. The loop and the services handler come next (luneui refuses
 /// `single_instance` without the handler, and the launch's open request comes
 /// during the run). Only the running copy then prepares the state folder and
 /// opens the log: a second copy that wrote either would empty an over-long log
@@ -29,10 +30,17 @@ fn main() -> std::process::ExitCode {
 fn start() -> anyhow::Result<std::process::ExitCode> {
     use anyhow::Context as _;
     use chonkfs_app::config::{Launch, Paths};
+    use chonkfs_app::lifecycle::{self, Next};
     use chonkfs_app::platform::services::{self, Instance, ServiceError};
     use chonkfs_app::{logging, platform, state, ui};
 
     platform::startup();
+    // An installed copy that was just rolled back to the previous version has
+    // already started it: nothing more to do here, no window, no lock.
+    let started = lifecycle::startup();
+    if started.next == Next::Exit {
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     let launch = Launch::parse(std::env::args_os().skip(1));
     let paths = Paths::from_home(std::env::var_os(platform::ROOT_VAR))?;
     let prepared = ui::host::prepare().context("the App could not start")?;
@@ -61,6 +69,7 @@ fn start() -> anyhow::Result<std::process::ExitCode> {
     if let Err(e) = logging::init(&paths) {
         eprintln!("chonkfs-app: {e}");
     }
+    started.log();
     tracing::info!(
         login = launch.login,
         documents = launch.documents.len(),

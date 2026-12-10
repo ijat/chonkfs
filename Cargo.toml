@@ -42,6 +42,10 @@ chonkfs-registry = { path = "crates/chonkfs-registry" }
 chonkfs-vfs = { path = "crates/chonkfs-vfs" }
 chonkfs-win32 = { path = "crates/chonkfs-win32" }
 
+# The update framework's client: the App's install lifecycle (`startup`,
+# `confirm_healthy`) and where its launcher lives. One pinned rev, the one
+# Luneterm and Whipspot build against; M4 calls no network function of it.
+lunepack = { git = "https://github.com/lune-rs/lunepack", rev = "9019a99f4011cf8d5489519b241181648e4e273d" }
 anyhow = "1.0.104"
 blake3 = "1.8.7"
 # Compiles the libfuse C shim in chonkfs-mount-fuse/build.rs.

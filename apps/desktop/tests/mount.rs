@@ -256,6 +256,7 @@ impl World {
             home: self.home.clone(),
             login: true,
             bundle: None,
+            login_rule: platform::PROFILE.login_rule,
             login_items: Arc::new(login::MemoryItems::new()),
             trial_root,
             limits: Limits {

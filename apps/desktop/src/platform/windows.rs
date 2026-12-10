@@ -197,11 +197,13 @@ pub fn choose_folder(done: impl FnOnce(Option<PathBuf>) + 'static) {
     done(None);
 }
 
-/// The App has no bundle on Windows; start at login waits for the installer
-/// (plan M3 D7).
+/// The program Start at login registers: the installer's launcher stub at the
+/// install root, found through lunepack (plan M4 D2). `None` for a copy that
+/// isn't installed (a cargo build, the tests): Start at login then shows
+/// "not available here", as before the installer existed.
 #[must_use]
 pub fn bundle_path() -> Option<PathBuf> {
-    None
+    crate::lifecycle::launcher_stub()
 }
 
 #[cfg(test)]

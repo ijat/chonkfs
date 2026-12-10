@@ -11,6 +11,7 @@
 use lune_ui::tray::TrayPlatform;
 
 use crate::controller::Urls;
+use crate::login::Rule;
 use crate::mountpoint::TargetKind;
 
 /// The Dokany releases page, where Dokany 2 comes from.
@@ -99,6 +100,8 @@ pub struct OsProfile {
     pub shortcut: ShortcutModifier,
     /// What a mount point is.
     pub target: TargetKind,
+    /// Which program may own the Start at login item (M4 D3).
+    pub login_rule: Rule,
     /// The words.
     pub words: Words,
     /// The pages the App opens.
@@ -116,6 +119,7 @@ pub const MACOS: OsProfile = OsProfile {
     tone_waits_for_rect: true,
     shortcut: ShortcutModifier::Super,
     target: TargetKind::Folders,
+    login_rule: Rule::MacBundle,
     words: Words {
         file_manager: "Finder",
         item_place: "the menu bar",
@@ -147,6 +151,7 @@ pub const WINDOWS: OsProfile = OsProfile {
     tone_waits_for_rect: false,
     shortcut: ShortcutModifier::Control,
     target: TargetKind::DriveLetters,
+    login_rule: Rule::WindowsProgram,
     words: Words {
         file_manager: "File Explorer",
         item_place: "the notification area",
@@ -228,6 +233,7 @@ mod tests {
         assert_eq!(MACOS.urls.driver_site, "https://macfuse.github.io/");
         assert_eq!(MACOS.tray, TrayPlatform::MacOs);
         assert_eq!(MACOS.target, TargetKind::Folders);
+        assert_eq!(MACOS.login_rule, Rule::MacBundle);
         const { assert!(MACOS.tone_waits_for_rect) };
         assert_eq!(MACOS.shortcut, ShortcutModifier::Super);
     }
@@ -242,6 +248,7 @@ mod tests {
         assert_eq!(WINDOWS.urls.driver_settings, None);
         assert_eq!(WINDOWS.tray, TrayPlatform::Windows);
         assert_eq!(WINDOWS.target, TargetKind::DriveLetters);
+        assert_eq!(WINDOWS.login_rule, Rule::WindowsProgram);
         const { assert!(!WINDOWS.tone_waits_for_rect) };
         assert_eq!(WINDOWS.shortcut, ShortcutModifier::Control);
     }

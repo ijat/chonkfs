@@ -24,6 +24,10 @@ tracing.workspace = true
 # test on every platform.
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 anyhow.workspace = true
+# The install lifecycle (`lifecycle.rs`): the start-up and health calls of a lunepack
+# install. Only where the GUI is, so the Linux stub tree stays free of it and of
+# the HTTP/TLS stack it brings.
+lunepack.workspace = true
 # luneui-rs v0.8.3 (tag v0.8.3), pinned by commit (D4 rev 1). `accesskit`
 # lets VoiceOver read the surfaces (D45).
 lune-ui = { git = "https://github.com/lune-rs/luneui-rs", rev = "889d2af8822dac85e9fa8d666815f71f5de7e57c", features = ["accesskit"] }

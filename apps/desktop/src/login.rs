@@ -9,15 +9,19 @@
 //! (`platform::services::LoginService`, `AppId` [`LABEL`], so the file, label
 //! and bytes are what earlier versions of the App wrote). macOS's own "Allow in
 //! the Background" switch can't be read without SMAppService, which the App
-//! doesn't use.
+//! doesn't use. On Windows the record is a value under the user's `Run` key
+//! that starts the installer's launcher.
 //!
-//! What stays here is the App's policy and flow. Only a bundle installed under
-//! `/Applications/` or `<home>/Applications/` may register (D31): a build in
-//! `target/` or a smoke copy never points the login item at itself. The bundle
-//! path comes from the caller (the running bundle,
-//! [`crate::platform::bundle_path`]), never from argv or the environment, and
-//! is checked before the record is touched. No file work and no OS call:
-//! everything goes through the [`LoginItems`] it is given.
+//! What stays here is the App's policy and flow. Which program may register is
+//! a [`Rule`], picked per OS through the profile (M4 D3): on macOS only a
+//! bundle installed under `/Applications/` or `<home>/Applications/` (D31); on
+//! Windows only an `.exe` inside `<home>\Programs\`, the per-user programs
+//! folder lunepack installs into. Either way a build in `target/` or a smoke
+//! copy never points the login item at itself. The program path comes from the
+//! caller ([`crate::platform::bundle_path`]), never from argv or the
+//! environment, and is checked before the record is touched. The Windows rule
+//! reads the path as text, so it is tested on every OS. No file work and no OS
+//! call: everything goes through the [`LoginItems`] it is given.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -97,6 +101,31 @@ pub enum Refusal {
         .0.display()
     )]
     NotInstalled(PathBuf),
+    /// The App isn't running from an installed copy (a bare cargo build; Windows).
+    #[error("chonkfs isn't running from an installed copy")]
+    NoProgram,
+    /// The path doesn't end in `.exe` (Windows).
+    #[error("{} isn't a program (its name doesn't end in .exe)", .0.display())]
+    NotAnExe(PathBuf),
+    /// The path holds a quote, which the login record can't carry (Windows).
+    #[error("the program's path {0:?} holds a quote")]
+    Quote(PathBuf),
+    /// The program isn't in the per-user programs folder (Windows, M4 D3).
+    #[error(
+        "start at login needs chonkfs installed with its installer (it runs from {})",
+        .0.display()
+    )]
+    NotInPrograms(PathBuf),
+}
+
+/// Which program may own the login item: the OS's rule, chosen through the
+/// profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rule {
+    /// macOS: an app bundle under `/Applications` or `<home>/Applications`.
+    MacBundle,
+    /// Windows: an `.exe` inside `<home>\Programs\`.
+    WindowsProgram,
 }
 
 /// Why the login item couldn't be changed.
@@ -136,12 +165,20 @@ fn checked_text(bundle: &Path) -> Result<&str, Refusal> {
     Ok(text)
 }
 
-/// Checks that `bundle` may own the login item (D31): a well-formed path under
-/// `/Applications/` or `<home>/Applications/`.
+/// Checks that `bundle` may own the login item under `rule` (D31, M4 D3).
 ///
 /// # Errors
 /// [`Refusal`] saying why not.
-pub fn check_may_write(home: &Path, bundle: Option<&Path>) -> Result<(), Refusal> {
+pub fn check_may_write(rule: Rule, home: &Path, bundle: Option<&Path>) -> Result<(), Refusal> {
+    match rule {
+        Rule::MacBundle => check_mac_bundle(home, bundle),
+        Rule::WindowsProgram => check_windows_program(home, bundle),
+    }
+}
+
+/// The macOS rule: a well-formed path under `/Applications/` or
+/// `<home>/Applications/`.
+fn check_mac_bundle(home: &Path, bundle: Option<&Path>) -> Result<(), Refusal> {
     let bundle = bundle.ok_or(Refusal::NoBundle)?;
     checked_text(bundle)?;
     if bundle.starts_with("/Applications") || bundle.starts_with(home.join("Applications")) {
@@ -151,14 +188,73 @@ pub fn check_may_write(home: &Path, bundle: Option<&Path>) -> Result<(), Refusal
     }
 }
 
+/// Whether `text` starts with a drive and a backslash (`X:\`): not relative,
+/// not `\\?\`, not a share.
+fn is_drive_path(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+}
+
+/// The Windows rule, on the path's text so it holds on every OS: an absolute
+/// drive path in UTF-8, no control character and no quote, an `.exe`, no `.` or
+/// `..` part, and inside `<home>\Programs\` (letter case ignored). Any doubt
+/// refuses.
+fn check_windows_program(home: &Path, program: Option<&Path>) -> Result<(), Refusal> {
+    let program = program.ok_or(Refusal::NoProgram)?;
+    let text = program
+        .to_str()
+        .ok_or_else(|| Refusal::NotUtf8(program.into()))?;
+    if !is_drive_path(text) {
+        return Err(Refusal::NotAbsolute(program.into()));
+    }
+    if text.chars().any(|c| u32::from(c) < 0x20 || c == '\u{7f}') {
+        return Err(Refusal::ControlCharacter(program.into()));
+    }
+    if text.contains('"') {
+        return Err(Refusal::Quote(program.into()));
+    }
+    if !text
+        .get(text.len().saturating_sub(4)..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(".exe"))
+    {
+        return Err(Refusal::NotAnExe(program.into()));
+    }
+    if text
+        .split(['\\', '/'])
+        .any(|part| part == "." || part == "..")
+    {
+        return Err(Refusal::NotNormalized(program.into()));
+    }
+    let programs = home
+        .to_str()
+        .filter(|h| is_drive_path(h))
+        .map(|h| format!("{}\\Programs\\", h.trim_end_matches('\\')));
+    let inside = programs.is_some_and(|prefix| {
+        text.len() > prefix.len()
+            && text
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+    });
+    if inside {
+        Ok(())
+    } else {
+        Err(Refusal::NotInPrograms(program.into()))
+    }
+}
+
 /// Registers the login item for `bundle`. The record is replaced; nothing runs
 /// until the next login.
 ///
 /// # Errors
 /// [`Error::Refused`] when `bundle` may not own the login item (nothing is
 /// written), else [`Error::Os`].
-pub fn enable(items: &dyn LoginItems, home: &Path, bundle: Option<&Path>) -> Result<(), Error> {
-    check_may_write(home, bundle)?;
+pub fn enable(
+    items: &dyn LoginItems,
+    rule: Rule,
+    home: &Path,
+    bundle: Option<&Path>,
+) -> Result<(), Error> {
+    check_may_write(rule, home, bundle)?;
     let bundle = bundle.ok_or(Refusal::NoBundle)?;
     items.register(bundle).map_err(Error::Os)
 }
@@ -179,8 +275,8 @@ pub fn disable(items: &dyn LoginItems) -> Result<(), Error> {
 ///
 /// May touch the disk: never on the main thread.
 #[must_use]
-pub fn state(items: &dyn LoginItems, home: &Path, bundle: Option<&Path>) -> State {
-    if let Err(why) = check_may_write(home, bundle) {
+pub fn state(items: &dyn LoginItems, rule: Rule, home: &Path, bundle: Option<&Path>) -> State {
+    if let Err(why) = check_may_write(rule, home, bundle) {
         return State::Unavailable(why.to_string());
     }
     match items.registered() {
@@ -200,10 +296,11 @@ pub fn state(items: &dyn LoginItems, home: &Path, bundle: Option<&Path>) -> Stat
 /// The error when the rewrite fails.
 pub fn refresh_on_start(
     items: &dyn LoginItems,
+    rule: Rule,
     home: &Path,
     bundle: Option<&Path>,
 ) -> Result<bool, Error> {
-    if check_may_write(home, bundle).is_err() {
+    if check_may_write(rule, home, bundle).is_err() {
         return Ok(false);
     }
     let Some(bundle) = bundle else {
@@ -214,7 +311,7 @@ pub fn refresh_on_start(
         Ok(Some(current)) if current == bundle => return Ok(false),
         Ok(Some(_)) | Err(_) => {}
     }
-    enable(items, home, Some(bundle))?;
+    enable(items, rule, home, Some(bundle))?;
     Ok(true)
 }
 
@@ -316,7 +413,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_path_that_cant_be_registered_is_refused() {
-        let refused = |p: &str| check_may_write(home(), Some(Path::new(p))).expect_err(p);
+        let refused =
+            |p: &str| check_may_write(Rule::MacBundle, home(), Some(Path::new(p))).expect_err(p);
         assert!(matches!(refused("a/b.app"), Refusal::NotAbsolute(_)));
         assert!(matches!(refused("/A/b"), Refusal::NotAnApp(_)));
         assert!(matches!(refused("/A/b.app/"), Refusal::NotAnApp(_)));
@@ -349,7 +447,7 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let bad = Path::new(std::ffi::OsStr::from_bytes(b"/A/\xff.app"));
         assert!(matches!(
-            check_may_write(home(), Some(bad)),
+            check_may_write(Rule::MacBundle, home(), Some(bad)),
             Err(Refusal::NotUtf8(_))
         ));
     }
@@ -362,7 +460,7 @@ mod tests {
         let wide: Vec<u16> = "C:\\A\\".encode_utf16().chain([0xD800]).collect();
         let bad = std::path::PathBuf::from(std::ffi::OsString::from_wide(&wide));
         assert!(matches!(
-            check_may_write(home(), Some(&bad)),
+            check_may_write(Rule::MacBundle, home(), Some(&bad)),
             Err(Refusal::NotUtf8(_))
         ));
     }
@@ -371,7 +469,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn only_an_installed_bundle_may_write() {
-        let ok = |p: &str| check_may_write(home(), Some(Path::new(p)));
+        let ok = |p: &str| check_may_write(Rule::MacBundle, home(), Some(Path::new(p)));
         assert_eq!(ok("/Applications/chonkfs.app"), Ok(()));
         assert_eq!(ok("/Users/me/Applications/chonkfs.app"), Ok(()));
         assert_eq!(ok("/Applications/Sub/chonkfs.app"), Ok(()));
@@ -383,7 +481,224 @@ mod tests {
         ] {
             assert!(matches!(ok(bad), Err(Refusal::NotInstalled(_))), "{bad}");
         }
-        assert_eq!(check_may_write(home(), None), Err(Refusal::NoBundle));
+        assert_eq!(
+            check_may_write(Rule::MacBundle, home(), None),
+            Err(Refusal::NoBundle)
+        );
+    }
+
+    const WIN_HOME: &str = r"C:\Users\u\AppData\Local";
+    const WIN_STUB: &str = r"C:\Users\u\AppData\Local\Programs\chonkfs\chonkfs-app.exe";
+
+    fn windows(program: &str) -> Result<(), Refusal> {
+        check_may_write(
+            Rule::WindowsProgram,
+            Path::new(WIN_HOME),
+            Some(Path::new(program)),
+        )
+    }
+
+    #[test]
+    fn the_installers_stub_may_own_the_login_item() {
+        assert_eq!(windows(WIN_STUB), Ok(()));
+        // Letter case of the extension, the folders and the home is ignored.
+        assert_eq!(
+            windows(r"c:\users\U\appdata\local\PROGRAMS\chonkfs\CHONKFS-APP.EXE"),
+            Ok(())
+        );
+        assert_eq!(
+            check_may_write(
+                Rule::WindowsProgram,
+                Path::new(r"C:\Users\u\AppData\Local\"),
+                Some(Path::new(WIN_STUB))
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_windows_program_that_cant_be_registered_is_refused() {
+        assert!(matches!(
+            check_may_write(Rule::WindowsProgram, Path::new(WIN_HOME), None),
+            Err(Refusal::NoProgram)
+        ));
+        let refused = |p: &str| windows(p).expect_err(p);
+        for relative in [
+            r"Programs\chonkfs\chonkfs-app.exe",
+            r"\Users\u\AppData\Local\Programs\chonkfs\chonkfs-app.exe",
+            r"C:Programs\chonkfs-app.exe",
+            "/Users/u/AppData/Local/Programs/chonkfs/chonkfs-app.exe",
+        ] {
+            assert!(
+                matches!(refused(relative), Refusal::NotAbsolute(_)),
+                "{relative}"
+            );
+        }
+        for prefixed in [
+            r"\\?\C:\Users\u\AppData\Local\Programs\chonkfs\chonkfs-app.exe",
+            r"\\server\share\Programs\chonkfs-app.exe",
+        ] {
+            assert!(
+                matches!(refused(prefixed), Refusal::NotAbsolute(_)),
+                "{prefixed}"
+            );
+        }
+        assert!(matches!(
+            refused(r"C:\Users\u\AppData\Local\Programs\chonkfs\chonkfs-app.exe.txt"),
+            Refusal::NotAnExe(_)
+        ));
+        assert!(matches!(
+            refused(r"C:\Users\u\AppData\Local\Programs\chonkfs\chonkfs-app"),
+            Refusal::NotAnExe(_)
+        ));
+        assert!(matches!(
+            refused(r"C:\Users\u\AppData\Local\Programs\chonkfs\a.app"),
+            Refusal::NotAnExe(_)
+        ));
+    }
+
+    #[test]
+    fn a_windows_program_outside_the_programs_folder_is_refused() {
+        for outside in [
+            r"C:\Program Files\chonkfs\chonkfs-app.exe",
+            r"C:\Users\u\AppData\Local\chonkfs-app.exe",
+            r"C:\Users\u\AppData\Local\ProgramsX\chonkfs-app.exe",
+            r"C:\Users\u\AppData\Local\Programs\",
+            r"C:\Users\u\AppData\Local\Programs",
+            r"C:\Users\other\AppData\Local\Programs\chonkfs\chonkfs-app.exe",
+            r"D:\Users\u\AppData\Local\Programs\chonkfs\chonkfs-app.exe",
+            r"C:\Users\u\src\chonkfs\target\debug\chonkfs-app.exe",
+        ] {
+            let result = windows(outside);
+            assert!(
+                matches!(
+                    result,
+                    Err(Refusal::NotInPrograms(_) | Refusal::NotAnExe(_))
+                ),
+                "{outside}: {result:?}"
+            );
+            assert!(result.is_err(), "{outside}");
+        }
+        // A home that is itself no drive path can't hold anything.
+        for home in ["", "Local", "/Users/u/AppData/Local"] {
+            assert!(
+                matches!(
+                    check_may_write(
+                        Rule::WindowsProgram,
+                        Path::new(home),
+                        Some(Path::new(WIN_STUB))
+                    ),
+                    Err(Refusal::NotInPrograms(_))
+                ),
+                "{home:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_windows_path_with_dot_parts_is_refused() {
+        for dotted in [
+            r"C:\Users\u\AppData\Local\Programs\..\Programs\chonkfs\chonkfs-app.exe",
+            r"C:\Users\u\AppData\Local\Programs\chonkfs\..\chonkfs\chonkfs-app.exe",
+            r"C:\Users\u\AppData\Local\Programs\.\chonkfs\chonkfs-app.exe",
+            r"C:\Users\u\AppData\Local\Programs\chonkfs/../chonkfs-app.exe",
+            r"C:\Users\u\AppData\Local\Programs\chonkfs/./chonkfs-app.exe",
+            r"C:\Users\u\..\u\AppData\Local\Programs\chonkfs\chonkfs-app.exe",
+        ] {
+            assert!(
+                matches!(windows(dotted), Err(Refusal::NotNormalized(_))),
+                "{dotted}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_windows_path_with_a_quote_or_control_character_is_refused() {
+        assert!(matches!(
+            windows(r#"C:\Users\u\AppData\Local\Programs\chon"kfs\chonkfs-app.exe"#),
+            Err(Refusal::Quote(_))
+        ));
+        assert!(matches!(
+            windows(r#"C:\Users\u\AppData\Local\Programs\chonkfs\chonkfs-app.exe""#),
+            Err(Refusal::Quote(_))
+        ));
+        for bad in ["a\nb", "a\tb", "a\u{1}b", "a\u{7f}b", "a\u{0}b"] {
+            let program = format!(r"C:\Users\u\AppData\Local\Programs\{bad}\chonkfs-app.exe");
+            assert!(
+                matches!(windows(&program), Err(Refusal::ControlCharacter(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    // only-on: macos, linux: the bad path is Unix bytes; the Windows twin of this test is below
+    #[cfg(unix)]
+    #[test]
+    fn a_windows_program_that_is_not_utf8_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = Path::new(std::ffi::OsStr::from_bytes(
+            b"C:\\Users\\u\\AppData\\Local\\Programs\\\xff\\chonkfs-app.exe",
+        ));
+        assert!(matches!(
+            check_may_write(Rule::WindowsProgram, Path::new(WIN_HOME), Some(bad)),
+            Err(Refusal::NotUtf8(_))
+        ));
+    }
+
+    // only-on: windows: a Windows path is UTF-16, so the bad path holds an unpaired surrogate
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_program_that_is_not_utf8_is_refused() {
+        use std::os::windows::ffi::OsStringExt;
+        let wide: Vec<u16> = r"C:\Users\u\AppData\Local\Programs\"
+            .encode_utf16()
+            .chain([0xD800])
+            .chain(r"\chonkfs-app.exe".encode_utf16())
+            .collect();
+        let bad = PathBuf::from(std::ffi::OsString::from_wide(&wide));
+        assert!(matches!(
+            check_may_write(Rule::WindowsProgram, Path::new(WIN_HOME), Some(&bad)),
+            Err(Refusal::NotUtf8(_))
+        ));
+    }
+
+    #[test]
+    fn every_windows_refusal_speaks_windows() {
+        let refusals = [
+            windows(r"Programs\a.exe"),
+            windows(r"C:\Users\u\AppData\Local\Programs\a.txt"),
+            windows(r"C:\Program Files\a.exe"),
+            windows(r"C:\Users\u\AppData\Local\Programs\..\a.exe"),
+            windows("C:\\Users\\u\\AppData\\Local\\Programs\\\"a.exe"),
+            windows("C:\\Users\\u\\AppData\\Local\\Programs\\\u{1}a.exe"),
+            check_may_write(Rule::WindowsProgram, Path::new(WIN_HOME), None),
+        ];
+        for refusal in refusals {
+            let text = refusal.expect_err("refused").to_string();
+            for mac in ["/Applications", "app bundle", ".app", "Finder", "macOS"] {
+                assert!(!text.contains(mac), "{text:?} names {mac}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_flow_over_a_windows_program_registers_and_refuses() {
+        let items = MemoryItems::new();
+        let stub = Path::new(WIN_STUB);
+        let home = Path::new(WIN_HOME);
+        let rule = Rule::WindowsProgram;
+        assert_eq!(state(&items, rule, home, Some(stub)), State::Off);
+        enable(&items, rule, home, Some(stub)).expect("enable");
+        assert_eq!(items.program(), Some(stub.to_owned()));
+        assert_eq!(state(&items, rule, home, Some(stub)), State::On);
+        // A dev build is unavailable and nothing is written.
+        let dev = Path::new(r"C:\src\chonkfs\target\debug\chonkfs-app.exe");
+        assert!(matches!(
+            state(&items, rule, home, Some(dev)),
+            State::Unavailable(_)
+        ));
+        assert!(enable(&items, rule, home, Some(dev)).is_err());
+        assert_eq!(items.registrations(), 1);
     }
 
     #[test]
