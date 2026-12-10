@@ -1332,12 +1332,16 @@ impl StatusItem {
     }
 
     /// Puts the picture right: the form asked for, in the ink of the bar once
-    /// the item can say what it is.
+    /// the item can say what it is, and, where the profile says the look
+    /// follows a live switch, in the bar's ink of now.
     fn sync(&mut self, event_loop: &ActiveEventLoop, form: GlyphForm) {
         let mut ink = self.shown.1;
-        if self.wants_poll() {
+        let polling = self.wants_poll();
+        if polling {
             self.polls += 1;
             self.observe(event_loop);
+        }
+        if polling || self.profile.tone_follows_switch {
             // Where the bar's look doesn't need the item's rect it is read at once.
             let dark = if self.profile.tone_waits_for_rect {
                 self.settled.and_then(|_| self.tray.bar_is_dark())

@@ -96,6 +96,11 @@ pub struct OsProfile {
     /// can report a rect that lies off every screen right after the item is
     /// made); false where the look doesn't need the rect.
     pub tone_waits_for_rect: bool,
+    /// The bar's look is read again at every wake of the event loop, so a live
+    /// light/dark switch reaches the glyph (M4 F5). Windows broadcasts that
+    /// switch to every top-level window, which wakes the loop, and the read is
+    /// one registry value. False where the look is read until known, then kept.
+    pub tone_follows_switch: bool,
     /// The modifier of the window's own keys.
     pub shortcut: ShortcutModifier,
     /// What a mount point is.
@@ -117,6 +122,7 @@ pub const MACOS: OsProfile = OsProfile {
         large_from_percent: 150,
     },
     tone_waits_for_rect: true,
+    tone_follows_switch: false,
     shortcut: ShortcutModifier::Super,
     target: TargetKind::Folders,
     login_rule: Rule::MacBundle,
@@ -149,6 +155,7 @@ pub const WINDOWS: OsProfile = OsProfile {
         large_from_percent: 150,
     },
     tone_waits_for_rect: false,
+    tone_follows_switch: true,
     shortcut: ShortcutModifier::Control,
     target: TargetKind::DriveLetters,
     login_rule: Rule::WindowsProgram,
@@ -235,6 +242,7 @@ mod tests {
         assert_eq!(MACOS.target, TargetKind::Folders);
         assert_eq!(MACOS.login_rule, Rule::MacBundle);
         const { assert!(MACOS.tone_waits_for_rect) };
+        const { assert!(!MACOS.tone_follows_switch) };
         assert_eq!(MACOS.shortcut, ShortcutModifier::Super);
     }
 
@@ -250,6 +258,7 @@ mod tests {
         assert_eq!(WINDOWS.target, TargetKind::DriveLetters);
         assert_eq!(WINDOWS.login_rule, Rule::WindowsProgram);
         const { assert!(!WINDOWS.tone_waits_for_rect) };
+        const { assert!(WINDOWS.tone_follows_switch) };
         assert_eq!(WINDOWS.shortcut, ShortcutModifier::Control);
     }
 
