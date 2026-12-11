@@ -2000,7 +2000,11 @@ fn info_of_a_fresh_image_counts_no_files() {
     assert!(out.contains("image     "), "{}", both(&o));
     assert!(out.contains("uuid      "), "{}", both(&o));
     assert!(out.contains("features  packed"), "{}", both(&o));
-    assert!(out.contains("created by 0.4.0"), "{}", both(&o));
+    assert!(
+        out.contains(&format!("created by {}", env!("CARGO_PKG_VERSION"))),
+        "{}",
+        both(&o)
+    );
     assert!(
         out.contains("contents  0 B in 0 files, image "),
         "{}",
