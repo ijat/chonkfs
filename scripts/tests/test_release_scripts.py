@@ -132,5 +132,36 @@ class PublishRelease(unittest.TestCase):
         self.assertEqual((stable["draft"], stable["prerelease"]), (True, False))
 
 
+class ReleaseNotes(unittest.TestCase):
+    """Every version that can be tagged has user-facing notes, and the release workflow reads them."""
+
+    REPO = SCRIPTS.parent
+
+    def workspace_version(self):
+        import tomllib
+
+        with open(self.REPO / "Cargo.toml", "rb") as handle:
+            return tomllib.load(handle)["workspace"]["package"]["version"]
+
+    def test_the_workspace_version_has_notes_that_name_the_installers(self):
+        notes = self.REPO / "packaging" / "release-notes" / (self.workspace_version() + ".md")
+        self.assertTrue(notes.is_file(), "%s is missing" % notes)
+        text = notes.read_text(encoding="utf-8")
+        self.assertTrue(text.strip(), "%s is empty" % notes)
+        # publish-release.py puts the tag's version into these, an rc's included.
+        for name in ("chonkfs-{version}-windows-x64-setup.exe", "chonkfs-{version}-macos-arm64-setup.dmg"):
+            self.assertIn(name, text)
+        # An agent document is not in the repository, so a link to one would be dead.
+        for private in ("DECISIONS.md", "STATE.md", "CLAUDE.md"):
+            self.assertNotIn(private, text)
+
+    def test_the_release_workflow_checks_and_publishes_the_notes_file(self):
+        text = (self.REPO / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        # The verify job checks the file; the publish job hands it to publish-release.py.
+        self.assertGreaterEqual(text.count("packaging/release-notes/"), 2)
+        self.assertIn('publish-release.py "$TAG" dist "packaging/release-notes/', text)
+        self.assertNotIn("<<'NOTES'", text)
+
+
 if __name__ == "__main__":
     unittest.main()
