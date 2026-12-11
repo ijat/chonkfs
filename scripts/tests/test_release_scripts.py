@@ -157,8 +157,10 @@ class ReleaseNotes(unittest.TestCase):
 
     def test_the_release_workflow_checks_and_publishes_the_notes_file(self):
         text = (self.REPO / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-        # The verify job checks the file; the publish job hands it to publish-release.py.
-        self.assertGreaterEqual(text.count("packaging/release-notes/"), 2)
+        # The verify job checks the file (the check itself, not a comment about it); the publish job
+        # hands it to publish-release.py.
+        self.assertIn('notes="packaging/release-notes/$version.md"', text)
+        self.assertIn('if [ ! -s "$notes" ]', text)
         self.assertIn('publish-release.py "$TAG" dist "packaging/release-notes/', text)
         self.assertNotIn("<<'NOTES'", text)
 

@@ -143,15 +143,17 @@ what users read on the release page, so they say what the installers are, how to
 warnings, and what the version cannot do; `scripts/tests` checks that the workspace version has them.
 
 An installed 0.5.0 cannot update itself: the App does not check for updates yet (see "Beta releases").
-Users install the next version from its release by hand.
+A setup file run over an installed copy installs nothing (lunepack's rerun on an installed app, read in its
+docs and source at the pin, not run here), so a user moves to the next version by ejecting their volumes,
+turning Start at login off, uninstalling and running the new installer; the release notes say so.
 
 ## One-time setup (the owner's)
 
 The owner's work, once, on the owner's machine. **An agent does not do any of it and never touches the
-keys it makes** (PUBLISHING.md, "Rules for agents"). **Nothing below has been run against the real R2
+keys it makes** (PUBLISHING.md, "Rules for agents"). **Except step 6, nothing below has been run against the real R2
 store or a real GitHub environment**: the scripts are tested against a fake `lunepack`, and `pack`,
 `setup` and the macOS assemble-and-pack path against the pinned CLI with throwaway keys and a local
-feed; `publish push`, the stores and the environments are untested until the first rc.
+feed; `publish push`, the stores and the environments' use by the workflows are untested until the first rc.
 
 Order (the same order the other lunepack apps used; **O** = the owner, **A** = an agent may do it):
 
@@ -193,7 +195,9 @@ Order (the same order the other lunepack apps used; **O** = the owner, **A** = a
    `PUBLISH_READY` set to `true` (`gh variable set PUBLISH_READY --body true`). Until it is, a tag, a
    published release or the weekly schedule runs nothing but a notice.
 10. **O** A rehearsal with `v0.5.0-rc.1`: tag, build inputs, publish the draft, approve `push`, install the
-    rc setup on both OSes, then the stable tag `v0.5.0`.
+    rc setup on both OSes, then the stable tag `v0.5.0`. The stable setup does not replace an installed rc:
+    uninstall the rc first (Start at login off, then Settings > Apps on Windows, the App to the Trash on
+    macOS), then install the stable one. That uninstall-then-install is part of the rehearsal on both OSes.
 
 ### The key ceremony
 
@@ -257,7 +261,8 @@ A tag `v<version>-rc.<N>` on a commit of `main` goes through the same flow and i
 feed only: copies installed from a beta setup update to it, stable copies never see it. The workspace
 version must be `<version>` (the version the rc leads to). A later stable `v<version>` is listed in both
 feeds, so beta copies move to it. The App does not check for updates yet, so until it does the
-installers are the only way a user gets a version.
+installers are the only way a user gets a version (uninstall the old one first: a setup run over an
+installed copy installs nothing).
 
 ## When something goes wrong
 
