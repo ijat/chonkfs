@@ -11,8 +11,9 @@ env:
 jobs:
   # These runners have no macFUSE and no libfuse3 headers of version 3.17 or
   # newer, so they build and test the stub adapter: everything except the
-  # mount layer. The Windows runner builds without any mount layer (there is
-  # none yet). `linux-fuse` below builds the real adapter.
+  # mount layer. The Windows runner builds the Dokany adapter without Dokany's
+  # headers (the stub: `mount` exits 2). `linux-fuse` below builds the real
+  # FUSE adapter.
   check:
     strategy:
       fail-fast: false

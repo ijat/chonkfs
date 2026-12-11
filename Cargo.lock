@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-app"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "chonkfs-core",
@@ -786,7 +786,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-codec"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chonkfs-format",
  "infer",
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chonkfs-codec",
  "chonkfs-core",
@@ -819,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-format"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "proptest",
@@ -830,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-fuzz"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chonkfs-codec",
  "chonkfs-core",
@@ -843,7 +843,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-meta"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chonkfs-codec",
  "chonkfs-format",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-mount-dokany"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cc",
  "chonkfs-core",
@@ -874,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-mount-fuse"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cc",
  "chonkfs-core",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-registry"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "proptest",
  "rustix 1.1.5",
@@ -902,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-store"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chonkfs-format",
  "chonkfs-store",
@@ -917,14 +917,14 @@ dependencies = [
 
 [[package]]
 name = "chonkfs-vfs"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "chonkfs-win32"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "windows-sys 0.61.2",
 ]

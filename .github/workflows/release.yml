@@ -54,6 +54,13 @@ jobs:
             echo "tag $TAG does not match the workspace version $cargo_version in Cargo.toml" >&2
             exit 1
           fi
+          # The release's user-facing notes: one committed file per version (an rc uses its release's),
+          # so a tag cannot publish a draft with nothing to read. The path comes from the checked tag.
+          notes="packaging/release-notes/$version.md"
+          if [ ! -s "$notes" ]; then
+            echo "tag $TAG has no release notes: $notes is missing or empty" >&2
+            exit 1
+          fi
           # A branch counts only when its remote-tracking ref exists and HEAD (the tagged commit) is an
           # ancestor of it: a missing ref is "not on it", never a pass.
           on_branch() {
@@ -144,19 +151,19 @@ jobs:
           name: release-windows
           path: dist/windows
       # The draft holds only build inputs (and their checksums); the macOS one is added by
-      # scripts/package-macos.sh on the owner's Mac. Publishing the draft starts publish-updates
-      # (release-pack.py checks each input against its BUILD-INFO there).
+      # scripts/package-macos.sh on the owner's Mac. Its text is packaging/release-notes/<version>.md,
+      # which tells users that the installers appear a few minutes after the draft is published.
+      # Publishing the draft starts publish-updates (release-pack.py checks each input against its
+      # BUILD-INFO there).
       - name: Create the draft release
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          notes="$RUNNER_TEMP/release-notes.md"
-          cat > "$notes" <<'NOTES'
-          chonkfs {version}
-
-          Build inputs for the update feed (not a user download). Publishing this draft starts the
-          publish-updates workflow; the installers are attached to this release when it finishes.
-          NOTES
-          python3 scripts/publish-release.py "$TAG" dist "$notes"
+          # The notes are the committed file of this version, checked by the verify job; the tag was
+          # checked there too, so the path holds only digits and dots. publish-release.py replaces
+          # {version} in them with the tag's version.
+          version="${TAG#v}"
+          version="${version%%-rc.*}"
+          python3 scripts/publish-release.py "$TAG" dist "packaging/release-notes/$version.md"

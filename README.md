@@ -11,7 +11,7 @@
 </p>
 
 > [!WARNING]
-> **chonkfs is early in development; v0.4.0 is a pre-release, not for data you can't lose.** You can
+> **chonkfs is early in development; v0.5.0 is early software, not for data you can't lose.** You can
 > create an image, mount it read-write through macFUSE (macOS), libfuse3 (Linux x86_64) or Dokany (Windows x86_64), use it like a folder (git, builds and `fsx`
 > run inside it) and eject it, with crash-safe commits. Files are compressed, packed and
 > deduplicated by "squeeze" (background while mounted, or `chonkfs squeeze` on an unmounted image).
@@ -71,7 +71,7 @@ Rough expectation for a typical 200 GB dev folder: about **half the size**. That
 
 `chonkfs.app` mounts `.chonk` images for you. It never serves a volume itself: every mount and eject runs the `chonkfs` command-line tool bundled inside it (`chonkfs.app/Contents/MacOS/chonkfs`), so each volume keeps its own daemon, and the App's state comes from the registry and status files those daemons already write. It is built with [luneui-rs](https://github.com/lune-rs/luneui-rs) and is not signed with a Developer ID (ad-hoc only).
 
-A pre-release build (`chonkfs.app` with the CLI inside, Apple Silicon, macOS 27+) is attached to each GitHub release. It needs [macFUSE](https://macfuse.github.io) with its FSKit extension enabled (5.4.0 is the only version tested). Because the App is ad-hoc signed and not notarized, a downloaded copy is blocked by Gatekeeper: after unzipping, run `xattr -dr com.apple.quarantine chonkfs.app` (or use *System Settings → Privacy & Security → Open Anyway*). To build it yourself:
+The installers of a GitHub release (from 0.5.0 on; see *Installers* below) install `chonkfs.app` with the CLI inside (Apple Silicon, macOS 27+). It needs [macFUSE](https://macfuse.github.io) with its FSKit extension enabled (5.x; 5.5.0 is installed on the development Mac and 5.4.0 was the first tested, as in *Requirements*). The App is ad-hoc signed and neither it nor the installer is notarized, so the first time macOS blocks them: use *System Settings → Privacy & Security → Open Anyway*. To build it yourself:
 
 ```sh
 apps/desktop/bundle.sh             # builds target/chonkfs.app (release build of the CLI and the App; needs macFUSE's headers)
@@ -89,7 +89,7 @@ apps/desktop/bundle.sh --uninstall # unregisters and deletes that copy and the l
 
 ### Installers
 
-The repository can build a [lunepack](https://github.com/lune-rs/lunepack) installer for each system: a Windows setup `.exe` and a macOS `.dmg`. Each installs the App and the command-line tool beside it for the current user (no administrator rights); neither installs macFUSE or Dokany, which you still install yourself. On Windows it also adds a Start menu entry and `.chonk` as an "Open with" choice (nothing is made the default), and *Start at login* can be switched on from an installed copy. Both were built from this repository and tried once: the `.dmg` installed on a Mac, passed the App's live smoke test and uninstalled cleanly, and the setup `.exe` installed, started from the Start menu, mounted an image by double-click, registered itself for login (the switch wrote and removed its login entry; a real sign-in was not tried) and uninstalled on a Windows 11 desktop. Uninstalling does not remove the *Start at login* entry (seen on Windows); switch it off in *Settings* first. **These are test builds:** they are signed with a throwaway key made for the check, nothing has been published, and the release workflows in `.github/workflows/` are switched off until the owner finishes the one-time setup. How the installers are built and how a release will reach users: [`packaging/README.md`](packaging/README.md).
+From 0.5.0 on, each GitHub release carries a [lunepack](https://github.com/lune-rs/lunepack) installer for each system: a Windows setup `.exe` and a macOS `.dmg`. They are added a few minutes after a release is published, and the release's notes say what to expect. Each installs the App and the command-line tool beside it for the current user (no administrator rights); neither installs macFUSE or Dokany, which you still install yourself. On Windows it also adds a Start menu entry and `.chonk` as an "Open with" choice (nothing is made the default), and *Start at login* can be switched on from an installed copy. The installers are not signed with a certificate or notarized: Windows SmartScreen warns on the first run and macOS asks once (*Open Anyway*). **0.5.0 does not update itself**, and a setup file run over an installed copy installs nothing: to move to a newer version, eject your volumes, switch *Start at login* off, uninstall, then run the new installer (your images and the App's list stay). Installers built from this repository with the scripts (a test build, signed with a throwaway key made for the check) were tried once: the `.dmg` installed on a Mac, passed the App's live smoke test and uninstalled cleanly, and the setup `.exe` installed, started from the Start menu, mounted an image by double-click, registered itself for login (the switch wrote and removed its login entry; a real sign-in was not tried) and uninstalled on a Windows 11 desktop. Uninstalling does not remove the *Start at login* entry (seen on Windows); switch it off in *Settings* first. How the installers are built and how a release reaches users: [`packaging/README.md`](packaging/README.md), which also says what has and has not been published yet.
 
 ## Building and using
 
@@ -171,7 +171,7 @@ chonkfs commits about 1 s after activity stops, at least every 5 s while busy, a
 - **Where chonkfs keeps its state.** `%LOCALAPPDATA%\chonkfs\mounts` and `%LOCALAPPDATA%\chonkfs\logs`. `LOCALAPPDATA` must be set to an absolute path, otherwise the command fails and names the variable (there is no fallback). `HOME` is not used.
 - **`import` on Windows** copies regular files and folders: file contents, the read-only attribute (a read-only file is stored as mode `0444`, any other as `0644`; folders `0755`), modified, access and creation times as Windows reports them, and hard links (two names of one file stay one file). Everything is stored as owner 0/0, which chonkfs never checks. **Symbolic links and junctions are skipped with a warning and never followed** (so nothing outside the folder is read; the command exits 1, like any import that skipped something). There are no extended attributes, alternate data streams or special files, and a name that isn't valid Unicode is refused with its path rather than altered.
 - **Paths.** An image or mount point path that starts with `\\?\` and a drive letter (`\\?\C:\x`) is recorded in the registry and matched as `C:\x`; other `\\?\` forms (`\\?\UNC\…`, `\\?\Volume{…}`) are kept as typed.
-- **Not covered:** other Windows versions, ARM, Dokany 3 (announced with a library named `dokan3.dll`; chonkfs accepts only a 2.x `dokan2.dll`, so `mount` would report Dokany unavailable), a directory as a mount point, and a desktop session beyond the one logon that measured `eject` across sessions: the tests ran over SSH. The CI job for Windows is configured (`windows-latest`, which builds the stub) but GitHub Actions hasn't run it, so it is unverified; the run on the Windows machine is what the claims above rest on.
+- **Not covered:** other Windows versions, ARM, Dokany 3 (announced with a library named `dokan3.dll`; chonkfs accepts only a 2.x `dokan2.dll`, so `mount` would report Dokany unavailable), a directory as a mount point, and a desktop session beyond the one logon that measured `eject` across sessions: the tests ran over SSH. CI's Windows job (`windows-latest`) builds and tests the stub, without Dokany, and passes; it never mounts, so the claims above rest on the run on the Windows machine.
 
 ### Images from other people
 
@@ -192,7 +192,7 @@ First measurement against APFS (a 36,069-file React/Vite tree, 325 MB, copied in
 - [`DESIGN.md`](DESIGN.md): the full design (format, compression, safety, UX, risks).
 - [`DECISIONS.md`](DECISIONS.md): every decision and spike finding, with reasons.
 - [`FORMAT.md`](FORMAT.md): the on-disk format spec.
-- [`packaging/README.md`](packaging/README.md): the installers and the release flow (test-keyed until the owner's first release).
+- [`packaging/README.md`](packaging/README.md): the installers and the release flow.
 - [`licenses/dokany/`](licenses/dokany/): the licence texts and notice for the Dokany library the Windows mount uses.
 - [`STATE.md`](STATE.md): where development is and what's next.
 - [`spikes/`](spikes/): experiments behind the mount-layer choice.
