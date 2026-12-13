@@ -21,3 +21,6 @@ fuzz/corpus/
 fuzz/artifacts/
 fuzz/logs/
 fuzz/target/
+
+# lunepack publisher state written beside the config by `keys set`; kept offline by the owner
+/packaging/lunepack-state.json
