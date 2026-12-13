@@ -81,3 +81,9 @@ feed_days = 90
 channels = ["stable", "beta"]
 prerelease_channels = ["beta"]
 require_targets = ["windows-x86_64", "macos-aarch64"]
+
+# The owner's root of trust (key ceremony 2026-12-13). The private key is offline.
+[root]
+version = 1
+threshold = 1
+keys = ["ee82f5e4b37a77fd1440220e0b0530b33d8a3291d359b59e09c6e6d12b695961"]
