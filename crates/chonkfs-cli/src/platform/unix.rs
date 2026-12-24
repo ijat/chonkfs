@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -22,7 +22,10 @@ use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
-use super::{Identity, NO_ATTRIBUTE, SYSTEM_ATTRIBUTES, full_sync, system_creates_mountpoint_in};
+use super::{
+    ACCESS_ATTRIBUTES, Identity, NO_ATTRIBUTE, SYSTEM_ATTRIBUTES, full_sync,
+    system_creates_mountpoint_in,
+};
 
 /// The backend used when none is named.
 pub(crate) const DEFAULT_BACKEND: &str = "fuse";
@@ -155,22 +158,12 @@ pub(crate) fn quarantine_of(image: &Path, attribute: &str) -> Result<Option<Vec<
     }
 }
 
-/// Creates the new file of a conversion of `_image`, readable by its owner
-/// alone until it takes the image's place.
-pub(crate) fn create_private(path: &Path, _image: &Path) -> io::Result<File> {
-    File::options()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-}
-
-/// Whether the file `meta` describes is the caller's own, as every file it
-/// creates is.
+/// Why the caller may not replace the file `meta` describes: it isn't its own,
+/// as every file it creates is. Follows the file's name in a message.
 #[allow(clippy::unnecessary_wraps)] // the Windows side can fail
-pub(crate) fn owned_by_caller(_path: &Path, meta: &Metadata) -> io::Result<bool> {
-    Ok(meta.uid() == rustix::process::geteuid().as_raw())
+pub(crate) fn not_the_callers(_path: &Path, meta: &Metadata) -> io::Result<Option<String>> {
+    let own = meta.uid() == rustix::process::geteuid().as_raw();
+    Ok((!own).then(|| super::ANOTHER_USERS.to_owned()))
 }
 
 /// Fails if the caller can't create files in `folder`.
@@ -182,9 +175,12 @@ pub(crate) fn folder_writable(folder: &Path) -> io::Result<()> {
 }
 
 /// Gives the new file `to`, open as `file`, the extended attributes, group,
-/// permission bits and access list of the image `from`, which `meta` describes. Returns what
-/// could not be carried over, in words, except for the attribute `must_keep`:
-/// a new file without it would pass for one that never had it, so that fails.
+/// permission bits and access list of the image `from`, which `meta` describes;
+/// `file` has no access list yet ([`create_private`](super::create_private)).
+/// Returns what could not be carried over, in words, except for the attribute
+/// `must_keep`, without which a new file would pass for one that never had it,
+/// and the access list, without which it might be open to more people: those
+/// fail.
 pub(crate) fn copy_attributes(
     from: &Path,
     meta: &Metadata,
@@ -200,6 +196,10 @@ pub(crate) fn copy_attributes(
             continue;
         }
         if let Err(e) = copy_xattr(from, file, &name) {
+            if ACCESS_ATTRIBUTES.contains(&name.as_slice()) {
+                return Err(e)
+                    .with_context(|| format!("can't copy the access rules of {}", from.display()));
+            }
             missed.push(format!(
                 "the extended attribute {:?} could not be kept: {e}",
                 String::from_utf8_lossy(&name)
@@ -412,6 +412,15 @@ fn stat_ts(secs: i64, nanos: i64) -> Timestamp {
 /// Where the symlink at `path` points, as the bytes the image stores.
 pub(crate) fn symlink_target(path: &Path) -> io::Result<Vec<u8>> {
     Ok(std::fs::read_link(path)?.as_os_str().as_bytes().to_vec())
+}
+
+/// Identity and link count of an open file, whatever names it has now.
+pub(crate) fn identity_of(file: &File) -> io::Result<Identity> {
+    let meta = file.metadata()?;
+    Ok(Identity {
+        id: (meta.dev(), meta.ino()),
+        links: meta.nlink(),
+    })
 }
 
 /// The kind and device number of a fifo or device node, `None` for anything

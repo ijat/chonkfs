@@ -8,6 +8,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
+use std::path::Path;
 
 use chonkfs_crypt::{
     CryptError, KeyFile, Label, MAX_KEY_FILE_LEN, MAX_LABEL_LEN, MasterKey, NewKeys, Purpose,
@@ -259,13 +260,19 @@ fn key_file_vector() {
     let path = dir.path().join("volume.key");
     KeyFile::parse(KEY_LINE.as_bytes())
         .unwrap()
-        .create(&path)
+        .create(&path, new_file)
         .unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), format!("{KEY_LINE}\n"));
     assert_eq!(
         KeyFile::read(&path).unwrap(),
         KeyFile::parse(KEY_LINE.as_bytes()).unwrap()
     );
+}
+
+/// Makes a file for `KeyFile::create`; its access rules are the caller's
+/// business (`crates/chonkfs-cli/tests/convert.rs` tests them).
+fn new_file(path: &Path) -> std::io::Result<fs::File> {
+    fs::File::create_new(path)
 }
 
 #[test]
@@ -320,7 +327,7 @@ fn creating_a_key_file_never_touches_an_existing_one() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("volume.key");
     fs::write(&path, "precious").unwrap();
-    let refused = KeyFile::generate().unwrap().create(&path);
+    let refused = KeyFile::generate().unwrap().create(&path, new_file);
     assert!(matches!(
         refused,
         Err(CryptError::KeyFileIo { action: "create", source, .. })
@@ -330,21 +337,9 @@ fn creating_a_key_file_never_touches_an_existing_one() {
 
     let made = KeyFile::generate().unwrap();
     let path = dir.path().join("new.key");
-    made.create(&path).unwrap();
+    made.create(&path, new_file).unwrap();
     assert_eq!(KeyFile::read(&path).unwrap(), made);
     assert_ne!(KeyFile::generate().unwrap(), made);
-}
-
-// only-on: macos, linux: owner-only is a Unix file mode
-#[cfg(unix)]
-#[test]
-fn a_new_key_file_is_for_its_owner_only() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("volume.key");
-    KeyFile::generate().unwrap().create(&path).unwrap();
-    let mode = fs::metadata(&path).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
 }
 
 #[test]

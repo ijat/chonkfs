@@ -25,8 +25,8 @@
 //! The App's folder dialog ([`folder_dialog`]), where the new key file of an
 //! encrypted volume is made.
 //!
-//! What a conversion needs to replace an image: its owner and access rules
-//! ([`replace`]), and being told of Ctrl-C ([`interrupt`]).
+//! What a conversion needs to replace an image: its owner and access rules,
+//! and files that are this user's alone ([`replace`]), and being told of Ctrl-C ([`interrupt`]).
 //!
 //! It also starts a background mount's serving child with exactly the handles
 //! it needs ([`spawn`]): it must not carry its starter's captured output
@@ -51,7 +51,7 @@ pub mod volume;
 pub use console::{EchoOff, echo_off};
 pub use drives::drive_letter_in_use;
 pub use interrupt::on_interrupt;
-pub use replace::{copy_access, owned_by_caller};
+pub use replace::{FileOwner, copy_access, create_private, owner_of};
 pub use shell::{allow_any_foreground, app_user_model_id, set_app_user_model_id, windows_dir};
 pub use spawn::{DetachedChild, spawn_with_own_handles};
 pub use stop::{StopEvent, StopRequest, request_stop};

@@ -29,8 +29,32 @@ pub(crate) fn full_sync(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
-/// Gives the new file `to` the access control list of the image `from`: a deny
-/// rule that vanished would open the volume to more people than before.
+/// Extended attributes that say who may open a file: none, an access control
+/// list is not one of them here ([`copy_access_rules`]).
+pub(crate) const ACCESS_ATTRIBUTES: &[&[u8]] = &[];
+
+/// Creates the file `path`, which must not exist, readable by its owner alone:
+/// without the entries its folder's access control list hands down.
+#[cfg(target_os = "macos")]
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
+    chonkfs_keystore::platform::macos::create_private(path)
+}
+
+/// Other systems built from this file: the mode alone.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// Makes the access control list of the new file `to` that of the image
+/// `from`: a deny rule that vanished, or an entry the folder added, would open
+/// the volume to more people than before.
 #[cfg(target_os = "macos")]
 pub(crate) fn copy_access_rules(from: &Path, to: &File) -> io::Result<()> {
     chonkfs_keystore::platform::macos::copy_access_rules(&File::open(from)?, to)

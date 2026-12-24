@@ -20,8 +20,8 @@ use chonkfs_mount_dokany::DokanyBackend;
 use chonkfs_registry::entry::{self as registry, Entry};
 use chonkfs_vfs::{FileKind, MountBackend, ServingBackend, Timestamp, UnmountOutcome};
 use chonkfs_win32::{
-    DetachedChild, StopRequest, drive_letter_in_use, request_stop, spawn_with_own_handles,
-    supports_named_streams,
+    DetachedChild, FileOwner, StopRequest, drive_letter_in_use, request_stop,
+    spawn_with_own_handles, supports_named_streams,
 };
 use winapi_util::{Handle, file::information};
 
@@ -342,26 +342,35 @@ fn mark_stream(path: &Path) -> OsString {
     stream
 }
 
-/// Creates the new file of a conversion of `image` with the owner and access
-/// rules of `image`: whoever can't read the one can't read the other.
-pub(crate) fn create_private(path: &Path, image: &Path) -> io::Result<File> {
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    if let Err(e) = chonkfs_win32::copy_access(image, path) {
-        drop(file);
-        // This call made it.
-        let _ = std::fs::remove_file(path);
-        return Err(e);
-    }
-    Ok(file)
+/// Creates the file `path`, which must not exist, open to this user alone:
+/// nothing its folder's access rules hand down applies to it.
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
+    chonkfs_win32::create_private(path)
 }
 
-/// Whether the file is the caller's own, as every file it creates is.
-pub(crate) fn owned_by_caller(path: &Path, _meta: &Metadata) -> io::Result<bool> {
-    chonkfs_win32::owned_by_caller(path)
+/// Why the caller may not replace the file at `path`: it isn't its own, as
+/// every file it creates is. Follows the file's name in a message.
+pub(crate) fn not_the_callers(path: &Path, _meta: &Metadata) -> io::Result<Option<String>> {
+    Ok(match chonkfs_win32::owner_of(path)? {
+        FileOwner::Caller => None,
+        FileOwner::Administrators => {
+            let path = registry::normalize(path).unwrap_or_else(|_| path.to_owned());
+            let user = std::env::var("USERNAME").unwrap_or_else(|_| "YOUR-NAME".into());
+            Some(administrators_own(&path, &user))
+        }
+        FileOwner::Other => Some(super::ANOTHER_USERS.to_owned()),
+    })
+}
+
+/// What is said of a file the administrators own as a group: there is no such
+/// user to log in as, and which of them made it can't be told.
+fn administrators_own(path: &Path, user: &str) -> String {
+    format!(
+        "belongs to this PC's administrators as a group, as everything made in an elevated \
+         prompt does: run this in an elevated prompt (Run as administrator), or make the file \
+         yours there first with: icacls \"{}\" /setowner \"{user}\"",
+        path.display()
+    )
 }
 
 /// Fails if the caller can't create files in `folder`: opens it with exactly
@@ -376,14 +385,15 @@ pub(crate) fn folder_writable(folder: &Path) -> io::Result<()> {
         .map(drop)
 }
 
-/// Gives the new file `to` the Mark-of-the-Web of the image `from`, or fails:
-/// without it the file would pass for a local one. Its access rules it has
-/// since its creation ([`create_private`]).
+/// Gives the new file `to`, open as `file`, the Mark-of-the-Web, the owner and
+/// the access rules of the image `from`, or fails: without the mark the file
+/// would pass for a local one, and with other rules it might be open to more
+/// people.
 pub(crate) fn copy_attributes(
     from: &Path,
     _meta: &Metadata,
     to: &Path,
-    _file: &File,
+    file: &File,
     _must_keep: &str,
 ) -> Result<Vec<String>> {
     let failed = || format!("can't copy the Mark-of-the-Web of {}", from.display());
@@ -393,6 +403,9 @@ pub(crate) fn copy_attributes(
             bail!(failed());
         }
     }
+    // Last: they may forbid what was done above.
+    chonkfs_win32::copy_access(from, file)
+        .with_context(|| format!("can't copy the access rules of {}", from.display()))?;
     Ok(Vec::new())
 }
 
@@ -462,6 +475,15 @@ pub(crate) fn identity(path: &Path, meta: &Metadata) -> io::Result<Identity> {
         return Err(io::Error::other(LINK_SKIPPED));
     }
     let info = information(&Handle::from_path_any(path)?)?;
+    Ok(Identity {
+        id: (info.volume_serial_number(), info.file_index()),
+        links: info.number_of_links(),
+    })
+}
+
+/// Identity and link count of an open file, whatever names it has now.
+pub(crate) fn identity_of(file: &File) -> io::Result<Identity> {
+    let info = information(file)?;
     Ok(Identity {
         id: (info.volume_serial_number(), info.file_index()),
         links: info.number_of_links(),
@@ -751,6 +773,19 @@ mod tests {
         assert_eq!(mode_of(false, true), 0o444);
         assert_eq!(mode_of(true, false), 0o755);
         assert_eq!(mode_of(true, true), 0o755);
+    }
+
+    #[test]
+    fn a_file_of_the_administrators_names_both_ways_out() {
+        let said = administrators_own(Path::new("C:\\v\\a b.chonk"), "me");
+        for needle in [
+            "administrators as a group",
+            "in an elevated prompt",
+            "icacls \"C:\\v\\a b.chonk\" /setowner \"me\"",
+        ] {
+            assert!(said.contains(needle), "{said}");
+        }
+        assert!(!said.contains("another user"), "{said}");
     }
 
     #[test]

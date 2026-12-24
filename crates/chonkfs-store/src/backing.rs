@@ -117,6 +117,14 @@ impl FileBacking {
         Self::locked(file, writable)
     }
 
+    /// An image file that is open already, for a caller that must use this very
+    /// file whatever its path leads to by now. The lock belongs to the open
+    /// file: it lasts until every handle cloned from it is closed, or one of
+    /// them is unlocked.
+    pub fn from_file(file: File, writable: bool) -> Result<Self> {
+        Self::locked(file, writable)
+    }
+
     fn locked(file: File, exclusive: bool) -> Result<Self> {
         let res = if exclusive {
             file.try_lock()

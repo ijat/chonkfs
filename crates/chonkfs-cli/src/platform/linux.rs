@@ -3,6 +3,7 @@
 
 use std::fs::{File, Metadata};
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use chonkfs_mount_fuse::FuseBackend;
@@ -20,8 +21,39 @@ pub(crate) fn full_sync(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
-/// Linux keeps an access list as an extended attribute, which is copied with
-/// the others.
+/// The extended attribute that holds a file's access list (POSIX ACL).
+const ACCESS_LIST: &str = "system.posix_acl_access";
+
+/// Extended attributes that say who may open a file: one that can't be copied
+/// is a failure.
+pub(crate) const ACCESS_ATTRIBUTES: &[&[u8]] = &[ACCESS_LIST.as_bytes()];
+
+/// Creates the file `path`, which must not exist, readable by its owner alone.
+///
+/// A folder's default access list is handed to the new file. The mode 0600
+/// makes its entries ineffective, but the next `chmod` that gives the group
+/// anything would bring them to life, so the list is removed.
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
+    use rustix::io::Errno;
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    match rustix::fs::fremovexattr(&file, ACCESS_LIST) {
+        // None there, or a file system without access lists.
+        Ok(()) | Err(NO_ATTRIBUTE | Errno::NOTSUP) => Ok(file),
+        Err(e) => {
+            // This call made it.
+            let _ = std::fs::remove_file(path);
+            Err(e.into())
+        }
+    }
+}
+
+/// Linux keeps an access list as an extended attribute
+/// ([`ACCESS_ATTRIBUTES`]), which is copied with the others.
 pub(crate) fn copy_access_rules(_from: &Path, _to: &File) -> io::Result<()> {
     Ok(())
 }

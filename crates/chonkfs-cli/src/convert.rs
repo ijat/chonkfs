@@ -218,13 +218,10 @@ impl Source {
                 identity.links
             );
         }
-        if !platform::owned_by_caller(&path, &host)
+        if let Some(why) = platform::not_the_callers(&path, &host)
             .with_context(|| format!("can't tell who owns {}", image.display()))?
         {
-            bail!(
-                "{} belongs to another user, who would lose it to you: run this as its owner",
-                image.display()
-            );
+            bail!("{} {why}", image.display());
         }
         let folder = path.parent().context("the image is in no folder")?;
         platform::folder_writable(folder).with_context(|| {
@@ -376,15 +373,21 @@ fn carry_out(
     front.ready(new.as_ref().and_then(|n| n.code.as_ref()), attempt)?;
 
     let encrypted = keys.is_some();
-    let file = attempt.create(&source.temporary, &source.path)?;
+    // From here on the new file is this handle. Its path is looked at only to
+    // see that it still leads there: whoever may write to the folder can put
+    // another file under the name, to be given the plain volume.
+    let file = attempt.create(&source.temporary)?;
     reached(Stage::Created)?;
-    fill(&source, keys, front, verb)?;
+    attempt.verify()?;
+    fill(&source, &file, keys, front, verb)?;
     reached(Stage::Copied)?;
     let ways = new
         .as_ref()
         .map_or_else(|| Ok(Vec::new()), NewWays::read_back)?;
-    check(&source, encrypted, &ways, front)?;
+    attempt.verify()?;
+    check(&source, &file, encrypted, &ways, front)?;
     reached(Stage::Checked)?;
+    attempt.verify()?;
     dress(&source, &file)?;
     drop(file);
     reached(Stage::Dressed)?;
@@ -423,9 +426,15 @@ fn make_keys(
     Ok((keys, new))
 }
 
-/// Copies the volume into the new file and closes it.
-fn fill(source: &Source, keys: Option<NewKeys>, front: &Front, verb: &str) -> Result<()> {
-    let backing = FileBacking::open(&source.temporary, true)?;
+/// Copies the volume into the new file, makes it durable and unlocks it.
+fn fill(
+    source: &Source,
+    file: &File,
+    keys: Option<NewKeys>,
+    front: &Front,
+    verb: &str,
+) -> Result<()> {
+    let backing = FileBacking::from_file(file.try_clone()?, true)?;
     let target = Arc::new(create_target(&source.meta, backing, keys)?);
     let progress = Progress::new();
     // Cancels end the process themselves; only a test stops the copy here.
@@ -469,12 +478,20 @@ fn fill(source: &Source, keys: Option<NewKeys>, front: &Front, verb: &str) -> Re
     Arc::into_inner(target)
         .context("the new file is still in use after the copy")?
         .close()?;
+    // `file` is the same open file, so closing the store didn't unlock it.
+    file.unlock()?;
     Ok(())
 }
 
 /// Opens the new file with each of its `ways` in, as anybody would, and checks
 /// all of it.
-fn check(source: &Source, encrypted: bool, ways: &[Unlock], front: &Front) -> Result<()> {
+fn check(
+    source: &Source,
+    file: &File,
+    encrypted: bool,
+    ways: &[Unlock],
+    front: &Front,
+) -> Result<()> {
     let ways: Vec<Option<&Unlock>> = if ways.is_empty() {
         vec![None]
     } else {
@@ -482,8 +499,13 @@ fn check(source: &Source, encrypted: bool, ways: &[Unlock], front: &Front) -> Re
     };
     let mut store = None;
     for way in ways {
-        let opened = preflight::open_store_read_only(&source.temporary, 0, way)
-            .context("the new volume doesn't open")?;
+        let read_only = OpenOptions {
+            writable: false,
+            rollback: 0,
+        };
+        let opened = FileBacking::from_file(file.try_clone()?, false)
+            .and_then(|backing| preflight::open_store(backing, read_only, way));
+        let (opened, _) = opened.context("the new volume doesn't open")?;
         let header = opened.header()?;
         if header.image_uuid != source.uuid || header.features.is_encrypted() != encrypted {
             bail!("the new volume isn't what was asked for");
@@ -550,6 +572,7 @@ fn replace(source: Source, attempt: &Attempt) -> Result<()> {
         Ok(())
     };
     unchanged()?;
+    attempt.verify()?;
     attempt.decide();
     reached(Stage::Swapping)?;
     let mut held = Some(held);

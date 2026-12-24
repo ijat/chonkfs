@@ -732,6 +732,180 @@ fn damage_is_refused_with_its_files_and_the_command_that_lists_it() {
     assert!(fs::read(&f.image).unwrap() == bytes, "it changed the image");
 }
 
+/// Somebody who may write to the folder puts a file of theirs under the new
+/// file's name, to be given the plain volume or to become the image: it gets
+/// nothing, and stays.
+#[test]
+fn a_file_planted_under_the_new_ones_name_is_not_filled_used_or_removed() {
+    let f = Fixture::new();
+    let marker = f.env.dir().join("paused");
+    let link = f.env.dir().join("theirs");
+    let mut encrypted = false;
+    for _ in 0..2 {
+        let before = fs::read(&f.image).unwrap();
+        // Not `copying`: that one pauses again at every look.
+        for stage in ["created", "copied", "checked", "dressed", "swapping"] {
+            let mut running = Running::paused(f.convert(encrypted), stage, &marker);
+            let theirs = f.env.dir().join("planted");
+            fs::write(&theirs, "theirs").unwrap();
+            fs::hard_link(&theirs, &link).unwrap();
+            fs::rename(&theirs, f.temporary()).unwrap();
+            fs::remove_file(&marker).unwrap();
+            assert_eq!(running.code(), Some(2), "{stage}");
+            let said = running.errors();
+            assert!(
+                said.contains("was replaced meanwhile by something else"),
+                "{stage}: {said}"
+            );
+            assert!(said.contains("v.chonk is unchanged"), "{stage}: {said}");
+            assert!(fs::read(&f.image).unwrap() == before, "{stage}");
+            for path in [&f.temporary(), &link] {
+                assert_eq!(fs::read(path).unwrap(), b"theirs", "{stage}");
+                fs::remove_file(path).unwrap();
+            }
+        }
+        assert_exit(&run_bounded(&mut f.convert(encrypted)), 0, "crypted ");
+        encrypted = !encrypted;
+        f.assert_whole(encrypted);
+    }
+}
+
+/// Access rules as the system's own tools set and show them.
+mod access {
+    use super::*;
+
+    fn tool(program: &str, args: &[&str], path: &Path) -> String {
+        let o = run_bounded(Command::new(program).args(args).arg(path));
+        assert!(o.status.success(), "{program}: {o:?}");
+        text(&o.stdout)
+    }
+
+    /// Makes `folder` hand a rule that lets others read to each new file.
+    #[cfg(target_os = "macos")]
+    pub fn open_folder(folder: &Path) {
+        let rule = "everyone allow read,execute,file_inherit,directory_inherit";
+        tool("/bin/chmod", &["+a", rule], folder);
+    }
+
+    /// Everything that says who may open `path`.
+    #[cfg(target_os = "macos")]
+    pub fn rules(path: &Path) -> String {
+        let said = tool("/bin/ls", &["-le"], path);
+        let (line, entries) = said.split_once('\n').unwrap();
+        format!("{}\n{entries}", &line[..10])
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn is_private(rules: &str) -> bool {
+        rules == "-rw-------\n"
+    }
+
+    // `acl` is the package of both tools.
+    #[cfg(target_os = "linux")]
+    pub fn open_folder(folder: &Path) {
+        tool("setfacl", &["-d", "-m", "u:65534:rx,g::r"], folder);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn rules(path: &Path) -> String {
+        tool("getfacl", &["-c", "-n", "-E", "-p"], path)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn is_private(rules: &str) -> bool {
+        rules.trim() == "user::rw-\ngroup::---\nother::---"
+    }
+
+    #[cfg(windows)]
+    pub fn open_folder(folder: &Path) {
+        let mut icacls = Command::new("icacls");
+        icacls.arg(folder).args(["/grant", "*S-1-1-0:(OI)(CI)R"]);
+        let o = run_bounded(&mut icacls);
+        assert!(o.status.success(), "{o:?}");
+    }
+
+    #[cfg(windows)]
+    pub fn rules(path: &Path) -> String {
+        let mut acl = Command::new("powershell");
+        acl.args([
+            "-NoProfile",
+            "-Command",
+            "$a = Get-Acl -LiteralPath $env:OF; $a.Owner; \
+             $a.GetSecurityDescriptorSddlForm('Access')",
+        ])
+        .env("OF", path);
+        let o = run_bounded(&mut acl);
+        assert!(o.status.success(), "{o:?}");
+        let said = text(&o.stdout);
+        assert!(said.contains("D:"), "{o:?}");
+        said
+    }
+
+    /// Protected, and one entry: a user's own.
+    #[cfg(windows)]
+    pub fn is_private(rules: &str) -> bool {
+        let list = &rules[rules.find("D:").unwrap()..];
+        list.starts_with("D:P")
+            && list.matches('(').count() == 1
+            && list.contains("(A;;FA;;;S-1-5-21-")
+    }
+}
+
+/// A folder may hand rules to each new file that let others read it. The new
+/// volume and a new key file take none of them, from the start, and the
+/// converted image has exactly the rules it had.
+#[test]
+fn private_files_take_nothing_from_a_folder_open_to_others() {
+    use access::{is_private, open_folder, rules};
+    let mut f = Fixture::new();
+    // Made before the folder was opened, so it has none of its rules. On Linux
+    // the group's bits are what brings a named reader's entry to life.
+    #[cfg(unix)]
+    fs::set_permissions(
+        &f.image,
+        std::os::unix::fs::PermissionsExt::from_mode(0o640),
+    )
+    .unwrap();
+    open_folder(f.env.dir());
+    let before = rules(&f.image);
+    let ordinary = f.env.dir().join("ordinary");
+    fs::write(&ordinary, "").unwrap();
+    assert!(!is_private(&rules(&ordinary)), "{}", rules(&ordinary));
+    f.key = f.env.dir().join("v.key");
+
+    let marker = f.env.dir().join("paused");
+    for encrypted in [false, true] {
+        for stage in ["created", "checked"] {
+            let mut running = Running::paused(f.convert(encrypted), stage, &marker);
+            let made = [rules(&f.temporary()), rules(&f.key)];
+            fs::remove_file(&marker).unwrap();
+            if stage == "created" {
+                // One conversion a stage; this one is not needed.
+                running.child.kill().unwrap();
+                running.code();
+                let _ = fs::remove_file(f.temporary());
+            } else {
+                assert_eq!(running.code(), Some(0), "{}", running.errors());
+            }
+            for rules in made {
+                assert!(is_private(&rules), "{stage}: {rules}");
+            }
+        }
+        assert_eq!(rules(&f.image), before);
+        f.assert_whole(!encrypted);
+    }
+
+    // An image that has the folder's rules keeps them all.
+    f.image = f.env.image("w");
+    f.files.clear();
+    let before = rules(&f.image);
+    assert!(!is_private(&before), "{before}");
+    for encrypted in [false, true] {
+        assert_exit(&run_bounded(&mut f.convert(encrypted)), 0, "crypted ");
+        assert_eq!(rules(&f.image), before);
+    }
+}
+
 // only-on: macos, linux: permission bits and extended attributes
 #[cfg(unix)]
 #[test]
@@ -842,13 +1016,7 @@ fn the_image_keeps_its_mark_and_its_access_rules() {
     };
     let before = rules(&f.image);
 
-    // Nobody else's while it is made, either.
-    let marker = f.env.dir().join("paused");
-    let mut running = Running::paused(f.encrypt(), "created", &marker);
-    let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert_eq!(squash(&rules(&f.temporary())), squash(&before));
-    fs::remove_file(&marker).unwrap();
-    assert_eq!(running.code(), Some(0));
+    assert_exit(&run_bounded(&mut f.encrypt()), 0, "encrypted ");
     assert_eq!(rules(&f.image), before);
     assert_eq!(fs::read_to_string(stream(&f.image)).unwrap(), mark);
     assert_exit(&run_bounded(&mut f.decrypt()), 0, "decrypted ");

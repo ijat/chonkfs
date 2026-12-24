@@ -1,5 +1,5 @@
 //! One file per system: `macos.rs` (the login keychain and
-//! `LocalAuthentication`, plus the access-list copy a conversion needs),
+//! `LocalAuthentication`, plus the access lists of files made private),
 //! `windows.rs` (Credential Manager and Windows Hello, through
 //! `chonkfs-win32`) and `linux.rs` (none: it says so). No system falls back to
 //! another's arm; a system that is neither of the first two has no store.

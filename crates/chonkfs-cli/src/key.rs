@@ -419,7 +419,7 @@ pub(crate) fn make_key_file(path: &Path, image: &Path) -> Result<KeyFile> {
     }
     let key = KeyFile::generate()?;
     let ui = crate::ui::ui();
-    if key.create(path)? == Flush::Plain {
+    if key.create(path, platform::create_private)? == Flush::Plain {
         ui.warning(format_args!(
             "the volume holding {} has no full flush: the key file is written, but pulling \
              the drive or losing power right now may lose it",

@@ -12,7 +12,7 @@ chonkfs-crypt.workspace = true
 thiserror.workspace = true
 
 # The login keychain (generic passwords), Touch ID or the login password, and
-# the one other piece of macOS FFI: copying a file's access control list.
+# the one other piece of macOS FFI: the access control lists of files.
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7.0"
 objc2 = "0.6.5"

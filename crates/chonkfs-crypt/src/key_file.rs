@@ -101,16 +101,25 @@ impl KeyFile {
         Self::parse(&content.expose_secret()[..len])
     }
 
-    /// Writes this key to a new file that only its owner can read (on Unix),
-    /// and succeeds only once the file is durable and reads back as this key.
-    /// An existing file is never touched; a half-made one is removed.
+    /// Writes this key to the new file `new_file` makes at `path`, and succeeds
+    /// only once the file is durable and reads back as this key. A half-made
+    /// one is removed.
+    ///
+    /// `new_file` must fail if the path exists, and must make the file one
+    /// that only its owner can read before it returns: a folder's access list
+    /// can add readers to any new file, and keeping them out takes system
+    /// calls this crate doesn't have.
     ///
     /// The answer says how durable: a volume without the full flush (some
     /// network shares) takes a plain flush instead, and the caller should tell
     /// its user.
-    pub fn create(&self, path: &Path) -> Result<Flush> {
+    pub fn create(
+        &self,
+        path: &Path,
+        new_file: impl FnOnce(&Path) -> io::Result<File>,
+    ) -> Result<Flush> {
         let failed = |source| io_error("create", path, source);
-        let mut file = platform::create_new(path).map_err(failed)?;
+        let mut file = new_file(path).map_err(failed)?;
         let folder = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -210,24 +219,14 @@ fn io_error(action: &'static str, path: &Path, source: io::Error) -> CryptError 
     }
 }
 
-/// What differs per operating system in making a key file. `File::sync_all`
+/// What differs per operating system in making a key file durable. `File::sync_all`
 /// is the full flush everywhere (`F_FULLFSYNC` on macOS).
 mod platform {
-    use std::fs::{File, OpenOptions};
+    use std::fs::File;
     use std::io;
     use std::path::Path;
 
     use super::Flush;
-
-    #[cfg(unix)]
-    pub(super) fn create_new(path: &Path) -> io::Result<File> {
-        use std::os::unix::fs::OpenOptionsExt;
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-    }
 
     /// The full flush, or a plain `fsync` where the volume says it has no
     /// full one. Any other failure is a failure.
@@ -256,12 +255,6 @@ mod platform {
     #[cfg(unix)]
     pub(super) fn sync_folder(folder: &Path) -> io::Result<Flush> {
         flush(&File::open(folder)?)
-    }
-
-    /// The file takes the folder's access rules.
-    #[cfg(windows)]
-    pub(super) fn create_new(path: &Path) -> io::Result<File> {
-        OpenOptions::new().write(true).create_new(true).open(path)
     }
 
     /// `FlushFileBuffers`, which every Windows file system has.
