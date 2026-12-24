@@ -58,6 +58,9 @@ anyhow = "1.0.104"
 blake3 = "1.8.7"
 # Compiles the libfuse C shim in chonkfs-mount-fuse/build.rs.
 cc = "1.8.0"
+# Tests only: an allocator that counts the heap in use, so that a test can hold
+# a conversion to it (chonkfs-core forbids the `unsafe` that writing one takes).
+cap = "0.1.2"
 # Finds libfuse3 on Linux in chonkfs-mount-fuse/build.rs.
 pkg-config = "0.3.34"
 clap = { version = "4.6.7", features = ["derive"] }

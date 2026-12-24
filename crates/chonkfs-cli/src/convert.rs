@@ -34,7 +34,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use chonkfs_core::{CoreError, Progress, ProgressState, convert, create_target, estimate};
 use chonkfs_crypt::{KeyFile, NewKeys, RecoveryCode, Unlock};
 use chonkfs_format::HeaderSlot;
-use chonkfs_meta::Meta;
+use chonkfs_meta::{Meta, WALK_CACHE_BYTES};
 use chonkfs_store::{Backing, FileBacking, OpenOptions, PublicHeader, read_header_copies};
 
 use self::attempt::{Attempt, Canceller};
@@ -243,7 +243,7 @@ impl Source {
         )
         .with_context(|| format!("can't open {}", image.display()))?;
         let uuid = store.header()?.image_uuid;
-        let meta = Meta::open(Arc::new(store))?;
+        let meta = Meta::open_with_cache(Arc::new(store), WALK_CACHE_BYTES)?;
 
         let temporary = with_suffix(&path);
         remove_leftover(&temporary, &uuid)?;
@@ -491,7 +491,8 @@ fn check(source: &Source, encrypted: bool, ways: &[Unlock], front: &Front) -> Re
         store = Some(opened);
     }
     let store = store.context("the new volume has no way in")?;
-    let mut meta = Meta::open(Arc::new(store)).context("the new volume doesn't open")?;
+    let mut meta = Meta::open_with_cache(Arc::new(store), WALK_CACHE_BYTES)
+        .context("the new volume doesn't open")?;
     let progress = Progress::new();
     let report = front.track(Part::Check, "check", &progress, || {
         chonkfs_core::fsck_with(&mut meta, Some(&progress))

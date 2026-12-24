@@ -23,6 +23,7 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+cap.workspace = true
 chonkfs-core = { path = ".", features = ["testing"] }
 # `NewKeys::seeded`: the encrypted golden image is reproducible.
 chonkfs-crypt = { workspace = true, features = ["testing"] }

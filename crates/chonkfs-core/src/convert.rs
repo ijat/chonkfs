@@ -14,9 +14,10 @@
 //! - **An unfinished target can't pass for a volume.** `fs.super` is copied
 //!   last, in the last commit but the closing one, and an image without it has
 //!   no file system to open.
-//! - **Memory is bounded** by [`BATCH_BYTES`] and one piece, not by the
-//!   volume. Each commit drops the history before it, so the pages it replaced
-//!   are reused.
+//! - **Memory is bounded** by [`BATCH_BYTES`], one piece and redb's page
+//!   caches, not by the volume, if `source` was opened with a small cache
+//!   ([`Meta::open_with_cache`]). Each commit drops the history before it, so
+//!   the pages it replaced are reused.
 //!
 //! A conversion proves each piece as it reads it, not the volume as a whole
 //! (reference counts, reachability): run [`fsck`](crate::fsck()) on the target
@@ -33,7 +34,7 @@ use chonkfs_format::{
     INCOMPAT_PACKED, KNOWN_FEATURES, MAX_PACK_STORED_LEN, Mapping, PackRecord, data_shards,
     decode_extmap_key, decode_pack_key,
 };
-use chonkfs_meta::{Meta, SCHEMA_TABLE, SCHEMA_VERSION};
+use chonkfs_meta::{Meta, SCHEMA_TABLE, SCHEMA_VERSION, WALK_CACHE_BYTES};
 use chonkfs_store::{Backing, Store, StoreError};
 use redb::{
     MultimapTableHandle, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
@@ -161,7 +162,7 @@ pub fn convert(
         report: ConvertReport::default(),
     };
     let mut sink = Sink {
-        meta: Meta::create(target)?,
+        meta: Meta::create_with_cache(target, WALK_CACHE_BYTES)?,
         pending: 0,
         progress,
         stop,
