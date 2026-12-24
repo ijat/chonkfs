@@ -462,6 +462,10 @@ pub(crate) fn create_key_file(path: &Path, image: &Path) -> Result<KeyFile> {
             path.display()
         ));
     }
+    let nfs4 = matches!(platform::keeps_nfs4_lists(path), Ok(true));
+    if let Some(warning) = server_list_warning(nfs4, path) {
+        ui.warning(format_args!("{warning}"));
+    }
     if folder_id(path).is_some_and(|key| Some(key) == folder_id(image)) {
         ui.warning(format_args!(
             "the key file is in the image's own folder: whoever copies the folder can open \
@@ -469,6 +473,19 @@ pub(crate) fn create_key_file(path: &Path, image: &Path) -> Result<KeyFile> {
         ));
     }
     Ok(key)
+}
+
+/// What to tell of the new key file `path` if its file system keeps NFSv4 access
+/// lists: what the folder hands down stays on the file, whatever its mode says.
+fn server_list_warning(nfs4: bool, path: &Path) -> Option<String> {
+    nfs4.then(|| {
+        format!(
+            "{} is on a file system with NFSv4 access lists: the list its folder hands down may \
+             let others read the key; check the file's access list, or keep the key file on a \
+             local disk",
+            path.display()
+        )
+    })
 }
 
 /// The identity of the folder holding `path`.
@@ -574,6 +591,21 @@ fn date(unix_secs: u64) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_file_where_a_server_keeps_the_access_list_is_warned_about() {
+        let key = Path::new("/share/v.key");
+        assert_eq!(server_list_warning(false, key), None);
+        let said = server_list_warning(true, key).unwrap();
+        for part in [
+            "/share/v.key is on a file system with NFSv4 access lists",
+            "may let others read the key",
+            "check the file's access list",
+            "on a local disk",
+        ] {
+            assert!(said.contains(part), "no {part:?} in {said}");
+        }
+    }
 
     #[test]
     fn dates_read_as_the_calendar_has_them() {

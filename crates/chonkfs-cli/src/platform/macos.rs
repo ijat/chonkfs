@@ -33,6 +33,13 @@ pub(crate) fn full_sync(file: &File) -> io::Result<()> {
 /// list is not one of them here ([`copy_access_rules`]).
 pub(crate) const ACCESS_ATTRIBUTES: &[&[u8]] = &[];
 
+/// Whether the file system `path` is on keeps access lists that only Linux's
+/// NFS client shows: not a question here.
+#[allow(clippy::unnecessary_wraps)] // the Linux side can fail
+pub(crate) fn keeps_nfs4_lists(_path: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
 /// Creates the file `path`, which must not exist, readable by its owner alone:
 /// without the entries its folder's access control list hands down.
 #[cfg(target_os = "macos")]

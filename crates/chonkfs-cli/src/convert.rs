@@ -44,7 +44,9 @@ use chonkfs_core::{CoreError, Progress, ProgressState, convert, create_target, e
 use chonkfs_crypt::{KeyFile, NewKeys, RecoveryCode, Unlock};
 use chonkfs_format::HeaderSlot;
 use chonkfs_meta::{Meta, WALK_CACHE_BYTES};
-use chonkfs_registry::convert::{ALREADY_ENCRYPTED_LINE, KEY_FILE_LINE, NEW_SUFFIX, UNCHANGED_LINE};
+use chonkfs_registry::convert::{
+    ALREADY_ENCRYPTED_LINE, KEY_FILE_LINE, NEW_SUFFIX, UNCHANGED_LINE,
+};
 use chonkfs_store::{FileBacking, OpenOptions, PublicHeader, StoreError, read_header_copies};
 
 use self::attempt::{Attempt, Canceller, Outcome};
@@ -365,6 +367,11 @@ fn run(source: Source, wanted: Wanted, machine: bool) -> Result<u8> {
     let front = Front::start(machine, attempt.canceller())?;
     let image = source.image.clone();
     let verb = wanted.verb();
+    // Before anything is made, so that it can still be stopped.
+    let nfs4 = matches!(platform::keeps_nfs4_lists(&source.path), Ok(true));
+    if let Some(warning) = server_list_warning(nfs4, &image) {
+        ui::ui().warning(format_args!("{warning}"));
+    }
     let new = match carry_out(source, wanted, &attempt, &front) {
         Ok(new) => new,
         Err(e) => {
@@ -376,6 +383,22 @@ fn run(source: Source, wanted: Wanted, machine: bool) -> Result<u8> {
     };
     front.finished(&image, verb, new.as_ref())?;
     Ok(0)
+}
+
+/// What to tell before the volume `image` is converted if its file system keeps
+/// NFSv4 access lists. There the new file can't be made without what its folder
+/// hands down, and the server may write the copied list anew when the
+/// permission bits are set.
+fn server_list_warning(nfs4: bool, image: &Path) -> Option<String> {
+    nfs4.then(|| {
+        format!(
+            "{} is on a file system with NFSv4 access lists: others whom the folder's list lets \
+             in may be able to read the new volume while it is made, and an entry that denies \
+             somebody access may be lost; check the volume's access list afterwards, or convert \
+             it on a local disk",
+            image.display()
+        )
+    })
 }
 
 /// Tells the App of a conversion that ended without converting the image: the
@@ -835,6 +858,22 @@ mod tests {
             total,
             unit: Unit::Bytes,
             ..ProgressState::default()
+        }
+    }
+
+    #[test]
+    fn a_conversion_warns_where_a_server_keeps_the_access_list() {
+        let image = Path::new("/share/v.chonk");
+        assert_eq!(server_list_warning(false, image), None);
+        let said = server_list_warning(true, image).unwrap();
+        for part in [
+            "/share/v.chonk is on a file system with NFSv4 access lists",
+            "may be able to read the new volume while it is made",
+            "denies somebody access may be lost",
+            "check the volume's access list afterwards",
+            "on a local disk",
+        ] {
+            assert!(said.contains(part), "no {part:?} in {said}");
         }
     }
 

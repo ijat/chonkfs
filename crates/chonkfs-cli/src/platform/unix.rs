@@ -190,7 +190,8 @@ pub(crate) fn open_itself(path: &Path) -> io::Result<File> {
 /// without which it might be open to more people: those fail.
 ///
 /// After each call here nobody has a right to `to` that `from` doesn't give
-/// them: it stays its owner's alone up to [`give_access`].
+/// them: it stays its owner's alone up to [`give_access`]. Not so where a server
+/// keeps NFSv4 lists ([`keeps_nfs4_lists`](super::keeps_nfs4_lists)).
 pub(crate) fn copy_attributes(
     from: &File,
     image: &Path,

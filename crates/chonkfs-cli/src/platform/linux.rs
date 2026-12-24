@@ -24,15 +24,37 @@ pub(crate) fn full_sync(file: &File) -> io::Result<()> {
 /// The extended attribute that holds a file's access list (POSIX ACL).
 const ACCESS_LIST: &str = "system.posix_acl_access";
 
+/// The extended attribute through which an NFS version 4 server's list shows.
+const NFS4_LIST: &str = "system.nfs4_acl";
+
 /// Extended attributes that say who may open a file: one that can't be copied
-/// is a failure. The second is an NFS version 4 server's list.
-pub(crate) const ACCESS_ATTRIBUTES: &[&[u8]] = &[ACCESS_LIST.as_bytes(), b"system.nfs4_acl"];
+/// is a failure.
+pub(crate) const ACCESS_ATTRIBUTES: &[&[u8]] = &[ACCESS_LIST.as_bytes(), NFS4_LIST.as_bytes()];
+
+/// Whether the file system `path` is on keeps NFS version 4 access lists. They
+/// are the server's: the client can't remove what a folder handed down, and a
+/// change of the mode may make the server write the list anew. chonkfs can't
+/// keep others out there as it does elsewhere, so its commands warn.
+pub(crate) fn keeps_nfs4_lists(path: &Path) -> io::Result<bool> {
+    let mut size_only = [0_u8; 0];
+    has_list(rustix::fs::getxattr(path, NFS4_LIST, &mut size_only))
+}
+
+/// What the answer to a question for an access list means.
+fn has_list(answer: rustix::io::Result<usize>) -> io::Result<bool> {
+    match answer {
+        Ok(_) => Ok(true),
+        Err(NO_ATTRIBUTE | rustix::io::Errno::NOTSUP) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
 
 /// Creates the file `path`, which must not exist, readable by its owner alone.
 ///
 /// A folder's default access list is handed to the new file. The mode 0600
 /// makes its entries ineffective, but the next `chmod` that gives the group
-/// anything would bring them to life, so the list is removed.
+/// anything would bring them to life, so the list is removed. That can't be
+/// done to an NFS version 4 list ([`keeps_nfs4_lists`]).
 pub(crate) fn create_private(path: &Path) -> io::Result<File> {
     use rustix::io::Errno;
     let file = File::options()
@@ -117,6 +139,19 @@ mod tests {
             "the system removed the mount at /mnt/x itself (auto_unmount)"
         );
         assert!(!note.contains("fusermount"), "{note}");
+    }
+
+    #[test]
+    fn an_nfs4_list_is_known_by_its_attribute_alone() {
+        use rustix::io::Errno;
+        assert!(has_list(Ok(0)).unwrap());
+        assert!(has_list(Ok(80)).unwrap());
+        assert!(!has_list(Err(Errno::NODATA)).unwrap());
+        assert!(!has_list(Err(Errno::NOTSUP)).unwrap());
+        assert!(has_list(Err(Errno::IO)).is_err());
+        // A local folder.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert!(!keeps_nfs4_lists(file.path()).unwrap());
     }
 
     #[test]

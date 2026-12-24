@@ -347,6 +347,13 @@ fn mark_stream(path: &Path) -> OsString {
     stream
 }
 
+/// Whether the file system `path` is on keeps access lists that only Linux's
+/// NFS client shows: not a question here.
+#[allow(clippy::unnecessary_wraps)] // the Linux side can fail
+pub(crate) fn keeps_nfs4_lists(_path: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
 /// Creates the file `path`, which must not exist, open to this user alone:
 /// nothing its folder's access rules hand down applies to it.
 pub(crate) fn create_private(path: &Path) -> io::Result<File> {
