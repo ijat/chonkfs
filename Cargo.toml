@@ -76,6 +76,8 @@ reed-solomon-simd = "=3.1.0"
 # (FORMAT.md → Metadata). Changing it needs a feature bit and a migration.
 redb = "=4.3.0"
 rustix = { version = "1.1.5", features = ["fs", "process"] }
+# Ctrl-C during a conversion: a safe signal handler (chonkfs-cli, Unix).
+signal-hook = { version = "0.3.18", default-features = false, features = ["iterator"] }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 # Win32 calls of chonkfs-win32 (the named stop event). Features are set there.

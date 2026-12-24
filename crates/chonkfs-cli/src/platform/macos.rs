@@ -2,7 +2,8 @@
 //! Also compiled on other non-Linux Unix targets, which only build the stub
 //! adapter. The rest of the Unix side is in `unix.rs`.
 
-use std::fs::Metadata;
+use std::fs::{File, Metadata};
+use std::io;
 use std::path::Path;
 
 use chonkfs_mount_fuse::FuseBackend;
@@ -10,6 +11,23 @@ use chonkfs_vfs::{MountBackend, MountError, MountOptions, SystemBackend};
 
 /// "No such attribute": `ENOATTR` on the BSDs.
 pub(crate) const NO_ATTRIBUTE: rustix::io::Errno = rustix::io::Errno::NOATTR;
+
+/// Extended attributes the system keeps for itself: it gives each file its own
+/// and lets nobody set them.
+pub(crate) const SYSTEM_ATTRIBUTES: &[&[u8]] = &[b"com.apple.provenance", b"com.apple.macl"];
+
+/// Flushes `file` (or a folder opened as one) to stable storage. A plain
+/// `fsync` stops at the drive's cache here.
+#[cfg(target_vendor = "apple")]
+pub(crate) fn full_sync(file: &File) -> io::Result<()> {
+    Ok(rustix::fs::fcntl_fullfsync(file)?)
+}
+
+/// As the macOS one: elsewhere `fsync` is the full flush.
+#[cfg(not(target_vendor = "apple"))]
+pub(crate) fn full_sync(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
 
 /// Every backend, in the order `--help` lists them.
 pub(crate) const BACKENDS: &[MountBackend] = &[

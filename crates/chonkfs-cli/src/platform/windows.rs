@@ -9,11 +9,12 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
 use std::io::{self, Read};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chonkfs_core::Owner;
 use chonkfs_mount_dokany::DokanyBackend;
 use chonkfs_registry::entry::{self as registry, Entry};
@@ -270,9 +271,7 @@ pub(crate) fn volume_owner() -> Owner {
 /// which can't hold one ([`unreadable_mark`]). Only `mount` and
 /// `import` call this; `check`, `info` and the rest don't.
 pub(crate) fn quarantine_of(image: &Path, _attribute: &str) -> Result<Option<Vec<u8>>> {
-    let mut stream = image.as_os_str().to_owned();
-    stream.push(":Zone.Identifier");
-    let file = match File::open(&stream) {
+    let file = match File::open(mark_stream(image)) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return unreadable_mark(image, &e, supports_named_streams),
@@ -314,6 +313,123 @@ fn unreadable_mark(
         "can't read the Mark-of-the-Web of {}, so it isn't mounted or imported into: {error}. {UNBLOCK}",
         image.display()
     )
+}
+
+/// The most a `Zone.Identifier` stream is copied of: far more than a mount
+/// would accept.
+const MAX_COPIED_MARK: u64 = 1024 * 1024;
+
+/// The `Zone.Identifier` stream of `path`, whatever it says; `None` if it has
+/// none or its volume can't hold one.
+fn mark_of(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let file = match File::open(mark_stream(path)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) if matches!(supports_named_streams(path), Ok(false)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_COPIED_MARK + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_COPIED_MARK {
+        return Err(io::Error::other("it is longer than 1 MiB"));
+    }
+    Ok(Some(bytes))
+}
+
+fn mark_stream(path: &Path) -> OsString {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    stream
+}
+
+/// Creates the new file of a conversion of `image` with the owner and access
+/// rules of `image`: whoever can't read the one can't read the other.
+pub(crate) fn create_private(path: &Path, image: &Path) -> io::Result<File> {
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    if let Err(e) = chonkfs_win32::copy_access(image, path) {
+        drop(file);
+        // This call made it.
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(file)
+}
+
+/// Whether the file is the caller's own, as every file it creates is.
+pub(crate) fn owned_by_caller(path: &Path, _meta: &Metadata) -> io::Result<bool> {
+    chonkfs_win32::owned_by_caller(path)
+}
+
+/// Fails if the caller can't create files in `folder`: opens it with exactly
+/// that right, and makes nothing.
+pub(crate) fn folder_writable(folder: &Path) -> io::Result<()> {
+    const FILE_ADD_FILE: u32 = 0x2;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    File::options()
+        .access_mode(FILE_ADD_FILE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(folder)
+        .map(drop)
+}
+
+/// Gives the new file `to` the Mark-of-the-Web of the image `from`, or fails:
+/// without it the file would pass for a local one. Its access rules it has
+/// since its creation ([`create_private`]).
+pub(crate) fn copy_attributes(
+    from: &Path,
+    _meta: &Metadata,
+    to: &Path,
+    _file: &File,
+    _must_keep: &str,
+) -> Result<Vec<String>> {
+    let failed = || format!("can't copy the Mark-of-the-Web of {}", from.display());
+    if let Some(mark) = mark_of(from).with_context(failed)? {
+        std::fs::write(mark_stream(to), &mark).with_context(failed)?;
+        if mark_of(to).with_context(failed)?.as_ref() != Some(&mark) {
+            bail!(failed());
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// Flushes `file` to stable storage.
+pub(crate) fn full_sync(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
+/// Puts the file `from` in the place of `to`, in one step: whatever happens,
+/// `to` names the one or the other. An error means that nothing changed.
+pub(crate) fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+/// `ERROR_SHARING_VIOLATION`.
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+/// Whether `e` from [`replace`] can come from the replaced file being open:
+/// NTFS replaces an open file, FAT and exFAT don't.
+pub(crate) fn replaces_only_closed(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+    )
+}
+
+/// Makes a [`replace`] of `path` durable. Windows has no folder flush; the
+/// file's own flush writes the file system's log up to its last change, the
+/// new name.
+pub(crate) fn sync_replaced(path: &Path) -> io::Result<()> {
+    File::options().write(true).open(path)?.sync_all()
+}
+
+/// Runs `cancel`, on another thread, each time the user interrupts this
+/// process (Ctrl-C, Ctrl-Break), which then no longer ends it.
+pub(crate) fn on_interrupt(cancel: impl Fn() + Send + Sync + 'static) -> io::Result<()> {
+    chonkfs_win32::on_interrupt(cancel)
 }
 
 /// How to clear a Mark-of-the-Web, once the image is trusted.

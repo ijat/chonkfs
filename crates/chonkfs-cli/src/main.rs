@@ -1,8 +1,9 @@
 //! `chonkfs`: create, check, scrub, roll back, upgrade, import into, squeeze,
-//! mount and eject chonkfs images.
+//! encrypt, decrypt, mount and eject chonkfs images.
 
 mod backend;
 mod check;
+mod convert;
 mod create;
 mod eject;
 mod import;
@@ -280,6 +281,45 @@ enum Command {
     Key {
         #[command(subcommand)]
         action: KeyAction,
+    },
+    /// Encrypt a volume that isn't: afterwards it opens only with its key file
+    /// or its recovery code.
+    ///
+    /// Makes a complete encrypted copy beside the image, checks it in full and
+    /// then puts it in the image's place. Until that last step the image is
+    /// not touched, and Ctrl-C leaves it as it was; interrupted at any point,
+    /// it is still there and opens. It needs free space for the whole copy.
+    /// Older commits (`chonkfs rollback`) are not kept.
+    ///
+    /// Only this file is encrypted: backups, snapshots, other copies and freed
+    /// disk blocks still hold the old, readable data. The image must not be
+    /// mounted.
+    Encrypt {
+        /// Image to encrypt.
+        image: PathBuf,
+        #[command(flatten)]
+        key: convert::KeyArgs,
+        /// Make no recovery code: the key file is then the only way in.
+        #[arg(long)]
+        no_recovery_code: bool,
+        /// Internal: talk to an app on standard input and output.
+        #[arg(long, hide = true)]
+        machine: bool,
+    },
+    /// Turn an encrypted volume into one that opens without a key.
+    ///
+    /// Works like `encrypt`: a complete copy is made beside the image, checked
+    /// and put in its place, so the image is never half converted and free
+    /// space for the whole copy is needed. All ways in are dropped. The image
+    /// must not be mounted.
+    Decrypt {
+        /// Image to decrypt.
+        image: PathBuf,
+        #[command(flatten)]
+        unlock: UnlockArgs,
+        /// Internal: talk to an app on standard input and output.
+        #[arg(long, hide = true)]
+        machine: bool,
     },
     /// Internal: what opening an image takes, as `key=value` lines, read from
     /// its header alone.
@@ -603,6 +643,17 @@ fn run(command: Command, profile: Option<profile::Profile>) -> anyhow::Result<u8
                 unlock,
             } => key::remove(&image, &which, &unlock),
         },
+        Command::Encrypt {
+            image,
+            key,
+            no_recovery_code,
+            machine,
+        } => convert::encrypt(&image, &key, !no_recovery_code, machine),
+        Command::Decrypt {
+            image,
+            unlock,
+            machine,
+        } => convert::decrypt(&image, &unlock, machine),
         Command::UnlockInfo { image } => key::unlock_info(&image),
         Command::Status { target } => status::run(target.as_deref()),
         Command::Eject {

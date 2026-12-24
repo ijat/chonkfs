@@ -1,7 +1,8 @@
 //! Linux: FUSE through libfuse3 and the kernel, no place where volumes
 //! appear on their own. The rest of the Unix side is in `unix.rs`.
 
-use std::fs::Metadata;
+use std::fs::{File, Metadata};
+use std::io;
 use std::path::Path;
 
 use chonkfs_mount_fuse::FuseBackend;
@@ -9,6 +10,15 @@ use chonkfs_vfs::MountBackend;
 
 /// "No such attribute": `ENODATA` on Linux.
 pub(crate) const NO_ATTRIBUTE: rustix::io::Errno = rustix::io::Errno::NODATA;
+
+/// Extended attributes the system keeps for itself: none that a file's owner
+/// would miss.
+pub(crate) const SYSTEM_ATTRIBUTES: &[&[u8]] = &[];
+
+/// Flushes `file` (or a folder opened as one) to stable storage.
+pub(crate) fn full_sync(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
 
 /// Every backend, in the order `--help` lists them.
 pub(crate) const BACKENDS: &[MountBackend] = &[MountBackend::Serving(&FuseBackend)];

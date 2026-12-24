@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -16,10 +16,13 @@ use chonkfs_core::Owner;
 use chonkfs_mount_fuse::FuseBackend;
 use chonkfs_registry::entry::Entry;
 use chonkfs_vfs::{FileKind, ServingBackend, Timestamp, UnmountOutcome};
+use rustix::fs::{Access, XattrFlags};
 use rustix::process::{Pid, Signal, kill_process};
 use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
 
-use super::{Identity, NO_ATTRIBUTE, system_creates_mountpoint_in};
+use super::{Identity, NO_ATTRIBUTE, SYSTEM_ATTRIBUTES, full_sync, system_creates_mountpoint_in};
 
 /// The backend used when none is named.
 pub(crate) const DEFAULT_BACKEND: &str = "fuse";
@@ -150,6 +153,120 @@ pub(crate) fn quarantine_of(image: &Path, attribute: &str) -> Result<Option<Vec<
             image.display()
         )),
     }
+}
+
+/// Creates the new file of a conversion of `_image`, readable by its owner
+/// alone until it takes the image's place.
+pub(crate) fn create_private(path: &Path, _image: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// Whether the file `meta` describes is the caller's own, as every file it
+/// creates is.
+#[allow(clippy::unnecessary_wraps)] // the Windows side can fail
+pub(crate) fn owned_by_caller(_path: &Path, meta: &Metadata) -> io::Result<bool> {
+    Ok(meta.uid() == rustix::process::geteuid().as_raw())
+}
+
+/// Fails if the caller can't create files in `folder`.
+pub(crate) fn folder_writable(folder: &Path) -> io::Result<()> {
+    Ok(rustix::fs::access(
+        folder,
+        Access::WRITE_OK | Access::EXEC_OK,
+    )?)
+}
+
+/// Gives the new file `to`, open as `file`, the extended attributes, group and
+/// permission bits of the image `from`, which `meta` describes. Returns what
+/// could not be carried over, in words, except for the attribute `must_keep`:
+/// a new file without it would pass for one that never had it, so that fails.
+pub(crate) fn copy_attributes(
+    from: &Path,
+    meta: &Metadata,
+    to: &Path,
+    file: &File,
+    must_keep: &str,
+) -> Result<Vec<String>> {
+    let mut missed = Vec::new();
+    for name in xattr_names(from)
+        .with_context(|| format!("can't read the extended attributes of {}", from.display()))?
+    {
+        if SYSTEM_ATTRIBUTES.contains(&name.as_slice()) || name == must_keep.as_bytes() {
+            continue;
+        }
+        if let Err(e) = copy_xattr(from, file, &name) {
+            missed.push(format!(
+                "the extended attribute {:?} could not be kept: {e}",
+                String::from_utf8_lossy(&name)
+            ));
+        }
+    }
+    if let Some(mark) = quarantine_of(from, must_keep)? {
+        rustix::fs::fsetxattr(file, must_keep, &mark, XattrFlags::empty())
+            .with_context(|| format!("can't copy the quarantine of {}", from.display()))?;
+        if quarantine_of(to, must_keep)?.as_ref() != Some(&mark) {
+            bail!("can't copy the quarantine of {}", from.display());
+        }
+    }
+    let mut mode = meta.mode() & 0o7777;
+    if file.metadata()?.gid() != meta.gid()
+        && let Err(e) = std::os::unix::fs::fchown(file, None, Some(meta.gid()))
+    {
+        // The bits were meant for that group, not for the one the file has.
+        mode &= !0o2070;
+        missed.push(format!(
+            "the image's group could not be kept ({e}), so its group has no access any more"
+        ));
+    }
+    file.set_permissions(fs::Permissions::from_mode(mode))
+        .context("can't set the permissions of the new file")?;
+    Ok(missed)
+}
+
+/// Copies the extended attribute `name`, whatever its size.
+fn copy_xattr(from: &Path, to: &File, name: &[u8]) -> io::Result<()> {
+    let text = OsStr::from_bytes(name);
+    let len = rustix::fs::lgetxattr(from, text, &mut [0u8; 0])?;
+    // One that grew since fails, and one that is gone is nothing to copy.
+    if let Some(value) = xattr_value(from, name, len.max(1))? {
+        rustix::fs::fsetxattr(to, text, &value, XattrFlags::empty())?;
+    }
+    Ok(())
+}
+
+/// Puts the file `from` in the place of `to`, in one step: whatever happens,
+/// `to` names the one or the other. An error means that nothing changed.
+pub(crate) fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    fs::rename(from, to)
+}
+
+/// Whether `e` from [`replace`] can come from the replaced file being open:
+/// never on Unix.
+pub(crate) fn replaces_only_closed(_e: &io::Error) -> bool {
+    false
+}
+
+/// Makes a [`replace`] of `path` durable: its folder holds the name.
+pub(crate) fn sync_replaced(path: &Path) -> io::Result<()> {
+    let folder = path
+        .parent()
+        .ok_or_else(|| io::Error::other("no folder to flush"))?;
+    full_sync(&File::open(folder)?)
+}
+
+/// Runs `cancel`, on a thread of its own, each time the user interrupts this
+/// process (Ctrl-C, or SIGTERM), which then no longer ends it.
+pub(crate) fn on_interrupt(cancel: impl Fn() + Send + Sync + 'static) -> io::Result<()> {
+    let mut signals = Signals::new([SIGINT, SIGTERM])?;
+    std::thread::Builder::new()
+        .name("interrupts".into())
+        .spawn(move || signals.forever().for_each(|_| cancel()))?;
+    Ok(())
 }
 
 /// The device a file lives on: a mount point is on another device than its

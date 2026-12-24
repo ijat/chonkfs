@@ -1,0 +1,968 @@
+//! `chonkfs encrypt` and `chonkfs decrypt`: whatever happens to a conversion,
+//! the image's name leads to the whole old volume or the whole new one.
+//!
+//! Debug builds of chonkfs stop or fail a conversion at a named stage when
+//! `CHONKFS_TEST_CONVERT` asks for it (`src/convert/stage.rs`). Nothing here
+//! serves a mount but the one gated test, so the processes may be killed.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use chonkfs_core::{Volume, VolumeOptions};
+use chonkfs_crypt::{KeyFile, Unlock};
+use chonkfs_meta::Meta;
+use chonkfs_store::{FileBacking, OpenOptions, Store};
+use chonkfs_vfs::{Ctx, Filesystem, Ino, OpenFlags};
+use common::{BOUND, Env, POLL, run_bounded, run_input, text, wait_child};
+
+const HOOK: &str = "CHONKFS_TEST_CONVERT";
+/// Every stage before the swap, in order, and the one after it.
+const BEFORE: [&str; 7] = [
+    "keyed", "created", "copying", "copied", "checked", "dressed", "swapping",
+];
+const AFTER: &str = "swapped";
+
+/// Bytes that don't compress, the same each run.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    std::iter::repeat_with(|| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state.to_le_bytes()
+    })
+    .flatten()
+    .take(len)
+    .collect()
+}
+
+/// An image with one squeezed text file and one file as it was imported.
+struct Fixture {
+    env: Env,
+    image: PathBuf,
+    key: PathBuf,
+    files: Vec<(&'static str, Vec<u8>)>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::with(&[])
+    }
+
+    fn with(create: &[&str]) -> Self {
+        let env = Env::new();
+        let image = env.image_with("v", create);
+        let keys = env.dir().join("keys");
+        fs::create_dir(&keys).unwrap();
+        let files = vec![
+            ("text", b"the same words again and again\n".repeat(20_000)),
+            ("noise", noise(700_000)),
+        ];
+        for (name, content) in &files {
+            let source = env.dir().join(name);
+            fs::write(&source, content).unwrap();
+            let o = env.chonkfs(&["import".as_ref(), image.as_os_str(), source.as_os_str()]);
+            assert_exit(&o, 0, "imported");
+            if *name == "text" {
+                assert_exit(&env.chonkfs(&[Path::new("squeeze"), &image]), 0, "squeezed");
+            }
+        }
+        let key = keys.join("v.key");
+        Self {
+            env,
+            image,
+            key,
+            files,
+        }
+    }
+
+    fn temporary(&self) -> PathBuf {
+        self.env.dir().join("v.chonk.converting")
+    }
+
+    /// `encrypt IMAGE` with a new key file and no recovery code.
+    fn encrypt(&self) -> Command {
+        let mut cmd = self.env.command();
+        let how = if self.key.exists() {
+            "--use-key-file"
+        } else {
+            "--new-key-file"
+        };
+        cmd.arg("encrypt")
+            .arg(&self.image)
+            .arg(how)
+            .arg(&self.key)
+            .arg("--no-recovery-code");
+        cmd
+    }
+
+    fn decrypt(&self) -> Command {
+        let mut cmd = self.env.command();
+        cmd.arg("decrypt")
+            .arg(&self.image)
+            .arg("--key-file")
+            .arg(&self.key);
+        cmd
+    }
+
+    /// The command that turns the volume from `encrypted` or not into the
+    /// other.
+    fn convert(&self, encrypted: bool) -> Command {
+        if encrypted {
+            self.decrypt()
+        } else {
+            self.encrypt()
+        }
+    }
+
+    /// The image opens as `encrypted` says and in no other way, is clean and
+    /// holds every file; nothing else is left beside it.
+    fn assert_whole(&self, encrypted: bool) {
+        self.assert_opens(encrypted);
+        assert!(!self.temporary().exists(), "a .converting file is left");
+    }
+
+    fn assert_opens(&self, encrypted: bool) {
+        let mut check = self.env.command();
+        check.arg("check").arg(&self.image);
+        let bare = run_bounded(&mut check);
+        if encrypted {
+            assert_eq!(bare.status.code(), Some(20), "{bare:?}");
+            check.arg("--key-file").arg(&self.key);
+            assert_exit(&run_bounded(&mut check), 0, "\nOK\n");
+        } else {
+            assert_exit(&bare, 0, "\nOK\n");
+        }
+        for (name, content) in &self.files {
+            let read = read_file(&self.image, encrypted.then_some(&self.key), name);
+            assert!(read == *content, "{name} differs");
+        }
+    }
+}
+
+/// The content of `/name`, read through the core.
+fn read_file(image: &Path, key: Option<&PathBuf>, name: &str) -> Vec<u8> {
+    let backing = FileBacking::open(image, false).unwrap();
+    let opts = OpenOptions {
+        writable: false,
+        rollback: 0,
+    };
+    let (store, _) = match key {
+        Some(key) => {
+            let way = Unlock::KeyFile(KeyFile::read(key).unwrap());
+            Store::open_with(backing, opts, &way).unwrap()
+        }
+        None => Store::open(backing, opts).unwrap(),
+    };
+    let meta = Meta::open(Arc::new(store)).unwrap();
+    let volume = Volume::open(meta, VolumeOptions::default()).unwrap();
+    let ctx = Ctx::default();
+    let entry = volume.lookup(Ino::ROOT, name.as_bytes()).unwrap();
+    let flags = OpenFlags {
+        read: true,
+        ..OpenFlags::default()
+    };
+    let ino = entry.attr.ino;
+    let fh = volume.open(&ctx, ino, flags).unwrap();
+    let mut all = Vec::new();
+    loop {
+        let piece = volume
+            .read(ino, Some(fh), all.len() as u64, 1 << 16)
+            .unwrap();
+        if piece.is_empty() {
+            break;
+        }
+        all.extend_from_slice(&piece);
+    }
+    volume.release(ino, fh);
+    all
+}
+
+fn assert_exit(o: &Output, code: i32, needle: &str) {
+    assert_eq!(o.status.code(), Some(code), "{o:?}");
+    let said = format!("{}{}", text(&o.stdout), text(&o.stderr));
+    assert!(said.contains(needle), "no {needle:?} in {said}");
+}
+
+/// A conversion that runs beside the test. Dropping it ends it.
+struct Running {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    errors: Receiver<String>,
+}
+
+impl Running {
+    fn start(mut cmd: Command) -> Self {
+        // Its own group, so that nothing sent to the test's reaches it.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        fn lines(from: impl std::io::Read + Send + 'static) -> Receiver<String> {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(from).lines().map_while(Result::ok) {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            rx
+        }
+        Self {
+            stdin: child.stdin.take(),
+            lines: lines(child.stdout.take().unwrap()),
+            errors: lines(child.stderr.take().unwrap()),
+            child,
+        }
+    }
+
+    /// Starts `cmd` and returns once it is paused at `stage`.
+    fn paused(mut cmd: Command, stage: &str, marker: &Path) -> Self {
+        cmd.env(HOOK, format!("pause:{stage}:{}", marker.display()));
+        let mut running = Self::start(cmd);
+        let end = Instant::now() + BOUND;
+        while !marker.exists() {
+            if let Some(status) = running.child.try_wait().unwrap() {
+                panic!("ended before {stage}: {status}: {}", running.errors());
+            }
+            assert!(Instant::now() < end, "never got to {stage}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        running
+    }
+
+    fn line(&self) -> String {
+        self.lines.recv_timeout(BOUND).expect("no line")
+    }
+
+    fn say(&mut self, line: &str) {
+        writeln!(self.stdin.as_mut().unwrap(), "{line}").unwrap();
+    }
+
+    /// Ends its standard input.
+    fn hang_up(&mut self) {
+        self.stdin = None;
+    }
+
+    fn code(&mut self) -> Option<i32> {
+        wait_child(&mut self.child).expect("still running").code()
+    }
+
+    /// What it wrote to standard error; call it once it ended.
+    fn errors(&self) -> String {
+        self.errors.iter().collect::<Vec<_>>().join("\n")
+    }
+
+    /// Ends it as a crash would.
+    fn kill(mut self) {
+        self.child.kill().unwrap();
+        wait_child(&mut self.child).expect("killed and still there");
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn a_volume_is_encrypted_and_decrypted_under_its_name() {
+    let f = Fixture::new();
+    f.assert_whole(false);
+    let o = run_bounded(&mut f.encrypt());
+    assert_exit(&o, 0, "encrypted ");
+    assert_exit(
+        &o,
+        0,
+        "backups, snapshots, other copies and freed disk blocks",
+    );
+    assert_exit(&o, 0, "encrypt a volume before you store it there");
+    assert!(!text(&o.stdout).contains("recovery code, shown"), "{o:?}");
+    f.assert_whole(true);
+
+    // Again: refused as it is, by either command, with nothing made.
+    let other = f.env.dir().join("keys/other.key");
+    let mut again = f.env.command();
+    again
+        .arg("encrypt")
+        .arg(&f.image)
+        .arg("--new-key-file")
+        .arg(&other);
+    assert_exit(&run_bounded(&mut again), 2, "is already encrypted");
+    assert!(!other.exists());
+
+    let o = run_bounded(f.env.command().arg("decrypt").arg(&f.image));
+    assert_eq!(o.status.code(), Some(20), "{o:?}");
+    assert_exit(&run_bounded(&mut f.decrypt()), 0, "decrypted ");
+    f.assert_whole(false);
+    assert_exit(&run_bounded(&mut f.decrypt()), 2, "is not encrypted");
+    let o = run_bounded(f.env.command().arg("decrypt").arg(&f.image));
+    assert_exit(&o, 2, "is not encrypted");
+    f.assert_whole(false);
+}
+
+#[test]
+fn the_recovery_code_is_shown_once_and_must_be_confirmed() {
+    let f = Fixture::new();
+    let before = fs::read(&f.image).unwrap();
+    let mut cmd = f.env.command();
+    cmd.arg("encrypt")
+        .arg(&f.image)
+        .arg("--new-key-file")
+        .arg(&f.key);
+    for answer in ["", "no\n"] {
+        let o = run_input(&mut cmd, answer.as_bytes());
+        assert_exit(&o, 2, "was not confirmed");
+        assert_exit(&o, 2, "was made and is kept");
+        assert_exit(&o, 2, "code just shown opens nothing");
+        assert!(fs::read(&f.image).unwrap() == before);
+        fs::remove_file(&f.key).unwrap();
+    }
+    let o = run_input(&mut cmd, b"yes\n");
+    assert_exit(&o, 0, "encrypted ");
+    let out = text(&o.stdout);
+    let mut lines = out.lines();
+    lines.find(|l| l.contains("shown only now")).unwrap();
+    let code = lines.next().unwrap().trim();
+    let mut check = f.env.command();
+    check.args(["check", "--recovery-code"]).arg(&f.image);
+    assert_exit(&run_input(&mut check, code.as_bytes()), 0, "\nOK\n");
+    f.assert_whole(true);
+
+    // And the code decrypts.
+    let mut decrypt = f.env.command();
+    decrypt.args(["decrypt", "--recovery-code"]).arg(&f.image);
+    assert_exit(&run_input(&mut decrypt, code.as_bytes()), 0, "decrypted ");
+    f.assert_whole(false);
+}
+
+#[test]
+fn what_cannot_be_converted_is_refused_before_anything_is_made() {
+    let f = Fixture::new();
+    let before = fs::read(&f.image).unwrap();
+    let refused = |needle: &str| {
+        let o = run_bounded(&mut f.encrypt());
+        assert_exit(&o, 2, needle);
+        assert!(!f.key.exists(), "{needle}: a key file was made");
+        assert!(fs::read(&f.image).unwrap() == before, "{needle}");
+    };
+
+    // In use, by a writer and by a reader.
+    for writable in [true, false] {
+        let held = FileBacking::open(&f.image, writable).unwrap();
+        let o = run_bounded(&mut f.encrypt());
+        assert_exit(&o, 2, "in use");
+        drop(held);
+        assert!(!f.key.exists());
+    }
+
+    let second = f.env.dir().join("second.chonk");
+    fs::hard_link(&f.image, &second).unwrap();
+    refused("has 2 names (hard links)");
+    fs::remove_file(&second).unwrap();
+
+    // Files under the temporary name that are not this volume's.
+    let other = f.env.image("other");
+    fs::copy(&other, f.temporary()).unwrap();
+    refused("it is another volume");
+    assert!(fs::read(f.temporary()).unwrap() == fs::read(&other).unwrap());
+    for junk in [&b""[..], b"somebody's notes"] {
+        fs::write(f.temporary(), junk).unwrap();
+        refused("v.chonk.converting is in the way");
+        assert_eq!(fs::read(f.temporary()).unwrap(), junk);
+    }
+    fs::remove_file(f.temporary()).unwrap();
+    fs::create_dir(f.temporary()).unwrap();
+    refused("is in the way");
+    fs::remove_dir(f.temporary()).unwrap();
+
+    // A copy of this volume, but one that is in use.
+    fs::copy(&f.image, f.temporary()).unwrap();
+    let held = FileBacking::open(&f.temporary(), false).unwrap();
+    refused("in use");
+    drop(held);
+    // Not in use: what an interrupted conversion leaves.
+    assert_exit(
+        &run_bounded(&mut f.encrypt()),
+        0,
+        "left by an interrupted conversion",
+    );
+    f.assert_whole(true);
+}
+
+// only-on: macos, linux: permission bits
+#[cfg(unix)]
+#[test]
+fn a_folder_that_takes_no_new_file_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let mode = |m| fs::set_permissions(f.env.dir(), fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    let o = run_bounded(&mut f.encrypt());
+    mode(0o700);
+    assert_exit(&o, 2, "can't write to the folder");
+    assert!(!f.key.exists());
+    f.assert_whole(false);
+}
+
+/// The crash test: killed at each stage, in both directions, the image's name
+/// leads to a whole volume, and the next run finishes the job.
+#[test]
+fn killed_at_any_stage_the_image_is_the_old_volume_or_the_new_one() {
+    let f = Fixture::new();
+    let marker = f.env.dir().join("paused");
+    let mut encrypted = false;
+    for _ in 0..2 {
+        for stage in BEFORE {
+            let before = fs::read(&f.image).unwrap();
+            Running::paused(f.convert(encrypted), stage, &marker).kill();
+            fs::remove_file(&marker).unwrap();
+            assert!(fs::read(&f.image).unwrap() == before, "{stage}");
+            f.assert_opens(encrypted);
+            assert_eq!(f.temporary().exists(), stage != "keyed", "{stage}");
+            if stage == "created" {
+                // Empty: nothing says whose it is.
+                let o = run_bounded(&mut f.convert(encrypted));
+                assert_exit(&o, 2, "v.chonk.converting is in the way");
+                fs::remove_file(f.temporary()).unwrap();
+            }
+        }
+        // What the last one left is cleared, and the run finishes.
+        let running = Running::paused(f.convert(encrypted), AFTER, &marker);
+        assert!(!f.temporary().exists());
+        running.kill();
+        fs::remove_file(&marker).unwrap();
+        encrypted = !encrypted;
+        f.assert_whole(encrypted);
+    }
+}
+
+#[test]
+fn a_failure_at_any_stage_leaves_the_image_and_nothing_else() {
+    let f = Fixture::new();
+    let mut encrypted = false;
+    for _ in 0..2 {
+        let before = fs::read(&f.image).unwrap();
+        for stage in BEFORE {
+            let mut cmd = f.convert(encrypted);
+            cmd.env(HOOK, format!("fail:{stage}"));
+            let o = run_bounded(&mut cmd);
+            assert_exit(&o, 2, &format!("a test made it fail at {stage}"));
+            assert_exit(&o, 2, "v.chonk is unchanged");
+            assert!(fs::read(&f.image).unwrap() == before, "{stage}");
+            assert!(!f.temporary().exists(), "{stage}");
+        }
+        // The folder can't be flushed after the swap: converted all the same,
+        // and said so.
+        let mut cmd = f.convert(encrypted);
+        cmd.env(HOOK, format!("fail:{AFTER}"));
+        let o = run_bounded(&mut cmd);
+        assert_exit(&o, 0, "a power cut in the next moments");
+        encrypted = !encrypted;
+        f.assert_whole(encrypted);
+    }
+}
+
+/// Real failed writes: the process may write no file longer than a few hundred
+/// KiB.
+// only-on: macos, linux: ulimit
+#[cfg(unix)]
+#[test]
+fn a_write_that_fails_ends_the_conversion_with_the_image_as_it_was() {
+    let f = Fixture::new();
+    let before = fs::read(&f.image).unwrap();
+    let inner = f.encrypt();
+    let mut limited = Command::new("/bin/sh");
+    for (name, value) in inner.get_envs() {
+        match value {
+            Some(value) => limited.env(name, value),
+            None => limited.env_remove(name),
+        };
+    }
+    limited
+        .args(["-c", "trap '' XFSZ; ulimit -f 400 && exec \"$@\"", "sh"])
+        .arg(inner.get_program())
+        .args(inner.get_args());
+    let o = run_bounded(&mut limited);
+    assert_exit(&o, 2, "v.chonk is unchanged");
+    assert_exit(&o, 2, "File too large");
+    assert!(fs::read(&f.image).unwrap() == before);
+    f.assert_whole(false);
+}
+
+/// A new file that comes out wrong is found by its check and not used.
+#[test]
+fn a_new_file_that_does_not_check_is_not_used() {
+    let f = Fixture::new();
+    let marker = f.env.dir().join("paused");
+    let mut running = Running::paused(f.encrypt(), "copied", &marker);
+    let mut bytes = fs::read(f.temporary()).unwrap();
+    let middle = bytes.len() / 2;
+    for b in &mut bytes[middle..middle + 8192] {
+        *b ^= 0x55;
+    }
+    fs::write(f.temporary(), &bytes).unwrap();
+    fs::remove_file(&marker).unwrap();
+    assert_eq!(running.code(), Some(2));
+    let said = running.errors();
+    assert!(said.contains("didn't pass its check"), "{said}");
+    assert!(said.contains("v.chonk is unchanged"), "{said}");
+    f.assert_whole(false);
+}
+
+/// Somebody replaces the image while it is converted: theirs stays.
+// only-on: macos, linux: a locked file is replaced by another process
+#[cfg(unix)]
+#[test]
+fn an_image_replaced_meanwhile_is_not_overwritten() {
+    let f = Fixture::new();
+    let marker = f.env.dir().join("paused");
+    let mut running = Running::paused(f.encrypt(), "dressed", &marker);
+    let theirs = f.env.dir().join("theirs");
+    fs::write(&theirs, "a newer state").unwrap();
+    fs::rename(&theirs, &f.image).unwrap();
+    fs::remove_file(&marker).unwrap();
+    assert_eq!(running.code(), Some(2));
+    let said = running.errors();
+    assert!(said.contains("changed or replaced meanwhile"), "{said}");
+    assert_eq!(fs::read(&f.image).unwrap(), b"a newer state");
+    assert!(!f.temporary().exists());
+}
+
+#[test]
+fn machine_mode_speaks_its_lines_and_waits_for_go() {
+    let f = Fixture::new();
+    let mut cmd = f.env.command();
+    cmd.arg("encrypt")
+        .arg(&f.image)
+        .arg("--new-key-file")
+        .arg(&f.key)
+        .arg("--machine");
+    let mut running = Running::start(cmd);
+    let first = running.line();
+    let code = first.strip_prefix("recovery-code ").unwrap().to_owned();
+    assert_eq!(code.len(), 39, "{code}");
+    assert_eq!(running.line(), "ready");
+    // Nothing starts before the word.
+    std::thread::sleep(4 * POLL);
+    assert!(!f.temporary().exists());
+    assert!(f.key.exists());
+    running.say("go");
+    let rest: Vec<String> = running.lines.iter().collect();
+    assert_eq!(running.code(), Some(0));
+    let (last, progress) = rest.split_last().unwrap();
+    assert_eq!(last, "done");
+    let mut before = None;
+    let mut end = (0, 1);
+    for line in progress {
+        let numbers = line.strip_prefix("progress ").unwrap();
+        let (done, total) = numbers.split_once(' ').unwrap();
+        end = (done.parse::<u64>().unwrap(), total.parse::<u64>().unwrap());
+        assert!(before.is_none_or(|b| end.0 > b), "{progress:?}");
+        before = Some(end.0);
+    }
+    assert_eq!(end.0, end.1, "{progress:?}");
+    assert!(!running.errors().contains(&code));
+    f.assert_whole(true);
+
+    // Decrypting has no code to hand out, but waits all the same.
+    let mut cmd = f.decrypt();
+    cmd.arg("--machine");
+    let mut running = Running::start(cmd);
+    assert_eq!(running.line(), "ready");
+    running.say("go");
+    let rest: Vec<String> = running.lines.iter().collect();
+    assert_eq!(rest.last().unwrap(), "done");
+    assert_eq!(running.code(), Some(0));
+    f.assert_whole(false);
+}
+
+/// `stop` or the end of standard input before the swap undoes everything;
+/// after it nothing does.
+#[test]
+fn machine_mode_is_cancelled_by_stop_and_by_the_end_of_input() {
+    let f = Fixture::new();
+    let marker = f.env.dir().join("paused");
+    let cancel = |running: &mut Running, by_word: bool| {
+        if by_word {
+            running.say("stop");
+        } else {
+            running.hang_up();
+        }
+    };
+    let machine = || {
+        let mut cmd = f.encrypt();
+        cmd.arg("--machine");
+        cmd
+    };
+    for by_word in [true, false] {
+        // Before go.
+        let mut running = Running::start(machine());
+        assert_eq!(running.line(), "ready");
+        cancel(&mut running, by_word);
+        assert_eq!(running.code(), Some(2));
+        assert!(running.errors().contains("cancelled: "));
+        f.assert_whole(false);
+
+        for stage in ["created", "copying", "copied", "checked", "dressed"] {
+            let mut cmd = machine();
+            cmd.env(HOOK, format!("pause:{stage}:{}", marker.display()));
+            let mut running = Running::start(cmd);
+            assert_eq!(running.line(), "ready");
+            running.say("go");
+            let end = Instant::now() + BOUND;
+            while !marker.exists() {
+                assert!(Instant::now() < end, "never got to {stage}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(f.temporary().exists());
+            cancel(&mut running, by_word);
+            assert_eq!(running.code(), Some(2), "{stage}");
+            let said = running.errors();
+            assert!(said.contains("v.chonk is unchanged"), "{stage}: {said}");
+            fs::remove_file(&marker).unwrap();
+            f.assert_whole(false);
+        }
+    }
+
+    let mut encrypted = false;
+    for stage in ["swapping", AFTER] {
+        let mut cmd = f.convert(encrypted);
+        cmd.arg("--machine")
+            .env(HOOK, format!("pause:{stage}:{}", marker.display()));
+        let mut running = Running::start(cmd);
+        running.say("go");
+        let end = Instant::now() + BOUND;
+        while !marker.exists() {
+            assert!(Instant::now() < end, "never got to {stage}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        running.hang_up();
+        std::thread::sleep(4 * POLL);
+        assert!(running.child.try_wait().unwrap().is_none(), "{stage}");
+        fs::remove_file(&marker).unwrap();
+        assert_eq!(running.code(), Some(0), "{stage}");
+        assert_eq!(running.lines.iter().last().unwrap(), "done");
+        encrypted = !encrypted;
+        f.assert_whole(encrypted);
+    }
+}
+
+// only-on: macos, linux: a signal sent to one process
+#[cfg(unix)]
+#[test]
+fn an_interrupt_undoes_everything_before_the_swap_and_nothing_after_it() {
+    use rustix::process::{Pid, Signal, kill_process};
+    let f = Fixture::new();
+    let marker = f.env.dir().join("paused");
+    let interrupt = |running: &Running, signal| {
+        let pid = Pid::from_raw(i32::try_from(running.child.id()).unwrap()).unwrap();
+        kill_process(pid, signal).unwrap();
+    };
+    for signal in [Signal::INT, Signal::TERM] {
+        for stage in [
+            "keyed", "created", "copying", "copied", "checked", "dressed",
+        ] {
+            let mut running = Running::paused(f.encrypt(), stage, &marker);
+            interrupt(&running, signal);
+            assert_eq!(running.code(), Some(2), "{stage}");
+            let said = running.errors();
+            assert!(said.contains("cancelled: "), "{stage}: {said}");
+            fs::remove_file(&marker).unwrap();
+            f.assert_whole(false);
+        }
+    }
+    let mut encrypted = false;
+    for stage in ["swapping", AFTER] {
+        let mut running = Running::paused(f.convert(encrypted), stage, &marker);
+        interrupt(&running, Signal::INT);
+        std::thread::sleep(4 * POLL);
+        assert!(running.child.try_wait().unwrap().is_none(), "{stage}");
+        fs::remove_file(&marker).unwrap();
+        assert_eq!(running.code(), Some(0), "{stage}");
+        encrypted = !encrypted;
+        f.assert_whole(encrypted);
+    }
+}
+
+/// Damage names the files it is in and a command that lists all of it, which
+/// exists and changes nothing.
+#[test]
+fn damage_is_refused_with_its_files_and_the_command_that_lists_it() {
+    let f = Fixture::with(&["--recovery", "0"]);
+    let mut bytes = fs::read(&f.image).unwrap();
+    let (name, content) = &f.files[1];
+    let at = bytes.windows(64).position(|w| w == &content[..64]).unwrap();
+    bytes[at + 100] ^= 1;
+    fs::write(&f.image, &bytes).unwrap();
+    let o = run_bounded(&mut f.encrypt());
+    assert_exit(&o, 2, "is damaged, so the volume can't be converted");
+    assert_exit(&o, 2, &format!("/{name}"));
+    assert!(!f.temporary().exists());
+    assert!(fs::read(&f.image).unwrap() == bytes);
+
+    let said = text(&o.stderr);
+    let command = said.split('`').nth(1).unwrap();
+    assert!(command.ends_with(&*f.image.to_string_lossy()), "{command}");
+    let args = command
+        .strip_prefix("chonkfs ")
+        .unwrap()
+        .strip_suffix(&*f.image.to_string_lossy())
+        .unwrap();
+    let mut cmd = f.env.command();
+    cmd.args(args.split_whitespace()).arg(&f.image);
+    assert_exit(&run_bounded(&mut cmd), 1, name);
+    assert!(fs::read(&f.image).unwrap() == bytes, "it changed the image");
+}
+
+// only-on: macos, linux: permission bits and extended attributes
+#[cfg(unix)]
+#[test]
+fn the_image_keeps_its_permissions_and_attributes() {
+    use rustix::fs::{XattrFlags, getxattr, setxattr};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    // Linux takes only `user.*` from everybody.
+    let mut wanted = vec![("user.chonkfs-test", noise(3000))];
+    if cfg!(target_os = "macos") {
+        wanted.push(("com.apple.quarantine", b"0083;5f000000;Safari;".to_vec()));
+    }
+    let f = Fixture::new();
+    fs::set_permissions(&f.image, fs::Permissions::from_mode(0o640)).unwrap();
+    for (name, value) in &wanted {
+        setxattr(&f.image, *name, value, XattrFlags::empty()).unwrap();
+    }
+    let gid = fs::metadata(&f.image).unwrap().gid();
+
+    // Its owner's alone while it is made.
+    let marker = f.env.dir().join("paused");
+    let mut running = Running::paused(f.encrypt(), "checked", &marker);
+    let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o7777;
+    assert_eq!(mode(&f.temporary()), 0o600);
+    fs::remove_file(&marker).unwrap();
+    assert_eq!(running.code(), Some(0));
+    let said = running.errors();
+    assert!(!said.contains("warning"), "{said}");
+
+    let assert_kept = || {
+        assert_eq!(mode(&f.image), 0o640);
+        assert_eq!(fs::metadata(&f.image).unwrap().gid(), gid);
+        for (name, value) in &wanted {
+            let mut got = Vec::with_capacity(4096);
+            getxattr(&f.image, *name, rustix::buffer::spare_capacity(&mut got)).unwrap();
+            assert!(got == *value, "{name}");
+        }
+    };
+    assert_kept();
+    assert_exit(&run_bounded(&mut f.decrypt()), 0, "decrypted ");
+    assert_kept();
+}
+
+// only-on: windows: the Mark-of-the-Web stream and access lists
+#[cfg(windows)]
+#[test]
+fn the_image_keeps_its_mark_and_its_access_rules() {
+    let f = Fixture::new();
+    let stream = |path: &Path| {
+        let mut s = path.as_os_str().to_owned();
+        s.push(":Zone.Identifier");
+        PathBuf::from(s)
+    };
+    let mark = "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.test/\r\n";
+    fs::write(stream(&f.image), mark).unwrap();
+    let user = std::env::var("USERNAME").unwrap();
+    let o = run_bounded(Command::new("icacls").arg(&f.image).args([
+        "/inheritance:r",
+        "/grant:r",
+        &format!("{user}:F"),
+    ]));
+    assert!(o.status.success(), "{o:?}");
+    let rules = |path: &Path| {
+        let o = run_bounded(Command::new("icacls").arg(path));
+        assert!(o.status.success(), "{o:?}");
+        text(&o.stdout).replace(&*path.to_string_lossy(), "")
+    };
+    let before = rules(&f.image);
+
+    // Nobody else's while it is made, either.
+    let marker = f.env.dir().join("paused");
+    let mut running = Running::paused(f.encrypt(), "created", &marker);
+    let squash = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(squash(&rules(&f.temporary())), squash(&before));
+    fs::remove_file(&marker).unwrap();
+    assert_eq!(running.code(), Some(0));
+    assert_eq!(rules(&f.image), before);
+    assert_eq!(fs::read_to_string(stream(&f.image)).unwrap(), mark);
+    assert_exit(&run_bounded(&mut f.decrypt()), 0, "decrypted ");
+    assert_eq!(rules(&f.image), before);
+    assert_eq!(fs::read_to_string(stream(&f.image)).unwrap(), mark);
+}
+
+// only-on: macos, linux: making a symlink takes no privilege
+#[cfg(unix)]
+#[test]
+fn a_symlink_stays_one_and_its_target_is_converted() {
+    let f = Fixture::new();
+    let folder = f.env.dir().join("links");
+    fs::create_dir(&folder).unwrap();
+    let link = folder.join("l.chonk");
+    std::os::unix::fs::symlink("../v.chonk", &link).unwrap();
+    let mut cmd = f.env.command();
+    cmd.arg("encrypt")
+        .arg(&link)
+        .arg("--new-key-file")
+        .arg(&f.key)
+        .arg("--no-recovery-code");
+    assert_exit(&run_bounded(&mut cmd), 0, "encrypted ");
+    assert_eq!(fs::read_link(&link).unwrap(), Path::new("../v.chonk"));
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    f.assert_whole(true);
+}
+
+#[test]
+fn no_output_or_log_holds_the_key() {
+    let f = Fixture::new();
+    for encrypted in [false, true] {
+        let mut cmd = f.convert(encrypted);
+        cmd.env("CHONKFS_LOG", "trace");
+        let o = run_bounded(&mut cmd);
+        assert_exit(&o, 0, "preflight");
+        let line = fs::read_to_string(&f.key).unwrap();
+        let hex = line.split(':').nth(1).unwrap();
+        assert_eq!(hex.len(), 64);
+        let said = format!("{}{}", text(&o.stdout), text(&o.stderr));
+        assert!(!said.contains(hex));
+    }
+}
+
+/// A small disk of its own, gone when dropped.
+// only-on: macos: a disk image is mounted without privileges
+#[cfg(target_os = "macos")]
+struct Disk {
+    at: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl Disk {
+    fn new(env: &Env, megabytes: u32) -> Self {
+        let file = env.dir().join("disk.dmg");
+        let at = env.dir().join("disk");
+        fs::create_dir(&at).unwrap();
+        let hdiutil = |args: &[&std::ffi::OsStr]| {
+            let o = run_bounded(Command::new("hdiutil").args(args));
+            assert!(o.status.success(), "{o:?}");
+        };
+        let size = format!("{megabytes}m");
+        hdiutil(&[
+            "create".as_ref(),
+            "-size".as_ref(),
+            size.as_ref(),
+            "-fs".as_ref(),
+            "HFS+".as_ref(),
+            "-volname".as_ref(),
+            "chonkfs-test".as_ref(),
+            file.as_os_str(),
+        ]);
+        hdiutil(&[
+            "attach".as_ref(),
+            "-nobrowse".as_ref(),
+            "-mountpoint".as_ref(),
+            at.as_os_str(),
+            file.as_os_str(),
+        ]);
+        Self { at }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Disk {
+    fn drop(&mut self) {
+        let o = run_bounded(Command::new("hdiutil").arg("detach").arg(&self.at));
+        if !o.status.success() {
+            eprintln!("left behind: {}: {o:?}", self.at.display());
+        }
+    }
+}
+
+// only-on: macos: a disk image is mounted without privileges
+#[cfg(target_os = "macos")]
+#[test]
+fn a_disk_without_room_is_refused_and_one_that_fills_up_loses_nothing() {
+    let mut f = Fixture::new();
+    let disk = Disk::new(&f.env, 12);
+    let image = disk.at.join("v.chonk");
+    fs::copy(&f.image, &image).unwrap();
+    f.image = image;
+    let before = fs::read(&f.image).unwrap();
+    let temporary = disk.at.join("v.chonk.converting");
+    let fill = |leave: usize| {
+        let full = disk.at.join("fill");
+        let mut file = fs::File::create(&full).unwrap();
+        let mut last = Vec::new();
+        while file.write_all(&[7; 4096]).is_ok() {
+            last.push(());
+        }
+        let len = (last.len() * 4096).saturating_sub(leave) as u64;
+        file.set_len(len).unwrap();
+        file.sync_all().unwrap();
+        full
+    };
+
+    let filler = fill(1 << 20);
+    let o = run_bounded(&mut f.encrypt());
+    assert_exit(&o, 2, "not enough free space");
+    assert_exit(&o, 2, "at most ");
+    assert_exit(&o, 2, "are free");
+    assert!(!f.key.exists());
+    fs::remove_file(filler).unwrap();
+
+    // Room at first, gone when it writes.
+    let mut cmd = f.encrypt();
+    cmd.arg("--machine");
+    let mut running = Running::start(cmd);
+    assert_eq!(running.line(), "ready", "{}", running.errors());
+    let filler = fill(300_000);
+    running.say("go");
+    assert_eq!(running.code(), Some(2));
+    let said = running.errors();
+    assert!(said.contains("No space left on device"), "{said}");
+    assert!(said.contains("v.chonk is unchanged"), "{said}");
+    assert!(!temporary.exists());
+    fs::remove_file(filler).unwrap();
+    assert!(fs::read(&f.image).unwrap() == before);
+    f.assert_opens(false);
+}
+
+/// A mounted volume can't be converted. Gated like the mount suites.
+#[test]
+#[ignore = "mounts a volume; needs CHONKFS_MOUNT_TESTS=1"]
+fn a_mounted_volume_is_refused() {
+    if !common::enabled() {
+        return;
+    }
+    let f = Fixture::new();
+    let mp = f.env.mountpoint();
+    f.env.mount_bg(&f.image, &mp, &[]);
+    let o = run_bounded(&mut f.encrypt());
+    assert_exit(&o, 2, "in use");
+    assert!(!f.key.exists() && !f.temporary().exists());
+    assert_exit(&f.env.eject(&mp), 0, "");
+    f.assert_whole(false);
+}

@@ -8,7 +8,8 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chonkfs_crypt::{
-    Flush, KeyFile, Label, MAX_LABEL_LEN, RecoveryCode, Slot, SlotId, SlotKind, Unlock, unlock,
+    Flush, KeyFile, Label, MAX_LABEL_LEN, NewKeys, RecoveryCode, Slot, SlotId, SlotKind, Unlock,
+    unlock,
 };
 use chonkfs_registry::entry::{self as registry, Entry, Liveness};
 use chonkfs_registry::unlock::{UnlockInfo, WayKind};
@@ -17,7 +18,7 @@ use chonkfs_store::{FileBacking, MAX_KEY_SLOTS, OpenOptions, Store, StoreError};
 use crate::check::plain;
 use crate::platform;
 use crate::status::unix;
-use crate::unlock::{self as unlocking, Look, UnlockArgs, key_needed, way_name};
+use crate::unlock::{self as unlocking, Look, UnlockArgs, Wiped, key_needed, way_name};
 
 /// The new way into a volume that `key add` adds.
 #[derive(Debug, Clone, clap::Args)]
@@ -360,8 +361,17 @@ pub(crate) fn file_label(path: &Path) -> Result<Label> {
 }
 
 /// The label of a recovery code's slot.
-pub(crate) fn code_label() -> Result<Label> {
+fn code_label() -> Result<Label> {
     Ok(Label::new("recovery code", unix(SystemTime::now()))?)
+}
+
+/// Gives `keys` a new recovery code; returns its text, for the one time it is
+/// shown.
+pub(crate) fn add_recovery_code(keys: &mut NewKeys) -> Result<Wiped> {
+    let new = RecoveryCode::generate()?;
+    let text = Wiped(new.to_text().expose_secret().to_vec());
+    keys.add(Unlock::RecoveryCode(new), code_label()?);
+    Ok(text)
 }
 
 /// Prints a new recovery code, the one time it is shown, `-q` or not.

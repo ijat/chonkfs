@@ -567,7 +567,7 @@ fn write_profile(args: &Args) {
 
 /// The extended attribute macOS puts on downloaded files; Gatekeeper checks
 /// only items that carry it.
-const QUARANTINE: &str = "com.apple.quarantine";
+pub(crate) const QUARANTINE: &str = "com.apple.quarantine";
 
 /// The extended attributes every item of `image` reports wherever its
 /// volume is served or written to (mount, import): its quarantine, if any.

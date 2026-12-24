@@ -19,6 +19,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chonkfs_crypt::{CryptError, KeyFile, RecoveryCode, SlotKind, Unlock, Unlocked};
+use chonkfs_format::HeaderSlot;
 use chonkfs_registry::{EXIT_KEY_CANCELLED, EXIT_KEY_FILE, EXIT_KEY_NEEDED, EXIT_WRONG_KEY};
 use chonkfs_store::{PublicHeader, StoreError};
 
@@ -101,6 +102,19 @@ pub(crate) enum Look {
 /// tries the key `args` give. A key for an image that is not encrypted, or
 /// whose header can't be read, is refused.
 pub(crate) fn look(args: &UnlockArgs, image: &Path) -> Result<Look> {
+    match preflight::read_headers(image)? {
+        Headers::Copies(copies) => look_at(args, image, &copies),
+        Headers::Refused(line) if args.gave_a_key() => Err(anyhow!(line)),
+        Headers::Refused(line) => Ok(Look::Unreadable(line)),
+    }
+}
+
+/// [`look`] on header copies that were read already.
+pub(crate) fn look_at(
+    args: &UnlockArgs,
+    image: &Path,
+    copies: &[(HeaderSlot, Vec<u8>)],
+) -> Result<Look> {
     let unreadable = |why: String| {
         if args.gave_a_key() {
             Err(anyhow!(why))
@@ -108,11 +122,7 @@ pub(crate) fn look(args: &UnlockArgs, image: &Path) -> Result<Look> {
             Ok(Look::Unreadable(why))
         }
     };
-    let copies = match preflight::read_headers(image)? {
-        Headers::Copies(copies) => copies,
-        Headers::Refused(line) => return unreadable(line),
-    };
-    let header = match PublicHeader::from_copies(&copies) {
+    let header = match PublicHeader::from_copies(copies) {
         Ok(header) => Box::new(header),
         Err(e) => return unreadable(format!("can't open {}: {e}", image.display())),
     };

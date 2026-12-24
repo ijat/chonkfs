@@ -31,6 +31,7 @@ tracing-subscriber.workspace = true
 [target.'cfg(unix)'.dependencies]
 chonkfs-mount-fuse.workspace = true
 rustix = { workspace = true, features = ["termios"] }
+signal-hook.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 chonkfs-mount-dokany.workspace = true

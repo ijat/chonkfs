@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use chonkfs_core::{SystemClock, Volume};
-use chonkfs_crypt::{NewKeys, RecoveryCode, Unlock};
+use chonkfs_crypt::{NewKeys, Unlock};
 use chonkfs_format::{INCOMPAT_ENCRYPTED, Settings, create_features};
 use chonkfs_meta::Meta;
 use chonkfs_store::{CreateOptions, FileBacking, Store};
@@ -101,12 +101,10 @@ fn new_keys(image: &Path, encrypt: &Encrypt) -> Result<Keys> {
     let mut keys = NewKeys::generate()?;
     let key = key::make_key_file(key_file, image)?;
     keys.add(Unlock::KeyFile(key), key::file_label(key_file)?);
-    let mut code = None;
-    if encrypt.recovery_code {
-        let new = RecoveryCode::generate()?;
-        code = Some(Wiped(new.to_text().expose_secret().to_vec()));
-        keys.add(Unlock::RecoveryCode(new), key::code_label()?);
-    }
+    let code = encrypt
+        .recovery_code
+        .then(|| key::add_recovery_code(&mut keys))
+        .transpose()?;
     Ok(Keys {
         keys,
         key_file: key_file.clone(),

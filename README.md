@@ -140,6 +140,17 @@ Every command that opens an image takes `--key-file PATH` or `--recovery-code`; 
 
 `key add` and `key remove` change only the header and need the image unmounted; a key file or recovery code must always remain. Removing a way in does not lock it out of a copy of the image made before, or of an older state of the file.
 
+An existing volume is switched over while it is unmounted:
+
+```sh
+chonkfs encrypt work.chonk --new-key-file ~/keys/work.key   # or --use-key-file PATH; shows a recovery code and waits for "yes" (--no-recovery-code to skip it)
+chonkfs decrypt work.chonk --key-file ~/keys/work.key       # or --recovery-code
+```
+
+Both write a complete new volume to `work.chonk.converting` beside the old one, check it in full and only then put it in the old one's place under the same name, so they need free space for a whole second copy (they say how much, as an upper bound, and refuse without it). Until that last step the image is not touched: Ctrl-C removes the new file, and a crash or power cut leaves the old volume, with a `.converting` file that the next run removes. If that file can't be told to belong to this volume, the command names it and stops. The volume keeps its id, settings, permissions, extended attributes and quarantine (on Windows its access rules and Mark-of-the-Web; macOS access control lists set with `chmod +a` are not kept); the older commits kept for `rollback` are dropped. A volume with damaged file data is not converted: the message names the files, and `chonkfs scrub` repairs what can be repaired. An image with other hard links, or one that belongs to another user, is refused; for a symlink, the file it points to is converted.
+
+**Encrypting covers only that file.** Backups, snapshots, other copies and freed disk blocks still hold the old, readable data, so for sensitive data encrypt a volume before you store it there. Every `encrypt` makes a new master key: to lock out for good a key file you removed, decrypt the volume and encrypt it again.
+
 These exit codes mean the key, for every command: 20 the image is encrypted and no key was given; 21 it doesn't open the image (a mistyped recovery code too); 22 nothing was entered at the prompt; 23 the key file is missing, unreadable or not a chonkfs key file. A key given for an image that is not encrypted is refused (exit 2), since the file may not be the one you think. A key reaches the processes chonkfs starts on their standard input, never in arguments or environment.
 
 ### When your data reaches the disk
