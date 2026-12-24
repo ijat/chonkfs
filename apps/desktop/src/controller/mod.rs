@@ -5,6 +5,10 @@
 //! blocks) and get back an immutable [`Snapshot`] through the sink whenever
 //! what they would draw changes.
 //!
+//! An encrypted volume is asked about first (`chonkfs unlock-info`), and
+//! mounted only with a way in (see [`jobs::next`]); a conversion runs beside
+//! the mounts, without a bound (see [`convert`]).
+//!
 //! Anything that can hang runs elsewhere: every `chonkfs` or `/usr/bin/open`
 //! child, every call on a path the user named (normalizing an image path,
 //! making a mount directory) and the setup trial run on worker threads, and
@@ -15,29 +19,37 @@
 
 mod autostart;
 mod child;
+mod convert;
 mod jobs;
 mod poller;
 mod setup;
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as ChildCommand};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chonkfs_registry::status::Status;
-use chonkfs_registry::{CLI_EJECT_LONGEST, CLI_MOUNT_LONGEST, entry};
+use chonkfs_registry::{
+    CLI_EJECT_LONGEST, CLI_MOUNT_LONGEST, CLI_UNLOCK_INFO_LONGEST, UNLOCK_PROMPT_LONGEST, entry,
+};
 
 use self::autostart::{AutoStart, Due};
-use self::child::Exit;
-use self::jobs::{EjectOutcome, MountJob, MountOutcome, Queue, Work};
+use self::child::{Exit, Io};
+use self::convert::{Conversion, Request};
+use self::jobs::{EjectOutcome, MountJob, MountOutcome, Next, Queue, Work};
 use self::poller::Polled;
 use self::setup::Trial;
 use crate::login::{self, LoginItems};
-use crate::model::{self, Activity, Inputs, Live, Setup, Snapshot};
+use crate::model::{
+    self, Activity, ConvertKind, ConvertStep, Converting, EjectNote, EncryptKey, Inputs, Live,
+    Setup, Snapshot, UnlockInfo, Way,
+};
 use crate::mountpoint::{self, LettersInUse, ResolveError, Target, TargetKind};
 use crate::platform;
 use crate::state;
@@ -61,8 +73,11 @@ const STATE_DIR_MODE: u32 = 0o700;
 /// How long the App waits for each kind of work (D33). Tests shrink them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// A `chonkfs mount` child: the CLI's longest mount plus 16 s.
+    /// A `chonkfs mount` child: the CLI's longest mount plus 16 s. One that
+    /// may prompt gets [`UNLOCK_PROMPT_LONGEST`] on top.
     pub mount: Duration,
+    /// A `chonkfs unlock-info` child: its longest plus 10 s.
+    pub unlock_info: Duration,
     /// A `chonkfs eject` child: the CLI's longest eject plus 20 s.
     pub eject: Duration,
     /// Everything quick: `--version`, `create`, `/usr/bin/open`, a mkdir, a
@@ -79,6 +94,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             mount: CLI_MOUNT_LONGEST + Duration::from_secs(16),
+            unlock_info: CLI_UNLOCK_INFO_LONGEST + Duration::from_secs(10),
             eject: CLI_EJECT_LONGEST + Duration::from_secs(20),
             short: Duration::from_secs(10),
             poll: Duration::from_secs(2),
@@ -118,6 +134,32 @@ pub struct Config {
     /// Which drive letters are in use now (only asked when `target` is
     /// [`TargetKind::DriveLetters`]).
     pub letters: LettersSource,
+    /// Whether a prompt for a saved key needs a window of the App in front
+    /// (Windows), from the OS profile: then nothing that wasn't the user's
+    /// click prompts.
+    pub prompt_needs_window: bool,
+    /// The window a prompt may belong to, as the host keeps it.
+    pub prompt_window: PromptWindow,
+}
+
+/// The handle of the App window a prompt for a saved key may belong to
+/// (Windows). The host sets it while that window is visible and has the focus,
+/// and clears it otherwise: a prompt with a hidden or background parent shows
+/// nowhere.
+#[derive(Debug, Clone, Default)]
+pub struct PromptWindow(Arc<AtomicU64>);
+
+impl PromptWindow {
+    /// The window in front now, or none.
+    pub fn set(&self, handle: Option<u64>) {
+        self.0.store(handle.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// The window in front, if any.
+    #[must_use]
+    pub fn get(&self) -> Option<u64> {
+        Some(self.0.load(Ordering::Relaxed)).filter(|&h| h != 0)
+    }
 }
 
 /// Where the controller and the poller learn which drive letters are in use:
@@ -215,6 +257,62 @@ pub enum Command {
         /// The sheet's choices, stored with the image.
         remember: Option<Remember>,
     },
+    /// Mount an encrypted image with the way in the user chose. The record
+    /// keeps what the ticks say once it mounted.
+    Unlock {
+        /// The image, as the snapshot gives it.
+        image: PathBuf,
+        /// Open it once mounted.
+        open_after: bool,
+        /// The sheet's choices, stored with the image.
+        remember: Option<Remember>,
+        /// The way in; a key file path is absolute.
+        way: Way,
+        /// Remember where the key file is (D17).
+        keep_key_file: bool,
+        /// Also save a key on this computer.
+        save_key: bool,
+    },
+    /// Mount a volume the App knew to be encrypted and that is plain now:
+    /// the user's word that this is expected (D4).
+    MountUnencrypted {
+        /// The image, as the snapshot gives it.
+        image: PathBuf,
+        /// Open it once mounted.
+        open_after: bool,
+    },
+    /// Encrypt an unmounted volume. It can't be mounted, ejected or forgotten
+    /// while this runs; the row shows where it is.
+    Encrypt {
+        /// The image, as the snapshot gives it.
+        image: PathBuf,
+        /// Its key file; the path is absolute.
+        key: EncryptKey,
+        /// Make a recovery code, to be confirmed with
+        /// [`Command::ConfirmCodeSaved`].
+        recovery_code: bool,
+        /// Remember where the key file is (D17).
+        keep_key_file: bool,
+        /// Also save a key on this computer.
+        save_key: bool,
+    },
+    /// Decrypt an unmounted volume.
+    Decrypt {
+        /// The image, as the snapshot gives it.
+        image: PathBuf,
+        /// The way in.
+        way: Way,
+    },
+    /// The user saved the recovery code: the conversion may start.
+    ConfirmCodeSaved {
+        /// The image being encrypted.
+        image: PathBuf,
+    },
+    /// Stop a conversion; once the new volume is in place it finishes anyway.
+    CancelConvert {
+        /// The image being converted.
+        image: PathBuf,
+    },
     /// Eject the volume mounted at this mount point.
     Eject {
         /// The mount point, as the snapshot gives it.
@@ -309,6 +407,8 @@ enum Msg {
     Cmd(Command),
     Polled(Polled),
     Finished(OpId, OpResult),
+    /// A line or the end of the conversion of an image.
+    Convert(PathBuf, convert::Event),
     /// A child that didn't answer, to be reaped.
     Abandoned(Child),
     Shutdown(Sender<()>),
@@ -326,6 +426,10 @@ enum OpKind {
     },
     /// Making the mount directory of a default-folder target.
     Mkdir { job: MountJob, dir: PathBuf },
+    /// A `chonkfs unlock-info` child of a mount.
+    Info { job: MountJob },
+    /// A `chonkfs key save` child, before the mount it was asked with.
+    SaveKey { job: MountJob },
     /// A `chonkfs mount` child.
     Mount { job: MountJob },
     /// A `chonkfs eject` child.
@@ -343,6 +447,31 @@ enum OpKind {
     Folder,
     /// Changing or reading Start at login.
     Login,
+    /// `unlock-info` after an encryption that was to save a key.
+    SavedCheck { image: PathBuf },
+}
+
+impl OpKind {
+    /// The mount job this work is a part of.
+    fn job(&self) -> Option<&MountJob> {
+        match self {
+            Self::Mkdir { job, .. }
+            | Self::Info { job }
+            | Self::SaveKey { job }
+            | Self::Mount { job } => Some(job),
+            _ => None,
+        }
+    }
+
+    fn job_mut(&mut self) -> Option<&mut MountJob> {
+        match self {
+            Self::Mkdir { job, .. }
+            | Self::Info { job }
+            | Self::SaveKey { job }
+            | Self::Mount { job } => Some(job),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -350,6 +479,8 @@ enum OpResult {
     Path(Result<PathBuf, String>),
     Made(Result<(), String>),
     Child(Exit),
+    /// A child whose stdout was kept.
+    Answer(Exit, String),
     Setup(Setup),
     /// The state read, and why a change just asked for failed.
     Login(login::State, Option<String>),
@@ -375,6 +506,8 @@ struct Settle {
     image: PathBuf,
     after: Instant,
     open_after: bool,
+    /// What the mounted row says once it shows.
+    note: Option<EjectNote>,
 }
 
 /// Everything the controller thread owns.
@@ -409,6 +542,10 @@ struct State {
     ejecting: HashSet<PathBuf>,
     settling: Vec<Settle>,
     abandoned: Vec<Child>,
+    /// The conversions that run, by image.
+    converts: HashMap<PathBuf, Conversion>,
+    /// Numbers the locked outcomes.
+    locked_serial: u64,
     last_published: Option<Arc<Snapshot>>,
     poll_error: Option<String>,
     /// The drive letters in use at the poller's last reading.
@@ -469,6 +606,8 @@ impl State {
             ejecting: HashSet::new(),
             settling: Vec::new(),
             abandoned: Vec::new(),
+            converts: HashMap::new(),
+            locked_serial: 0,
             last_published: None,
             poll_error: None,
             letters_in_use,
@@ -484,6 +623,8 @@ impl State {
             match rx.recv_timeout(TICK) {
                 Ok(Msg::Shutdown(ack)) => {
                     self.save_images();
+                    // Closing their input cancels them; the volumes stay.
+                    self.converts.clear();
                     let _ = ack.send(());
                     break;
                 }
@@ -535,6 +676,7 @@ impl State {
                     self.finish(op.kind, Ok(result));
                 }
             }
+            Msg::Convert(image, event) => self.conversion_said(&image, event),
             Msg::Abandoned(child) => self.abandoned.push(child),
             Msg::Shutdown(_) => {}
         }
@@ -583,16 +725,32 @@ impl State {
     /// Runs a child on a worker, bounded by `bound`; an abandoned child is
     /// sent back for reaping.
     fn launch_child(&mut self, kind: OpKind, cmd: ChildCommand, bound: Duration) -> OpId {
+        self.launch_child_io(kind, cmd, bound, Io::default())
+    }
+
+    /// [`Self::launch_child`] with an input or a captured output.
+    fn launch_child_io(
+        &mut self,
+        kind: OpKind,
+        cmd: ChildCommand,
+        bound: Duration,
+        io: Io,
+    ) -> OpId {
         self.launch(kind, bound + WORKER_GRACE, move |tx| {
-            let ran = child::run(cmd, bound);
+            let capture = io.capture;
+            let ran = child::run_io(cmd, bound, io);
             if let Some(c) = ran.abandoned {
                 let _ = tx.send(Msg::Abandoned(c));
             }
-            OpResult::Child(ran.exit)
+            if capture {
+                OpResult::Answer(ran.exit, ran.output)
+            } else {
+                OpResult::Child(ran.exit)
+            }
         })
     }
 
-    fn cli(&self, args: &[&str], paths: &[&Path]) -> Result<ChildCommand, String> {
+    fn cli<A: AsRef<OsStr>>(&self, args: &[A], paths: &[&Path]) -> Result<ChildCommand, String> {
         child::cli(&self.cfg.cli, &self.cfg.home, args, paths)
     }
 
@@ -631,6 +789,27 @@ impl State {
                 Err(Lost::NoWorker(why)) => self.ended(&job, MountOutcome::Failed(why)),
                 Ok(other) => unexpected(&other),
             },
+            OpKind::Info { job } => match result {
+                Ok(OpResult::Answer(exit, output)) => self.described(job, &exit, &output),
+                Err(Lost::NoAnswer) => self.ended(&job, MountOutcome::NoAnswer),
+                Err(Lost::NoWorker(why)) => self.ended(&job, MountOutcome::Failed(why)),
+                Ok(other) => unexpected(&other),
+            },
+            OpKind::SaveKey { job } => match result {
+                Ok(OpResult::Child(exit)) => self.key_saved(job, &exit),
+                Err(Lost::NoAnswer) => self.ended(&job, MountOutcome::NoAnswer),
+                Err(Lost::NoWorker(why)) => self.ended(&job, MountOutcome::Failed(why)),
+                Ok(other) => unexpected(&other),
+            },
+            OpKind::SavedCheck { image } => {
+                let saved = match result {
+                    Ok(OpResult::Answer(Exit::Code { code: 0, .. }, output)) => {
+                        UnlockInfo::decode(&output).is_ok_and(|info| info.saved_key)
+                    }
+                    _ => false,
+                };
+                self.key_checked(&image, saved);
+            }
             OpKind::Mkdir { job, dir } => match result {
                 Ok(OpResult::Made(Ok(()))) => self.start_mount_child(job, Some(&dir)),
                 Ok(OpResult::Made(Err(why))) | Err(Lost::NoWorker(why)) => {
@@ -721,16 +900,60 @@ impl State {
                 remember,
             } => {
                 let job = MountJob {
-                    image: image.clone(),
                     open_after,
-                    at_start: false,
+                    ..MountJob::new(image, false)
                 };
-                self.launch(
-                    OpKind::Normalize { job, remember },
-                    self.cfg.limits.short,
-                    move |_| OpResult::Path(entry::normalize(&image).map_err(|e| e.to_string())),
-                );
+                self.ask_mount(job, remember);
             }
+            Command::Unlock {
+                image,
+                open_after,
+                remember,
+                way,
+                keep_key_file,
+                save_key,
+            } => {
+                if matches!(&way, Way::KeyFile(path) if !path.is_absolute()) {
+                    tracing::warn!("a relative key file is not used");
+                    return;
+                }
+                let job = MountJob {
+                    open_after,
+                    chosen: Some(way),
+                    keep_key_file,
+                    save_key,
+                    ..MountJob::new(image, false)
+                };
+                self.ask_mount(job, remember);
+            }
+            Command::MountUnencrypted { image, open_after } => {
+                let job = MountJob {
+                    open_after,
+                    plain_confirmed: true,
+                    ..MountJob::new(image, false)
+                };
+                self.ask_mount(job, None);
+            }
+            Command::Encrypt {
+                image,
+                key,
+                recovery_code,
+                keep_key_file,
+                save_key,
+            } => self.start_conversion(
+                image,
+                Request::Encrypt {
+                    key,
+                    recovery_code,
+                    keep_key_file,
+                    save_key,
+                },
+            ),
+            Command::Decrypt { image, way } => {
+                self.start_conversion(image, Request::Decrypt { way });
+            }
+            Command::ConfirmCodeSaved { image } => self.code_saved(&image),
+            Command::CancelConvert { image } => self.cancel_conversion(&image),
             Command::Eject { mountpoint } => self.eject(mountpoint),
             Command::Open { mountpoint } => self.open_live(&mountpoint),
             Command::SetLocation { image, location } => {
@@ -744,6 +967,10 @@ impl State {
                 self.edit_record(&image, |r| r.mount_at_start = on);
             }
             Command::Forget { image } => {
+                if self.converts.contains_key(&image) {
+                    tracing::info!(image = %image.display(), "not forgotten: it is being converted");
+                    return;
+                }
                 let recorded = self.images.forget(&image);
                 // The row of an image that never had a record is its failure:
                 // Forget dismisses it.
@@ -788,6 +1015,16 @@ impl State {
         }
     }
 
+    /// Normalizes the job's image on a worker, then [`Self::accept_mount`].
+    fn ask_mount(&mut self, job: MountJob, remember: Option<Remember>) {
+        let image = job.image.clone();
+        self.launch(
+            OpKind::Normalize { job, remember },
+            self.cfg.limits.short,
+            move |_| OpResult::Path(entry::normalize(&image).map_err(|e| e.to_string())),
+        );
+    }
+
     /// A Mount command whose image is now normalized: remember it, then
     /// queue it unless it is mounted, waiting or blocked.
     fn accept_mount(&mut self, job: MountJob, remember: Option<Remember>) {
@@ -808,6 +1045,10 @@ impl State {
         }
         self.save_images();
 
+        if self.converts.contains_key(&job.image) {
+            tracing::info!(image = %job.image.display(), "not mounted: it is being converted");
+            return;
+        }
         if self.blocked.contains(&job.image) {
             tracing::info!(image = %job.image.display(), "not mounted: it didn't answer before");
             return;
@@ -822,7 +1063,9 @@ impl State {
         // Mount-at-start job becomes the user's (ahead of the other
         // Mount-at-start jobs, not dropped when Mount at start is off, its
         // outcome not a start failure) and is this image's attempt.
-        match self.queue.promote(&job.image, job.open_after) {
+        // The user's attempt stands: no prompt of Mount at start follows.
+        self.autostart.no_prompt_for(&job.image);
+        match self.queue.promote(&job) {
             Some(true) => {
                 self.autostart.taken_by_user(&job.image);
                 return;
@@ -830,30 +1073,35 @@ impl State {
             Some(false) => return,
             None => {}
         }
-        // Already running: it still opens in Finder once mounted.
+        // Already running: it still opens in Finder once mounted. A way in or a
+        // confirmation can't join a child that runs: it follows it.
+        let says_more = job.chosen.is_some() || job.plain_confirmed;
         if let Some(running) = self.in_flight_mut(&job.image) {
-            running.open_after |= job.open_after;
+            if says_more {
+                self.queue.push_user(Work::Mount(job));
+            } else {
+                running.open_after |= job.open_after;
+            }
             return;
         }
         self.activity.insert(job.image.clone(), Activity::Waiting);
         self.queue.push_user(Work::Mount(job));
     }
 
-    /// Whether a mount of `image` holds the slot (normalizing, mkdir or child).
+    /// Whether a mount of `image` holds the slot (any of its children, or its
+    /// mkdir).
     fn in_flight(&self, image: &Path) -> bool {
-        self.ops.values().any(|op| match &op.kind {
-            OpKind::Mkdir { job, .. } | OpKind::Mount { job } => job.image == image,
-            _ => false,
-        })
+        self.ops
+            .values()
+            .any(|op| op.kind.job().is_some_and(|job| job.image == image))
     }
 
     /// The job of the mount of `image` that holds the slot, if any; what it
     /// holds reaches the row's [`Settle`] when it ends.
     fn in_flight_mut(&mut self, image: &Path) -> Option<&mut MountJob> {
-        self.ops.values_mut().find_map(|op| match &mut op.kind {
-            OpKind::Mkdir { job, .. } | OpKind::Mount { job } if job.image == image => Some(job),
-            _ => None,
-        })
+        self.ops
+            .values_mut()
+            .find_map(|op| op.kind.job_mut().filter(|job| job.image == image))
     }
 
     fn live_mountpoint(&self, image: &Path) -> Option<PathBuf> {
@@ -877,7 +1125,11 @@ impl State {
     }
 
     fn eject(&mut self, mountpoint: PathBuf) {
-        if self.ejecting.contains(&mountpoint) {
+        if self.ejecting.contains(&mountpoint)
+            || self.live.iter().any(|l| {
+                l.entry.mountpoint == mountpoint && self.converts.contains_key(&l.entry.image)
+            })
+        {
             return;
         }
         let cmd = match self.cli(&["eject"], &[&mountpoint]) {
@@ -909,6 +1161,7 @@ impl State {
                     image,
                     after: Instant::now(),
                     open_after: false,
+                    note: None,
                 });
                 self.nudge_poller();
             }
@@ -986,17 +1239,28 @@ impl State {
 
     /// Queues Mount at start's first pass or its login retry when one is due.
     fn mount_at_start(&mut self) {
+        let refused = self
+            .autostart
+            .queued()
+            .iter()
+            .any(|p| matches!(self.outcomes.get(p), Some(MountOutcome::Refused(_))));
         let due = self.autostart.due(
             Instant::now(),
             self.registry_read,
             self.at_start_running(),
             self.cfg.limits.login_retry,
+            refused,
         );
         let images = match due {
             Due::Nothing => return,
             Due::FirstPass => {
-                let pass = autostart::first_pass(&self.images, |p| self.skip_at_start(p));
-                self.autostart.first_pass_queued(&pass);
+                // Those that will prompt wait for all the others, the retry
+                // included, so a prompt never delays one that needs none.
+                let (prompting, pass): (Vec<_>, Vec<_>) =
+                    autostart::first_pass(&self.images, |p| self.skip_at_start(p))
+                        .into_iter()
+                        .partition(|p| self.will_prompt(p));
+                self.autostart.first_pass_queued(&pass, prompting);
                 pass
             }
             Due::Retry => autostart::retry(
@@ -1005,31 +1269,44 @@ impl State {
                 |p| matches!(self.outcomes.get(p), Some(MountOutcome::Refused(_))),
                 |p| self.skip_at_start(p),
             ),
+            Due::Prompting => {
+                let mut prompting = self.autostart.take_prompting();
+                prompting.retain(|p| !self.skip_at_start(p));
+                prompting
+            }
         };
         tracing::info!(?due, images = images.len(), "mount at start");
         for image in images {
             self.activity.insert(image.clone(), Activity::Waiting);
-            self.queue.push_auto(Work::Mount(MountJob {
-                image,
-                open_after: false,
-                at_start: true,
-            }));
+            self.queue
+                .push_auto(Work::Mount(MountJob::new(image, true)));
         }
     }
 
     /// Whether a Mount-at-start job waits or holds the slot.
     fn at_start_running(&self) -> bool {
         self.queue.has_auto()
-            || self.ops.values().any(|op| match &op.kind {
-                OpKind::Mkdir { job, .. } | OpKind::Mount { job } => job.at_start,
-                _ => false,
-            })
+            || self
+                .ops
+                .values()
+                .any(|op| op.kind.job().is_some_and(|job| job.at_start))
     }
 
-    /// An image Mount at start leaves alone: live, blocked (D49), or already
-    /// queued or being mounted.
+    /// Whether mounting `image` at start shows a prompt: its saved key is the
+    /// only way in the App has, and this OS may prompt on its own.
+    fn will_prompt(&self, image: &Path) -> bool {
+        !self.cfg.prompt_needs_window
+            && self
+                .images
+                .get(image)
+                .is_some_and(|r| r.encrypted && r.use_saved_key && r.key_file.is_none())
+    }
+
+    /// An image Mount at start leaves alone: live, blocked (D49), being
+    /// converted, or already queued or being mounted.
     fn skip_at_start(&self, image: &Path) -> bool {
-        self.live_mountpoint(image).is_some()
+        self.converts.contains_key(image)
+            || self.live_mountpoint(image).is_some()
             || self.blocked.contains(image)
             || self.queue.contains(image)
             || self.in_flight(image)
@@ -1049,6 +1326,9 @@ impl State {
     }
 
     fn start_mount(&mut self, job: MountJob) {
+        if self.converts.contains_key(&job.image) {
+            return;
+        }
         if self.live_mountpoint(&job.image).is_some() {
             // Mounted elsewhere while it waited.
             self.activity.remove(&job.image);
@@ -1067,6 +1347,103 @@ impl State {
             return;
         }
         self.activity.insert(job.image.clone(), Activity::Mounting);
+        let cmd = match self.cli(&["unlock-info"], &[&job.image]) {
+            Ok(cmd) => cmd,
+            Err(why) => return self.ended(&job, MountOutcome::Failed(why)),
+        };
+        let bound = self.cfg.limits.unlock_info;
+        let io = Io {
+            input: None,
+            capture: true,
+        };
+        let id = self.launch_child_io(OpKind::Info { job }, cmd, bound, io);
+        self.hold_slot(id);
+    }
+
+    /// `unlock-info` answered for `job`: mount it, or say why not.
+    fn described(&mut self, mut job: MountJob, exit: &Exit, output: &str) {
+        if !matches!(exit, Exit::Code { code: 0, .. }) {
+            let outcome = jobs::mount_outcome(exit);
+            return self.ended(&job, outcome);
+        }
+        let info = match UnlockInfo::decode(output) {
+            Ok(info) => info,
+            Err(e) => return self.ended(&job, MountOutcome::Failed(e.to_string())),
+        };
+        if info.encrypted {
+            self.remember_encrypted(&job.image);
+        }
+        let may_prompt = !self.cfg.prompt_needs_window
+            || (!job.at_start && self.cfg.prompt_window.get().is_some());
+        let next = jobs::next(&job, self.images.get(&job.image), &info, may_prompt);
+        job.info = Some(info);
+        match next {
+            Next::Locked(why) => self.ended(&job, MountOutcome::Locked(why, None)),
+            Next::Mount(way) => {
+                job.used = way;
+                match &job.used {
+                    Some(way @ (Way::KeyFile(_) | Way::RecoveryCode(_))) if job.save_key => {
+                        let way = way.clone();
+                        self.save_key(job, &way);
+                    }
+                    _ => self.place(job),
+                }
+            }
+        }
+    }
+
+    fn remember_encrypted(&mut self, image: &Path) {
+        if let Some(record) = self.images.get_mut(image)
+            && !record.encrypted
+        {
+            record.encrypted = true;
+            self.save_images();
+        }
+    }
+
+    /// Saves a key on this computer before the mount (the volume can't be
+    /// changed once it is mounted).
+    fn save_key(&mut self, job: MountJob, way: &Way) {
+        let (extra, input) = jobs::way_args(way, None);
+        let mut args: Vec<OsString> = vec!["key".into(), "save".into()];
+        args.extend(extra);
+        let cmd = match self.cli(&args, &[&job.image]) {
+            Ok(cmd) => cmd,
+            Err(why) => return self.ended(&job, MountOutcome::Failed(why)),
+        };
+        let bound = self.cfg.limits.mount;
+        let io = Io {
+            input,
+            capture: false,
+        };
+        let id = self.launch_child_io(OpKind::SaveKey { job }, cmd, bound, io);
+        self.hold_slot(id);
+    }
+
+    /// `key save` ended. A wrong or missing key ends the job; any other
+    /// failure only means no key was saved, and the volume still mounts.
+    fn key_saved(&mut self, mut job: MountJob, exit: &Exit) {
+        match jobs::mount_outcome(exit) {
+            MountOutcome::Mounted => {
+                if let Some(record) = self.images.get_mut(&job.image) {
+                    record.use_saved_key = true;
+                    self.save_images();
+                }
+            }
+            outcome @ (MountOutcome::Locked(..) | MountOutcome::NoAnswer) => {
+                return self.ended(&job, outcome);
+            }
+            _ => {
+                let line = jobs::cli_line(exit).unwrap_or_else(|| "chonkfs stopped".into());
+                tracing::warn!(image = %job.image.display(), %line, "the key wasn't saved");
+                job.not_saved = Some(line);
+            }
+        }
+        self.place(job);
+    }
+
+    /// Picks the mount point of `job` and starts the mount.
+    fn place(&mut self, job: MountJob) {
         let location = self.images.get(&job.image).and_then(|r| r.location.clone());
         // Read fresh: the snapshot's set is up to a poll old.
         let in_use = match self.cfg.target {
@@ -1099,12 +1476,24 @@ impl State {
     fn start_mount_child(&mut self, job: MountJob, at: Option<&Path>) {
         let mut paths: Vec<&Path> = vec![&job.image];
         paths.extend(at);
-        let cmd = match self.cli(&["mount"], &paths) {
+        let (extra, input) = job.used.as_ref().map_or_else(Default::default, |way| {
+            jobs::way_args(way, self.cfg.prompt_window.get())
+        });
+        let mut args: Vec<OsString> = vec!["mount".into()];
+        args.extend(extra);
+        let cmd = match self.cli(&args, &paths) {
             Ok(cmd) => cmd,
             Err(why) => return self.ended(&job, MountOutcome::Failed(why)),
         };
-        let bound = self.cfg.limits.mount;
-        let id = self.launch_child(OpKind::Mount { job }, cmd, bound);
+        let mut bound = self.cfg.limits.mount;
+        if job.used == Some(Way::SavedKey) {
+            bound += UNLOCK_PROMPT_LONGEST;
+        }
+        let io = Io {
+            input,
+            capture: false,
+        };
+        let id = self.launch_child_io(OpKind::Mount { job }, cmd, bound, io);
         self.hold_slot(id);
     }
 
@@ -1143,26 +1532,265 @@ impl State {
         tracing::info!(image = %job.image.display(), ?outcome, at_start = job.at_start, "mount");
         match &outcome {
             MountOutcome::Mounted => {
-                if let Some(r) = self.images.get_mut(&job.image) {
-                    r.last_used = unix_now();
-                }
-                self.save_images();
+                self.record_mounted(job);
                 self.settling.push(Settle {
                     image: job.image.clone(),
                     after: Instant::now(),
                     open_after: job.open_after,
+                    note: job.not_saved.clone().map(EjectNote::KeyNotSaved),
                 });
                 self.nudge_poller();
             }
             MountOutcome::NoAnswer => {
                 self.blocked.insert(job.image.clone());
             }
+            MountOutcome::Locked(..) => self.locked_serial += 1,
             _ => {}
         }
-        if let Some(activity) = outcome.activity(job.at_start) {
+        if let Some(activity) = outcome.activity(job, self.locked_serial) {
             self.activity.insert(job.image.clone(), activity);
         }
         self.outcomes.insert(job.image.clone(), outcome);
+    }
+
+    /// What a successful mount adds to the record: how the user wants it
+    /// opened next time, and whether it is encrypted.
+    fn record_mounted(&mut self, job: &MountJob) {
+        if let Some(r) = self.images.get_mut(&job.image) {
+            r.last_used = unix_now();
+            match &job.info {
+                Some(info) if info.encrypted => {
+                    r.encrypted = true;
+                    if let Some(Way::KeyFile(path)) = &job.chosen {
+                        r.key_file = job.keep_key_file.then(|| path.clone());
+                    }
+                    if job.used == Some(Way::SavedKey) {
+                        r.use_saved_key = true;
+                    }
+                }
+                // Plain, and the user said so if it was encrypted before.
+                Some(_) => {
+                    r.encrypted = false;
+                    r.key_file = None;
+                    r.use_saved_key = false;
+                }
+                None => {}
+            }
+        }
+        self.save_images();
+    }
+
+    // ---- conversions ---------------------------------------------------------------------
+
+    /// Starts encrypting or decrypting `image`, unless it is in use.
+    fn start_conversion(&mut self, image: PathBuf, request: Request) {
+        let busy = self.converts.contains_key(&image)
+            || self.live_mountpoint(&image).is_some()
+            || self.queue.contains(&image)
+            || self.in_flight(&image);
+        if busy {
+            tracing::warn!(image = %image.display(), "not converted: the volume is in use");
+            return;
+        }
+        let kind = request.kind();
+        if request.key_path().is_some_and(|p| !p.is_absolute()) {
+            tracing::warn!("a relative key file is not used");
+            return;
+        }
+        // A row to show it on, and no click of Mount at start meanwhile.
+        self.edit_record(&image, |_| {});
+        self.autostart.no_prompt_for(&image);
+        let (args, input) = request.args(self.cfg.prompt_window.get());
+        let started = self.cli(&args, &[&image]).and_then(|cmd| {
+            let (tx, of) = (self.tx.clone(), image.clone());
+            convert::start(request, cmd, input, move |event| {
+                let _ = tx.send(Msg::Convert(of.clone(), event));
+            })
+        });
+        match started {
+            Ok(conversion) => {
+                self.converts.insert(image.clone(), conversion);
+                self.show_converting(&image, kind, ConvertStep::Preparing, false);
+            }
+            Err(line) => {
+                self.activity
+                    .insert(image, Activity::ConvertFailed { kind, line });
+            }
+        }
+    }
+
+    fn show_converting(
+        &mut self,
+        image: &Path,
+        kind: ConvertKind,
+        step: ConvertStep,
+        cancelling: bool,
+    ) {
+        self.activity.insert(
+            image.to_owned(),
+            Activity::Converting(Converting {
+                kind,
+                step,
+                cancelling,
+            }),
+        );
+    }
+
+    /// The step shown for `image`, while it is being converted.
+    fn convert_step(&self, image: &Path) -> Option<&Converting> {
+        match self.activity.get(image) {
+            Some(Activity::Converting(converting)) => Some(converting),
+            _ => None,
+        }
+    }
+
+    fn conversion_said(&mut self, image: &Path, event: convert::Event) {
+        let Some(conversion) = self.converts.get_mut(image) else {
+            return;
+        };
+        let kind = conversion.request.kind();
+        let cancelling = conversion.cancelled;
+        let step = self.convert_step(image).map(|c| c.step.clone());
+        match event {
+            convert::Event::Code(code) if !cancelling => {
+                self.show_converting(image, kind, ConvertStep::SaveCode(code), false);
+            }
+            // With no code to save, nothing waits for the user.
+            convert::Event::Ready if step == Some(ConvertStep::Preparing) && !cancelling => {
+                if let Some(conversion) = self.converts.get_mut(image) {
+                    conversion.go();
+                }
+                let working = ConvertStep::Working { done: 0, total: 0 };
+                self.show_converting(image, kind, working, false);
+            }
+            convert::Event::Progress { done, total } => {
+                // A code still waiting to be saved stays on screen.
+                if let Some(ConvertStep::Working {
+                    done: was,
+                    total: of,
+                }) = step
+                    && permille(was, of) == permille(done, total)
+                {
+                    return;
+                }
+                if matches!(step, Some(ConvertStep::Working { .. })) {
+                    let working = ConvertStep::Working { done, total };
+                    self.show_converting(image, kind, working, cancelling);
+                }
+            }
+            convert::Event::Done => {
+                if let Some(conversion) = self.converts.get_mut(image) {
+                    conversion.done = true;
+                }
+            }
+            convert::Event::Ended(exit) => self.conversion_ended(image, &exit),
+            convert::Event::Code(_) | convert::Event::Ready => {}
+        }
+    }
+
+    fn code_saved(&mut self, image: &Path) {
+        let Some(Converting {
+            kind,
+            step: ConvertStep::SaveCode(_),
+            ..
+        }) = self.convert_step(image)
+        else {
+            return;
+        };
+        let kind = *kind;
+        if let Some(conversion) = self.converts.get_mut(image) {
+            conversion.go();
+            // The code leaves the App's state here.
+            let working = ConvertStep::Working { done: 0, total: 0 };
+            self.show_converting(image, kind, working, false);
+        }
+    }
+
+    fn cancel_conversion(&mut self, image: &Path) {
+        let Some(conversion) = self.converts.get_mut(image) else {
+            return;
+        };
+        conversion.cancel();
+        let kind = conversion.request.kind();
+        let step = match self.convert_step(image).map(|c| &c.step) {
+            Some(step @ ConvertStep::Working { .. }) => step.clone(),
+            _ => ConvertStep::Preparing,
+        };
+        self.show_converting(image, kind, step, true);
+    }
+
+    fn conversion_ended(&mut self, image: &Path, exit: &Exit) {
+        let Some(conversion) = self.converts.remove(image) else {
+            return;
+        };
+        let kind = conversion.request.kind();
+        let worked = conversion.done || matches!(exit, Exit::Code { code: 0, .. });
+        tracing::info!(image = %image.display(), ?kind, worked, "conversion ended");
+        if !worked {
+            if conversion.cancelled {
+                self.activity.remove(image);
+            } else {
+                let line = jobs::cli_line(exit).unwrap_or_else(|| "stopped unexpectedly".into());
+                self.activity
+                    .insert(image.to_owned(), Activity::ConvertFailed { kind, line });
+            }
+            return;
+        }
+        self.activity.insert(
+            image.to_owned(),
+            Activity::Converted {
+                kind,
+                save_failed: false,
+            },
+        );
+        match conversion.request.clone() {
+            Request::Encrypt {
+                key: EncryptKey::New(path) | EncryptKey::Existing(path),
+                keep_key_file,
+                save_key,
+                ..
+            } => {
+                self.edit_record(image, |r| {
+                    r.encrypted = true;
+                    r.key_file = keep_key_file.then_some(path);
+                    r.use_saved_key = false;
+                });
+                if save_key {
+                    self.check_saved_key(image);
+                }
+            }
+            Request::Decrypt { .. } => self.edit_record(image, |r| {
+                r.encrypted = false;
+                r.key_file = None;
+                r.use_saved_key = false;
+            }),
+        }
+    }
+
+    /// The CLI saves a key after `done`, so whether it did is asked.
+    fn check_saved_key(&mut self, image: &Path) {
+        let cmd = match self.cli(&["unlock-info"], &[image]) {
+            Ok(cmd) => cmd,
+            Err(why) => {
+                tracing::warn!(%why, "can't check the saved key");
+                return self.key_checked(image, false);
+            }
+        };
+        let bound = self.cfg.limits.unlock_info;
+        let io = Io {
+            input: None,
+            capture: true,
+        };
+        let image = image.to_owned();
+        self.launch_child_io(OpKind::SavedCheck { image }, cmd, bound, io);
+    }
+
+    fn key_checked(&mut self, image: &Path, saved: bool) {
+        if saved {
+            self.edit_record(image, |r| r.use_saved_key = true);
+        } else if let Some(Activity::Converted { save_failed, .. }) = self.activity.get_mut(image) {
+            *save_failed = true;
+        }
     }
 
     // ---- the registry --------------------------------------------------------------------
@@ -1217,6 +1845,10 @@ impl State {
                 Some(Activity::Mounting | Activity::Ejecting)
             ) {
                 self.activity.remove(&s.image);
+                if let Some(note) = s.note {
+                    self.activity
+                        .insert(s.image.clone(), Activity::EjectFailed(note));
+                }
             }
             if s.open_after
                 && let Some(mountpoint) = self.live_mountpoint(&s.image)
@@ -1315,6 +1947,12 @@ fn job_target(
     mountpoint::resolve_for(kind, in_use, &job.image, location, default_folder)
 }
 
+/// `done` of `total` in thousandths, for publishing only visible progress.
+fn permille(done: u64, total: u64) -> u64 {
+    let whole = u128::from(total.max(1));
+    u64::try_from(u128::from(done.min(total)) * 1000 / whole).unwrap_or(1000)
+}
+
 fn unexpected(result: &OpResult) {
     tracing::error!(?result, "a worker answered with the wrong kind of result");
 }
@@ -1333,17 +1971,58 @@ mod tests {
     use std::sync::mpsc::Receiver;
 
     use super::*;
-    use crate::model::{EjectNote, RowState};
+    use crate::model::{Attention, Lock, Locked, RowState, Secret};
 
     const WAIT: Duration = Duration::from_secs(10);
 
     const FAKE: &str = r#"#!/bin/sh
 d='@DIR@'
-echo "$*" >> "$d/calls"
+all="$*"
+echo "$all" >> "$d/calls"
 cmd="$1"; shift
+while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done
 [ "$1" = "--" ] && shift
+case "$all" in
+*--recovery-code*) IFS= read -r code; echo "$code" >> "$d/stdin" ;;
+esac
 case "$cmd" in
 --version) exit 0 ;;
+unlock-info)
+  name=$(basename "$1" .chonk)
+  if [ -e "$d/info/$name" ]; then cat "$d/info/$name"; else
+    printf 'encrypted=no\nways=\nsaved_key=no\ncan_save=no\n'; fi
+  exit 0 ;;
+key)
+  name=$(basename "$1" .chonk)
+  case "$name" in
+  *nosave*) echo "chonkfs: no Hello here" >&2; exit 2 ;;
+  *wrongsave*) echo "chonkfs: that key doesn't open it" >&2; exit 21 ;;
+  esac
+  exit 0 ;;
+encrypt|decrypt)
+  name=$(basename "$1" .chonk)
+  mode=$(cat "$d/convert/$name" 2>/dev/null)
+  say() { printf '%s\n' "$1"; }
+  die() { echo "chonkfs: $name broke $mode" >&2; exit 2; }
+  [ "$mode" = die-early ] && die
+  if [ "$cmd" = encrypt ]; then say "recovery-code CODE-$name"; fi
+  [ "$mode" = die-code ] && die
+  say ready
+  [ "$mode" = die-ready ] && die
+  IFS= read -r line || { echo eof >> "$d/cancelled"; exit 2; }
+  [ "$line" = go ] || { echo "$line" >> "$d/cancelled"; exit 2; }
+  echo "$line" >> "$d/go"
+  say "progress 5 10"
+  case "$mode" in
+  die-progress) die ;;
+  slow)
+    while IFS= read -r line; do echo "$line" >> "$d/cancelled"; done
+    echo eof >> "$d/cancelled"; exit 2 ;;
+  held) while [ -e "$d/flags/$name" ]; do sleep 0.05; done ;;
+  esac
+  say done
+  [ "$mode" = die-after-done ] && exit 1
+  exit 0 ;;
 create) exit 0 ;;
 eject)
   if [ -e "$d/eject_fails" ]; then echo "chonkfs: it is busy" >&2; exit 1; fi
@@ -1353,6 +2032,9 @@ mount)
   if [ -n "$(ls "$d/running")" ]; then echo "overlap $name" >> "$d/calls"; fi
   touch "$d/running/$name"
   case "$name" in
+  *wrongkey*) echo "chonkfs: that key doesn't open it" >&2; rc=21 ;;
+  *cancel*) echo "chonkfs: the prompt was cancelled" >&2; rc=22 ;;
+  *lostkey*) echo "chonkfs: can't read the key file /k/gone: no such file" >&2; rc=23 ;;
   ok*|trial) rc=0 ;;
   refuse*) echo "chonkfs: refused $name" >&2; rc=2 ;;
   unsure*) echo "chonkfs: unsure $name" >&2; rc=3 ;;
@@ -1368,6 +2050,7 @@ exit 1
     fn test_limits() -> Limits {
         Limits {
             mount: Duration::from_secs(10),
+            unlock_info: Duration::from_secs(10),
             eject: Duration::from_secs(5),
             short: Duration::from_secs(5),
             poll: Duration::from_millis(100),
@@ -1378,6 +2061,8 @@ exit 1
     struct Harness {
         dir: tempfile::TempDir,
         home: PathBuf,
+        /// The window a prompt may belong to, as the host would set it.
+        window: PromptWindow,
         rx: Receiver<Arc<Snapshot>>,
         /// The newest snapshot taken off `rx`.
         seen: std::cell::RefCell<Option<Arc<Snapshot>>>,
@@ -1400,7 +2085,9 @@ exit 1
         fn prepare(script: &str) -> (tempfile::TempDir, PathBuf) {
             let dir = tempfile::tempdir().expect("tempdir");
             let d = dir.path();
-            for sub in ["home", "images", "running", "flags", "trial", "cli"] {
+            for sub in [
+                "home", "images", "running", "flags", "trial", "cli", "info", "convert",
+            ] {
                 fs::create_dir(d.join(sub)).expect("mkdir");
             }
             let cli = d.join("cli/chonkfs");
@@ -1446,6 +2133,79 @@ exit 1
             Self::start_on(dir, cli, limits, login, TargetKind::Folders, 0)
         }
 
+        /// The records `records` makes (from the harness dir) on file, the
+        /// answers of `infos` in place, then Mount at start, as the host.
+        /// With `window`, a prompt needs one in front, as on Windows, and
+        /// that one is there from the start.
+        fn at_start_with(
+            login: bool,
+            window: Option<Option<u64>>,
+            infos: &[(&str, bool)],
+            records: impl FnOnce(&Path) -> Vec<ImageRecord>,
+        ) -> Harness {
+            let (dir, cli) = Self::prepare(FAKE);
+            let home = dir.path().join("home");
+            for (name, saved) in infos {
+                write_info(dir.path(), name, true, *saved);
+            }
+            let mut images = Images::new();
+            for r in records(dir.path()) {
+                images.put(r).expect("put");
+            }
+            fs::create_dir_all(state::state_dir(&home)).expect("state dir");
+            images.save(&state::images_path(&home)).expect("save");
+            let h = Self::start_cfg(
+                dir,
+                cli,
+                test_limits(),
+                login,
+                TargetKind::Folders,
+                0,
+                window.is_some(),
+            );
+            h.window.set(window.flatten());
+            h.wait("first snapshot", |_| true);
+            h.ctl().send(Command::MountAtStart);
+            h
+        }
+
+        /// What `unlock-info` answers for `name` from now on.
+        fn info(&self, name: &str, encrypted: bool, saved_key: bool) {
+            write_info(self.dir.path(), name, encrypted, saved_key);
+        }
+
+        /// How the fake `encrypt` and `decrypt` of `name` behave.
+        fn convert_mode(&self, name: &str, mode: &str) {
+            fs::write(self.path(&format!("convert/{name}")), mode).expect("mode");
+        }
+
+        /// What the fake wrote to `file` (`stdin`, `go`, `cancelled`).
+        fn lines(&self, file: &str) -> Vec<String> {
+            fs::read_to_string(self.path(file))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn calls_of(&self, command: &str, name: &str) -> Vec<String> {
+            let file = format!("/{name}.chonk");
+            let start = format!("{command} ");
+            self.calls()
+                .into_iter()
+                .filter(|c| c.starts_with(&start) && c.ends_with(&file))
+                .collect()
+        }
+
+        /// The record of `name` as the file holds it now.
+        fn record(&self, name: &str) -> Option<ImageRecord> {
+            let text = fs::read_to_string(state::images_path(&self.home)).unwrap_or_default();
+            Images::decode(&text)
+                .images
+                .get(&image_path(self.dir.path(), name))
+                .cloned()
+        }
+
         /// As [`Self::start`], on `target`, with `in_use` as the letters the
         /// fake OS reports.
         fn start_on(
@@ -1456,8 +2216,21 @@ exit 1
             target: TargetKind,
             in_use: LettersInUse,
         ) -> Harness {
+            Self::start_cfg(dir, cli, limits, login, target, in_use, false)
+        }
+
+        fn start_cfg(
+            dir: tempfile::TempDir,
+            cli: PathBuf,
+            limits: Limits,
+            login: bool,
+            target: TargetKind,
+            in_use: LettersInUse,
+            needs_window: bool,
+        ) -> Harness {
             let home = dir.path().join("home");
             let (tx, rx) = mpsc::channel();
+            let prompt_window = PromptWindow::default();
             let cfg = Config {
                 cli,
                 home: home.clone(),
@@ -1470,6 +2243,8 @@ exit 1
                 urls: Urls::default(),
                 target,
                 letters: LettersSource::new(move || in_use),
+                prompt_needs_window: needs_window,
+                prompt_window: prompt_window.clone(),
             };
             let ctl = Controller::start(
                 cfg,
@@ -1480,6 +2255,7 @@ exit 1
             Harness {
                 dir,
                 home,
+                window: prompt_window,
                 rx,
                 seen: std::cell::RefCell::new(None),
                 ctl: Some(ctl),
@@ -1560,7 +2336,9 @@ exit 1
             while let Ok(s) = self.rx.try_recv() {
                 *self.seen.borrow_mut() = Some(s);
             }
-            match self.seen.borrow().clone() {
+            // Taken out first: `wait` borrows it again.
+            let seen = self.seen.borrow().clone();
+            match seen {
                 Some(s) => s,
                 None => self.wait("any", |_| true),
             }
@@ -1608,6 +2386,17 @@ exit 1
                 ctl.shutdown();
             }
         }
+    }
+
+    /// The `unlock-info` answer of `name`.
+    fn write_info(dir: &Path, name: &str, encrypted: bool, saved_key: bool) {
+        let yes = |b| if b { "yes" } else { "no" };
+        let text = format!(
+            "encrypted={}\nways=key-file,recovery-code\nsaved_key={}\ncan_save=yes\n",
+            yes(encrypted),
+            yes(saved_key)
+        );
+        fs::write(dir.join(format!("info/{name}")), text).expect("info");
     }
 
     /// The registry's spelling of image `name` under `dir` (as a record
@@ -2182,14 +2971,15 @@ exit 1
             urls: Urls::default(),
             target: TargetKind::Folders,
             letters: LettersSource::new(|| 0),
+            prompt_needs_window: false,
+            prompt_window: PromptWindow::default(),
         };
         let (tx, _rx) = mpsc::channel();
         // Not run: no thread, no worker, no child; only accept_mount is called.
         let mut state = State::new(cfg, Box::new(|_| {}), tx);
         let job = |open_after| MountJob {
-            image: dir.path().join("a.chonk"),
             open_after,
-            at_start: true,
+            ..MountJob::new(dir.path().join("a.chonk"), true)
         };
         state.ops.insert(
             7,
@@ -2301,6 +3091,573 @@ exit 1
         assert_eq!(mode, 0o700);
         assert!(s.rows.is_empty(), "the trial image is never remembered");
     }
+
+    // ---- encrypted volumes ---------------------------------------------------------------------
+
+    /// A record of `name` under `dir`, edited.
+    fn stored(
+        dir: &Path,
+        name: &str,
+        used: u64,
+        edit: impl FnOnce(&mut ImageRecord),
+    ) -> ImageRecord {
+        let mut r = ImageRecord::new(image_path(dir, name), used);
+        edit(&mut r);
+        r
+    }
+
+    fn locked<'a>(s: &'a Snapshot, name: &str) -> Option<&'a Locked> {
+        match row(s, name) {
+            Some(RowState::Locked(locked)) => Some(locked),
+            _ => None,
+        }
+    }
+
+    fn converting<'a>(s: &'a Snapshot, name: &str) -> Option<&'a Converting> {
+        match row(s, name) {
+            Some(RowState::Converting(converting)) => Some(converting),
+            _ => None,
+        }
+    }
+
+    fn unlock(h: &Harness, name: &str, way: Way, keep_key_file: bool, save_key: bool) {
+        h.ctl().send(Command::Unlock {
+            image: h.image(name),
+            open_after: false,
+            remember: None,
+            way,
+            keep_key_file,
+            save_key,
+        });
+    }
+
+    /// Waits until the fake mounted `name` for the `n`th time and its row is
+    /// over it.
+    fn wait_mounted(h: &Harness, name: &str, n: usize) {
+        h.wait_calls("the mount", |_| h.mounts_of(name) == n);
+        h.wait("the mount over", |s| not_mounted(s, name));
+    }
+
+    #[test]
+    fn an_encrypted_volume_without_a_way_in_is_locked_and_not_mounted() {
+        let h = Harness::new(test_limits());
+        h.info("enc-a", true, false);
+        h.mount("enc-a");
+        let s = h.wait("locked", |s| locked(s, "enc-a").is_some());
+        let first = locked(&s, "enc-a").expect("locked").clone();
+        assert_eq!(first.why, Lock::NeedsKey);
+        assert!(!first.at_start);
+        assert!(first.info.is_some_and(|i| i.encrypted && !i.saved_key));
+        let listed = s.rows.iter().find(|r| r.name == "enc-a").expect("row");
+        assert!(listed.encrypted);
+        assert_eq!(h.mounts_of("enc-a"), 0);
+        assert!(h.record("enc-a").is_some_and(|r| r.encrypted));
+        // Not blocked: another click asks again, with a new number.
+        h.mount("enc-a");
+        h.wait("asked again", |s| {
+            locked(s, "enc-a").is_some_and(|l| l.serial > first.serial)
+        });
+        assert_eq!(h.calls_of("unlock-info", "enc-a").len(), 2);
+    }
+
+    #[test]
+    fn a_key_goes_to_the_cli_and_only_what_was_ticked_is_remembered() {
+        let h = Harness::new(test_limits());
+        h.info("ok-k", true, false);
+        let (first, second) = (h.path("first.key"), h.path("second.key"));
+        unlock(&h, "ok-k", Way::KeyFile(first.clone()), true, false);
+        wait_mounted(&h, "ok-k", 1);
+        let image = image_path(h.dir.path(), "ok-k");
+        assert_eq!(
+            h.mount_calls()[0],
+            format!(
+                "mount --key-file {} -- {}",
+                first.display(),
+                image.display()
+            )
+        );
+        assert_eq!(
+            h.record("ok-k").and_then(|r| r.key_file),
+            Some(first.clone())
+        );
+
+        // Remembered: a plain click uses it.
+        h.mount("ok-k");
+        wait_mounted(&h, "ok-k", 2);
+        assert!(h.mount_calls()[1].contains("--key-file"));
+
+        // A code goes to standard input and nowhere else.
+        let code = Way::RecoveryCode(Secret::new("SECRET-CODE"));
+        unlock(&h, "ok-k", code, false, false);
+        wait_mounted(&h, "ok-k", 3);
+        assert_eq!(
+            h.mount_calls()[2],
+            format!("mount --recovery-code -- {}", image.display())
+        );
+        assert_eq!(h.lines("stdin"), ["SECRET-CODE"]);
+        assert!(!h.calls().join("\n").contains("SECRET"));
+        let file = fs::read_to_string(state::images_path(&h.home)).expect("images");
+        assert!(!file.contains("SECRET"), "{file}");
+        assert_eq!(h.record("ok-k").and_then(|r| r.key_file), Some(first));
+
+        // Another key file, box unticked: nothing is remembered any more.
+        unlock(&h, "ok-k", Way::KeyFile(second), false, false);
+        wait_mounted(&h, "ok-k", 4);
+        assert_eq!(h.record("ok-k").and_then(|r| r.key_file), None);
+        assert!(h.record("ok-k").is_some_and(|r| r.encrypted));
+    }
+
+    #[test]
+    fn a_wrong_missing_or_cancelled_key_locks_the_row_without_blocking_it() {
+        let h = Harness::new(test_limits());
+        for (name, why, line) in [
+            ("wrongkey", Lock::WrongKey, "that key doesn't open it"),
+            ("cancel", Lock::Cancelled, "the prompt was cancelled"),
+            (
+                "lostkey",
+                Lock::KeyFile,
+                "can't read the key file /k/gone: no such file",
+            ),
+        ] {
+            h.info(name, true, false);
+            for n in 1..3 {
+                unlock(&h, name, Way::KeyFile(h.path("a.key")), true, false);
+                h.wait_calls("the mount", |_| h.mounts_of(name) == n);
+                let s = h.wait("locked", |s| locked(s, name).is_some());
+                let shown = locked(&s, name).expect("locked");
+                assert_eq!((shown.why, shown.line.as_deref()), (why, Some(line)));
+            }
+            assert_eq!(h.record(name).and_then(|r| r.key_file), None);
+        }
+    }
+
+    #[test]
+    fn mount_at_start_lists_locked_volumes_and_prompts_last_and_once() {
+        let h = Harness::at_start_with(
+            true,
+            None,
+            &[
+                ("enc-none", false),
+                ("lostkey", false),
+                ("cancel-saved", true),
+            ],
+            |d| {
+                let on = |r: &mut ImageRecord| r.mount_at_start = true;
+                let locked = |r: &mut ImageRecord| {
+                    r.mount_at_start = true;
+                    r.encrypted = true;
+                };
+                vec![
+                    // The newest use: it would be first, but it prompts.
+                    stored(d, "cancel-saved", 9, |r| {
+                        locked(r);
+                        r.use_saved_key = true;
+                    }),
+                    stored(d, "enc-none", 8, locked),
+                    stored(d, "lostkey", 7, |r| {
+                        locked(r);
+                        r.key_file = Some("/k/gone".into());
+                    }),
+                    stored(d, "refuse-r", 1, on),
+                ]
+            },
+        );
+        let s = h.wait("all settled", |s| {
+            locked(s, "cancel-saved").is_some()
+                && locked(s, "enc-none").is_some()
+                && locked(s, "lostkey").is_some()
+                && h.mounts_of("refuse-r") == 2
+        });
+        for (name, why) in [
+            ("cancel-saved", Lock::Cancelled),
+            ("enc-none", Lock::NeedsKey),
+            ("lostkey", Lock::KeyFile),
+        ] {
+            let shown = locked(&s, name).expect("locked");
+            assert_eq!((shown.why, shown.at_start), (why, true), "{name}");
+        }
+        assert_eq!(
+            s.attention,
+            [Attention::StartFailures { count: 1 }],
+            "only the refused one needs a look"
+        );
+        // The prompt came after all the others, the retry included.
+        let order: Vec<String> = h
+            .mount_calls()
+            .iter()
+            .filter_map(|c| c.rsplit('/').next().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "lostkey.chonk",
+                "refuse-r.chonk",
+                "refuse-r.chonk",
+                "cancel-saved.chonk"
+            ]
+        );
+        assert!(h.mount_calls()[3].starts_with("mount --saved-key -- "));
+        // Nothing is tried again.
+        thread::sleep(test_limits().login_retry + Duration::from_millis(500));
+        assert_eq!(h.mounts_of("cancel-saved"), 1);
+        assert_eq!(h.mounts_of("lostkey"), 1);
+        assert_eq!(h.mounts_of("enc-none"), 0);
+        for name in ["cancel-saved", "enc-none", "lostkey"] {
+            assert_eq!(h.calls_of("unlock-info", name).len(), 1, "{name}");
+        }
+    }
+
+    #[test]
+    fn where_a_prompt_needs_a_window_only_the_users_click_on_one_prompts() {
+        // A window is in front already: Mount at start still doesn't prompt.
+        let h = Harness::at_start_with(true, Some(Some(7)), &[("ok-saved", true)], |d| {
+            vec![stored(d, "ok-saved", 1, |r| {
+                r.mount_at_start = true;
+                r.encrypted = true;
+                r.use_saved_key = true;
+            })]
+        });
+        let s = h.wait("locked", |s| locked(s, "ok-saved").is_some());
+        let at_start = locked(&s, "ok-saved").expect("locked").clone();
+        assert_eq!((at_start.why, at_start.at_start), (Lock::NeedsKey, true));
+        assert!(at_start.info.is_some_and(|i| i.saved_key));
+        assert_eq!(h.mounts_of("ok-saved"), 0);
+
+        // A click with no window in front (the menu): locked, to ask in one.
+        h.window.set(None);
+        h.mount("ok-saved");
+        h.wait("asked", |s| {
+            locked(s, "ok-saved").is_some_and(|l| l.serial > at_start.serial && !l.at_start)
+        });
+        assert_eq!(h.mounts_of("ok-saved"), 0);
+
+        h.window.set(Some(42));
+        h.mount("ok-saved");
+        wait_mounted(&h, "ok-saved", 1);
+        assert!(
+            h.mount_calls()[0].starts_with("mount --saved-key --prompt-window 42 -- "),
+            "{:?}",
+            h.mount_calls()
+        );
+    }
+
+    #[test]
+    fn a_mount_that_may_prompt_is_given_the_prompts_time_on_top() {
+        let mut limits = test_limits();
+        limits.mount = Duration::from_millis(300);
+        let h = Harness::new(limits);
+        h.info("hang-prompt", true, true);
+        h.flag("hang-prompt");
+        unlock(&h, "hang-prompt", Way::SavedKey, false, false);
+        h.wait_running("hang-prompt");
+        // Past the plain bound and the worker's grace: still waited for.
+        thread::sleep(limits.mount + WORKER_GRACE + Duration::from_millis(500));
+        assert_eq!(row(&h.latest(), "hang-prompt"), Some(&RowState::Mounting));
+        fs::remove_file(h.path("flags/hang-prompt")).expect("release");
+        wait_mounted(&h, "hang-prompt", 1);
+        assert!(h.record("hang-prompt").is_some_and(|r| r.use_saved_key));
+    }
+
+    #[test]
+    fn a_key_to_be_saved_is_saved_before_the_mount() {
+        let h = Harness::new(test_limits());
+        h.info("ok-s", true, false);
+        let key = h.path("a.key");
+        unlock(&h, "ok-s", Way::KeyFile(key.clone()), false, true);
+        wait_mounted(&h, "ok-s", 1);
+        let order: Vec<String> = h
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("key ") || c.starts_with("mount "))
+            .collect();
+        assert!(order[0].starts_with(&format!("key save --key-file {} -- ", key.display())));
+        assert!(order[1].starts_with("mount --key-file "));
+        assert!(h.record("ok-s").is_some_and(|r| r.use_saved_key));
+
+        // A key that doesn't open it ends there.
+        h.info("ok-wrongsave", true, false);
+        unlock(&h, "ok-wrongsave", Way::KeyFile(key.clone()), false, true);
+        let s = h.wait("locked", |s| locked(s, "ok-wrongsave").is_some());
+        assert_eq!(
+            locked(&s, "ok-wrongsave").map(|l| l.why),
+            Some(Lock::WrongKey)
+        );
+        assert_eq!(h.mounts_of("ok-wrongsave"), 0);
+
+        // Another failure to save only means no key was saved.
+        h.info("hang-nosave", true, false);
+        h.flag("hang-nosave");
+        unlock(&h, "hang-nosave", Way::KeyFile(key), false, true);
+        h.wait_running("hang-nosave");
+        let _live = register(
+            &h.home,
+            &image_path(h.dir.path(), "hang-nosave"),
+            "updated=1\n",
+        );
+        fs::remove_file(h.path("flags/hang-nosave")).expect("release");
+        h.wait("mounted with the note", |s| {
+            matches!(
+                row(s, "hang-nosave"),
+                Some(RowState::Mounted { eject: Some(EjectNote::KeyNotSaved(line)), .. })
+                    if line == "no Hello here"
+            )
+        });
+        assert!(h.record("hang-nosave").is_some_and(|r| !r.use_saved_key));
+    }
+
+    #[test]
+    fn a_volume_that_is_plain_now_waits_for_the_users_word() {
+        let (dir, cli) = Harness::prepare(FAKE);
+        let home = dir.path().join("home");
+        let mut images = Images::new();
+        fs::write(dir.path().join("images/ok-p.chonk"), b"").expect("image");
+        images
+            .put(stored(dir.path(), "ok-p", 1, |r| {
+                r.encrypted = true;
+                r.key_file = Some("/k/a.key".into());
+                r.use_saved_key = true;
+            }))
+            .expect("put");
+        fs::create_dir_all(state::state_dir(&home)).expect("state dir");
+        images.save(&state::images_path(&home)).expect("save");
+        let h = Harness::start(dir, cli, test_limits(), false);
+        h.mount("ok-p");
+        let s = h.wait("held", |s| locked(s, "ok-p").is_some());
+        assert_eq!(locked(&s, "ok-p").map(|l| l.why), Some(Lock::Downgraded));
+        assert_eq!(h.mounts_of("ok-p"), 0);
+        assert!(h.record("ok-p").is_some_and(|r| r.encrypted));
+
+        h.ctl().send(Command::MountUnencrypted {
+            image: h.path("images/ok-p.chonk"),
+            open_after: false,
+        });
+        wait_mounted(&h, "ok-p", 1);
+        assert!(h.mount_calls()[0].starts_with("mount -- "));
+        assert!(
+            h.record("ok-p")
+                .is_some_and(|r| !r.encrypted && r.key_file.is_none() && !r.use_saved_key)
+        );
+    }
+
+    // ---- conversions -----------------------------------------------------------------------------
+
+    /// Encrypt, with the image as a row gives it.
+    fn encrypt(h: &Harness, name: &str, save_key: bool) {
+        h.image(name);
+        h.ctl().send(Command::Encrypt {
+            image: image_path(h.dir.path(), name),
+            key: EncryptKey::New(h.path("new.key")),
+            recovery_code: true,
+            keep_key_file: true,
+            save_key,
+        });
+    }
+
+    /// Waits for the recovery code of `name`, then says it is saved.
+    fn confirm(h: &Harness, name: &str) {
+        let shows_code = |s: &Snapshot| {
+            matches!(
+                converting(s, name).map(|c| &c.step),
+                Some(ConvertStep::SaveCode(_))
+            )
+        };
+        let mut s = h.latest();
+        if !shows_code(&s) {
+            s = h.wait("the code", shows_code);
+        }
+        h.ctl().send(Command::ConfirmCodeSaved {
+            image: s
+                .rows
+                .iter()
+                .find(|r| r.name == name)
+                .expect("row")
+                .image
+                .clone(),
+        });
+    }
+
+    fn working_at_half(s: &Snapshot, name: &str) -> bool {
+        converting(s, name).map(|c| &c.step) == Some(&ConvertStep::Working { done: 5, total: 10 })
+    }
+
+    #[test]
+    fn a_conversion_child_that_dies_in_any_phase_leaves_a_failed_row_and_a_usable_volume() {
+        let h = Harness::new(test_limits());
+        for mode in ["die-early", "die-code", "die-ready", "die-progress"] {
+            h.convert_mode(mode, mode);
+            encrypt(&h, mode, false);
+            if mode == "die-progress" {
+                confirm(&h, mode);
+            }
+            let s = h.wait("failed", |s| {
+                matches!(row(s, mode), Some(RowState::ConvertFailed { .. }))
+            });
+            assert_eq!(
+                row(&s, mode),
+                Some(&RowState::ConvertFailed {
+                    kind: ConvertKind::Encrypt,
+                    line: format!("{mode} broke {mode}"),
+                })
+            );
+            assert!(h.record(mode).is_some_and(|r| !r.encrypted), "{mode}");
+            h.mount(mode);
+            h.wait_calls("the volume mounts", |_| h.mounts_of(mode) == 1);
+        }
+
+        // Once `done` came, the new volume is in place whatever follows.
+        h.convert_mode("die-after-done", "die-after-done");
+        encrypt(&h, "die-after-done", false);
+        confirm(&h, "die-after-done");
+        h.wait("converted", |s| {
+            matches!(row(s, "die-after-done"), Some(RowState::Converted { .. }))
+        });
+        assert!(h.record("die-after-done").is_some_and(|r| r.encrypted));
+    }
+
+    #[test]
+    fn go_is_sent_only_after_the_code_is_confirmed_and_the_volume_is_left_alone() {
+        let h = Harness::new(test_limits());
+        h.convert_mode("enc-held", "held");
+        h.flag("enc-held");
+        encrypt(&h, "enc-held", false);
+        let s = h.wait("the code", |s| {
+            converting(s, "enc-held").map(|c| &c.step)
+                == Some(&ConvertStep::SaveCode(Secret::new("CODE-enc-held")))
+        });
+        assert!(!format!("{s:?}").contains("CODE-"));
+        thread::sleep(Duration::from_millis(400));
+        assert!(h.lines("go").is_empty(), "nothing before the confirmation");
+
+        confirm(&h, "enc-held");
+        let s = h.wait("half way", |s| working_at_half(s, "enc-held"));
+        assert_eq!(h.lines("go"), ["go"]);
+        assert!(!format!("{s:?}").contains("CODE-"));
+
+        h.mount("enc-held");
+        h.ctl().send(Command::Forget {
+            image: image_path(h.dir.path(), "enc-held"),
+        });
+        encrypt(&h, "enc-held", false);
+        thread::sleep(Duration::from_millis(500));
+        assert!(working_at_half(&h.latest(), "enc-held"));
+        assert_eq!(h.mounts_of("enc-held"), 0);
+        assert_eq!(h.calls_of("unlock-info", "enc-held").len(), 0);
+        assert_eq!(h.calls_of("encrypt", "enc-held").len(), 1);
+        assert!(h.record("enc-held").is_some(), "not forgotten");
+
+        fs::remove_file(h.path("flags/enc-held")).expect("release");
+        h.wait("converted", |s| {
+            row(s, "enc-held")
+                == Some(&RowState::Converted {
+                    kind: ConvertKind::Encrypt,
+                    save_failed: false,
+                })
+        });
+        let record = h.record("enc-held").expect("record");
+        assert!(record.encrypted && !record.use_saved_key);
+        assert_eq!(record.key_file, Some(h.path("new.key")));
+        let file = fs::read_to_string(state::images_path(&h.home)).expect("images");
+        assert!(!file.contains("CODE-"), "{file}");
+    }
+
+    #[test]
+    fn cancel_and_quit_close_the_input_of_a_conversion() {
+        let h = Harness::new(test_limits());
+        // Before the go.
+        encrypt(&h, "enc-early", false);
+        h.wait("the code", |s| converting(s, "enc-early").is_some());
+        h.ctl().send(Command::CancelConvert {
+            image: image_path(h.dir.path(), "enc-early"),
+        });
+        h.wait("gone", |s| not_mounted(s, "enc-early"));
+        assert_eq!(h.lines("cancelled"), ["stop"]);
+        assert!(h.lines("go").is_empty());
+
+        // While copying.
+        fs::remove_file(h.path("cancelled")).expect("reset");
+        h.convert_mode("enc-slow", "slow");
+        encrypt(&h, "enc-slow", false);
+        confirm(&h, "enc-slow");
+        h.wait("half way", |s| working_at_half(s, "enc-slow"));
+        h.ctl().send(Command::CancelConvert {
+            image: image_path(h.dir.path(), "enc-slow"),
+        });
+        h.wait("gone", |s| not_mounted(s, "enc-slow"));
+        assert_eq!(h.lines("cancelled"), ["stop", "eof"]);
+
+        // Quitting the App.
+        fs::remove_file(h.path("cancelled")).expect("reset");
+        h.convert_mode("enc-quit", "slow");
+        encrypt(&h, "enc-quit", false);
+        confirm(&h, "enc-quit");
+        h.wait("half way", |s| working_at_half(s, "enc-quit"));
+        assert!(h.ctl().shutdown());
+        h.wait_calls("the cancel", |_| h.lines("cancelled") == ["stop", "eof"]);
+        assert!(h.record("enc-quit").is_some_and(|r| !r.encrypted));
+    }
+
+    #[test]
+    fn decrypting_sends_the_code_on_stdin_and_forgets_the_keys() {
+        let h = Harness::new(test_limits());
+        h.info("ok-d", true, true);
+        unlock(&h, "ok-d", Way::KeyFile(h.path("a.key")), true, true);
+        wait_mounted(&h, "ok-d", 1);
+        h.ctl().send(Command::Decrypt {
+            image: image_path(h.dir.path(), "ok-d"),
+            way: Way::RecoveryCode(Secret::new("SECRET-CODE")),
+        });
+        h.wait("decrypted", |s| {
+            row(s, "ok-d")
+                == Some(&RowState::Converted {
+                    kind: ConvertKind::Decrypt,
+                    save_failed: false,
+                })
+        });
+        assert_eq!(h.lines("stdin"), ["SECRET-CODE"]);
+        assert_eq!(h.lines("go"), ["go"], "no code to save: it starts at once");
+        assert!(!h.calls().join("\n").contains("SECRET"));
+        assert!(
+            h.record("ok-d")
+                .is_some_and(|r| !r.encrypted && r.key_file.is_none() && !r.use_saved_key)
+        );
+    }
+
+    #[test]
+    fn whether_a_key_was_saved_is_asked_after_an_encryption() {
+        let h = Harness::new(test_limits());
+        for (name, saved) in [("enc-kept", true), ("enc-not", false)] {
+            h.info(name, true, saved);
+            encrypt(&h, name, true);
+            confirm(&h, name);
+            let want = RowState::Converted {
+                kind: ConvertKind::Encrypt,
+                save_failed: !saved,
+            };
+            h.wait_calls("asked", |_| h.calls_of("unlock-info", name).len() == 1);
+            h.wait("known", |s| row(s, name) == Some(&want));
+            h.wait_calls("recorded", |_| {
+                h.record(name).is_some_and(|r| r.use_saved_key == saved)
+            });
+            assert!(h.calls_of("encrypt", name)[0].contains("--save-key"));
+        }
+    }
+
+    #[test]
+    fn a_mounted_volume_is_not_converted() {
+        let h = Harness::new(test_limits());
+        let image = entry::normalize(&h.image("ok-up")).expect("normalize");
+        let _live = register(&h.home, &image, "updated=1\n");
+        h.wait("mounted", |s| {
+            matches!(row(s, "ok-up"), Some(RowState::Mounted { .. }))
+        });
+        encrypt(&h, "ok-up", false);
+        thread::sleep(Duration::from_millis(400));
+        assert!(h.calls_of("encrypt", "ok-up").is_empty());
+        assert!(matches!(
+            row(&h.latest(), "ok-up"),
+            Some(RowState::Mounted { .. })
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -2308,11 +3665,7 @@ mod portable_tests {
     use super::*;
 
     fn job(at_start: bool) -> MountJob {
-        MountJob {
-            image: "/i/Photos.chonk".into(),
-            open_after: false,
-            at_start,
-        }
+        MountJob::new("/i/Photos.chonk".into(), at_start)
     }
 
     /// Bit set of the letters named in `letters`.

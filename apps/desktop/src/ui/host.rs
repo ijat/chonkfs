@@ -50,7 +50,7 @@ use super::theme::{MATERIAL, THEME};
 use super::window::{self, Routing, Trigger};
 use super::{AppEvent, Choice, FolderPurpose, fonts, images, settings};
 use crate::config::{Launch, Paths};
-use crate::controller::{self, Command, Config, Controller, LettersSource, Limits};
+use crate::controller::{self, Command, Config, Controller, LettersSource, Limits, PromptWindow};
 use crate::glyph::{self, GlyphForm, Ink};
 use crate::lifecycle;
 use crate::login;
@@ -123,8 +123,9 @@ pub fn prepare() -> Result<Prepared, HostError> {
 pub fn run(prepared: Prepared, launch: &Launch) -> Result<(), HostError> {
     let Prepared { event_loop } = prepared;
     let proxy = event_loop.create_proxy();
+    let prompt_window = PromptWindow::default();
     let controller = Controller::start(
-        controller_config(launch)?,
+        controller_config(launch, prompt_window.clone())?,
         Box::new(move |snapshot| {
             let _ = proxy.send_event(AppEvent::Snapshot(snapshot));
         }),
@@ -140,6 +141,7 @@ pub fn run(prepared: Prepared, launch: &Launch) -> Result<(), HostError> {
         TargetKind::DriveLetters => PathBuf::new(),
     };
     let mut app = App {
+        prompt_window,
         profile,
         running: None,
         login: launch.login,
@@ -184,7 +186,7 @@ fn empty_snapshot() -> Snapshot {
 /// The controller's configuration for this process: the CLI beside the App's
 /// own executable (D35), the user's home, the running bundle and the system's
 /// temp folder for the setup trial.
-fn controller_config(launch: &Launch) -> Result<Config, HostError> {
+fn controller_config(launch: &Launch, prompt_window: PromptWindow) -> Result<Config, HostError> {
     let home = std::env::var_os(platform::ROOT_VAR);
     // Checked the same way as the App's own paths (main already did).
     Paths::from_home(home.clone()).map_err(|e| HostError::Setup(e.to_string()))?;
@@ -208,6 +210,8 @@ fn controller_config(launch: &Launch) -> Result<Config, HostError> {
         urls: platform::PROFILE.urls,
         target: platform::PROFILE.target,
         letters: LettersSource::new(platform::drive_letters_in_use),
+        prompt_needs_window: platform::PROFILE.prompt_needs_window,
+        prompt_window,
     })
 }
 
@@ -231,6 +235,8 @@ struct App {
     /// What differs between the operating systems: read once, handed to the
     /// views and to the pieces that follow its rules (plan M3 D9).
     profile: &'static OsProfile,
+    /// The main window while it has the focus, for a prompt of the CLI's.
+    prompt_window: PromptWindow,
     running: Option<Running>,
     /// Started by the login item: the controller's Mount at start retries
     /// once (its [`Config::login`]); the main window never opens by itself
@@ -391,6 +397,7 @@ impl App {
         if let Some(main) = self.running.as_mut().and_then(|r| r.main.as_mut()) {
             main.hide();
         }
+        self.prompt_window.set(None);
         platform::set_regular(false);
     }
 
@@ -480,6 +487,12 @@ impl App {
                 // Closing never quits.
                 self.close_window();
                 return;
+            }
+            WindowEvent::Focused(focused) => {
+                let window = focused
+                    .then(|| platform::services::prompt_window_of(&main.window))
+                    .flatten();
+                self.prompt_window.set(window);
             }
             WindowEvent::ModifiersChanged(m) => main.mods = m.state(),
             WindowEvent::KeyboardInput { event: key, .. } if key.state == ElementState::Pressed => {

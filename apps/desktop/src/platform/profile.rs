@@ -107,6 +107,11 @@ pub struct OsProfile {
     pub target: TargetKind,
     /// Which program may own the Start at login item (M4 D3).
     pub login_rule: Rule,
+    /// A prompt for a saved key shows only over a window of the App that is in
+    /// front: Windows Hello opens a prompt of a background or hidden parent
+    /// behind everything, with no sign of it. Where false the prompt is the
+    /// system's own and also comes at start.
+    pub prompt_needs_window: bool,
     /// The words.
     pub words: Words,
     /// The pages the App opens.
@@ -126,6 +131,7 @@ pub const MACOS: OsProfile = OsProfile {
     shortcut: ShortcutModifier::Super,
     target: TargetKind::Folders,
     login_rule: Rule::MacBundle,
+    prompt_needs_window: false,
     words: Words {
         file_manager: "Finder",
         item_place: "the menu bar",
@@ -159,6 +165,7 @@ pub const WINDOWS: OsProfile = OsProfile {
     shortcut: ShortcutModifier::Control,
     target: TargetKind::DriveLetters,
     login_rule: Rule::WindowsProgram,
+    prompt_needs_window: true,
     words: Words {
         file_manager: "File Explorer",
         item_place: "the notification area",

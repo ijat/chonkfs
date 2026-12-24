@@ -6,13 +6,14 @@
 //! bound, and a child still running then is handed back as abandoned, for the
 //! controller to reap with `try_wait` whenever it ends. Its pipes are drained
 //! on their own threads, so a child that writes a lot never blocks on a full
-//! pipe and nobody blocks reading one.
+//! pipe and nobody blocks reading one. Stdin is null, except for the one
+//! child that is given a recovery code ([`Io::input`]).
 //!
 //! [`run`] itself blocks for up to its bound: it runs on a worker thread,
 //! never on the controller's.
 
 use std::ffi::OsStr;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -21,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use chonkfs_registry::PREFLIGHT_TIMEOUT_VAR;
 
+use crate::model::Secret;
 use crate::platform;
 
 /// How often a running child is asked whether it has ended.
@@ -34,6 +36,9 @@ const READER_GRACE: Duration = Duration::from_millis(500);
 const MAX_LINE_CHARS: usize = 512;
 /// The most bytes of one line buffered before the rest of it is dropped.
 const MAX_LINE_BYTES: usize = 4 * MAX_LINE_CHARS;
+/// The most bytes of a child's stdout that are kept when it is captured: an
+/// `unlock-info` answer is a few short lines.
+const MAX_CAPTURE: usize = 64 * 1024;
 
 /// What a child said on stderr: its first and last non-empty lines.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -78,6 +83,16 @@ impl Exit {
     }
 }
 
+/// What a child gets and gives besides its arguments.
+#[derive(Debug, Default)]
+pub(crate) struct Io {
+    /// Written to its stdin as one line, which is then closed. Without it
+    /// stdin is null.
+    pub input: Option<Secret>,
+    /// Keep its stdout, bounded.
+    pub capture: bool,
+}
+
 /// What [`run`] found, and the child when it was abandoned.
 #[derive(Debug)]
 pub(crate) struct Ran {
@@ -86,10 +101,13 @@ pub(crate) struct Ran {
     /// The child, still running, when the bound passed (or it couldn't be
     /// watched): whoever gets this must reap it with `try_wait`.
     pub abandoned: Option<Child>,
+    /// Its stdout when it was to be captured and it ended, else empty.
+    pub output: String,
 }
 
 /// A `chonkfs` child: `args`, then `--` and `paths` (D32: a path that starts
-/// with `-` is never taken for an option), with the CLI's own preflight
+/// with `-` is never taken for an option; a path given as an option's value is
+/// among `args`, and the caller sees that it is absolute), with the CLI's own preflight
 /// deadline (D33: the variable removed), the root variable (`HOME`;
 /// `LOCALAPPDATA` on Windows) set, no console window where there would be
 /// one, stdin null and both outputs piped.
@@ -97,10 +115,10 @@ pub(crate) struct Ran {
 /// # Errors
 /// When a path isn't absolute: the App passes absolute paths only (a relative
 /// one would resolve against `/` under LaunchServices).
-pub(crate) fn cli(
+pub(crate) fn cli<A: AsRef<OsStr>>(
     program: &Path,
     home: &Path,
-    args: &[&str],
+    args: &[A],
     paths: &[&Path],
 ) -> Result<Command, String> {
     if let Some(p) = paths.iter().find(|p| !p.is_absolute()) {
@@ -140,46 +158,62 @@ fn base(program: &Path, home: &Path) -> Command {
     cmd
 }
 
+/// [`run_io`] with nothing to give and nothing to keep.
+pub(crate) fn run(cmd: Command, bound: Duration) -> Ran {
+    run_io(cmd, bound, Io::default())
+}
+
 /// Starts `cmd` and polls it until it ends or `bound` passes. Blocks the
-/// calling (worker) thread for at most `bound` plus [`READER_GRACE`].
-pub(crate) fn run(mut cmd: Command, bound: Duration) -> Ran {
+/// calling (worker) thread for at most `bound` plus [`READER_GRACE`] for each
+/// pipe.
+pub(crate) fn run_io(mut cmd: Command, bound: Duration, io: Io) -> Ran {
     let started = Instant::now();
+    if io.input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
             return Ran {
                 exit: Exit::SpawnFailed(e.to_string()),
                 abandoned: None,
+                output: String::new(),
             };
         }
     };
-    if let Some(out) = child.stdout.take() {
-        drain(out, None);
+    if let (Some(secret), Some(mut pipe)) = (io.input, child.stdin.take()) {
+        // A code is far shorter than a pipe's buffer, so this never blocks; a
+        // child that ended already is judged by its exit, not by EPIPE here.
+        if let Err(e) = writeln!(pipe, "{}", secret.expose()) {
+            tracing::debug!(error = %e, "a child didn't take its input");
+        }
     }
-    let said = Arc::new(Mutex::new(Said::default()));
-    let (eof_tx, eof_rx) = mpsc::channel::<()>();
-    if let Some(err) = child.stderr.take() {
-        drain(err, Some((Arc::clone(&said), eof_tx)));
-    }
+    let captured = match child.stdout.take() {
+        Some(out) if io.capture => Some(capture(out)),
+        Some(out) => {
+            drain(out, None);
+            None
+        }
+        None => None,
+    };
+    let said = Stderr::watch(child.stderr.take());
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                // Disconnected (end of file) or the grace ran out: either way
-                // what was read so far is what it said.
-                let _ = eof_rx.recv_timeout(READER_GRACE);
-                let said = match said.lock() {
-                    Ok(said) => said.clone(),
-                    Err(poisoned) => poisoned.into_inner().clone(),
-                };
+                let output = captured
+                    .and_then(|rx| rx.recv_timeout(READER_GRACE).ok())
+                    .unwrap_or_default();
                 return Ran {
-                    exit: exit_of(status, said),
+                    exit: exit_of(status, said.finish()),
                     abandoned: None,
+                    output,
                 };
             }
             Ok(None) if started.elapsed() >= bound => {
                 return Ran {
                     exit: Exit::NoAnswer,
                     abandoned: Some(child),
+                    output: String::new(),
                 };
             }
             Ok(None) => thread::sleep(POLL_EVERY),
@@ -188,13 +222,44 @@ pub(crate) fn run(mut cmd: Command, bound: Duration) -> Ran {
                 return Ran {
                     exit: Exit::NoAnswer,
                     abandoned: Some(child),
+                    output: String::new(),
                 };
             }
         }
     }
 }
 
-fn exit_of(status: ExitStatus, said: Said) -> Exit {
+/// A child's stderr being read on its own thread.
+pub(crate) struct Stderr {
+    said: Arc<Mutex<Said>>,
+    eof: mpsc::Receiver<()>,
+}
+
+impl Stderr {
+    /// Starts reading `pipe`, if there is one.
+    pub(crate) fn watch<R: Read + Send + 'static>(pipe: Option<R>) -> Self {
+        let said = Arc::new(Mutex::new(Said::default()));
+        let (eof_tx, eof) = mpsc::channel::<()>();
+        if let Some(pipe) = pipe {
+            drain(pipe, Some((Arc::clone(&said), eof_tx)));
+        }
+        Self { said, eof }
+    }
+
+    /// What the child, which has ended, said: waits for the end of the pipe
+    /// for at most [`READER_GRACE`].
+    pub(crate) fn finish(self) -> Said {
+        // Disconnected (end of file) or the grace ran out: either way what was
+        // read so far is what it said.
+        let _ = self.eof.recv_timeout(READER_GRACE);
+        match self.said.lock() {
+            Ok(said) => said.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+}
+
+pub(crate) fn exit_of(status: ExitStatus, said: Said) -> Exit {
     match (status.code(), platform::exit_signal(&status)) {
         (Some(code), _) => Exit::Code { code, said },
         (None, Some(signal)) => Exit::Signal { signal, said },
@@ -233,8 +298,43 @@ fn drain<R: Read + Send + 'static>(pipe: R, sink: Option<(Arc<Mutex<Said>>, mpsc
     }
 }
 
-fn read_lines<R: Read>(mut pipe: R, sink: Option<(Arc<Mutex<Said>>, mpsc::Sender<()>)>) {
+/// Reads `pipe` to its end on its own thread and sends what it said, at most
+/// [`MAX_CAPTURE`] bytes of it (the rest is read and dropped).
+fn capture<R: Read + Send + 'static>(mut pipe: R) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    let spawned = thread::Builder::new()
+        .name("chonkfs-app-pipe".into())
+        .spawn(move || {
+            let mut kept = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let room = MAX_CAPTURE - kept.len();
+                        kept.extend_from_slice(&buf[..n.min(room)]);
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&kept).into_owned());
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "can't start a pipe reader");
+    }
+    rx
+}
+
+fn read_lines<R: Read>(pipe: R, sink: Option<(Arc<Mutex<Said>>, mpsc::Sender<()>)>) {
     let said = sink.as_ref().map(|(said, _)| said);
+    each_line(pipe, |line| note(said, line));
+}
+
+/// Reads `pipe` to its end, handing over every line without its break; of a
+/// line longer than [`MAX_LINE_BYTES`] only that much. A last line without a
+/// break counts.
+pub(crate) fn each_line<R: Read>(mut pipe: R, mut take: impl FnMut(&[u8])) {
     let mut buf = [0u8; 4096];
     let mut line = Vec::new();
     loop {
@@ -243,7 +343,7 @@ fn read_lines<R: Read>(mut pipe: R, sink: Option<(Arc<Mutex<Said>>, mpsc::Sender
             Ok(n) => {
                 for &b in &buf[..n] {
                     if b == b'\n' {
-                        note(said, &line);
+                        take(&line);
                         line.clear();
                     } else if line.len() < MAX_LINE_BYTES {
                         line.push(b);
@@ -254,7 +354,7 @@ fn read_lines<R: Read>(mut pipe: R, sink: Option<(Arc<Mutex<Said>>, mpsc::Sender
             Err(_) => break,
         }
     }
-    note(said, &line);
+    take(&line);
 }
 
 fn note(said: Option<&Arc<Mutex<Said>>>, line: &[u8]) {
@@ -316,6 +416,50 @@ mod tests {
         );
         assert!(envs.contains(&("HOME".into(), Some("/h".into()))));
         assert_eq!(envs.len(), 2, "nothing else is set or removed");
+    }
+
+    // only-on: macos, linux: it starts `/bin/sh`
+    #[cfg(unix)]
+    #[test]
+    fn stdin_is_null_unless_an_input_is_given_and_then_holds_one_line() {
+        // `cat` ends at once on a null stdin.
+        let ran = run_io(
+            sh("cat; echo end"),
+            Duration::from_secs(10),
+            Io {
+                input: None,
+                capture: true,
+            },
+        );
+        assert_eq!(ran.output, "end\n");
+
+        let ran = run_io(
+            sh("cat; echo end"),
+            Duration::from_secs(10),
+            Io {
+                input: Some(Secret::new("AAAA-BBBB")),
+                capture: true,
+            },
+        );
+        assert_eq!(ran.output, "AAAA-BBBB\nend\n");
+    }
+
+    // only-on: macos, linux: it starts `/bin/sh`
+    #[cfg(unix)]
+    #[test]
+    fn a_captured_stdout_is_bounded_and_uncaptured_stdout_is_dropped() {
+        let loud = "dd if=/dev/zero bs=1024 count=200 2>/dev/null | tr '\\0' x";
+        let ran = run_io(
+            sh(loud),
+            Duration::from_secs(10),
+            Io {
+                input: None,
+                capture: true,
+            },
+        );
+        assert_eq!(ran.output.len(), MAX_CAPTURE);
+        assert!(matches!(ran.exit, Exit::Code { code: 0, .. }));
+        assert_eq!(run(sh(loud), Duration::from_secs(10)).output, "");
     }
 
     #[test]

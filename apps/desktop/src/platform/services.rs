@@ -18,6 +18,7 @@ use lune_ui::services::{
 };
 pub use lune_ui::services::{Instance, ServiceError};
 use winit::event_loop::EventLoopProxy;
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
 use crate::config::LOGIN_ARG;
@@ -32,6 +33,16 @@ pub const INSTANCE_ID: &str = "dev.izzat.chonkfs.app";
 
 /// The filename extension of a chonkfs image: the image panel's filter.
 const IMAGE_EXTENSION: &str = "chonk";
+
+/// The native handle of `window` that a prompt for a saved key can belong to:
+/// its `HWND` on Windows, nothing where a prompt needs no window.
+#[must_use]
+pub fn prompt_window_of(window: &Window) -> Option<u64> {
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get().cast_unsigned() as u64),
+        _ => None,
+    }
+}
 
 /// What a service event is as an App event. A document open that names no file
 /// is nothing to open.

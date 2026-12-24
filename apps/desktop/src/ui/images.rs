@@ -244,8 +244,13 @@ pub fn actions(state: &RowState, known: bool) -> (Vec<Button>, Vec<MenuAction>) 
     };
     match state {
         RowState::Mounted { .. } => (vec![b(Btn::Open, true), b(Btn::Eject, true)], Vec::new()),
-        RowState::NotMounted { .. } => (vec![b(Btn::Mount, true)], more(known)),
-        RowState::Waiting | RowState::Mounting => (vec![b(Btn::Mount, false)], Vec::new()),
+        RowState::NotMounted { .. }
+        | RowState::Locked(_)
+        | RowState::Converted { .. }
+        | RowState::ConvertFailed { .. } => (vec![b(Btn::Mount, true)], more(known)),
+        RowState::Waiting | RowState::Mounting | RowState::Converting(_) => {
+            (vec![b(Btn::Mount, false)], Vec::new())
+        }
         RowState::Ejecting => (vec![b(Btn::Open, false), b(Btn::Eject, false)], Vec::new()),
         RowState::Failed { .. } | RowState::Unconfirmed { .. } => (
             vec![b(Btn::Mount, true), b(Btn::CheckSetup, true)],
@@ -287,10 +292,16 @@ fn location_words(
 fn progress_of(state: &RowState) -> Progress {
     match state {
         RowState::Mounted { .. } => Progress::Mounted,
-        RowState::NotMounted { .. } => Progress::Idle,
-        RowState::Waiting | RowState::Mounting | RowState::Ejecting => Progress::Busy,
-        RowState::Failed { line, .. } => Progress::Failed(line.clone()),
-        RowState::Unconfirmed { .. } | RowState::NoAnswer { .. } => Progress::Ended,
+        RowState::NotMounted { .. } | RowState::Converted { .. } => Progress::Idle,
+        RowState::Waiting | RowState::Mounting | RowState::Ejecting | RowState::Converting(_) => {
+            Progress::Busy
+        }
+        RowState::Failed { line, .. } | RowState::ConvertFailed { line, .. } => {
+            Progress::Failed(line.clone())
+        }
+        RowState::Unconfirmed { .. } | RowState::NoAnswer { .. } | RowState::Locked(_) => {
+            Progress::Ended
+        }
     }
 }
 

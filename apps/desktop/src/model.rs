@@ -10,11 +10,13 @@
 //! rest, none for an image never seen mounted.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use chonkfs_registry::entry::Entry;
 use chonkfs_registry::names;
 use chonkfs_registry::status::{self, Squeeze, Status};
+pub use chonkfs_registry::unlock::{UnlockInfo, WayKind};
 
 use crate::login;
 use crate::mountpoint::{LettersInUse, TargetKind, default_target};
@@ -33,6 +35,128 @@ pub struct Live {
     /// Its status file; `None` before the daemon first writes it, or when it
     /// can't be read.
     pub status: Option<Status>,
+}
+
+/// A recovery code. It exists to be handed to the CLI's standard input or
+/// shown once on screen; `Debug` never prints it, so it can't reach a log.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    /// Wraps a code.
+    #[must_use]
+    pub fn new(code: impl Into<String>) -> Self {
+        Self(code.into())
+    }
+
+    /// The code itself, for the CLI's stdin and the page that shows it.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+/// The way into an encrypted volume that the user chose (D16): a key file goes
+/// to the CLI by its path, a recovery code on its standard input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Way {
+    /// This key file.
+    KeyFile(PathBuf),
+    /// This recovery code.
+    RecoveryCode(Secret),
+    /// The key saved on this computer, which asks first (D12).
+    SavedKey,
+}
+
+/// The key file a volume is encrypted with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncryptKey {
+    /// Make one at this path, which must not exist.
+    New(PathBuf),
+    /// Use one chonkfs made before (also after a conversion that failed: the
+    /// file it made stays).
+    Existing(PathBuf),
+}
+
+/// Why an encrypted volume isn't mounted (the CLI's exit codes 20 to 24, and
+/// the App's own two).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lock {
+    /// It needs a way in and nothing is remembered.
+    NeedsKey,
+    /// The key or code given doesn't open it.
+    WrongKey,
+    /// The prompt for the saved key was cancelled or timed out.
+    Cancelled,
+    /// The key file is missing or unreadable.
+    KeyFile,
+    /// The saved key can't be used.
+    SavedKey,
+    /// It was encrypted before and isn't now: nothing mounts until the user
+    /// says so (D4).
+    Downgraded,
+}
+
+/// A volume that isn't mounted because it is locked: what the unlock sheet
+/// needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Locked {
+    /// Why.
+    pub why: Lock,
+    /// The CLI's line, when it said one.
+    pub line: Option<String>,
+    /// What `unlock-info` said; `None` when the App never got that far.
+    pub info: Option<UnlockInfo>,
+    /// The attempt wanted the volume opened once mounted.
+    pub open_after: bool,
+    /// It was a Mount at start: listed, with no dialog.
+    pub at_start: bool,
+    /// Differs for every locked outcome, so a surface opens its sheet once.
+    pub serial: u64,
+}
+
+/// Which way a conversion goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConvertKind {
+    /// Plain volume to encrypted.
+    Encrypt,
+    /// Encrypted volume to plain.
+    Decrypt,
+}
+
+/// Where a running conversion is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConvertStep {
+    /// Making keys; nothing to show.
+    Preparing,
+    /// The recovery code is shown; nothing starts before the user says it is
+    /// saved.
+    SaveCode(Secret),
+    /// Copying, then checking: `done` of `total` (0 of 0 until the first
+    /// figures).
+    Working {
+        /// Done so far.
+        done: u64,
+        /// The whole.
+        total: u64,
+    },
+}
+
+/// A running conversion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Converting {
+    /// Which way.
+    pub kind: ConvertKind,
+    /// Where it is.
+    pub step: ConvertStep,
+    /// Cancel was asked and the CLI hasn't ended yet.
+    pub cancelling: bool,
 }
 
 /// What the controller is doing with an image that isn't simply mounted or
@@ -68,6 +192,24 @@ pub enum Activity {
     /// mounted row until the next eject; an image that is no longer mounted
     /// ignores it.
     EjectFailed(EjectNote),
+    /// Not mounted: it needs a way in, or the user's word (D4).
+    Locked(Locked),
+    /// Being encrypted or decrypted.
+    Converting(Converting),
+    /// The last conversion worked.
+    Converted {
+        /// Which way it went.
+        kind: ConvertKind,
+        /// Saving a key on this computer was asked for and didn't happen.
+        save_failed: bool,
+    },
+    /// The last conversion didn't work; the volume is as it was.
+    ConvertFailed {
+        /// Which way it went.
+        kind: ConvertKind,
+        /// The CLI's line.
+        line: String,
+    },
 }
 
 /// Why an eject left the volume mounted.
@@ -79,6 +221,9 @@ pub enum EjectNote {
     Failed(String),
     /// The CLI didn't answer in time and was abandoned.
     NoAnswer,
+    /// Not an eject: the volume mounted, but saving its key on this computer
+    /// failed; the CLI's line.
+    KeyNotSaved(String),
 }
 
 /// Whether the setup check has run and what it found (D9).
@@ -195,6 +340,24 @@ pub enum RowState {
         /// It was a Mount at start.
         at_start: bool,
     },
+    /// Locked: it needs a way in, or the user's word.
+    Locked(Locked),
+    /// Being encrypted or decrypted.
+    Converting(Converting),
+    /// The last conversion worked.
+    Converted {
+        /// Which way it went.
+        kind: ConvertKind,
+        /// Saving a key on this computer was asked for and didn't happen.
+        save_failed: bool,
+    },
+    /// The last conversion didn't work.
+    ConvertFailed {
+        /// Which way it went.
+        kind: ConvertKind,
+        /// The CLI's line.
+        line: String,
+    },
 }
 
 /// One image in the Images list.
@@ -219,6 +382,10 @@ pub struct Row {
     /// The App has a record of it (so Forget applies); a mounted image the
     /// App hasn't recorded yet has none.
     pub remembered: bool,
+    /// The App knows it to be encrypted (the lock mark).
+    pub encrypted: bool,
+    /// The key file the user asked the App to remember, if any.
+    pub key_file: Option<PathBuf>,
 }
 
 /// The menu bar surface's summary of the mounted images.
@@ -372,6 +539,16 @@ fn state_of_idle(activity: Option<&Activity>, last_figures: Option<Totals>) -> R
         },
         // Unmounted since: the note is about a mount that is gone.
         Some(Activity::EjectFailed(_)) => RowState::NotMounted { last_figures },
+        Some(Activity::Locked(locked)) => RowState::Locked(locked.clone()),
+        Some(Activity::Converting(converting)) => RowState::Converting(converting.clone()),
+        Some(Activity::Converted { kind, save_failed }) => RowState::Converted {
+            kind: *kind,
+            save_failed: *save_failed,
+        },
+        Some(Activity::ConvertFailed { kind, line }) => RowState::ConvertFailed {
+            kind: *kind,
+            line: line.clone(),
+        },
     }
 }
 
@@ -417,7 +594,11 @@ pub fn build(inputs: &Inputs<'_>, now: u64) -> Snapshot {
     for (image, activity) in inputs.activity {
         let ended = matches!(
             activity,
-            Activity::Failed { .. } | Activity::Unconfirmed { .. } | Activity::NoAnswer { .. }
+            Activity::Failed { .. }
+                | Activity::Unconfirmed { .. }
+                | Activity::NoAnswer { .. }
+                | Activity::Locked(_)
+                | Activity::ConvertFailed { .. }
         );
         let known = inputs.images.get(image).is_some()
             || inputs.live.iter().any(|l| l.entry.image == *image);
@@ -468,6 +649,8 @@ fn row_base(
         mount_at_start: record.is_some_and(|r| r.mount_at_start),
         last_used: record.map_or(0, |r| r.last_used),
         remembered: record.is_some(),
+        encrypted: record.is_some_and(|r| r.encrypted),
+        key_file: record.and_then(|r| r.key_file.clone()),
     }
 }
 

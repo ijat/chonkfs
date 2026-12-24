@@ -8,7 +8,10 @@ use chonkfs_registry::names;
 use chonkfs_registry::status::Squeeze;
 use lune_ui::widgets::tone::Tone;
 
-use crate::model::{Attention, EjectNote, Menu, RowState, Snapshot, SqueezeView};
+use crate::model::{
+    Attention, ConvertKind, ConvertStep, Converting, EjectNote, Lock, Locked, Menu, RowState,
+    Snapshot, SqueezeView,
+};
 use crate::state::images::Totals;
 
 /// A ratio under this is "no saving": the image is no smaller than its contents.
@@ -134,6 +137,7 @@ fn mounted_line(state: &RowState, length: Length) -> Option<Line> {
             EjectNote::Busy(_) => Line::toned("still in use, not ejected", Tone::Warn),
             EjectNote::Failed(line) => Line::toned(line.clone(), Tone::Err),
             EjectNote::NoAnswer => Line::toned("eject didn't answer", Tone::Err),
+            EjectNote::KeyNotSaved(line) => Line::toned(line.clone(), Tone::Warn),
         });
     }
     if *stale {
@@ -316,6 +320,9 @@ pub fn row_state(state: &RowState) -> Line {
                         Line::toned(format!("Didn't eject: {line}"), Tone::Err)
                     }
                     EjectNote::NoAnswer => Line::toned("Eject didn't respond", Tone::Warn),
+                    EjectNote::KeyNotSaved(line) => {
+                        Line::toned(format!("Mounted, but no key was saved: {line}"), Tone::Warn)
+                    }
                 };
             }
             match mounted_line(state, Length::Full) {
@@ -335,6 +342,29 @@ pub fn row_state(state: &RowState) -> Line {
         RowState::Waiting => Line::plain("Waiting to mount"),
         RowState::Mounting => Line::plain("Mounting\u{2026}"),
         RowState::Ejecting => Line::plain("Ejecting\u{2026}"),
+        RowState::Locked(locked) => locked_line(locked),
+        RowState::Converting(converting) => converting_line(converting),
+        RowState::Converted { kind, save_failed } => {
+            let done = match kind {
+                ConvertKind::Encrypt => "Encrypted",
+                ConvertKind::Decrypt => "Decrypted",
+            };
+            if *save_failed {
+                Line::toned(
+                    format!("{done}, but no key was saved on this computer"),
+                    Tone::Warn,
+                )
+            } else {
+                Line::plain(done)
+            }
+        }
+        RowState::ConvertFailed { kind, line } => {
+            let what = match kind {
+                ConvertKind::Encrypt => "encrypt",
+                ConvertKind::Decrypt => "decrypt",
+            };
+            Line::toned(format!("Didn't {what}: {line}"), Tone::Err)
+        }
         RowState::Failed { line, at_start } => Line::toned(
             format!(
                 "Didn't mount{}: {line}",
@@ -356,6 +386,44 @@ pub fn row_state(state: &RowState) -> Line {
             ),
             Tone::Warn,
         ),
+    }
+}
+
+/// Why a locked volume isn't mounted.
+fn locked_line(locked: &Locked) -> Line {
+    let said = |otherwise: &str| {
+        let line = locked.line.as_deref().unwrap_or(otherwise);
+        Line::toned(format!("Locked: {line}"), Tone::Warn)
+    };
+    match locked.why {
+        Lock::NeedsKey => Line::plain("Locked: choose a key to mount it"),
+        Lock::WrongKey => Line::toned("Locked: that key doesn't open it", Tone::Warn),
+        Lock::Cancelled => Line::plain("Locked: unlocking was cancelled"),
+        Lock::KeyFile => said("the key file can't be read"),
+        Lock::SavedKey => said("the saved key can't be used"),
+        Lock::Downgraded => Line::toned(
+            "Not mounted: it was encrypted before and isn't now",
+            Tone::Warn,
+        ),
+    }
+}
+
+fn converting_line(converting: &Converting) -> Line {
+    if converting.cancelling {
+        return Line::plain("Cancelling\u{2026}");
+    }
+    let verb = match converting.kind {
+        ConvertKind::Encrypt => "Encrypting",
+        ConvertKind::Decrypt => "Decrypting",
+    };
+    match converting.step {
+        ConvertStep::Preparing => Line::plain(format!("{verb}\u{2026}")),
+        ConvertStep::SaveCode(_) => Line::plain("Waiting for you to save the recovery code"),
+        ConvertStep::Working { total: 0, .. } => Line::plain(format!("{verb}\u{2026}")),
+        ConvertStep::Working { done, total } => {
+            let percent = u128::from(done.min(total)) * 100 / u128::from(total);
+            Line::plain(format!("{verb}\u{2026} {percent}%"))
+        }
     }
 }
 

@@ -266,6 +266,8 @@ fn mounted(
         mount_at_start: false,
         last_used: 0,
         remembered: true,
+        encrypted: false,
+        key_file: None,
     }
 }
 
@@ -416,6 +418,8 @@ fn window_row(name: &str, state: RowState, location: Option<&str>, start: bool) 
         mount_at_start: start,
         last_used: 0,
         remembered: true,
+        encrypted: false,
+        key_file: None,
     }
 }
 
