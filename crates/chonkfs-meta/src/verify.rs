@@ -201,56 +201,48 @@ impl Meta {
         read: &mut dyn FnMut(u64, u64),
     ) -> Result<VerifyReport> {
         let mut report = VerifyReport::default();
-        let mut live: Vec<(&'static str, ExtentRef)> = Vec::new();
-        // Parallel to `live`: where each entry's right bytes would come from.
-        let mut sources: Vec<DamageSource> = Vec::new();
-        let mut mirror = |what: &'static str, m: &MirrorRef| {
-            for (i, c) in m.copies.iter().enumerate() {
-                live.push((what, *c));
-                sources.push(DamageSource::Mirror {
-                    other: m.copies[1 - i],
-                });
-            }
-        };
         let coding = Coding::for_store(&self.store);
-        let mut coded: Vec<(u64, MetaBlock)> = Vec::new();
+        // Every block that isn't a hole, in one list: it grows with the
+        // metadata, so nothing is held per copy.
+        let mut blocks: Vec<(u64, MetaBlock)> = Vec::new();
+        let page_table;
         {
             let pages = self.backend.pages()?;
             report.logical_len = pages.len_for_verify();
-            if let Some(root) = pages.root() {
-                mirror("page table", &root);
-            }
+            page_table = pages.root();
+            report.blocks = pages.blocks().iter().flatten().count();
+            blocks.reserve_exact(report.blocks);
             for (idx, b) in pages.blocks().iter().enumerate() {
                 let Some(b) = b else { continue };
-                report.blocks += 1;
-                mirror("metadata block", &b.mirror);
+                blocks.push((idx as u64, *b));
                 // Load checked the table it read; this also covers blocks
                 // written since, with the same limits.
                 if let Err(e) = coding.check(b) {
                     report.problems.push(format!("metadata block {idx}: {e}"));
                 } else if !b.is_raw() {
-                    coded.push((idx as u64, *b));
+                    report.coded_blocks += 1;
                 }
             }
-            report.coded_blocks = coded.len();
             let occupied = |m: &MirrorRef| {
                 m.copies
                     .iter()
                     .map(|c| u64::from(c.len).div_ceil(EXTENT_BLOCK) * EXTENT_BLOCK)
                     .sum::<u64>()
             };
-            report.blocks_stored_len = pages
-                .blocks()
-                .iter()
-                .flatten()
-                .map(|b| occupied(&b.mirror))
-                .sum();
-            report.stored_len =
-                report.blocks_stored_len + pages.root().as_ref().map_or(0, occupied);
+            report.blocks_stored_len = blocks.iter().map(|(_, b)| occupied(&b.mirror)).sum();
+            report.stored_len = report.blocks_stored_len + page_table.as_ref().map_or(0, occupied);
         }
-        if let Some(root) = self.store.header()?.current_root() {
-            mirror("allocator state", &root.alloc);
-        }
+        let alloc_state = self.store.header()?.current_root().map(|root| root.alloc);
+        // Each copy of every mirrored structure, with its sibling.
+        let copies = || {
+            let table = page_table.iter().map(|m| ("page table", m));
+            let blocks = blocks.iter().map(|(_, b)| ("metadata block", &b.mirror));
+            let alloc = alloc_state.iter().map(|m| ("allocator state", m));
+            table.chain(blocks).chain(alloc).flat_map(|(what, m)| {
+                let [a, b] = m.copies;
+                [(what, a, b), (what, b, a)]
+            })
+        };
 
         // The space first: a pass that holds only the gaps.
         let alloc = self.store.alloc_state()?;
@@ -261,7 +253,7 @@ impl Meta {
             total = total.saturating_add(e.len.into());
             claims.claim(e.offset, e.len.into());
         };
-        live.iter().for_each(|(_, e)| claim(e));
+        copies().for_each(|(_, e, _)| claim(&e));
         extra.walk(self, &mut |_, e| claim(&e));
         let free = alloc.free.iter();
         for r in free.chain(alloc.pending.iter().map(|p| &p.range)) {
@@ -285,8 +277,8 @@ impl Meta {
             done = done.saturating_add(e.len.into());
             read(done, total);
         };
-        for ((what, e), source) in live.iter().zip(&sources) {
-            check(what, *e, *source);
+        for (what, e, other) in copies() {
+            check(what, e, DamageSource::Mirror { other });
         }
         let mut index = 0;
         extra.walk(self, &mut |what, e| {
@@ -298,7 +290,8 @@ impl Meta {
         // so it has to decode too. A copy that failed its checksum is
         // reported above already.
         let mut undecodable = false;
-        for (idx, b) in &coded {
+        let coded = |b: &MetaBlock| !b.is_raw() && coding.check(b).is_ok();
+        for (idx, b) in blocks.iter().filter(|(_, b)| coded(b)) {
             for (i, c) in b.mirror.copies.iter().enumerate() {
                 let Ok(stored) = self.store.read_extent(c) else {
                     continue;
@@ -319,6 +312,7 @@ impl Meta {
         }
 
         if !adds_up {
+            let mut live: Vec<_> = copies().map(|(what, e, _)| (what, e)).collect();
             extra.walk(self, &mut |what, e| live.push((what, e)));
             report_space(&live, &alloc, data_end, &mut report);
         }
