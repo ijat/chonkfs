@@ -1592,14 +1592,15 @@ mod tests {
         r.view.images.items[0].row = state;
     }
 
-    /// Everything on the sheet, as one text.
+    /// Everything on the sheet, as one text; paths in it with `/` on every OS.
     fn all_said(r: &mut Rig) -> String {
         let nodes = r.settle();
         let said = nodes
             .iter()
             .flat_map(|n| [Some(n.name.as_str()), n.description.as_deref()])
             .flatten();
-        said.collect::<Vec<_>>().join("\n")
+        let said = said.collect::<Vec<_>>().join("\n");
+        said.replace(std::path::MAIN_SEPARATOR, "/")
     }
 
     /// The sheet of a conversion that has shown its code, if it makes one,
