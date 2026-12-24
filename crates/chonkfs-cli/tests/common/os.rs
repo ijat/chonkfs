@@ -213,6 +213,36 @@ pub fn process_mentions(needle: &std::path::Path) -> bool {
     }
 }
 
+/// What another process can see of the process `pid`: its command line and,
+/// through `ps eww`, its environment. Bounded (T3).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn shown_process(pid: i32) -> String {
+    let o = super::run_bounded(std::process::Command::new("ps").args([
+        "eww",
+        "-o",
+        "command=",
+        "-p",
+        &pid.to_string(),
+    ]));
+    super::text(&o.stdout)
+}
+
+/// The command line of the process `pid`, from the CIM process table through
+/// PowerShell. Bounded (T3).
+#[cfg(windows)]
+pub fn shown_process(pid: i32) -> String {
+    let o = super::run_bounded(
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(
+                "(Get-CimInstance Win32_Process \
+                 -Filter \"ProcessId=$env:CHONKFS_PID\").CommandLine",
+            )
+            .env("CHONKFS_PID", pid.to_string()),
+    );
+    super::text(&o.stdout)
+}
+
 /// Ends what `env` mounted at `mp`, at the end of a test: `eject`, and
 /// `eject --force` when that answers "can't" (exit 1). Reports a failure on
 /// stderr; nothing is left to name on macOS and Linux (`None`).

@@ -16,7 +16,7 @@ mod common;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,6 @@ use common::unique_name;
 #[cfg(target_os = "linux")]
 use common::wait_child;
 use common::{BOUND, Env, POLL, commit_marker, enabled, os, text, try_commit_marker, within};
-#[cfg(unix)]
 use common::{run_bounded, run_input};
 #[cfg(unix)]
 use rustix::process::{Pid, Signal, kill_process};
@@ -1230,8 +1229,6 @@ fn info_of_a_mounted_image_says_where_and_shows_the_counted_size() {
     );
 }
 
-// only-on: macos, linux: `ps` shows another process's arguments and environment
-#[cfg(unix)]
 #[test]
 #[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
 fn an_encrypted_image_mounts_with_its_key_and_the_serving_process_shows_none_of_it() {
@@ -1301,16 +1298,10 @@ fn an_encrypted_image_mounts_with_its_key_and_the_serving_process_shows_none_of_
         let [(entry, _)] = entries.as_slice() else {
             panic!("one mount: {entries:?}");
         };
-        // `e` adds the environment to the command line.
-        let shown = run_bounded(Command::new("ps").args([
-            "eww",
-            "-o",
-            "command=",
-            "-p",
-            &entry.pid.to_string(),
-        ]));
-        let shown = text(&shown.stdout);
+        let shown = os::shown_process(entry.pid);
         assert!(shown.contains("--unlock-stdin"), "{shown}");
+        // only-on: macos, linux: Windows shows another process's arguments, not its environment
+        #[cfg(unix)]
         assert!(shown.contains("CHONKFS_PROBE=visible"), "{shown}");
         assert_holds_no_secret("the serving process", shown.as_bytes(), &secrets);
 
@@ -1345,7 +1336,6 @@ fn an_encrypted_image_mounts_with_its_key_and_the_serving_process_shows_none_of_
 }
 
 /// The key file's and the code's secrets, as text and as bytes.
-#[cfg(unix)]
 fn secrets_of(key: &Path, code: &str) -> Vec<Vec<u8>> {
     use chonkfs_crypt::{KeyFile, RecoveryCode, Unlock};
 
@@ -1363,7 +1353,6 @@ fn secrets_of(key: &Path, code: &str) -> Vec<Vec<u8>> {
     ]
 }
 
-#[cfg(unix)]
 fn assert_holds_no_secret(what: &str, bytes: &[u8], secrets: &[Vec<u8>]) {
     for (i, secret) in secrets.iter().enumerate() {
         assert!(
