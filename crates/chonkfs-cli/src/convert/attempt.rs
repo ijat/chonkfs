@@ -602,6 +602,22 @@ mod tests {
         }
     }
 
+    /// Two empty files can have one number on FAT and exFAT; here they never
+    /// do, so this looks at how the proof is made.
+    #[test]
+    fn the_number_of_an_empty_file_proves_nothing() {
+        let t = Try::start();
+        let ours = t.attempt.create(&t.new).unwrap();
+        let there = platform::open_itself(&t.new).unwrap();
+        assert!(!same(&ours, &there).unwrap());
+        // A change made through one and seen through the other does.
+        t.attempt.verify().unwrap();
+        let mark = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        assert_eq!(there.metadata().unwrap().modified().unwrap(), mark);
+        fs::write(&t.new, "new").unwrap();
+        assert!(same(&ours, &there).unwrap());
+    }
+
     #[test]
     fn a_new_file_with_a_second_name_is_not_used_and_never_emptied() {
         let t = Try::filled();
