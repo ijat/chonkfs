@@ -1315,6 +1315,11 @@ fn an_encrypted_image_mounts_with_its_key_and_the_serving_process_shows_none_of_
         for dir in kept {
             for file in fs::read_dir(dir).unwrap() {
                 let file = file.unwrap().path();
+                // An empty file holds nothing, and Windows refuses to read
+                // the entry's lock file while the daemon holds it.
+                if fs::metadata(&file).unwrap().len() == 0 {
+                    continue;
+                }
                 let bytes = fs::read(&file).unwrap();
                 read += bytes.len();
                 assert_holds_no_secret(&file.display().to_string(), &bytes, &secrets);
