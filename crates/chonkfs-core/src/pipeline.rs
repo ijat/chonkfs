@@ -1,17 +1,18 @@
 //! The seam between file bytes and stored extents: where codecs and block
 //! transforms (encryption) plug in.
 //!
-//! Kind-1 (direct) mappings are raw only: the free functions below store and
-//! load one block per extent, and refuse any other codec or transform with a
-//! typed error. Packs (feature `packed`) go through [`Pipeline`], which owns
-//! the codec and transform registries: extent bytes, checksum verified, then
-//! the transform undone, then the codec decoded to exactly `raw_len` bytes.
-//! An id this build doesn't know is refused before any I/O, so an image
-//! written by a newer chonkfs is never misread.
+//! [`Pipeline`] owns the codec and transform registries of one image. Kind-1
+//! (direct) mappings are raw only: one block per extent, passed through the
+//! image's transform. Packs (feature `packed`): extent bytes, checksum
+//! verified, then the transform undone, then the codec decoded to exactly
+//! `raw_len` bytes. An id this build doesn't know, or a transform the image
+//! mustn't use, is refused before any I/O, so an image written by a newer
+//! chonkfs is never misread and a clear piece on an encrypted image is never
+//! believed.
 
 use std::borrow::Cow;
 
-use chonkfs_codec::{CodecRegistry, TransformRegistry, recovery};
+use chonkfs_codec::{CodecRegistry, Transform, TransformRegistry, recovery};
 use chonkfs_format::{
     CodecId, ExtentMapping, ExtentRef, MAX_MAPPED_EXTENT_LEN, MAX_MAPPING_LEN, MAX_PACK_STORED_LEN,
     PackRecord, RecoveryRecord, TransformId,
@@ -20,51 +21,7 @@ use chonkfs_store::{ExtentRead, Store};
 
 use crate::error::{CoreError, Result};
 
-/// File bytes ready to be stored, and the ids that say how to undo it.
-pub(crate) struct Encoded<'a> {
-    pub codec: CodecId,
-    pub transform: TransformId,
-    pub bytes: Cow<'a, [u8]>,
-}
-
-/// Prepares `data` (a file's bytes) for storage.
-pub(crate) fn encode(data: &[u8]) -> Encoded<'_> {
-    Encoded {
-        codec: CodecId::RAW,
-        transform: TransformId::NONE,
-        bytes: Cow::Borrowed(data),
-    }
-}
-
-/// Fails unless this build can decode `m`.
-pub(crate) fn check_ids(m: &ExtentMapping) -> Result<()> {
-    if m.transform != TransformId::NONE {
-        return Err(CoreError::UnsupportedTransform(m.transform.0));
-    }
-    if m.codec != CodecId::RAW {
-        return Err(CoreError::UnsupportedCodec(m.codec.0));
-    }
-    Ok(())
-}
-
-/// The first `logical_len` file bytes of `m`, given the extent's stored bytes.
-///
-/// A mapping can cover less than its extent holds (truncate shortens the
-/// mapping and leaves the data alone); the rest is not file content.
-pub(crate) fn decode(m: &ExtentMapping, mut stored: Vec<u8>) -> Result<Vec<u8>> {
-    check_ids(m)?;
-    let want = m.logical_len as usize;
-    if stored.len() < want {
-        return Err(CoreError::Corrupt(format!(
-            "mapping covers {want} bytes but its extent holds {}",
-            stored.len()
-        )));
-    }
-    stored.truncate(want);
-    Ok(stored)
-}
-
-/// The codecs and transforms this build can decode packs with.
+/// The codecs and transforms an image's pieces are read and written with.
 #[derive(Debug, Clone)]
 pub(crate) struct Pipeline {
     codecs: CodecRegistry,
@@ -72,7 +29,17 @@ pub(crate) struct Pipeline {
 }
 
 impl Pipeline {
-    /// The built-in registries: raw, zstd, xz and the identity transform.
+    /// The registries of `store`'s image: raw, zstd and xz, and sealing under
+    /// the file-data key if it is encrypted, else no transform.
+    pub(crate) fn for_store(store: &Store) -> Self {
+        Self::new(
+            CodecRegistry::builtin(),
+            TransformRegistry::for_file_data(store.keys()),
+        )
+    }
+
+    /// The registries of an image that isn't encrypted.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn builtin() -> Self {
         Self::new(CodecRegistry::builtin(), TransformRegistry::builtin())
     }
@@ -92,11 +59,98 @@ impl Pipeline {
     }
 
     /// Fails with a typed error unless this build knows the pack's codec and
-    /// transform. Touches no extent.
+    /// transform, the image may use that transform, and it can have produced
+    /// the extent's length. Touches no extent.
     pub(crate) fn check_pack_ids(&self, pack: &PackRecord) -> Result<()> {
-        self.transforms.get(pack.transform)?;
+        let transform = self.transforms.get(pack.transform)?;
         self.codecs.get(pack.codec)?;
-        Ok(())
+        check_len(transform, &pack.extent)
+    }
+
+    /// Fails unless this build can decode `m`, as
+    /// [`check_pack_ids`](Self::check_pack_ids) does for a pack.
+    pub(crate) fn check_ids(&self, m: &ExtentMapping) -> Result<()> {
+        let transform = self.transforms.get(m.transform)?;
+        if m.codec != CodecId::RAW {
+            return Err(CoreError::UnsupportedCodec(m.codec.0));
+        }
+        check_len(transform, &m.extent)
+    }
+
+    /// Whether `m`'s extent is long enough to hold the bytes it covers. False
+    /// too for a mapping [`check_ids`](Self::check_ids) refuses.
+    pub(crate) fn holds(&self, m: &ExtentMapping) -> bool {
+        self.transforms
+            .get(m.transform)
+            .is_ok_and(|t| t.stored_len(m.logical_len as usize) <= m.extent.len as usize)
+    }
+
+    /// The first `logical_len` file bytes of `m`, given the extent's stored
+    /// bytes.
+    ///
+    /// A mapping can cover less than its extent holds (truncate shortens the
+    /// mapping and leaves the data alone); the rest is not file content.
+    pub(crate) fn decode(&self, m: &ExtentMapping, stored: Vec<u8>) -> Result<Vec<u8>> {
+        self.check_ids(m)?;
+        let mut bytes = if m.transform == TransformId::NONE {
+            // The identity: the stored bytes are the file's, not copied.
+            stored
+        } else {
+            self.transforms
+                .get(m.transform)?
+                .undo(&stored, MAX_MAPPING_LEN as usize)
+                .map_err(|e| CoreError::Corrupt(format!("block: {e}")))?
+        };
+        let want = m.logical_len as usize;
+        if bytes.len() < want {
+            return Err(CoreError::Corrupt(format!(
+                "mapping covers {want} bytes but its extent holds {}",
+                bytes.len()
+            )));
+        }
+        bytes.truncate(want);
+        Ok(bytes)
+    }
+
+    /// Reads the file bytes `m` covers.
+    pub(crate) fn load(&self, store: &Store, m: &ExtentMapping) -> Result<Vec<u8>> {
+        // Refuse before any I/O: an unknown id says nothing about the extent.
+        self.check_ids(m)?;
+        self.decode(m, store.read_extent(&m.extent)?)
+    }
+
+    /// Writes `data` (1 to `MAX_MAPPING_LEN` file bytes) to a new extent and
+    /// returns the mapping that covers it. The caller owns the extent until a
+    /// transaction records the mapping, and must free it if that never happens.
+    pub(crate) fn store_block(&self, store: &Store, data: &[u8]) -> Result<ExtentMapping> {
+        // A longer mapping would be unreadable (the decoder refuses it).
+        let logical_len = u32::try_from(data.len())
+            .ok()
+            .filter(|n| *n <= MAX_MAPPING_LEN)
+            .ok_or_else(|| CoreError::Corrupt(format!("block of {} bytes", data.len())))?;
+        let transform = self.transforms.writer()?;
+        let stored = if transform.id() == TransformId::NONE {
+            Cow::Borrowed(data)
+        } else {
+            Cow::Owned(
+                transform
+                    .apply(data.to_vec())
+                    .map_err(|e| CoreError::Corrupt(format!("block: {e}")))?,
+            )
+        };
+        if stored.len() > MAX_MAPPED_EXTENT_LEN as usize {
+            return Err(CoreError::Corrupt(format!(
+                "block encodes to {} bytes",
+                stored.len()
+            )));
+        }
+        let extent: ExtentRef = store.write_extent(&stored)?;
+        Ok(ExtentMapping {
+            codec: CodecId::RAW,
+            transform: transform.id(),
+            logical_len,
+            extent,
+        })
     }
 
     /// The `raw_len` bytes a pack holds: extent (checksum verified), transform
@@ -202,36 +256,16 @@ fn rebuild(
         .ok()
 }
 
-/// Reads the file bytes `m` covers.
-pub(crate) fn load(store: &Store, m: &ExtentMapping) -> Result<Vec<u8>> {
-    // Refuse before any I/O: an unknown id says nothing about the extent.
-    check_ids(m)?;
-    decode(m, store.read_extent(&m.extent)?)
-}
-
-/// Writes `data` (1 to `MAX_MAPPING_LEN` file bytes) to a new extent and
-/// returns the mapping that covers it. The caller owns the extent until a
-/// transaction records the mapping, and must free it if that never happens.
-pub(crate) fn store_block(store: &Store, data: &[u8]) -> Result<ExtentMapping> {
-    // A longer mapping would be unreadable (the decoder refuses it).
-    let logical_len = u32::try_from(data.len())
-        .ok()
-        .filter(|n| *n <= MAX_MAPPING_LEN)
-        .ok_or_else(|| CoreError::Corrupt(format!("block of {} bytes", data.len())))?;
-    let encoded = encode(data);
-    if encoded.bytes.len() > MAX_MAPPED_EXTENT_LEN as usize {
-        return Err(CoreError::Corrupt(format!(
-            "block encodes to {} bytes",
-            encoded.bytes.len()
-        )));
+/// Fails for a stored length `transform` can't have produced.
+fn check_len(transform: &dyn Transform, extent: &ExtentRef) -> Result<()> {
+    if transform.accepts_len(extent.len as usize) {
+        return Ok(());
     }
-    let extent: ExtentRef = store.write_extent(&encoded.bytes)?;
-    Ok(ExtentMapping {
-        codec: encoded.codec,
-        transform: encoded.transform,
-        logical_len,
-        extent,
-    })
+    Err(CoreError::Corrupt(format!(
+        "a stored piece of {} bytes under transform {}, which writes whole 4 KiB blocks",
+        extent.len,
+        transform.id().0
+    )))
 }
 
 #[cfg(test)]
@@ -257,13 +291,19 @@ mod tests {
     #[test]
     fn raw_decode_keeps_only_the_logical_prefix() {
         let m = mapping(0, 0, 3);
-        assert_eq!(decode(&m, vec![1, 2, 3, 4, 5]).unwrap(), [1, 2, 3]);
+        assert_eq!(
+            Pipeline::builtin().decode(&m, vec![1, 2, 3, 4, 5]).unwrap(),
+            [1, 2, 3]
+        );
     }
 
     #[test]
     fn extent_shorter_than_mapping_is_corrupt() {
         let m = mapping(0, 0, 6);
-        assert!(matches!(decode(&m, vec![0; 5]), Err(CoreError::Corrupt(_))));
+        assert!(matches!(
+            Pipeline::builtin().decode(&m, vec![0; 5]),
+            Err(CoreError::Corrupt(_))
+        ));
     }
 
     mod packs {
@@ -423,13 +463,20 @@ mod tests {
 
     #[test]
     fn unknown_ids_are_typed_errors() {
+        let plain = Pipeline::builtin();
         assert!(matches!(
-            decode(&mapping(9, 0, 1), vec![0]),
+            plain.decode(&mapping(9, 0, 1), vec![0]),
             Err(CoreError::UnsupportedCodec(9))
         ));
         assert!(matches!(
-            decode(&mapping(0, 4, 1), vec![0]),
+            plain.decode(&mapping(0, 4, 1), vec![0]),
             Err(CoreError::UnsupportedTransform(4))
+        ));
+        // A sealed piece on an image that isn't encrypted is damage, not a
+        // newer format.
+        assert!(matches!(
+            plain.decode(&mapping(0, 1, 1), vec![0]),
+            Err(CoreError::Corrupt(_))
         ));
     }
 }

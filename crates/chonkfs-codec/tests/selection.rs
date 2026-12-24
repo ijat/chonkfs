@@ -168,9 +168,14 @@ fn registries_find_by_id_and_refuse_unknown_ids() {
         transforms.get(TransformId::NONE).unwrap().id(),
         TransformId::NONE
     );
+    // Sealing belongs to encrypted images only.
     assert!(matches!(
-        transforms.get(TransformId(1)),
-        Err(CodecError::UnknownTransform(1))
+        transforms.get(TransformId::SEALED),
+        Err(CodecError::WrongTransform(1))
+    ));
+    assert!(matches!(
+        transforms.get(TransformId(2)),
+        Err(CodecError::UnknownTransform(2))
     ));
 }
 

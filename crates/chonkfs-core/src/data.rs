@@ -61,7 +61,6 @@ use redb::{ReadOnlyTable, ReadTransaction, Table};
 use crate::checked::{Checked, KeyOrder, drain};
 use crate::error::{CoreError, Result, vfs};
 use crate::inode::{Working, attr_of};
-use crate::pipeline;
 use crate::release::release;
 use crate::schema::{
     CHUNK, EXTMAP, INODE, PACK, RECOVERY, Rows, Tables, find_chunk, find_pack, find_recovery,
@@ -460,7 +459,7 @@ impl Shared {
             let raw;
             let bytes: &[u8] = match m {
                 Mapping::Direct(d) => {
-                    direct = pipeline::load(store, &d)?;
+                    direct = self.pipeline.load(store, &d)?;
                     &direct
                 }
                 Mapping::Chunk(c) => {
@@ -599,7 +598,7 @@ impl Shared {
             let mut fresh = Fresh::new(store);
             let mut staged = Vec::with_capacity(plan.blocks.len());
             for block in plan.blocks {
-                let new = pipeline::store_block(store, &block.bytes)?;
+                let new = self.pipeline.store_block(store, &block.bytes)?;
                 fresh.push(new.extent);
                 staged.push(Staged { at: block.at, new });
             }
@@ -731,7 +730,7 @@ impl Shared {
                 let mut block = match sources.get(&at) {
                     None => Vec::new(),
                     Some(&i) => match (&old[i], &decoded[i]) {
-                        ((_, Mapping::Direct(m)), _) => pipeline::load(store, m)?,
+                        ((_, Mapping::Direct(m)), _) => self.pipeline.load(store, m)?,
                         ((start, Mapping::Chunk(c)), Some((raw, skip))) => {
                             let from = skip + (at - start) as usize;
                             let to = skip

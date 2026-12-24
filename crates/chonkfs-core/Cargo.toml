@@ -13,6 +13,7 @@ testing = ["chonkfs-store/testing", "chonkfs-meta/testing"]
 
 [dependencies]
 chonkfs-codec.workspace = true
+chonkfs-crypt.workspace = true
 chonkfs-format.workspace = true
 chonkfs-meta.workspace = true
 chonkfs-store.workspace = true

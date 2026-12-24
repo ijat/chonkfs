@@ -51,7 +51,7 @@ pub use inherit::InheritedXattrs;
 pub use progress::{Progress, ProgressState, Unit};
 pub use scrub::{
     MAX_ITEMS_WITH_FILES, Refused, Repair, RepairSource, ScrubItem, ScrubOptions, ScrubReport,
-    Unrepairable, scrub,
+    Unrepairable, scrub, scrub_with,
 };
 pub use squeeze::{
     BackgroundSqueeze, BackgroundState, BackgroundStatus, SqueezeOptions, SqueezeReport,

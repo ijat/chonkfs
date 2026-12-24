@@ -9,6 +9,13 @@ pub enum CodecError {
     /// The image names a block transform this build doesn't have.
     #[error("unknown transform id {0}")]
     UnknownTransform(u16),
+    /// A transform that doesn't belong on this image: none on an encrypted
+    /// one, or the sealing one on an image that isn't.
+    #[error("transform id {0} doesn't belong on this image")]
+    WrongTransform(u16),
+    /// Sealing a piece failed (no random bytes).
+    #[error("encryption failed: {0}")]
+    Seal(String),
     /// A length is above what the format allows; nothing was allocated for it.
     #[error("length above the format's limit")]
     TooLarge,

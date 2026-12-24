@@ -92,7 +92,7 @@ pub(super) fn run(
 }
 
 /// Compresses `raw` with the policy's codec for `class` at `level`, applies
-/// the identity block transform (the stage encryption will use), and checks
+/// the image's block transform (sealing on an encrypted one), and checks
 /// the whole chain: the codec output decodes back to `raw` (inside
 /// `chonkfs_codec::encode`) and undoing the transform gives the codec output
 /// back. Nothing that fails a check is ever stored. At a `recovery_percent`
@@ -107,7 +107,7 @@ pub(super) fn encode_pack(
 ) -> chonkfs_codec::Result<PackBytes> {
     let raw_len = u32::try_from(raw.len()).map_err(|_| CodecError::TooLarge)?;
     let encoded = chonkfs_codec::encode(codecs, raw, class, level)?;
-    let transform = transforms.get(TransformId::NONE)?;
+    let transform = transforms.writer()?;
     let stored = transform.apply(encoded.bytes.clone())?;
     if stored.len() > MAX_PACK_STORED_LEN as usize || stored.is_empty() {
         return Err(CodecError::TooLarge);

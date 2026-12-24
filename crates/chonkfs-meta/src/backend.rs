@@ -11,7 +11,8 @@
 //! On an image with the `compressed-meta` feature a block may be stored
 //! compressed (see [`crate::coding`]) and the page table is record kind 3;
 //! without it, blocks are raw and the table is kind 2, exactly as chonkfs
-//! 0.2.0 writes them. On an encrypted image the store seals the table.
+//! 0.2.0 writes them. On an encrypted image every block is sealed and the
+//! store seals the table.
 //!
 //! `sync_data` is a no-op: durability comes from the store commit. A flush
 //! is therefore only meaningful between redb transactions (see
@@ -56,8 +57,8 @@ pub(crate) struct Pages {
 impl Pages {
     pub(crate) fn empty(store: Arc<Store>) -> Self {
         Self {
+            coding: Coding::for_store(&store),
             store,
-            coding: Coding::builtin(),
             blocks: Vec::new(),
             dirty: BTreeMap::new(),
             moving: BTreeSet::new(),
@@ -95,7 +96,7 @@ impl Pages {
         // A longer extent pointer than a stored block can need is corrupt,
         // and refusing it here keeps a crafted page table from making each
         // page read load and hash far more than a block.
-        let coding = Coding::builtin();
+        let coding = Coding::for_store(&store);
         for (idx, b) in table.blocks.iter().enumerate() {
             if let Some(b) = b {
                 coding
@@ -249,7 +250,7 @@ impl Pages {
     /// at level `none`. Returns how many blocks it marked.
     ///
     /// Encodes each candidate once to decide (the flush encodes it again,
-    /// with the same result: encoding is deterministic), so a block that
+    /// with the same codec: that choice is deterministic), so a block that
     /// doesn't compress is never rewritten: rewriting it would only move it,
     /// possibly up.
     pub(crate) fn mark_recompressing(&mut self) -> Result<usize> {
@@ -261,7 +262,8 @@ impl Pages {
             .blocks
             .iter()
             .enumerate()
-            .filter_map(|(idx, b)| b.as_ref()?.is_raw().then_some(idx as u64))
+            // By codec alone: on an encrypted image every block is sealed.
+            .filter_map(|(idx, b)| (b.as_ref()?.codec == CodecId::RAW).then_some(idx as u64))
             .filter(|idx| !self.dirty.contains_key(idx))
             .collect();
         let mut marked = 0;

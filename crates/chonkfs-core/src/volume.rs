@@ -107,7 +107,7 @@ pub(crate) struct Shared {
     /// skip them until that changes. For this open only; the format doesn't
     /// record it. Only the squeeze engine touches it, one pass at a time.
     pub units_left_alone: Mutex<Memo<(u64, u64), Checksum>>,
-    /// Codecs and transforms for decoding packs.
+    /// The image's codecs and transforms.
     pub pipeline: Pipeline,
     /// Decoded packs, so small reads inside one pack decode it once.
     pub cache: PackCache,
@@ -393,6 +393,7 @@ impl Volume {
         } else {
             0
         };
+        let pipeline = Pipeline::for_store(meta.store());
         let shared = Arc::new(Shared {
             meta,
             clock: opts.clock,
@@ -403,7 +404,7 @@ impl Volume {
             recovery_percent,
             repack_left_alone: Mutex::default(),
             units_left_alone: Mutex::default(),
-            pipeline: Pipeline::builtin(),
+            pipeline,
             cache: PackCache::new(opts.pack_cache_bytes),
             healed: AtomicU64::new(0),
             epoch: RwLock::new(()),

@@ -139,6 +139,9 @@ Readers ignore the reserved bytes.
 | Transform id | Meaning |
 |---|---|
 | 0 | none |
+| 1 | sealed (feature `encrypted`): the stored bytes are a box as in [Sealed pieces](#sealed-pieces) |
+
+An image with `encrypted` stores every pack, kind-1 mapping and metadata block with transform 1, under the file-data key (packs, mappings) or the metadata-block key; an image without it uses transform 0 everywhere. The other one is corruption, for a reader and for `check`, never a newer format.
 
 Kind-1 (direct) mappings are raw-only: codec 0. Codec and transform ids are assigned once and never reused. Unknown ids decode fine; a reader rejects them only when it has to read the data ("needs a newer chonkfs"). File bytes not covered by any mapping read as zeros (holes). The reader accepts any sorted, non-overlapping mappings within the limits above; the version-1 writer makes one mapping per 64 KiB block, block-aligned, which is writer policy, not format.
 
@@ -239,7 +242,7 @@ Checked for every entry of the page table when it is loaded, before any block is
 |---|---|
 | codec 0, transform 0 (raw) | 1 to 16,384 |
 | codec ≠ 0, transform 0 (compressed) | 1 to 16,383: strictly less than a block |
-| transform ≠ 0 | 1 to 20,480 (`MAX_META_STORED_LEN`: a block plus 4 KiB for the transform) |
+| transform ≠ 0 | 1 to 20,480 (`MAX_META_STORED_LEN`: a block plus 4 KiB for the transform); transform 1 only whole 4 KiB blocks, so 4096 to 20,480 |
 
 - Both copies of a block have the same length.
 - The codec and transform must be ones the reader has (codec ids as in [File system](#file-system): 0 raw, 1 zstd, 2 xz; transform 0 none); an unknown id refuses the table ("needs a newer chonkfs").
@@ -248,7 +251,7 @@ Reading one block therefore loads and hashes at most 20,480 bytes per copy and d
 
 ### Decoding contract
 1. Read a copy and verify its checksum (the second copy if the first fails).
-2. Undo the transform, producing at most 20,480 bytes.
+2. Undo the transform (transform 1: open the box under the metadata-block key, with `outer` = 0), producing at most 20,480 bytes.
 3. Codec 0: the result is the block, 1 to 16,384 bytes, padded with zeros to 16,384. Any other codec: decode to **exactly 16,384 bytes**, consuming the whole input; anything shorter, longer or followed by trailing bytes is corruption, and a decoder never produces more than 16,384 bytes (the pack codecs' contract, [above](#codecs-and-decoding-contract), with `raw_len` = 16,384).
 
 A block that fails any step is an I/O error for the reader and a problem for `check`, which decodes both copies of every compressed block.
@@ -259,7 +262,7 @@ A block that fails any step is an I/O error for the reader and a problem for `ch
 ### What chonkfs 0.3.0 writes (informative, not part of the contract)
 Reference image: `tests/fixtures/images/0.3.0/fs-meta.chonk` (the 0.2.0 recipe on an image with both bits; read by `crates/chonkfs-core/tests/golden.rs`).
 - Every page table written to an image with the bit is kind 3; an image without it gets kind 2 and raw 16,384-byte blocks, exactly as 0.2.0 writes them.
-- Unless the volume's level is `none`, each changed block is compressed with zstd at level 3 (one frame, no dictionary) and kept only if that saves at least one 4 KiB extent block (stored length ≤ 12,288), else stored raw. Transform 0 only.
+- Unless the volume's level is `none`, each changed block is compressed with zstd at level 3 (one frame, no dictionary) and kept only if that saves at least one 4 KiB extent block (stored length ≤ 12,288), else stored raw. Transform 0 only (an encrypted image: [Feature `encrypted`](#feature-encrypted-chonkfs-060)).
 - **Relocation** (`squeeze --compact`) moves a block by copying its stored bytes, as they are, to two new extents that both end below the point it is moving blocks from; a block for which the free space there has no room for both copies stays where it is. So the copies of one image can be any mix of lengths.
 - **Recompression.** `squeeze --compact` on an image with the bit, at a level other than `none`, rewrites compressed every block stored raw whose compressed form would save a 4 KiB extent block (an upgraded image's blocks, or blocks written at level `none`).
 
@@ -395,6 +398,11 @@ The check covers the feature bits, settings, slots and the root ring; the roots 
 
 ### Sealed pieces
 Every piece is a box with **empty** associated data (its key names the volume and the use) and one padding rule. `outer` is the number of clear bytes stored in front of the box: 8 for a sealed record, 0 for a block transform. The plaintext is the data's length (`u32`), the data, and as many zeros as make `outer` + box length the smallest multiple of 4096 that fits. A reader requires exactly this form: the multiple, a length that fits, no block more than needed, all padding zero. So stored lengths are multiples of 4096 and show a piece's size only in those steps.
+
+### Sealed pieces of files and metadata
+Transform 1 is a box with `outer` = 0: a full pack of 1,048,576 raw bytes is 1,052,672 stored (`MAX_PACK_STORED_LEN`), a 65,536-byte mapping 69,632 (`MAX_MAPPED_EXTENT_LEN`), a raw metadata block 20,480 (`MAX_META_STORED_LEN`). Every stored length of a transform 1 piece is a multiple of 4096; another is corruption. The codec is applied first, then the box; extent checksums, recovery block hashes and parity cover the stored bytes, so healing, relocation and compaction need no key and re-encrypt nothing. The plaintext of a kind-1 box may be longer than the mapping's `logical_len` (truncation shortens the mapping only).
+
+A writer keeps a compressed metadata block only if it saves at least one 4 KiB extent block **after** sealing (a raw block seals to 20,480 bytes, five blocks). Images are reproducible byte for byte only when they are not encrypted: every box has a random nonce.
 
 ### Sealed records
 On an image with the bit the allocator state and the metadata page table are record kind 4: the 8-byte envelope, whose `len` is the box's length, then a box (`outer` = 8, structural-records key) holding the whole inner record of kind 1, 2 or 3 with its envelope. The box ends the extent; trailing bytes are invalid. A record of kind 1, 2 or 3 in the clear is refused on an image with the bit, and kind 4 on an image without it. Both copies of a mirrored record hold the same box.

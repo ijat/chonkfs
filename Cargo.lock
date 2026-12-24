@@ -867,6 +867,7 @@ dependencies = [
 name = "chonkfs-codec"
 version = "0.5.0"
 dependencies = [
+ "chonkfs-crypt",
  "chonkfs-format",
  "infer",
  "liblzma",
@@ -882,6 +883,7 @@ version = "0.5.0"
 dependencies = [
  "chonkfs-codec",
  "chonkfs-core",
+ "chonkfs-crypt",
  "chonkfs-format",
  "chonkfs-meta",
  "chonkfs-store",

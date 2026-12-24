@@ -140,7 +140,7 @@ impl Meta {
                 });
             }
         };
-        let coding = Coding::builtin();
+        let coding = Coding::for_store(&self.store);
         let mut coded: Vec<(u64, MetaBlock)> = Vec::new();
         {
             let pages = self.backend.pages()?;

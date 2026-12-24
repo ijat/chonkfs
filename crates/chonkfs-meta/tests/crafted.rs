@@ -191,9 +191,10 @@ fn a_compressed_copy_of_a_whole_page_is_refused() {
 fn a_transformed_copy_above_the_limit_is_refused() {
     let img = craft(image(coded()), |_, t| relabel(t, 1, 1, [20_481; 2]));
     refused_at_load(&img, "page extent of 20481 bytes");
-    // At the limit, the length passes and the unknown transform is refused.
+    // At the limit, the length passes and sealing, which this image mustn't
+    // hold, is refused.
     let img = craft(image(coded()), |_, t| relabel(t, 1, 1, [20_480; 2]));
-    refused_at_load(&img, "unknown transform id 1; needs a newer chonkfs");
+    refused_at_load(&img, "transform id 1 doesn't belong on this image");
 }
 
 #[test]

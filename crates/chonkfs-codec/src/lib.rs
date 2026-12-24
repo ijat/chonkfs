@@ -23,6 +23,6 @@ pub use detect::{Arch, Class, SAMPLE_LEN, detect};
 pub use error::{CodecError, Result};
 pub use policy::{Encoded, encode};
 pub use raw::Raw;
-pub use transform::{Identity, Transform, TransformRegistry};
+pub use transform::{Identity, Sealed, Transform, TransformRegistry};
 pub use xz::Xz;
 pub use zstd::{FAST_LEVEL, Zstd};

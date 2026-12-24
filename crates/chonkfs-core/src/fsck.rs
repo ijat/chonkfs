@@ -42,7 +42,7 @@ use redb::{
 
 use crate::checked::{Checked, KeyOrder};
 use crate::error::{CoreError, Result};
-use crate::pipeline::{Pipeline, check_ids};
+use crate::pipeline::Pipeline;
 use crate::progress::{Progress, Unit};
 use crate::schema::{
     CHUNK, DIRENT, EXTMAP, INODE, ORPHAN, PACK, RECOVERY, SUPER, SYMLINK, XATTR, open_optional,
@@ -473,8 +473,8 @@ impl Scan {
             data_end,
             packed,
             recovery,
+            pipeline: Pipeline::for_store(&store),
             store,
-            pipeline: Pipeline::builtin(),
             problems: Problems::default(),
             stats: FsStats::default(),
             extents: Vec::new(),
@@ -1041,9 +1041,9 @@ impl Scan {
     }
 
     fn check_direct(&mut self, what: &str, ino: u64, offset: u64, m: &ExtentMapping) {
-        if let Err(e) = check_ids(m) {
+        if let Err(e) = self.pipeline.check_ids(m) {
             self.problems.add(format!("{what}: {e}"));
-        } else if u64::from(m.logical_len) > u64::from(m.extent.len) {
+        } else if !self.pipeline.holds(m) {
             self.problems.add(format!(
                 "{what}: covers {} bytes but its extent holds {}",
                 m.logical_len, m.extent.len

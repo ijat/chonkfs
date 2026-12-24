@@ -82,6 +82,7 @@ impl From<CodecError> for CoreError {
         match e {
             CodecError::UnknownCodec(id) => Self::UnsupportedCodec(id),
             CodecError::UnknownTransform(id) => Self::UnsupportedTransform(id),
+            e @ CodecError::WrongTransform(_) => Self::Corrupt(e.to_string()),
             other => Self::Corrupt(format!("pack: {other}")),
         }
     }
