@@ -1,0 +1,25 @@
+[package]
+name = "chonkfs-crypt"
+description = "chonkfs volume keys: key slots, key file, recovery code and sealing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Adds `NewKeys::seeded`: keys, ids, salts and nonces that follow from a seed,
+# for reproducible fixtures and tests. Never enabled by a product crate.
+testing = []
+
+[dependencies]
+chonkfs-format.workspace = true
+lunecrypto.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+chonkfs-crypt = { path = ".", features = ["testing"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true
