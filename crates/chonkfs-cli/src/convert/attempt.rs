@@ -22,7 +22,9 @@
 //! whatever was not seen is not claimed. If the image's name leads to the new
 //! file (something else moved it there), that is said, with what opens it.
 //! Every file that stays is named: the key file, which is made under the same
-//! lock ([`Attempt::make_key_file`]), and whatever is left of the new file.
+//! lock ([`Attempt::make_key_file`]), and whatever is left of the new file
+//! ([`Remains`]). A name is called unfinished only if it was seen to lead to the
+//! new file: the volume as it was can have been moved there.
 
 use std::fs::{self, File};
 use std::io;
@@ -32,7 +34,8 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use chonkfs_registry::convert::{
-    CODE_LEFT, CODE_VOID, KEY_FILE_HINT, MOVED, NEW_LEFT, UNCHANGED, UNCLEAR,
+    CODE_LEFT, CODE_VOID, COMPLETE, KEY_FILE_HINT, MOVED, NEW_ELSEWHERE, NEW_STAYS, NEW_UNSEEN,
+    UNCHANGED, UNCLEAR,
 };
 use chonkfs_store::Backing;
 
@@ -157,33 +160,76 @@ impl NewFile {
         Ok(())
     }
 
-    /// Removes the file, and nothing that took its place. Returns whether
-    /// nothing is left of it: `false` whenever it may still be somewhere,
-    /// under any name.
-    fn discard(self) -> bool {
-        let gone = self.in_place().and_then(|ours| {
-            let links = platform::identity_of(&self.file)?.links;
-            if !ours {
-                // Somebody took it from its name. With no name left it goes
-                // with this handle; with one, it is wherever they put it.
-                return Ok(links == 0);
+    /// Removes the file, and nothing that took its place. Returns what is left
+    /// of it.
+    fn discard(self) -> Remains {
+        let path = shown(&self.path);
+        // With no name left it goes with this handle.
+        let links = platform::identity_of(&self.file).map(|id| id.links);
+        match self.in_place() {
+            Ok(true) => {}
+            // Somebody took it from its name: it is wherever they put it.
+            Ok(false) if matches!(links, Ok(0)) => return Remains::Nothing,
+            Ok(false) => return Remains::Elsewhere,
+            Err(e) => {
+                // Whatever is there may be the volume as it was.
+                crate::ui::ui().warning(format_args!(
+                    "can't look at {}, where the new volume was made: {e}; it was left alone",
+                    path.display()
+                ));
+                return Remains::Unseen;
             }
+        }
+        let removed = links.and_then(|links| {
             remove(&self.path, self.file)?;
-            if links > 1 {
+            Ok(links)
+        });
+        match removed {
+            Ok(1) => Remains::Nothing,
+            Ok(_) => {
                 crate::ui::ui().warning(format_args!(
                     "the unfinished new volume was given another name meanwhile by something \
                      else, and is still there under it"
                 ));
+                Remains::Elsewhere
             }
-            Ok(links == 1)
-        });
-        gone.unwrap_or_else(|e| {
-            crate::ui::ui().warning(format_args!(
-                "can't remove the unfinished {}: {e}; delete it yourself",
-                shown(&self.path).display()
-            ));
-            false
-        })
+            Err(e) => {
+                crate::ui::ui().warning(format_args!(
+                    "can't remove the unfinished {}: {e}; delete it yourself",
+                    path.display()
+                ));
+                Remains::InPlace(path)
+            }
+        }
+    }
+}
+
+/// What is left of the new file once this process is done with it.
+#[derive(Debug)]
+enum Remains {
+    Nothing,
+    /// It has the name it was made with, seen right before its removal failed.
+    InPlace(PathBuf),
+    /// It may have another name. The one it was made with is gone, or leads to
+    /// something else, which can be the volume as it was.
+    Elsewhere,
+    /// What has the name it was made with can't be told.
+    Unseen,
+}
+
+impl Remains {
+    /// The words for it: none if nothing is left.
+    fn words(&self) -> Option<String> {
+        match self {
+            Self::Nothing => None,
+            // Without the folder: an app keeps only the start of the line.
+            Self::InPlace(path) => Some(format!(
+                "{NEW_STAYS}{}",
+                Path::new(path.file_name().unwrap_or(path.as_os_str())).display()
+            )),
+            Self::Elsewhere => Some(NEW_ELSEWHERE.to_owned()),
+            Self::Unseen => Some(NEW_UNSEEN.to_owned()),
+        }
     }
 }
 
@@ -311,44 +357,43 @@ impl State {
             };
         }
         let made = new.as_ref().map(|new| shown(&new.path));
-        let gone = new.is_none_or(NewFile::discard);
-        let remains = made.as_deref().filter(|_| !gone);
+        let remains = new.map_or(Remains::Nothing, NewFile::discard);
         match (image, &made) {
             (Leads::Old, _) if !self.altered => Outcome {
-                text: self.say(UNCHANGED, remains),
-                unchanged: gone,
+                text: self.say(UNCHANGED, &remains),
+                unchanged: matches!(remains, Remains::Nothing),
             },
             (_, Some(made)) if renamed => Outcome {
                 text: format!(
                     "{}{UNCLEAR}: the volume as it was is called {} now{}",
                     self.named.display(),
                     made.display(),
-                    self.left(remains)
+                    self.left(&remains)
                 ),
                 unchanged: false,
             },
             _ => Outcome {
-                text: self.say(MOVED, remains),
+                text: self.say(MOVED, &remains),
                 unchanged: false,
             },
         }
     }
 
     /// The image's name, `what` is true of it, and what stays behind.
-    fn say(&self, what: &str, remains: Option<&Path>) -> String {
+    fn say(&self, what: &str, remains: &Remains) -> String {
         format!("{}{what}{}", self.named.display(), self.left(remains))
     }
 
-    /// What stays behind when nothing comes of the attempt: the key file it
-    /// made, a recovery code, and what `remains` of a new file that was made
-    /// under that name. The code opens nothing only if nothing remains.
-    fn left(&self, remains: Option<&Path>) -> String {
+    /// What stays behind when nothing comes of the attempt: what `remains` of the
+    /// new file, the key file it made, and a recovery code, which opens nothing
+    /// only if nothing remains.
+    fn left(&self, remains: &Remains) -> String {
         let mut left = String::new();
-        if let Some(name) = remains.and_then(Path::file_name) {
+        if let Some(words) = remains.words() {
             // Said here too, not only in a warning: `-q` drops those, and an
-            // app shows the last line alone. First and without the folder,
-            // because an app keeps only the start of the line.
-            left.push_str(&format!("; {NEW_LEFT}{}", name.display()));
+            // app shows the last line alone.
+            left.push_str("; ");
+            left.push_str(&words);
         }
         if let Some(kept) = &self.kept {
             left.push_str("; ");
@@ -356,7 +401,7 @@ impl State {
         }
         if self.code_shown {
             left.push_str("; ");
-            left.push_str(if remains.is_none() {
+            left.push_str(if matches!(remains, Remains::Nothing) {
                 CODE_VOID
             } else {
                 CODE_LEFT
@@ -404,8 +449,8 @@ impl State {
                 }
             };
             return format!(
-                "keep {new_path}{with}: it is the converted volume, complete, and {image}; give \
-                 it that name once nothing else has it"
+                "keep {new_path}{with}{COMPLETE}{image}; give it that name once nothing else has \
+                 it"
             );
         }
         let image = match image {
@@ -618,11 +663,10 @@ impl Attempt {
             // Nothing happened, or somebody took the new file away before the
             // rename was tried.
             (Leads::Old, made) if matches!(made, Leads::New) || !tried => {
-                let made = shown(&new.path);
-                let gone = new.discard();
+                let remains = new.discard();
                 Outcome {
-                    text: state.say(UNCHANGED, (!gone).then_some(&made)),
-                    unchanged: gone,
+                    text: state.say(UNCHANGED, &remains),
+                    unchanged: matches!(remains, Remains::Nothing),
                 }
             }
             _ => Outcome {
@@ -1002,7 +1046,7 @@ mod tests {
     fn nothing_is_called_void_while_the_new_file_may_be_somewhere() {
         let kept = format!("the key file k was made and is kept {KEY_FILE_HINT}");
         let void = format!("v is unchanged; {kept}; {CODE_VOID}");
-        let alone = format!("v is unchanged; {NEW_LEFT}v.chonk.converting");
+        let alone = format!("v is unchanged; {NEW_ELSEWHERE}");
         let left = format!("{alone}; {kept}; {CODE_LEFT}");
 
         // None was made; one was, and is removed.
@@ -1042,6 +1086,48 @@ mod tests {
         let first = ended(&t);
         fs::remove_file(&t.image).unwrap();
         assert_eq!(ended(&t), first);
+    }
+
+    /// The name the new file was made with is called unfinished only if it was
+    /// seen to be: the volume as it was may have it.
+    #[test]
+    fn the_volume_as_it_was_is_never_called_unfinished() {
+        // Somebody moves the new file away and the image onto its name.
+        let t = Try::filled();
+        let moved = t.dir.path().join("moved");
+        fs::rename(&t.new, &moved).unwrap();
+        fs::rename(&t.image, &t.new).unwrap();
+        let (said, unchanged) = ended(&t);
+        assert!(!unchanged);
+        assert_eq!(
+            said,
+            format!(
+                "v{UNCLEAR}: the volume as it was is called {} now; {NEW_ELSEWHERE}; the key file \
+                 k was made and is kept {KEY_FILE_HINT}; {CODE_LEFT}",
+                shown(&t.new).display()
+            )
+        );
+        assert_eq!(Try::read(&t.new), text("old"));
+        assert_eq!(Try::read(&moved), text("new"));
+
+        // Or gives the image that name as a second one.
+        let t = Try::filled();
+        fs::rename(&t.new, t.dir.path().join("moved")).unwrap();
+        fs::hard_link(&t.image, &t.new).unwrap();
+        let (said, unchanged) = ended(&t);
+        assert!(!unchanged);
+        assert!(
+            said.starts_with(&format!("v is unchanged; {NEW_ELSEWHERE}; ")),
+            "{said}"
+        );
+        assert!(!said.contains(".converting"), "{said}");
+
+        // Of the three ends, one names the file.
+        let named = |remains: Remains| remains.words().unwrap().contains(".converting");
+        assert!(named(Remains::InPlace("/a/v.chonk.converting".into())));
+        assert!(!named(Remains::Elsewhere));
+        assert!(!named(Remains::Unseen));
+        assert!(Remains::Nothing.words().is_none());
     }
 
     /// The key file is named once it is there, and one that wasn't made isn't.

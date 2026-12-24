@@ -1872,7 +1872,26 @@ mod tests {
         let keep = "Keep the key file at ~/Keys/Photos 2024.chonk-key and the recovery code you \
                     saved";
         let found = |encrypted| After::Found { encrypted };
-        let cases: [(&str, After, Vec<String>); 6] = [
+        let moved = "/Users/me/v.chonk was not converted as planned: the volume as it was is \
+                     called /Users/me/v.chonk.converting now; ";
+        let cases: [(&str, After, Vec<String>); 8] = [
+            (
+                // Something else gave the image the new file's name.
+                "image-moved",
+                After::NotKnown,
+                vec![moved.into(), NOT_KNOWN.into()],
+            ),
+            (
+                // The new file had been moved away before.
+                "both-moved",
+                After::NotKnown,
+                vec![
+                    format!(
+                        "{moved}something may be left of the unfinished new volume, under another name; "
+                    ),
+                    NOT_KNOWN.into(),
+                ],
+            ),
             (
                 // Killed after the swap, a warning as its last line.
                 "killed-swapped",
@@ -1955,6 +1974,8 @@ mod tests {
                         "{outcome}: no {part:?} in {said}"
                     );
                 }
+                // The CLI's name for the old file, not a word on the image.
+                let said = said.replace("the volume as it was is called", "it is called");
                 for wrong in ON_PROOF_ONLY {
                     assert!(!said.contains(wrong), "{outcome}: {wrong}: {said}");
                 }

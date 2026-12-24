@@ -63,11 +63,30 @@ pub const KEY_FILE_HINT: &str = "(--use-key-file takes it next time)";
 pub const CODE_VOID: &str = "the recovery code just shown opens nothing";
 
 /// Said of the recovery code while the new volume, or a part of it, may
-/// still be somewhere ([`NEW_LEFT`]).
+/// still be somewhere ([`NEW_STAYS`], [`NEW_ELSEWHERE`], [`NEW_UNSEEN`]).
 pub const CODE_LEFT: &str = "the recovery code just shown opens only the unfinished new volume";
 
-/// Starts what is said of an unfinished new volume that is not known to be gone;
-/// the name of the file it was made as follows, which ends in [`NEW_SUFFIX`].
-/// It comes right after what is said of the image, so that it is within
-/// [`LINE_KEPT`] whatever else stays behind.
-pub const NEW_LEFT: &str = "something is left of the unfinished new volume, made as ";
+/// Starts what is said of an unfinished new volume that is still where it was
+/// made; the name of that file follows, which ends in [`NEW_SUFFIX`].
+///
+/// A name is called unfinished only if it was just seen to lead to the file the
+/// conversion made. Something else can move the volume as it was onto that very
+/// name, and whoever reads this may delete what it names.
+///
+/// It, or one of the next two, comes right after what is said of the image, so
+/// that it is within [`LINE_KEPT`] whatever else stays behind.
+pub const NEW_STAYS: &str = "the unfinished new volume can't be removed and is still there as ";
+
+/// Said when the new volume is not under the name it was made with any more, and
+/// isn't known to be gone. What has that name now is something else.
+pub const NEW_ELSEWHERE: &str =
+    "something may be left of the unfinished new volume, under another name";
+
+/// Said when it can't be seen what has the name the new volume was made with.
+pub const NEW_UNSEEN: &str =
+    "something may be left of the unfinished new volume, which can't be looked at";
+
+/// Follows the name of a converted volume that is whole but doesn't have the
+/// image's name. It may be the only whole one, so an app shows all of such a
+/// line, as of one with [`UNCLEAR`].
+pub const COMPLETE: &str = ": it is the converted volume, complete, and ";

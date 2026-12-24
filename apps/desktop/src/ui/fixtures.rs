@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chonkfs_registry::convert::{CODE_LEFT, NEW_LEFT};
+use chonkfs_registry::convert::{CODE_LEFT, NEW_ELSEWHERE, NEW_STAYS, UNCLEAR};
 use chonkfs_registry::status::Squeeze;
 
 use crate::login;
@@ -799,6 +799,7 @@ pub enum SealFixture {
     NotKnown,
     FoundEncrypted,
     Left,
+    BothMoved,
     Already,
     DecryptThreeWays,
     DecryptWrongKey,
@@ -806,7 +807,7 @@ pub enum SealFixture {
 
 impl SealFixture {
     /// Every fixture, in order.
-    pub const ALL: [SealFixture; 40] = [
+    pub const ALL: [SealFixture; 41] = [
         SealFixture::UnlockSaved,
         SealFixture::UnlockKeyFile,
         SealFixture::UnlockCode,
@@ -844,6 +845,7 @@ impl SealFixture {
         SealFixture::NotKnown,
         SealFixture::FoundEncrypted,
         SealFixture::Left,
+        SealFixture::BothMoved,
         SealFixture::Already,
         SealFixture::DecryptThreeWays,
         SealFixture::DecryptWrongKey,
@@ -897,6 +899,7 @@ impl SealFixture {
             SealFixture::NotKnown => "e5-not-known",
             SealFixture::FoundEncrypted => "e5-found-encrypted",
             SealFixture::Left => "e5-something-left",
+            SealFixture::BothMoved => "e5-both-moved",
             SealFixture::Already => "e5-already-encrypted",
             SealFixture::DecryptThreeWays => "d1-three-ways",
             SealFixture::DecryptWrongKey => "d1-wrong-key",
@@ -1160,12 +1163,24 @@ impl SealFixture {
                     },
                 ))
             }
+            SealFixture::BothMoved => {
+                seen.push(code);
+                seen.push(working(42));
+                Some(failed(
+                    format!(
+                        "{IMAGE}{UNCLEAR}: the volume as it was is called {IMAGE}.converting \
+                         now; {NEW_ELSEWHERE}{kept}; {CODE_LEFT}"
+                    ),
+                    None,
+                    After::NotKnown,
+                ))
+            }
             SealFixture::Left => {
                 seen.push(code);
                 seen.push(working(42));
                 Some(failed(
                     format!(
-                        "{unchanged}; {NEW_LEFT}Photos 2024.chonk.converting{kept}; {CODE_LEFT}"
+                        "{unchanged}; {NEW_STAYS}Photos 2024.chonk.converting{kept}; {CODE_LEFT}"
                     ),
                     None,
                     After::Found { encrypted: false },

@@ -1123,7 +1123,7 @@ fn provoke(name: &str) -> (&'static str, String, &'static str, String) {
     let beside = f.env.dir().join("v.key");
     let (stage, rename, key) = match name {
         "failed" | "decrypt-failed" => (None, None, &f.key),
-        "stopped" | "stopped-left" => (Some("copied"), None, &f.key),
+        "stopped" | "stopped-left" | "image-moved" | "both-moved" => (Some("copied"), None, &f.key),
         "stopped-early" | "already" => return provoke_early(name, &f),
         "taken-over" => (Some("checked"), None, &f.key),
         "half-way" => (Some("swapping"), Some("before"), &f.key),
@@ -1153,6 +1153,11 @@ fn provoke(name: &str) -> (&'static str, String, &'static str, String) {
             machine.running.say("stop");
         }
         "taken-over" => fs::rename(f.temporary(), &f.image).unwrap(),
+        "image-moved" => fs::rename(&f.image, f.temporary()).unwrap(),
+        "both-moved" => {
+            fs::rename(f.temporary(), f.env.dir().join("moved")).unwrap();
+            fs::rename(&f.image, f.temporary()).unwrap();
+        }
         "half-way" => fs::remove_file(&f.image).unwrap(),
         _ => {}
     }
@@ -1225,6 +1230,7 @@ fn how_it_ended(
 /// what the CLI really says and leaves in each of them.
 #[test]
 fn the_outcomes_the_app_is_tested_with_are_the_ones_said() {
+    use chonkfs_registry::convert::{CODE_LEFT, CODE_VOID, NEW_ELSEWHERE};
     let listed = include_str!("outcomes.txt");
     let mut seen = 0;
     for line in listed.lines().filter(|l| !l.starts_with('#')) {
@@ -1232,7 +1238,13 @@ fn the_outcomes_the_app_is_tested_with_are_the_ones_said() {
         let [name, end, out, after, err] = fields[..] else {
             panic!("five fields: {line}");
         };
-        let got = provoke(name);
+        let mut got = provoke(name);
+        if name == "image-moved" {
+            // The new volume was replaced and has no name left. A system that
+            // can't tell says so.
+            let sure = got.3.replace(&format!("; {NEW_ELSEWHERE}"), "");
+            got.3 = sure.replace(CODE_LEFT, CODE_VOID);
+        }
         assert_eq!(
             (got.0, got.1.as_str(), got.2, got.3.as_str()),
             (end, out, after, err),
@@ -1240,11 +1252,11 @@ fn the_outcomes_the_app_is_tested_with_are_the_ones_said() {
         );
         // The line that lets the App say "as it was" comes with the proof only:
         // the image seen, and nothing left of the new volume.
-        let proven = err.contains(" is unchanged") && !err.contains("something is left");
+        let proven = err.contains(" is unchanged") && !err.contains(CODE_LEFT);
         assert_eq!(out == "unchanged", proven, "{name}");
         seen += 1;
     }
-    assert_eq!(seen, 11, "an outcome is gone from the list");
+    assert_eq!(seen, 13, "an outcome is gone from the list");
 }
 
 /// Before the swap is decided somebody moves the new file over the image. It
@@ -1317,11 +1329,11 @@ fn with_long_paths() -> (Fixture, PathBuf) {
     (f, key)
 }
 
-/// With long paths the App still gets the sentence that something is left of
-/// the new volume, by name.
+/// With long paths the App still gets the sentence that something may be left of
+/// the new volume.
 #[test]
 fn what_is_left_of_the_new_volume_is_said_before_the_long_paths() {
-    use chonkfs_registry::convert::LINE_KEPT;
+    use chonkfs_registry::convert::{LINE_KEPT, NEW_ELSEWHERE};
     let (f, key) = with_long_paths();
     let cmd = Machine::encrypt(&f, &key);
     let mut machine = Machine::start(&f, cmd, Some("copied"));
@@ -1333,9 +1345,8 @@ fn what_is_left_of_the_new_volume_is_said_before_the_long_paths() {
     let last = said.lines().last().unwrap();
     assert!(last.chars().count() > LINE_KEPT, "not a long one: {last}");
     let kept: String = last.chars().take(LINE_KEPT).collect();
-    let sentence = " is unchanged; something is left of the unfinished new volume, made as \
-                    v.chonk.converting; the key file ";
-    assert!(kept.contains(sentence), "{kept}");
+    let sentence = format!(" is unchanged; {NEW_ELSEWHERE}; the key file ");
+    assert!(kept.contains(&sentence), "{kept}");
 }
 
 /// The App keeps the first `LINE_KEPT` characters of the last line. With

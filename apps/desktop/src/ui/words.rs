@@ -6,7 +6,8 @@
 use std::path::PathBuf;
 
 use chonkfs_registry::convert::{
-    CODE_LEFT, CODE_VOID, KEY_FILE_HINT, MOVED, NEW_LEFT, NEW_SUFFIX, UNCHANGED,
+    CODE_LEFT, CODE_VOID, COMPLETE, KEY_FILE_HINT, MOVED, NEW_ELSEWHERE, NEW_STAYS, NEW_SUFFIX,
+    NEW_UNSEEN, UNCHANGED, UNCLEAR,
 };
 use chonkfs_registry::figures;
 use chonkfs_registry::names;
@@ -433,10 +434,16 @@ fn locked_line(locked: &Locked, words: &Words) -> Line {
     }
 }
 
-/// What a CLI line says once the parts meant for a terminal are cut: the
-/// image's own "is unchanged", and the key file and code that were left behind,
-/// which the App names itself and the line with options. What is left of an
-/// unfinished new volume stays: nothing else says it.
+/// What a CLI line says once the parts meant for a terminal are cut.
+///
+/// - A line that says which file is which ([`UNCLEAR`], [`COMPLETE`]) is shown
+///   whole but for the option and for what a code opens: one of the files in it
+///   may be the only whole volume, and half of what it says can point at the
+///   wrong one.
+/// - Of others the image's own "is unchanged" is cut, and the key file and code
+///   that were left behind, which the App names itself. What may be left of an
+///   unfinished new volume stays: nothing else says it.
+///
 /// `None` when what is left still reads like a command line; the names of
 /// files and folders in it don't count, they are the user's own.
 ///
@@ -444,58 +451,66 @@ fn locked_line(locked: &Locked, words: &Words) -> Line {
 /// line ([`After`]).
 #[must_use]
 pub fn plain_reason(line: &str) -> Option<String> {
-    let Some((before, left, after)) = split_left(line) else {
-        return cause_of(line);
-    };
-    let cause = cause_of(&format!("{before}{after}"));
-    let alone = [UNCHANGED, MOVED].iter().any(|end| before.ends_with(end));
-    Some(match cause {
-        Some(cause) if alone => format!("{left}: {cause}"),
-        // All of a line that says which file is which.
-        Some(_) => without_os_error(line),
-        None => left.to_owned(),
-    })
-}
-
-/// `line` around the sentence that something is left of the unfinished new
-/// volume, if it has one. The file's name in it can be any text: it ends with
-/// [`NEW_SUFFIX`].
-fn split_left(line: &str) -> Option<(&str, &str, &str)> {
-    let start = line.find(NEW_LEFT)?;
-    let before = line[..start].strip_suffix("; ")?;
-    let end = line[start..]
-        .match_indices(NEW_SUFFIX)
-        .map(|(at, suffix)| start + at + suffix.len())
-        .find(|&end| {
-            let after = &line[end..];
-            after.is_empty() || after.starts_with([';', ':'])
-        })
-        // The line was cut within the name.
-        .unwrap_or(line.len());
-    Some((before, &line[start..end], &line[end..]))
-}
-
-/// [`plain_reason`] of a line that leaves nothing of the new volume.
-fn cause_of(line: &str) -> Option<String> {
-    let mut rest = line;
-    if let Some((_, after)) = line
+    if line.contains(UNCLEAR) || line.contains(COMPLETE) {
+        // "Opens nothing" is the App's to say, on proof.
+        let whole = line
+            .replace(&format!(" {KEY_FILE_HINT}"), "")
+            .replace(&format!("; {CODE_VOID}"), "");
+        return Some(without_os_error(&whole));
+    }
+    let Some((_, rest)) = line
         .split_once(UNCHANGED)
         .or_else(|| line.split_once(MOVED))
-    {
-        rest = after;
-        for kept in [CODE_VOID, CODE_LEFT, KEY_FILE_HINT] {
-            if let Some((_, cause)) = rest.split_once(kept) {
-                rest = cause;
-                break;
-            }
+    else {
+        return cause_of(line);
+    };
+    let (left, mut rest) = split_left(rest);
+    for kept in [CODE_VOID, CODE_LEFT, KEY_FILE_HINT] {
+        if let Some((_, cause)) = rest.split_once(kept) {
+            rest = cause;
+            break;
         }
-        if rest.starts_with(';') {
-            // More of what was left behind, and no cause: the line was cut.
-            return None;
-        }
-        rest = rest.strip_prefix(':').unwrap_or(rest);
     }
-    let rest = without_os_error(rest.trim());
+    // Otherwise more of what was left behind, and no cause: the line was cut.
+    let cause = rest.strip_prefix(':').and_then(cause_of);
+    match (left, cause) {
+        (Some(left), Some(cause)) => Some(format!("{left}: {cause}")),
+        (Some(left), None) => Some(left.to_owned()),
+        (None, cause) => cause,
+    }
+}
+
+/// What a line says after "is unchanged": the sentence that something may be
+/// left of the new volume, if it comes first there, and the rest. The name in
+/// [`NEW_STAYS`] can be any text: it ends with [`NEW_SUFFIX`].
+fn split_left(rest: &str) -> (Option<&str>, &str) {
+    let Some(said) = rest.strip_prefix("; ") else {
+        return (None, rest);
+    };
+    let fixed = [NEW_ELSEWHERE, NEW_UNSEEN]
+        .into_iter()
+        .find(|words| said.starts_with(words))
+        .map(str::len);
+    let end = fixed.or_else(|| {
+        said.strip_prefix(NEW_STAYS)?;
+        said.match_indices(NEW_SUFFIX)
+            .map(|(at, suffix)| at + suffix.len())
+            .find(|&end| {
+                let after = &said[end..];
+                after.is_empty() || after.starts_with([';', ':'])
+            })
+            // The line was cut within the name.
+            .or(Some(said.len()))
+    });
+    match end {
+        Some(end) => (Some(&said[..end]), &said[end..]),
+        None => (None, rest),
+    }
+}
+
+/// `line` for a person, if it is for one.
+fn cause_of(line: &str) -> Option<String> {
+    let rest = without_os_error(line.trim());
     let jargon = ["slot", "master key", "header", "cipher", "unlock-info"];
     let words = without_paths(&rest);
     let technical = rest.contains('`')
@@ -1296,13 +1311,10 @@ mod tests {
         assert_eq!(shown("decrypt-failed").0, cause);
         assert_eq!(shown("stopped").0, None);
         assert_eq!(shown("stopped-early").0, None);
-        assert_eq!(
-            shown("stopped-left").0.as_deref(),
-            Some("something is left of the unfinished new volume, made as v.chonk.converting")
-        );
+        assert_eq!(shown("stopped-left").0.as_deref(), Some(NEW_ELSEWHERE));
         // With a cause, any name, a line that was cut, and a line that is shown
         // whole.
-        let left = |name: &str| format!("{NEW_LEFT}{name}.converting");
+        let left = |name: &str| format!("{NEW_STAYS}{name}.converting");
         let kept = format!("the key file /k was made and is kept {KEY_FILE_HINT}; {CODE_LEFT}");
         for name in [
             "v.chonk",
@@ -1328,11 +1340,13 @@ mod tests {
             ] {
                 assert_eq!(plain_reason(&line), Some(want), "{line}");
             }
-            let whole = format!("/v was not converted as planned: it is called /w now; {left}");
-            assert_eq!(plain_reason(&whole).as_ref(), Some(&whole));
         }
-        let cut = format!("/v{UNCHANGED}; {NEW_LEFT}v.cho");
-        assert_eq!(plain_reason(&cut), Some(format!("{NEW_LEFT}v.cho")));
+        for left in [NEW_ELSEWHERE, NEW_UNSEEN] {
+            let line = format!("/v{UNCHANGED}; {left}; {kept}: no room");
+            assert_eq!(plain_reason(&line), Some(format!("{left}: no room")));
+        }
+        let cut = format!("/v{UNCHANGED}; {NEW_STAYS}v.cho");
+        assert_eq!(plain_reason(&cut), Some(format!("{NEW_STAYS}v.cho")));
         for whole in ["half-way", "taken-over"] {
             let (reason, line) = shown(whole);
             assert_eq!(reason, Some(line), "{whole}");
@@ -1346,6 +1360,40 @@ mod tests {
             plain_reason(&moved).as_deref(),
             Some("it was changed or replaced meanwhile by something else")
         );
+    }
+
+    /// A line that says which file is which loses nothing but the option and
+    /// what the code opens: here the volume as it was has the name the new one
+    /// was made with, and no half of the line may call that one unfinished.
+    #[test]
+    fn a_line_that_says_which_file_is_which_is_shown_whole() {
+        use crate::model::said;
+        for name in ["image-moved", "both-moved"] {
+            let line = said::outcome(name, "/Users/me").err;
+            assert!(line.contains(KEY_FILE_HINT), "{line}");
+            let shown = plain_reason(&line).expect("shown");
+            let start = "/Users/me/v.chonk was not converted as planned: the volume as it was is \
+                         called /Users/me/v.chonk.converting now; ";
+            assert!(shown.starts_with(start), "{shown}");
+            for part in [
+                "the key file /Users/me/keys/v.key was made and is kept",
+                "was replaced meanwhile by something else, which is left as it is",
+            ] {
+                assert!(shown.contains(part), "no {part:?} in {shown}");
+            }
+            for wrong in ["--use-key-file", "opens nothing", NEW_STAYS] {
+                assert!(!shown.contains(wrong), "{wrong}: {shown}");
+            }
+            assert_eq!(shown.contains(NEW_ELSEWHERE), name == "both-moved");
+        }
+        // Whatever the cause, and whatever the names are.
+        for line in [
+            format!("/a `b` --c{UNCLEAR}: the volume as it was is called /d now: bad header"),
+            format!("keep /a header{COMPLETE}nothing has the volume's own name: `x`"),
+            format!("/a{UNCLEAR}: something else put it there; keep the key file /k{UNCHANGED}"),
+        ] {
+            assert_eq!(plain_reason(&line), Some(line));
+        }
     }
 
     /// A row says "Didn't" only where that is known.
