@@ -25,6 +25,9 @@ jobs:
       # fixtures and sources are LF.
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
+      # `setfacl` and `getfacl`, which the access tests of the CLI run.
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y acl
       # Installs the toolchain pinned in rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2

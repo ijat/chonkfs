@@ -409,8 +409,7 @@ fn terminate(child: &mut platform::Detached) -> String {
 fn left_running(pid: u32) -> String {
     format!(
         ". Nothing is mounted, but the mount process (pid {pid}) is still running and was left \
-         alone: the image stays in use until that process ends, and logging out or restarting \
-         ends it"
+         alone: the image stays in use until that process ends; restarting the computer ends it"
     )
 }
 
