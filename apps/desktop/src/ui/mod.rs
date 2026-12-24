@@ -1,6 +1,7 @@
 //! The App's windows and status item: everything that links the toolkit and
 //! AppKit (through `platform`). macOS only; the pure modules around it build everywhere.
 
+pub mod convert;
 pub mod fixtures;
 pub mod fonts;
 pub mod host;
@@ -10,6 +11,7 @@ pub mod render;
 pub mod settings;
 pub mod sheet;
 pub mod theme;
+pub mod unlock;
 pub mod window;
 pub mod words;
 
@@ -27,6 +29,8 @@ pub enum Choice {
     Image,
     /// One folder, for the purpose given.
     Folder(FolderPurpose),
+    /// The key file that opens an encrypted volume.
+    KeyFile,
 }
 
 /// What a picked folder is for, so the answer goes back to the field that asked.
@@ -36,6 +40,8 @@ pub enum FolderPurpose {
     Location,
     /// The folder images without a location mount in (Settings).
     DefaultFolder,
+    /// The folder a new key file is made in (the encrypt sheet).
+    KeyFolder,
 }
 
 /// What the event loop is woken with from outside its own handler: the status
@@ -53,6 +59,8 @@ pub enum AppEvent {
     Picked(Choice, Option<PathBuf>),
     /// A surface asked for the main window (the attention line, "Open chonkfs…").
     OpenWindow,
+    /// The menu bar surface asked for the unlock sheet of this image.
+    Unlock(PathBuf),
     /// The controller's newest snapshot: what the surfaces draw.
     Snapshot(Arc<Snapshot>),
 }

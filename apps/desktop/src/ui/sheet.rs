@@ -29,20 +29,20 @@ use crate::mountpoint::{self, LettersInUse, LocationError, TargetKind};
 /// sheet lets the user try again.
 const SUBMIT_GRACE: Duration = Duration::from_secs(5);
 /// The text field's height.
-const FIELD_HEIGHT: f32 = 32.0;
+pub(super) const FIELD_HEIGHT: f32 = 32.0;
 /// Between the field and the Choose button.
-const GAP: f32 = 8.0;
+pub(super) const GAP: f32 = 8.0;
 /// Above the Mount at start line.
-const START_GAP: f32 = 16.0;
+pub(super) const START_GAP: f32 = 16.0;
 /// Between the message and the field's label: the toolkit's body starts right
 /// below the message.
-const MESSAGE_GAP: f32 = 12.0;
+pub(super) const MESSAGE_GAP: f32 = 12.0;
 /// The Mount at start line: a 20 px title, 2, a 16 px description.
 const START_HEIGHT: f32 = 38.0;
 /// The toggle's size.
 const TOGGLE: (f32, f32) = (40.0, 20.0);
 /// How far the field's text sits from its edge.
-const FIELD_INSET: f32 = 10.0;
+pub(super) const FIELD_INSET: f32 = 10.0;
 /// The field's label.
 const LABEL: &str = "Mount location";
 /// The hint under the field while there is nothing to complain about.
@@ -51,7 +51,7 @@ const HINT: &str = "Leave it empty to use the default.";
 const START_TITLE: &str = "Mount at start";
 const START_NOTE: &str = "Mount this image when chonkfs starts, also at login.";
 /// The Choose… button.
-const CHOOSE: &str = "Choose\u{2026}";
+pub(super) const CHOOSE: &str = "Choose\u{2026}";
 /// How many letters the list shows before it scrolls.
 const LETTER_ROWS: usize = 8;
 /// The hint under the letter control while there is nothing to complain about.
@@ -80,6 +80,9 @@ pub enum Progress {
     Busy,
     /// Mounted.
     Mounted,
+    /// The volume is encrypted and nothing opened it; the serial of that
+    /// outcome.
+    Locked(u64),
     /// The CLI refused or failed; its line.
     Failed(String),
     /// The CLI's outcome isn't known, or it didn't answer: the row says so.
@@ -96,6 +99,8 @@ enum Phase {
         seen_busy: bool,
         /// The failure the row showed at the submit: not the answer.
         stale: Option<String>,
+        /// The locked outcome the row showed at the submit: not it either.
+        locked_before: Option<u64>,
     },
 }
 
@@ -180,7 +185,7 @@ fn suggested_letter(in_use: LettersInUse) -> Option<char> {
         .or_else(|| mountpoint::free_letters(in_use).first().copied())
 }
 
-fn name_of(image: &Path) -> String {
+pub(super) fn name_of(image: &Path) -> String {
     chonkfs_registry::names::mount_name(image).unwrap_or_else(|| image.display().to_string())
 }
 
@@ -502,6 +507,10 @@ impl Sheet {
                         Progress::Failed(line) => Some(line.clone()),
                         _ => None,
                     },
+                    locked_before: match progress {
+                        Progress::Locked(serial) => Some(*serial),
+                        _ => None,
+                    },
                 };
                 Outcome {
                     actions: vec![Action::MountRemembering {
@@ -534,6 +543,32 @@ impl Sheet {
         }
     }
 
+    /// The submitted Mount found the volume locked: what the unlock sheet
+    /// that takes this one's place carries over, the location and Mount at
+    /// start to remember and whether to open the volume.
+    #[must_use]
+    pub fn locked(&self, progress: &Progress) -> Option<(Remember, bool)> {
+        let Phase::Submitted {
+            seen_busy,
+            locked_before,
+            ..
+        } = self.phase
+        else {
+            return None;
+        };
+        let Progress::Locked(serial) = *progress else {
+            return None;
+        };
+        if !seen_busy && locked_before == Some(serial) {
+            return None;
+        }
+        let remember = Remember {
+            location: self.pending_location()?,
+            mount_at_start: self.mount_at_start,
+        };
+        Some((remember, self.open_after))
+    }
+
     /// Follows the mount a submit started: a refusal comes back to the field,
     /// a mounted image or an outcome the row reports closes the sheet. Returns
     /// whether it closes.
@@ -542,6 +577,7 @@ impl Sheet {
             since,
             seen_busy,
             stale,
+            ..
         } = &mut self.phase
         else {
             return false;
@@ -559,7 +595,9 @@ impl Sheet {
             }
             Progress::Failed(_) => false,
             Progress::Idle if *seen_busy => true,
-            Progress::Idle => {
+            // A new outcome is taken over by the unlock sheet (`locked`); an
+            // old one is not an answer.
+            Progress::Idle | Progress::Locked(_) => {
                 if now.saturating_sub(*since) >= SUBMIT_GRACE {
                     self.phase = Phase::Editing;
                 }
@@ -571,7 +609,7 @@ impl Sheet {
 
 // ---- drawing ---------------------------------------------------------------------------------
 
-const CHOOSE_OPTIONS: ButtonOptions<'static> = ButtonOptions {
+pub(super) const CHOOSE_OPTIONS: ButtonOptions<'static> = ButtonOptions {
     kind: ButtonKind::Secondary,
     small: false,
     icon: None,

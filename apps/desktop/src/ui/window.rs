@@ -6,7 +6,7 @@
 //! switch (Regular while it is open) and the close. [`route`] is the pure
 //! decision of what a launch, a reopen or an opened document does (D20, D21).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -19,11 +19,13 @@ use lune_ui::widgets::nav_item::NavEntry;
 use lune_ui::widgets::page::{PageOptions, PageSlot};
 use lune_ui::widgets::sidebar::{self, Sidebar, SidebarBody};
 
+use super::convert;
 use super::images::{self, TOGGLE_HOLD};
 use super::settings;
 use super::sheet::{self, Sheet};
+use super::unlock;
 use crate::controller::{Command, Remember, Url};
-use crate::model::{RowState, Snapshot};
+use crate::model::{ConvertKind, RowState, Snapshot};
 use crate::mountpoint::{self, TargetKind};
 use crate::platform::profile::OsProfile;
 use crate::state::images::ImageRecord;
@@ -75,6 +77,8 @@ pub struct View {
     pub images: images::View,
     /// The Settings section.
     pub settings: settings::View,
+    /// The OS's words and controls.
+    pub profile: &'static OsProfile,
 }
 
 /// The window's view of `snapshot`; `home` is shown as `~` and `profile` gives
@@ -84,7 +88,45 @@ pub fn view(snapshot: &Snapshot, home: &Path, profile: &'static OsProfile) -> Vi
     View {
         images: images::view(snapshot, home, profile),
         settings: settings::view(snapshot, home, profile),
+        profile,
     }
+}
+
+/// A sheet about encryption, over the window: one at a time.
+#[derive(Debug)]
+pub enum Modal {
+    /// What opens a locked volume.
+    Unlock(unlock::Sheet),
+    /// Encrypting or decrypting.
+    Convert(convert::Sheet),
+}
+
+impl Modal {
+    fn image(&self) -> &Path {
+        match self {
+            Modal::Unlock(sheet) => &sheet.image,
+            Modal::Convert(sheet) => &sheet.image,
+        }
+    }
+}
+
+/// The volumes of `snapshot` that have just been found locked: each locked
+/// outcome is reported once (`seen` keeps their serials), and a Mount at start
+/// reports none, it asks for nothing.
+pub fn new_locks(snapshot: &Snapshot, seen: &mut HashMap<PathBuf, u64>) -> Vec<PathBuf> {
+    snapshot
+        .rows
+        .iter()
+        .filter_map(|row| match &row.state {
+            RowState::Locked(locked)
+                if !locked.at_start && seen.get(&row.image) != Some(&locked.serial) =>
+            {
+                seen.insert(row.image.clone(), locked.serial);
+                Some(row.image.clone())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// What the window remembers between frames.
@@ -96,6 +138,15 @@ pub struct State {
     pub menu: Option<PathBuf>,
     /// The mount sheet, while it is open.
     pub sheet: Option<Sheet>,
+    /// The unlock or conversion sheet, while it is open.
+    pub modal: Option<Modal>,
+    /// The volumes whose unlock sheet waits for its turn.
+    asks: VecDeque<PathBuf>,
+    /// The unlock sheets the user closed while their mount was still running:
+    /// its refusal doesn't bring them back.
+    dismissed: HashSet<PathBuf>,
+    /// The sheets of the conversions that are hidden while their job runs.
+    jobs: HashMap<PathBuf, convert::Sheet>,
     /// Images that wait for the sheet, in the order they were asked for, with
     /// whether the volume opens once mounted: the ones the App doesn't know,
     /// and known ones whose saved drive letter is taken.
@@ -172,6 +223,50 @@ impl State {
             sheet.choose_location(folder);
         }
     }
+
+    /// The folder panel picked `folder` for the new key file.
+    pub fn picked_key_folder(&mut self, folder: &Path) {
+        if let Some(Modal::Convert(sheet)) = &mut self.modal {
+            sheet.picked_folder(folder);
+        }
+    }
+
+    /// The file panel picked the key file `path`.
+    pub fn picked_key_file(&mut self, path: &Path) {
+        match &mut self.modal {
+            Some(Modal::Unlock(sheet)) => {
+                sheet.picker.picked(path, &sheet.home);
+            }
+            Some(Modal::Convert(sheet)) => sheet.picked_key_file(path),
+            None => {}
+        }
+    }
+
+    /// Asks for the unlock sheet of `image` (the row's button, the menu bar).
+    pub fn ask_unlock(&mut self, image: PathBuf) {
+        self.dismissed.remove(&image);
+        self.queue_unlock(image);
+    }
+
+    /// `image` was just found locked: the unlock sheet opens by itself, unless
+    /// the user closed it on the mount this answers.
+    pub fn found_locked(&mut self, image: PathBuf) {
+        if !self.dismissed.remove(&image) {
+            self.queue_unlock(image);
+        }
+    }
+
+    fn queue_unlock(&mut self, image: PathBuf) {
+        let shown = self.modal.as_ref().is_some_and(|m| m.image() == image)
+            // The mount sheet that asked takes the outcome over itself.
+            || self
+                .sheet
+                .as_ref()
+                .is_some_and(|s| s.image == image && s.is_submitted());
+        if !shown && !self.asks.contains(&image) {
+            self.asks.push_back(image);
+        }
+    }
 }
 
 /// What a click in the window asks for.
@@ -217,6 +312,21 @@ pub enum Action {
     CheckSetup,
     /// Open one of the OS's settings pages or the mount driver's site.
     OpenUrl(Url),
+    /// Open the unlock sheet of this image. [`draw`] handles it itself.
+    OpenUnlock(PathBuf),
+    /// Open the sheet that encrypts this image. [`draw`] handles it itself.
+    Encrypt(PathBuf),
+    /// Open the sheet that decrypts this image. [`draw`] handles it itself.
+    Decrypt(PathBuf),
+    /// Show the hidden sheet of this image's conversion again. [`draw`]
+    /// handles it itself.
+    ShowProgress(PathBuf),
+    /// Pick the key file to open a volume with.
+    ChooseKeyFile,
+    /// Pick the folder of a new key file.
+    ChooseKeyFolder,
+    /// What a sheet decided.
+    Send(Command),
 }
 
 impl Action {
@@ -259,7 +369,14 @@ impl Action {
             Action::SetStartAtLogin(on) => Some(Command::SetStartAtLogin(*on)),
             Action::CheckSetup => Some(Command::CheckSetup),
             Action::OpenUrl(url) => Some(Command::OpenUrl(*url)),
-            Action::ChangeLocation(_)
+            Action::Send(command) => Some(command.clone()),
+            Action::OpenUnlock(_)
+            | Action::Encrypt(_)
+            | Action::Decrypt(_)
+            | Action::ShowProgress(_)
+            | Action::ChooseKeyFile
+            | Action::ChooseKeyFolder
+            | Action::ChangeLocation(_)
             | Action::MountFile
             | Action::ShowSetup
             | Action::ChooseLocation
@@ -329,6 +446,22 @@ pub fn draw(ui: &mut Ui<'_>, area: Rect, view: &View, state: &mut State) -> Fram
                 state.menu = None;
                 state.queue_sheet_opening(image, false);
             }
+            Action::OpenUnlock(image) => {
+                state.menu = None;
+                state.ask_unlock(image);
+            }
+            Action::Encrypt(image) => {
+                state.menu = None;
+                open_convert_sheet(state, &view.images, &image, ConvertKind::Encrypt);
+            }
+            Action::Decrypt(image) => {
+                state.menu = None;
+                open_convert_sheet(state, &view.images, &image, ConvertKind::Decrypt);
+            }
+            Action::ShowProgress(image) => {
+                let now = ui.time();
+                show_progress(state, &view.images, &image, now);
+            }
             other => frame.actions.push(other),
         }
     }
@@ -382,6 +515,10 @@ fn sheet_frame(ui: &mut Ui<'_>, view: &View, state: &mut State, frame: &mut Fram
     if !view.images.loaded {
         return;
     }
+    modal_frame(ui, view, state, frame);
+    if state.modal.is_some() {
+        return;
+    }
     if state.sheet.is_none()
         && let Some((image, open_after)) = state.queued.pop_front()
     {
@@ -420,10 +557,115 @@ fn sheet_frame(ui: &mut Ui<'_>, view: &View, state: &mut State, frame: &mut Fram
         .find(|i| i.image == open.image)
         .map(|i| i.progress.clone())
         .unwrap_or_default();
+    // A submitted Mount that found the volume locked: the unlock sheet takes
+    // this one's place.
+    if let Some((remember, open_after)) = open.locked(&progress)
+        && let Some(item) = view.images.items.iter().find(|i| i.image == open.image)
+        && let RowState::Locked(locked) = &item.row
+    {
+        let next = unlock::Sheet::new(item, locked, &view.images.home, Some(remember), open_after);
+        state.asks.retain(|image| *image != item.image);
+        state.modal = Some(Modal::Unlock(next));
+        state.sheet = None;
+        modal_frame(ui, view, state, frame);
+        return;
+    }
     let out = sheet::draw(ui, open, &progress);
     frame.actions.extend(out.actions);
     if out.close {
         state.sheet = None;
+    }
+}
+
+/// Opens the sheet that converts `image`.
+fn open_convert_sheet(state: &mut State, view: &images::View, image: &Path, kind: ConvertKind) {
+    let Some(item) = view.items.iter().find(|i| i.image == image) else {
+        return;
+    };
+    state.jobs.remove(image);
+    state.sheet = None;
+    state.modal = Some(Modal::Convert(convert::Sheet::new(item, kind, &view.home)));
+}
+
+/// Brings the sheet of `image`'s conversion back.
+fn show_progress(state: &mut State, view: &images::View, image: &Path, now: Duration) {
+    let Some(item) = view.items.iter().find(|i| i.image == image) else {
+        return;
+    };
+    let sheet = match (state.jobs.remove(image), &item.row) {
+        (Some(sheet), _) => sheet,
+        (None, RowState::Converting(c)) => convert::Sheet::running(item, c.kind, &view.home, now),
+        (None, _) => return,
+    };
+    state.modal = Some(Modal::Convert(sheet));
+}
+
+/// Draws the open unlock or conversion sheet, opening the next one that waits
+/// first: a hidden conversion that has ended, then the volumes found locked.
+/// The mount sheet, when open, keeps the window.
+fn modal_frame(ui: &mut Ui<'_>, view: &View, state: &mut State, frame: &mut Frame) {
+    let now = ui.time();
+    let items = &view.images.items;
+    let item_of = |image: &Path| items.iter().find(|i| i.image == image);
+    // The hidden sheets follow their rows too.
+    state
+        .jobs
+        .retain(|image, sheet| item_of(image).is_some_and(|item| !sheet.observe(now, &item.row)));
+    if state.modal.is_none() && state.sheet.is_none() {
+        let ended = state
+            .jobs
+            .iter()
+            .filter(|(_, sheet)| sheet.has_result())
+            .map(|(image, _)| image.clone())
+            .min();
+        state.modal = ended
+            .and_then(|image| state.jobs.remove(&image))
+            .map(Modal::Convert);
+    }
+    while state.modal.is_none() && state.sheet.is_none() {
+        let Some(image) = state.asks.pop_front() else {
+            break;
+        };
+        state.modal = item_of(&image).and_then(|item| match &item.row {
+            RowState::Locked(locked) => Some(Modal::Unlock(unlock::Sheet::new(
+                item,
+                locked,
+                &view.images.home,
+                None,
+                false,
+            ))),
+            _ => None,
+        });
+    }
+    let Some(modal) = &mut state.modal else {
+        return;
+    };
+    let Some(item) = item_of(modal.image()) else {
+        state.modal = None;
+        return;
+    };
+    match modal {
+        Modal::Unlock(sheet) => {
+            let out = unlock::draw(ui, sheet, &item.row, &view.profile.words);
+            frame.actions.extend(out.actions);
+            if out.close {
+                if sheet.is_submitted() {
+                    state.dismissed.insert(sheet.image.clone());
+                }
+                state.modal = None;
+            }
+        }
+        Modal::Convert(sheet) => {
+            let out = convert::draw(ui, sheet, &item.row, view.profile);
+            frame.actions.extend(out.actions);
+            if out.close {
+                state.modal = None;
+            } else if out.hide
+                && let Some(Modal::Convert(sheet)) = state.modal.take()
+            {
+                state.jobs.insert(sheet.image.clone(), sheet);
+            }
+        }
     }
 }
 
@@ -914,6 +1156,16 @@ mod tests {
         assert!(!s.shown_mount_at_start(image, false, t0 + TOGGLE_HOLD));
     }
 
+    #[test]
+    fn a_locked_outcome_is_asked_about_once_and_never_for_mount_at_start() {
+        let mut seen = HashMap::new();
+        let asked = new_locks(&WindowFixture::Encrypted.snapshot(), &mut seen);
+        let names: Vec<_> = asked.iter().filter_map(|p| p.file_stem()).collect();
+        // "Taxes" was left locked by Mount at start.
+        assert_eq!(names, ["Work files", "Old laptop backup"]);
+        assert!(new_locks(&WindowFixture::Encrypted.snapshot(), &mut seen).is_empty());
+    }
+
     // ---- clicks on the drawn window (headless frame loop) ----
 
     struct Win {
@@ -1005,6 +1257,46 @@ mod tests {
         );
         let mut w = Win::new(WindowFixture::Three);
         assert_eq!(w.click(Role::Button, "Open").actions, [Action::Open(at)]);
+    }
+
+    #[test]
+    fn a_mount_that_finds_the_volume_locked_turns_into_the_unlock_sheet() {
+        let mut w = Win::new(WindowFixture::Encrypted);
+        let image = PathBuf::from("/Users/me/images/New.chonk");
+        w.state.queue_sheet(image.clone());
+        w.settle();
+        let open = w.state.sheet.as_mut().expect("the mount sheet");
+        let sent = open.confirm(Duration::ZERO, &sheet::Progress::Idle);
+        assert_eq!(sent.actions.len(), 1);
+        // The snapshot that follows: the mount ended in Locked.
+        let mut item = w
+            .view
+            .images
+            .items
+            .iter()
+            .find(|i| i.name == "Work files")
+            .expect("a locked row")
+            .clone();
+        item.image = image.clone();
+        item.progress = sheet::Progress::Locked(7);
+        w.view.images.items.push(item);
+        w.settle();
+        let Some(Modal::Unlock(sheet)) = &w.state.modal else {
+            panic!("{:?}", w.state.modal);
+        };
+        assert_eq!(sheet.image, image);
+        assert!(w.state.sheet.is_none());
+    }
+
+    #[test]
+    fn a_closed_unlock_sheet_stays_closed_for_the_mount_it_answered() {
+        let mut state = State::default();
+        let image = PathBuf::from("/a.chonk");
+        state.dismissed.insert(image.clone());
+        state.found_locked(image.clone());
+        assert!(state.asks.is_empty());
+        state.found_locked(image.clone());
+        assert_eq!(state.asks, [image]);
     }
 
     #[test]

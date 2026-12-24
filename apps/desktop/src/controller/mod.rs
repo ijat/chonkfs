@@ -1613,8 +1613,9 @@ impl State {
                 self.show_converting(&image, kind, ConvertStep::Preparing, false);
             }
             Err(line) => {
+                let why = None;
                 self.activity
-                    .insert(image, Activity::ConvertFailed { kind, line });
+                    .insert(image, Activity::ConvertFailed { kind, line, why });
             }
         }
     }
@@ -1731,8 +1732,14 @@ impl State {
                 self.activity.remove(image);
             } else {
                 let line = jobs::cli_line(exit).unwrap_or_else(|| "stopped unexpectedly".into());
-                self.activity
-                    .insert(image.to_owned(), Activity::ConvertFailed { kind, line });
+                let why = match exit {
+                    Exit::Code { code, .. } => jobs::lock_of(*code),
+                    _ => None,
+                };
+                self.activity.insert(
+                    image.to_owned(),
+                    Activity::ConvertFailed { kind, line, why },
+                );
             }
             return;
         }
@@ -3497,6 +3504,7 @@ exit 1
                 Some(&RowState::ConvertFailed {
                     kind: ConvertKind::Encrypt,
                     line: format!("{mode} broke {mode}"),
+                    why: None,
                 })
             );
             assert!(h.record(mode).is_some_and(|r| !r.encrypted), "{mode}");

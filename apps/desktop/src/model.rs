@@ -113,6 +113,8 @@ pub struct Locked {
     pub line: Option<String>,
     /// What `unlock-info` said; `None` when the App never got that far.
     pub info: Option<UnlockInfo>,
+    /// The kind of way that was tried and didn't open it; `None` when none was.
+    pub tried: Option<WayKind>,
     /// The attempt wanted the volume opened once mounted.
     pub open_after: bool,
     /// It was a Mount at start: listed, with no dialog.
@@ -209,6 +211,8 @@ pub enum Activity {
         kind: ConvertKind,
         /// The CLI's line.
         line: String,
+        /// The CLI's exit code said the volume stayed locked, and how.
+        why: Option<Lock>,
     },
 }
 
@@ -357,6 +361,8 @@ pub enum RowState {
         kind: ConvertKind,
         /// The CLI's line.
         line: String,
+        /// The CLI's exit code said the volume stayed locked, and how.
+        why: Option<Lock>,
     },
 }
 
@@ -386,6 +392,8 @@ pub struct Row {
     pub encrypted: bool,
     /// The key file the user asked the App to remember, if any.
     pub key_file: Option<PathBuf>,
+    /// The App knows a key for it is saved on this computer.
+    pub saved_key: bool,
 }
 
 /// The menu bar surface's summary of the mounted images.
@@ -545,9 +553,10 @@ fn state_of_idle(activity: Option<&Activity>, last_figures: Option<Totals>) -> R
             kind: *kind,
             save_failed: *save_failed,
         },
-        Some(Activity::ConvertFailed { kind, line }) => RowState::ConvertFailed {
+        Some(Activity::ConvertFailed { kind, line, why }) => RowState::ConvertFailed {
             kind: *kind,
             line: line.clone(),
+            why: *why,
         },
     }
 }
@@ -651,6 +660,7 @@ fn row_base(
         remembered: record.is_some(),
         encrypted: record.is_some_and(|r| r.encrypted),
         key_file: record.and_then(|r| r.key_file.clone()),
+        saved_key: record.is_some_and(|r| r.use_saved_key),
     }
 }
 

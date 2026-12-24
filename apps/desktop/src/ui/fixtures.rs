@@ -8,10 +8,17 @@ use std::time::Duration;
 use chonkfs_registry::status::Squeeze;
 
 use crate::login;
-use crate::model::{Attention, EjectNote, Row, RowState, Setup, Snapshot, SqueezeView, menu_of};
+use crate::model::{
+    Attention, ConvertKind, ConvertStep, Converting, EjectNote, Lock, Locked, Row, RowState,
+    Secret, Setup, Snapshot, SqueezeView, UnlockInfo, WayKind, menu_of,
+};
 use crate::mountpoint::TargetKind;
+use crate::platform::profile::OsProfile;
 use crate::state::images::Totals;
+use crate::ui::convert;
 use crate::ui::sheet::{Context, Progress, Sheet};
+use crate::ui::unlock::{self, Choice};
+use crate::ui::{images, window};
 
 /// A state of the menu bar surface worth a picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,11 +41,15 @@ pub enum Fixture {
     EjectBusy,
     /// M9: three mounted, one squeeze caught up, one counting down, one held back by use.
     SqueezeTimes,
+    /// M10: an encrypted volume mounted and one left locked at start.
+    OneLocked,
+    /// M11: two left locked at start, with a failed Mount at start too.
+    TwoLocked,
 }
 
 impl Fixture {
     /// Every fixture, in order.
-    pub const ALL: [Fixture; 9] = [
+    pub const ALL: [Fixture; 11] = [
         Fixture::Nothing,
         Fixture::One,
         Fixture::FiveLongNames,
@@ -48,6 +59,8 @@ impl Fixture {
         Fixture::Eight,
         Fixture::EjectBusy,
         Fixture::SqueezeTimes,
+        Fixture::OneLocked,
+        Fixture::TwoLocked,
     ];
 
     /// A file-name-safe name.
@@ -63,6 +76,8 @@ impl Fixture {
             Fixture::Eight => "eight",
             Fixture::EjectBusy => "eject-busy",
             Fixture::SqueezeTimes => "squeeze-times",
+            Fixture::OneLocked => "one-locked",
+            Fixture::TwoLocked => "two-locked",
         }
     }
 
@@ -129,8 +144,54 @@ impl Fixture {
                 ],
                 Vec::new(),
             ),
+            Fixture::OneLocked => snapshot(
+                vec![
+                    encrypted_row(photos(squeeze(Squeeze::Off, None))),
+                    locked_at_start("Work files"),
+                ],
+                Vec::new(),
+            ),
+            Fixture::TwoLocked => snapshot(
+                vec![
+                    encrypted_row(photos(squeeze(Squeeze::Off, None))),
+                    locked_at_start("Work files"),
+                    locked_at_start("Taxes"),
+                ],
+                vec![Attention::StartFailures { count: 1 }],
+            ),
         }
     }
+}
+
+fn encrypted_row(mut row: Row) -> Row {
+    row.encrypted = true;
+    row
+}
+
+fn locked_state(
+    why: Lock,
+    info: Option<UnlockInfo>,
+    at_start: bool,
+    tried: Option<WayKind>,
+) -> RowState {
+    RowState::Locked(Locked {
+        why,
+        line: None,
+        info,
+        open_after: false,
+        at_start,
+        serial: 1,
+        tried,
+    })
+}
+
+fn locked_at_start(name: &str) -> Row {
+    encrypted_row(window_row(
+        name,
+        locked_state(Lock::NeedsKey, None, true, None),
+        None,
+        true,
+    ))
 }
 
 fn snapshot(rows: Vec<Row>, attention: Vec<Attention>) -> Snapshot {
@@ -268,6 +329,7 @@ fn mounted(
         remembered: true,
         encrypted: false,
         key_file: None,
+        saved_key: false,
     }
 }
 
@@ -298,6 +360,10 @@ pub enum WindowFixture {
     Narrow,
     /// W11: W3, Settings selected (the render selects it).
     Settings,
+    /// W13: every state of an encrypted volume's row.
+    Encrypted,
+    /// W14: W13 with an encrypted row's More menu open (the render opens it).
+    LockedMenu,
     /// W12: W3 on drive letters, as the Windows App draws it: one mounted at
     /// `Z:`, one saved at `Y:`, one with no letter. Not among [`Self::ALL`]:
     /// it is drawn only with the Windows profile ([`Self::for_target`]).
@@ -306,7 +372,7 @@ pub enum WindowFixture {
 
 impl WindowFixture {
     /// Every fixture, in order.
-    pub const ALL: [WindowFixture; 11] = [
+    pub const ALL: [WindowFixture; 13] = [
         WindowFixture::Empty,
         WindowFixture::FirstRun,
         WindowFixture::Three,
@@ -318,6 +384,8 @@ impl WindowFixture {
         WindowFixture::RowMenu,
         WindowFixture::Narrow,
         WindowFixture::Settings,
+        WindowFixture::Encrypted,
+        WindowFixture::LockedMenu,
     ];
 
     /// The fixtures drawn where mount points are `target`: [`Self::ALL`], and on
@@ -346,6 +414,8 @@ impl WindowFixture {
             WindowFixture::RowMenu => "row-menu",
             WindowFixture::Narrow => "narrow",
             WindowFixture::Settings => "settings",
+            WindowFixture::Encrypted => "encrypted",
+            WindowFixture::LockedMenu => "locked-menu",
             WindowFixture::Letters => "letters",
         }
     }
@@ -357,6 +427,7 @@ impl WindowFixture {
             WindowFixture::Narrow => (760.0, 460.0),
             // Eight rows, one of each state: tall enough that none is scrolled out.
             WindowFixture::States => (900.0, 900.0),
+            WindowFixture::Encrypted | WindowFixture::LockedMenu => (900.0, 700.0),
             _ => (900.0, 580.0),
         }
     }
@@ -384,6 +455,9 @@ impl WindowFixture {
             WindowFixture::TwentyFive => snapshot(twenty_five(), Vec::new()),
             WindowFixture::LongPaths => snapshot(long_paths(), Vec::new()),
             WindowFixture::States => snapshot(states(), Vec::new()),
+            WindowFixture::Encrypted | WindowFixture::LockedMenu => {
+                snapshot(encrypted_rows(), Vec::new())
+            }
             WindowFixture::Narrow => {
                 let mut rows = vec![photos_in_window(), music_failed()];
                 rows.extend(three().into_iter().skip(1));
@@ -420,6 +494,7 @@ fn window_row(name: &str, state: RowState, location: Option<&str>, start: bool) 
         remembered: true,
         encrypted: false,
         key_file: None,
+        saved_key: false,
     }
 }
 
@@ -611,6 +686,436 @@ fn states() -> Vec<Row> {
             false,
         ),
     ]
+}
+
+fn encrypted_rows() -> Vec<Row> {
+    let long = "Family archive \u{2013} scanned letters and photographs 1962\u{2013}1998";
+    let idle_state = RowState::NotMounted { last_figures: None };
+    let rows = [
+        window_row(
+            "Work files",
+            locked_state(Lock::NeedsKey, None, false, None),
+            None,
+            false,
+        ),
+        window_row(
+            "Taxes",
+            locked_state(Lock::KeyFile, None, true, None),
+            None,
+            true,
+        ),
+        window_row(
+            "Photos 2024",
+            mounted_state("Photos 2024", Some((12_400_000_000, 3_900_000_000)), None),
+            None,
+            false,
+        ),
+        window_row(long, idle_state.clone(), None, false),
+        window_row(
+            "Old laptop backup",
+            locked_state(Lock::Downgraded, None, false, None),
+            None,
+            false,
+        ),
+        window_row(
+            "Datasets",
+            RowState::Converting(Converting {
+                kind: ConvertKind::Encrypt,
+                step: ConvertStep::Working {
+                    done: 42,
+                    total: 100,
+                },
+                cancelling: false,
+            }),
+            None,
+            false,
+        ),
+    ];
+    rows.into_iter().map(encrypted_row).collect()
+}
+
+// ---- the unlock and conversion sheets ------------------------------------------------------------
+
+/// A made-up recovery code for pictures and tests: it has the shape of one and
+/// is not one.
+pub const MADE_UP_CODE: &str = "7K3M-9QXT-B2VD-HW5N-0RJ8-C4YE-P6GS-TZ1A";
+
+/// Where the pictures' volume and its key file are.
+const IMAGE: &str = "/Users/me/Photos 2024.chonk";
+const KEY_FILE: &str = "/Users/me/Keys/Photos 2024.chonk-key";
+
+/// A state of the unlock sheet or of the conversion sheet worth a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub enum SealFixture {
+    UnlockSaved,
+    UnlockKeyFile,
+    UnlockCode,
+    UnlockOneWay,
+    UnlockCannotSave,
+    UnlockWrongKey,
+    UnlockWrongCode,
+    UnlockKeyMissing,
+    UnlockSavedFailed,
+    UnlockCancelled,
+    Unlocking,
+    Downgraded,
+    EncryptEmpty,
+    EncryptFilled,
+    EncryptBeside,
+    EncryptNoCode,
+    EncryptRefused,
+    EncryptCannotSave,
+    EncryptAgain,
+    Code,
+    CodeCopiedTicked,
+    Starting,
+    Copying,
+    Checking,
+    Stopping,
+    Decrypting,
+    Encrypted,
+    EncryptedNoCode,
+    EncryptedNotSaved,
+    Decrypted,
+    FailedWithCode,
+    FailedEarly,
+    Stopped,
+    DecryptThreeWays,
+    DecryptWrongKey,
+}
+
+impl SealFixture {
+    /// Every fixture, in order.
+    pub const ALL: [SealFixture; 35] = [
+        SealFixture::UnlockSaved,
+        SealFixture::UnlockKeyFile,
+        SealFixture::UnlockCode,
+        SealFixture::UnlockOneWay,
+        SealFixture::UnlockCannotSave,
+        SealFixture::UnlockWrongKey,
+        SealFixture::UnlockWrongCode,
+        SealFixture::UnlockKeyMissing,
+        SealFixture::UnlockSavedFailed,
+        SealFixture::UnlockCancelled,
+        SealFixture::Unlocking,
+        SealFixture::Downgraded,
+        SealFixture::EncryptEmpty,
+        SealFixture::EncryptFilled,
+        SealFixture::EncryptBeside,
+        SealFixture::EncryptNoCode,
+        SealFixture::EncryptRefused,
+        SealFixture::EncryptCannotSave,
+        SealFixture::EncryptAgain,
+        SealFixture::Code,
+        SealFixture::CodeCopiedTicked,
+        SealFixture::Starting,
+        SealFixture::Copying,
+        SealFixture::Checking,
+        SealFixture::Stopping,
+        SealFixture::Decrypting,
+        SealFixture::Encrypted,
+        SealFixture::EncryptedNoCode,
+        SealFixture::EncryptedNotSaved,
+        SealFixture::Decrypted,
+        SealFixture::FailedWithCode,
+        SealFixture::FailedEarly,
+        SealFixture::Stopped,
+        SealFixture::DecryptThreeWays,
+        SealFixture::DecryptWrongKey,
+    ];
+
+    /// The unlock sheet's fixtures (the render's `unlock` set); the others
+    /// are its `convert` set.
+    #[must_use]
+    pub fn is_unlock(self) -> bool {
+        (self as usize) <= SealFixture::Downgraded as usize
+    }
+
+    /// A file-name-safe name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            SealFixture::UnlockSaved => "saved",
+            SealFixture::UnlockKeyFile => "key-file",
+            SealFixture::UnlockCode => "code",
+            SealFixture::UnlockOneWay => "one-way",
+            SealFixture::UnlockCannotSave => "cannot-save",
+            SealFixture::UnlockWrongKey => "wrong-key",
+            SealFixture::UnlockWrongCode => "wrong-code",
+            SealFixture::UnlockKeyMissing => "key-missing",
+            SealFixture::UnlockSavedFailed => "saved-failed",
+            SealFixture::UnlockCancelled => "cancelled",
+            SealFixture::Unlocking => "unlocking",
+            SealFixture::Downgraded => "not-encrypted",
+            SealFixture::EncryptEmpty => "e1-empty",
+            SealFixture::EncryptFilled => "e1-filled",
+            SealFixture::EncryptBeside => "e1-beside-volume",
+            SealFixture::EncryptNoCode => "e1-no-code",
+            SealFixture::EncryptRefused => "e1-refused",
+            SealFixture::EncryptCannotSave => "e1-cannot-save",
+            SealFixture::EncryptAgain => "e1-again",
+            SealFixture::Code => "e2-code",
+            SealFixture::CodeCopiedTicked => "e2-code-copied-ticked",
+            SealFixture::Starting => "e3-starting",
+            SealFixture::Copying => "e3-copying",
+            SealFixture::Checking => "e3-checking",
+            SealFixture::Stopping => "e3-stopping",
+            SealFixture::Decrypting => "e3-decrypting",
+            SealFixture::Encrypted => "e4-encrypted",
+            SealFixture::EncryptedNoCode => "e4-encrypted-no-code",
+            SealFixture::EncryptedNotSaved => "e4-encrypted-not-saved",
+            SealFixture::Decrypted => "e4-decrypted",
+            SealFixture::FailedWithCode => "e5-failed-with-code",
+            SealFixture::FailedEarly => "e5-failed-early-reason",
+            SealFixture::Stopped => "e5-stopped",
+            SealFixture::DecryptThreeWays => "d1-three-ways",
+            SealFixture::DecryptWrongKey => "d1-wrong-key",
+        }
+    }
+
+    /// The window and what is open over it, as `profile` has them.
+    #[must_use]
+    pub fn scene(self, profile: &'static OsProfile) -> (window::View, window::State) {
+        let (row, modal) = if self.is_unlock() {
+            self.unlock_scene(profile)
+        } else {
+            self.convert_scene(profile)
+        };
+        let mut rows = vec![row];
+        rows.extend(three().into_iter().skip(1));
+        let snapshot = snapshot(rows, Vec::new());
+        let view = window::view(&snapshot, Path::new(HOME), profile);
+        let mut state = window::State::default();
+        state.modal = Some(modal);
+        (view, state)
+    }
+
+    fn row(encrypted: bool, saved_key: bool, state: RowState) -> Row {
+        let mut row = window_row("Photos 2024", state, None, false);
+        row.image = PathBuf::from(IMAGE);
+        row.encrypted = encrypted;
+        row.key_file = encrypted.then(|| PathBuf::from(KEY_FILE));
+        row.saved_key = saved_key;
+        row
+    }
+
+    fn item(row: &Row, profile: &'static OsProfile) -> images::Item {
+        let snapshot = snapshot(vec![row.clone()], Vec::new());
+        images::view(&snapshot, Path::new(HOME), profile)
+            .items
+            .remove(0)
+    }
+
+    fn unlock_scene(self, profile: &'static OsProfile) -> (Row, window::Modal) {
+        let both = vec![WayKind::KeyFile, WayKind::RecoveryCode];
+        let mut info = UnlockInfo {
+            encrypted: true,
+            ways: both,
+            saved_key: false,
+            cannot_save: None,
+        };
+        let (mut why, mut tried) = (Lock::NeedsKey, None);
+        let mut saved = false;
+        match self {
+            SealFixture::UnlockSaved | SealFixture::UnlockCancelled => saved = true,
+            SealFixture::UnlockOneWay => info.ways = vec![WayKind::KeyFile],
+            SealFixture::UnlockCannotSave => {
+                info.cannot_save = Some("this computer can't".to_owned());
+            }
+            SealFixture::UnlockWrongKey => {
+                (why, tried) = (Lock::WrongKey, Some(WayKind::KeyFile));
+            }
+            SealFixture::UnlockWrongCode => {
+                (why, tried) = (Lock::WrongKey, Some(WayKind::RecoveryCode));
+            }
+            SealFixture::UnlockKeyMissing => why = Lock::KeyFile,
+            SealFixture::UnlockSavedFailed => {
+                why = Lock::SavedKey;
+                saved = true;
+            }
+            SealFixture::Downgraded => why = Lock::Downgraded,
+            _ => {}
+        }
+        if self == SealFixture::UnlockCancelled {
+            why = Lock::Cancelled;
+        }
+        info.saved_key = saved;
+        let state = locked_state(why, Some(info.clone()), false, tried);
+        let row = Self::row(true, saved, state);
+        let item = Self::item(&row, profile);
+        let RowState::Locked(locked) = &item.row else {
+            unreachable!("the row was built locked");
+        };
+        let mut sheet = unlock::Sheet::new(&item, locked, Path::new(HOME), None, false);
+        match self {
+            SealFixture::UnlockCode | SealFixture::UnlockWrongCode => {
+                sheet.picker.choose(Choice::Code);
+                sheet.picker.code = MADE_UP_CODE.to_owned();
+                if self == SealFixture::UnlockWrongCode {
+                    sheet
+                        .picker
+                        .refused(Lock::WrongKey, Some(WayKind::RecoveryCode));
+                }
+            }
+            SealFixture::Unlocking => {
+                let _ = sheet.confirm(Duration::ZERO);
+            }
+            _ => {}
+        }
+        (row, window::Modal::Unlock(sheet))
+    }
+
+    fn convert_scene(self, profile: &'static OsProfile) -> (Row, window::Modal) {
+        let decrypt = matches!(
+            self,
+            SealFixture::Decrypting
+                | SealFixture::Decrypted
+                | SealFixture::DecryptThreeWays
+                | SealFixture::DecryptWrongKey
+        );
+        let kind = if decrypt {
+            ConvertKind::Decrypt
+        } else {
+            ConvertKind::Encrypt
+        };
+        let saved = self == SealFixture::DecryptThreeWays;
+        let idle = Self::row(decrypt, saved, RowState::NotMounted { last_figures: None });
+        let item = Self::item(&idle, profile);
+        let mut sheet = convert::Sheet::new(&item, kind, Path::new(HOME));
+        // Where there is no folder panel the field holds a typed folder.
+        let folder = |dir: &str| {
+            if profile.folder_panel {
+                format!("{dir}/Photos 2024.chonk-key")
+            } else {
+                dir.to_owned()
+            }
+        };
+        match self {
+            SealFixture::EncryptEmpty | SealFixture::DecryptThreeWays => {}
+            SealFixture::EncryptBeside => sheet.key_path = folder("~"),
+            _ => sheet.key_path = folder("~/Keys"),
+        }
+        if self == SealFixture::EncryptNoCode || self == SealFixture::EncryptedNoCode {
+            sheet.recovery_code = false;
+        }
+        if self == SealFixture::EncryptCannotSave || self == SealFixture::EncryptedNotSaved {
+            sheet.save_key = true;
+        }
+        let converting = |step, cancelling| {
+            RowState::Converting(Converting {
+                kind,
+                step,
+                cancelling,
+            })
+        };
+        let working = |done| converting(ConvertStep::Working { done, total: 100 }, false);
+        let code = converting(ConvertStep::SaveCode(Secret::new(MADE_UP_CODE)), false);
+        let failed = |line: String, why| RowState::ConvertFailed { kind, line, why };
+        let unchanged = format!("{IMAGE} is unchanged");
+        let kept = format!(
+            "; the key file {KEY_FILE} was made and is kept (--use-key-file takes it next time)"
+        );
+        let void = "; the recovery code just shown opens nothing";
+        let full = "No space left on device (os error 28)";
+
+        // What the sheet has been through, then what the row says now.
+        let mut seen: Vec<RowState> = Vec::new();
+        let now = match self {
+            SealFixture::EncryptEmpty
+            | SealFixture::EncryptFilled
+            | SealFixture::EncryptBeside
+            | SealFixture::EncryptNoCode
+            | SealFixture::DecryptThreeWays => None,
+            SealFixture::EncryptRefused => Some(failed(
+                format!(
+                    "{unchanged}: can't create the key file {KEY_FILE}: File exists (os error 17)"
+                ),
+                None,
+            )),
+            SealFixture::EncryptCannotSave => Some(failed(
+                "can't save a key on this computer: this computer has no Secure Enclave".to_owned(),
+                None,
+            )),
+            SealFixture::EncryptAgain => {
+                seen.push(working(10));
+                Some(failed(format!("{unchanged}{kept}: {full}"), None))
+            }
+            SealFixture::Code | SealFixture::CodeCopiedTicked => Some(code),
+            SealFixture::Starting => Some(converting(
+                ConvertStep::Working { done: 0, total: 0 },
+                false,
+            )),
+            SealFixture::Copying | SealFixture::Decrypting => Some(working(42)),
+            SealFixture::Checking => Some(working(71)),
+            SealFixture::Stopping => Some(converting(
+                ConvertStep::Working {
+                    done: 42,
+                    total: 100,
+                },
+                true,
+            )),
+            SealFixture::Encrypted
+            | SealFixture::EncryptedNoCode
+            | SealFixture::EncryptedNotSaved
+            | SealFixture::Decrypted => {
+                if matches!(
+                    self,
+                    SealFixture::Encrypted | SealFixture::EncryptedNotSaved
+                ) {
+                    seen.push(code);
+                }
+                seen.push(working(99));
+                Some(RowState::Converted {
+                    kind,
+                    save_failed: self == SealFixture::EncryptedNotSaved,
+                })
+            }
+            SealFixture::FailedWithCode => {
+                seen.push(code);
+                seen.push(working(42));
+                Some(failed(format!("{unchanged}{kept}{void}: {full}"), None))
+            }
+            SealFixture::FailedEarly => {
+                seen.push(working(3));
+                Some(failed(
+                    format!("{unchanged}{kept}: can't read the volume: Input/output error"),
+                    None,
+                ))
+            }
+            SealFixture::Stopped => {
+                seen.push(working(42));
+                Some(RowState::NotMounted { last_figures: None })
+            }
+            SealFixture::DecryptWrongKey => Some(failed(
+                format!("{unchanged}: the key doesn't open it"),
+                Some(Lock::WrongKey),
+            )),
+            _ => None,
+        };
+        let Some(now) = now else {
+            return (idle, window::Modal::Convert(sheet));
+        };
+        let _ = sheet.confirm(Duration::ZERO, &idle.state, profile);
+        for state in &seen {
+            sheet.observe(Duration::ZERO, state);
+        }
+        match self {
+            SealFixture::Stopped => {
+                let _ = sheet.stop();
+            }
+            SealFixture::EncryptAgain => {
+                sheet.observe(Duration::ZERO, &now);
+                sheet.try_again();
+                return (idle, window::Modal::Convert(sheet));
+            }
+            _ => {}
+        }
+        (
+            Self::row(decrypt, saved, now),
+            window::Modal::Convert(sheet),
+        )
+    }
 }
 
 // ---- the mount sheet and Settings -----------------------------------------------------------------

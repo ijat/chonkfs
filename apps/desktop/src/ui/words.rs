@@ -3,15 +3,18 @@
 //!
 //! Pure functions of the model; nothing here draws.
 
+use std::path::PathBuf;
+
 use chonkfs_registry::figures;
 use chonkfs_registry::names;
 use chonkfs_registry::status::Squeeze;
 use lune_ui::widgets::tone::Tone;
 
 use crate::model::{
-    Attention, ConvertKind, ConvertStep, Converting, EjectNote, Lock, Locked, Menu, RowState,
-    Snapshot, SqueezeView,
+    Attention, ConvertKind, ConvertStep, Converting, EjectNote, Lock, Locked, Menu, Row, RowState,
+    Snapshot, SqueezeView, WayKind,
 };
+use crate::platform::profile::Words;
 use crate::state::images::Totals;
 
 /// A ratio under this is "no saving": the image is no smaller than its contents.
@@ -137,7 +140,7 @@ fn mounted_line(state: &RowState, length: Length) -> Option<Line> {
             EjectNote::Busy(_) => Line::toned("still in use, not ejected", Tone::Warn),
             EjectNote::Failed(line) => Line::toned(line.clone(), Tone::Err),
             EjectNote::NoAnswer => Line::toned("eject didn't answer", Tone::Err),
-            EjectNote::KeyNotSaved(line) => Line::toned(line.clone(), Tone::Warn),
+            EjectNote::KeyNotSaved(_) => Line::toned("no key was saved", Tone::Warn),
         });
     }
     if *stale {
@@ -307,7 +310,7 @@ fn countdown(ms: u64, first: bool) -> String {
 ///
 /// A line in a tone is drawn whole in it; the words carry the meaning.
 #[must_use]
-pub fn row_state(state: &RowState) -> Line {
+pub fn row_state(state: &RowState, words: &Words) -> Line {
     match state {
         RowState::Mounted { eject, .. } => {
             if let Some(note) = eject {
@@ -320,9 +323,10 @@ pub fn row_state(state: &RowState) -> Line {
                         Line::toned(format!("Didn't eject: {line}"), Tone::Err)
                     }
                     EjectNote::NoAnswer => Line::toned("Eject didn't respond", Tone::Warn),
-                    EjectNote::KeyNotSaved(line) => {
-                        Line::toned(format!("Mounted, but no key was saved: {line}"), Tone::Warn)
-                    }
+                    EjectNote::KeyNotSaved(line) => Line::toned(
+                        with_reason("Mounted, but no key was saved", plain_reason(line)),
+                        Tone::Warn,
+                    ),
                 };
             }
             match mounted_line(state, Length::Full) {
@@ -342,28 +346,18 @@ pub fn row_state(state: &RowState) -> Line {
         RowState::Waiting => Line::plain("Waiting to mount"),
         RowState::Mounting => Line::plain("Mounting\u{2026}"),
         RowState::Ejecting => Line::plain("Ejecting\u{2026}"),
-        RowState::Locked(locked) => locked_line(locked),
+        RowState::Locked(locked) => locked_line(locked, words),
         RowState::Converting(converting) => converting_line(converting),
-        RowState::Converted { kind, save_failed } => {
-            let done = match kind {
-                ConvertKind::Encrypt => "Encrypted",
-                ConvertKind::Decrypt => "Decrypted",
-            };
-            if *save_failed {
-                Line::toned(
-                    format!("{done}, but no key was saved on this computer"),
-                    Tone::Warn,
-                )
-            } else {
-                Line::plain(done)
-            }
-        }
-        RowState::ConvertFailed { kind, line } => {
+        RowState::Converted { kind, .. } => Line::plain(match kind {
+            ConvertKind::Encrypt => "Encrypted",
+            ConvertKind::Decrypt => "Decrypted",
+        }),
+        RowState::ConvertFailed { kind, line, .. } => {
             let what = match kind {
-                ConvertKind::Encrypt => "encrypt",
-                ConvertKind::Decrypt => "decrypt",
+                ConvertKind::Encrypt => "Didn't encrypt",
+                ConvertKind::Decrypt => "Didn't decrypt",
             };
-            Line::toned(format!("Didn't {what}: {line}"), Tone::Err)
+            Line::toned(with_reason(what, plain_reason(line)), Tone::Err)
         }
         RowState::Failed { line, at_start } => Line::toned(
             format!(
@@ -389,28 +383,101 @@ pub fn row_state(state: &RowState) -> Line {
     }
 }
 
-/// Why a locked volume isn't mounted.
-fn locked_line(locked: &Locked) -> Line {
-    let said = |otherwise: &str| {
-        let line = locked.line.as_deref().unwrap_or(otherwise);
-        Line::toned(format!("Locked: {line}"), Tone::Warn)
-    };
+/// Why a locked volume isn't mounted, in the App's own words: the CLI's line
+/// names command-line options, so it goes to the log only.
+fn locked_line(locked: &Locked, words: &Words) -> Line {
+    let warn = |text: &str| Line::toned(text, Tone::Warn);
     match locked.why {
-        Lock::NeedsKey => Line::plain("Locked: choose a key to mount it"),
-        Lock::WrongKey => Line::toned("Locked: that key doesn't open it", Tone::Warn),
-        Lock::Cancelled => Line::plain("Locked: unlocking was cancelled"),
-        Lock::KeyFile => said("the key file can't be read"),
-        Lock::SavedKey => said("the saved key can't be used"),
-        Lock::Downgraded => Line::toned(
-            "Not mounted: it was encrypted before and isn't now",
+        Lock::NeedsKey | Lock::Cancelled => Line::plain("Locked"),
+        Lock::WrongKey => warn(match locked.tried {
+            Some(WayKind::KeyFile) => "Locked: that key file doesn't open it",
+            Some(WayKind::RecoveryCode) => "Locked: that recovery code doesn't open it",
+            _ => "Locked: that didn't open it",
+        }),
+        Lock::KeyFile => warn("Locked: its key file can't be read"),
+        Lock::SavedKey => Line::toned(
+            format!("Locked: the key saved on {} can't be used", words.computer),
             Tone::Warn,
         ),
+        Lock::Downgraded => warn("Not mounted: it was encrypted before and isn't now"),
     }
+}
+
+/// What a CLI line says once the parts meant for a terminal are cut: the
+/// image's own "is unchanged" and what was left behind, which names options.
+/// `None` when what is left still reads like a command line.
+#[must_use]
+pub fn plain_reason(line: &str) -> Option<String> {
+    let mut rest = line;
+    if let Some((_, after)) = line.split_once(" is unchanged") {
+        rest = after;
+        for kept in [
+            "the recovery code just shown opens nothing",
+            "(--use-key-file takes it next time)",
+        ] {
+            if let Some((_, cause)) = rest.split_once(kept) {
+                rest = cause;
+                break;
+            }
+        }
+        rest = rest.strip_prefix(':').unwrap_or(rest);
+    }
+    let rest = rest.trim();
+    let jargon = [
+        "--",
+        "`",
+        "slot",
+        "master key",
+        "header",
+        "cipher",
+        "unlock-info",
+    ];
+    (!rest.is_empty() && !jargon.iter().any(|word| rest.contains(word))).then(|| rest.to_owned())
+}
+
+/// `reason` as a sentence of its own: it starts with a capital and ends with a
+/// stop.
+#[must_use]
+pub fn sentence(reason: &str) -> String {
+    let mut chars = reason.chars();
+    let mut out: String = chars
+        .next()
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_default();
+    out.extend(chars);
+    if !out.ends_with(['.', '!', '?']) {
+        out.push('.');
+    }
+    out
+}
+
+fn with_reason(what: &str, reason: Option<String>) -> String {
+    reason.map_or_else(|| what.to_owned(), |reason| format!("{what}: {reason}"))
+}
+
+/// The line of the menu bar surface for the volumes a Mount at start left
+/// locked, and which they are: nothing is wrong, so it isn't an attention
+/// item.
+#[must_use]
+pub fn locked_at_start(snapshot: &Snapshot) -> Option<(String, Vec<PathBuf>)> {
+    let locked: Vec<&Row> = snapshot
+        .rows
+        .iter()
+        .filter(|row| {
+            matches!(&row.state, RowState::Locked(l) if l.at_start && l.why != Lock::Downgraded)
+        })
+        .collect();
+    let line = match locked.as_slice() {
+        [] => return None,
+        [one] => format!("\u{201c}{}\u{201d} is locked", one.name),
+        many => format!("{} volumes are locked", many.len()),
+    };
+    Some((line, locked.iter().map(|row| row.image.clone()).collect()))
 }
 
 fn converting_line(converting: &Converting) -> Line {
     if converting.cancelling {
-        return Line::plain("Cancelling\u{2026}");
+        return Line::plain("Stopping\u{2026}");
     }
     let verb = match converting.kind {
         ConvertKind::Encrypt => "Encrypting",
@@ -421,10 +488,16 @@ fn converting_line(converting: &Converting) -> Line {
         ConvertStep::SaveCode(_) => Line::plain("Waiting for you to save the recovery code"),
         ConvertStep::Working { total: 0, .. } => Line::plain(format!("{verb}\u{2026}")),
         ConvertStep::Working { done, total } => {
-            let percent = u128::from(done.min(total)) * 100 / u128::from(total);
-            Line::plain(format!("{verb}\u{2026} {percent}%"))
+            let percent = percent(done, total);
+            Line::plain(format!("{verb}\u{2026} {percent} %"))
         }
     }
+}
+
+/// `done` of `total` in whole percent; `total` isn't 0.
+#[must_use]
+pub fn percent(done: u64, total: u64) -> u128 {
+    u128::from(done.min(total)) * 100 / u128::from(total.max(1))
 }
 
 /// The one line of the menu bar surface that opens the window: the sentence of
@@ -454,6 +527,13 @@ pub fn attention_line(snapshot: &Snapshot) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{ConvertKind, ConvertStep, Converting, Lock, Locked, WayKind};
+    use crate::platform::profile::MACOS;
+
+    /// A row state in the Mac's words.
+    fn said(state: &RowState) -> Line {
+        row_state(state, &MACOS.words)
+    }
 
     #[test]
     fn sizes_use_decimal_units_with_one_decimal_under_ten() {
@@ -528,56 +608,56 @@ mod tests {
             eject,
         };
         assert_eq!(
-            row_state(&mounted(None, false)).text,
+            said(&mounted(None, false)).text,
             "Mounted \u{b7} 3.2\u{d7} smaller"
         );
         assert_eq!(
-            row_state(&mounted(None, true)),
+            said(&mounted(None, true)),
             Line::toned("Mounted \u{b7} status not updating", Tone::Warn)
         );
         assert_eq!(
-            row_state(&mounted(Some(EjectNote::Busy("x".into())), false)),
+            said(&mounted(Some(EjectNote::Busy("x".into())), false)),
             Line::toned(
                 "Still in use: close its files, then eject again",
                 Tone::Warn
             )
         );
         assert_eq!(
-            row_state(&mounted(Some(EjectNote::Failed("busy".into())), false)),
+            said(&mounted(Some(EjectNote::Failed("busy".into())), false)),
             Line::toned("Didn't eject: busy", Tone::Err)
         );
         assert_eq!(
-            row_state(&mounted(Some(EjectNote::NoAnswer), false)),
+            said(&mounted(Some(EjectNote::NoAnswer), false)),
             Line::toned("Eject didn't respond", Tone::Warn)
         );
         let last = |l, i| RowState::NotMounted {
             last_figures: Some(t(l, i)),
         };
         assert_eq!(
-            row_state(&last(3_100, 1_000)).text,
+            said(&last(3_100, 1_000)).text,
             "Not mounted \u{b7} 3.1\u{d7} smaller when last mounted"
         );
-        assert_eq!(row_state(&last(5, 0)).text, "Not mounted");
+        assert_eq!(said(&last(5, 0)).text, "Not mounted");
         assert_eq!(
-            row_state(&RowState::NotMounted { last_figures: None }).text,
+            said(&RowState::NotMounted { last_figures: None }).text,
             "Not mounted"
         );
-        assert_eq!(row_state(&RowState::Waiting).text, "Waiting to mount");
+        assert_eq!(said(&RowState::Waiting).text, "Waiting to mount");
         assert_eq!(
-            row_state(&RowState::Failed {
+            said(&RowState::Failed {
                 line: "no".into(),
                 at_start: true
             }),
             Line::toned("Didn't mount at start: no", Tone::Err)
         );
         assert_eq!(
-            row_state(&RowState::Unconfirmed {
+            said(&RowState::Unconfirmed {
                 line: "?".into(),
                 at_start: false
             }),
             Line::toned("Mount not confirmed: ?", Tone::Warn)
         );
-        let gone = row_state(&RowState::NoAnswer { at_start: true });
+        let gone = said(&RowState::NoAnswer { at_start: true });
         assert!(
             gone.text
                 .starts_with("Didn't respond at start, so chonkfs won't try again now.")
@@ -657,7 +737,7 @@ mod tests {
             eject: None,
         };
         let short = mounted_detail(&state).expect("mounted").text;
-        let full = row_state(&state).text;
+        let full = said(&state).text;
         let full = full
             .strip_prefix("Mounted \u{b7} ")
             .expect("prefix")
@@ -914,7 +994,7 @@ mod tests {
             Some(Line::toned("status not updating", Tone::Warn))
         );
         assert_eq!(
-            row_state(&state(true, None)),
+            said(&state(true, None)),
             Line::toned("Mounted \u{b7} status not updating", Tone::Warn)
         );
         assert_eq!(
@@ -922,8 +1002,107 @@ mod tests {
             Some(Line::toned("still in use, not ejected", Tone::Warn))
         );
         assert_eq!(
-            row_state(&state(true, Some(EjectNote::NoAnswer))),
+            said(&state(true, Some(EjectNote::NoAnswer))),
             Line::toned("Eject didn't respond", Tone::Warn)
         );
+    }
+
+    fn locked(why: Lock, tried: Option<WayKind>) -> RowState {
+        RowState::Locked(Locked {
+            why,
+            line: Some("chonkfs: give --key-file".into()),
+            info: None,
+            open_after: false,
+            at_start: false,
+            serial: 1,
+            tried,
+        })
+    }
+
+    #[test]
+    fn a_locked_row_is_said_in_the_apps_words() {
+        let warn = |text: &str| Line::toned(text, Tone::Warn);
+        for (why, tried, want) in [
+            (Lock::NeedsKey, None, Line::plain("Locked")),
+            (Lock::Cancelled, None, Line::plain("Locked")),
+            (
+                Lock::WrongKey,
+                Some(WayKind::KeyFile),
+                warn("Locked: that key file doesn't open it"),
+            ),
+            (
+                Lock::WrongKey,
+                Some(WayKind::RecoveryCode),
+                warn("Locked: that recovery code doesn't open it"),
+            ),
+            (Lock::WrongKey, None, warn("Locked: that didn't open it")),
+            (
+                Lock::KeyFile,
+                None,
+                warn("Locked: its key file can't be read"),
+            ),
+            (
+                Lock::SavedKey,
+                None,
+                warn("Locked: the key saved on this Mac can't be used"),
+            ),
+            (
+                Lock::Downgraded,
+                None,
+                warn("Not mounted: it was encrypted before and isn't now"),
+            ),
+        ] {
+            assert_eq!(said(&locked(why, tried)), want, "{why:?} {tried:?}");
+        }
+    }
+
+    #[test]
+    fn a_reason_keeps_what_a_person_can_read() {
+        let kept = "/a.chonk is unchanged; the key file /k was made and is kept \
+                    (--use-key-file takes it next time)";
+        assert_eq!(
+            plain_reason(&format!("{kept}: No space left on device")).as_deref(),
+            Some("No space left on device")
+        );
+        assert_eq!(
+            plain_reason(&format!(
+                "{kept}; the recovery code just shown opens nothing: disk gone"
+            ))
+            .as_deref(),
+            Some("disk gone")
+        );
+        assert_eq!(
+            plain_reason("/a.chonk is unchanged: not enough free space").as_deref(),
+            Some("not enough free space")
+        );
+        for line in [
+            "already encrypted; `chonkfs key` changes it",
+            "pass --recovery",
+            "no free key slot",
+            "",
+        ] {
+            assert_eq!(plain_reason(line), None, "{line:?}");
+        }
+        assert_eq!(sentence("disk gone"), "Disk gone.");
+        assert_eq!(sentence("Disk gone."), "Disk gone.");
+    }
+
+    #[test]
+    fn a_conversion_says_its_percentage_and_that_it_stops() {
+        let row = |step, cancelling| {
+            said(&RowState::Converting(Converting {
+                kind: ConvertKind::Encrypt,
+                step,
+                cancelling,
+            }))
+            .text
+        };
+        let working = ConvertStep::Working {
+            done: 42,
+            total: 100,
+        };
+        assert_eq!(row(working.clone(), false), "Encrypting\u{2026} 42 %");
+        assert_eq!(row(working, true), "Stopping\u{2026}");
+        assert_eq!(row(ConvertStep::Preparing, false), "Encrypting\u{2026}");
     }
 }

@@ -17,7 +17,7 @@ use chonkfs_registry::{
 };
 
 use super::child::Exit;
-use crate::model::{Activity, EjectNote, Lock, Locked, Secret, UnlockInfo, Way};
+use crate::model::{Activity, EjectNote, Lock, Locked, Secret, UnlockInfo, Way, WayKind};
 use crate::platform;
 use crate::state::images::ImageRecord;
 
@@ -276,11 +276,21 @@ impl MountOutcome {
                 why: *why,
                 line: line.clone(),
                 info: job.info.clone(),
+                tried: job.used.as_ref().or(job.chosen.as_ref()).map(way_kind),
                 open_after: job.open_after,
                 at_start,
                 serial,
             })),
         }
+    }
+}
+
+/// The kind of a way in, as a row says what was tried.
+fn way_kind(way: &Way) -> WayKind {
+    match way {
+        Way::KeyFile(_) => WayKind::KeyFile,
+        Way::RecoveryCode(_) => WayKind::RecoveryCode,
+        Way::SavedKey => WayKind::SavedKey,
     }
 }
 
@@ -607,6 +617,7 @@ mod tests {
                 why: Lock::Cancelled,
                 line: None,
                 info: None,
+                tried: None,
                 open_after: false,
                 at_start: true,
                 serial: 7,

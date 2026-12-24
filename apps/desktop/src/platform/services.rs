@@ -172,6 +172,20 @@ pub fn choose_image(
     }
 }
 
+/// Asks for the key file that opens a volume: any file, on the same terms as
+/// [`choose_image`].
+///
+/// # Errors
+/// As [`choose_image`].
+pub fn choose_key_file(
+    parent: Option<&Window>,
+    done: impl FnOnce(Option<PathBuf>) + Send + 'static,
+) -> Result<(), ServiceError> {
+    open_files(&OpenFiles::new().multiple(false), parent, move |picked| {
+        done(first_path(picked));
+    })
+}
+
 /// The words of a services error for the toggle's error line: the OS's own text
 /// for a refusal, else the error as luneui words it.
 fn error_text(error: &ServiceError) -> String {

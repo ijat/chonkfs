@@ -57,6 +57,11 @@ impl IconPx {
 /// built around it, so the Mac wording survives with only the nouns swapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Words {
+    /// This machine, as a sentence names it: "this Mac", "this PC".
+    pub computer: &'static str,
+    /// What the check before a saved key is used asks for: "Touch ID or your
+    /// login password", "Windows Hello".
+    pub asks_with: &'static str,
     /// What opens a folder or a drive: "Finder", "File Explorer".
     pub file_manager: &'static str,
     /// Where the status item sits: "the menu bar", "the notification area".
@@ -112,6 +117,9 @@ pub struct OsProfile {
     /// behind everything, with no sign of it. Where false the prompt is the
     /// system's own and also comes at start.
     pub prompt_needs_window: bool,
+    /// The OS has a panel that picks one folder; where false a folder is
+    /// typed.
+    pub folder_panel: bool,
     /// The words.
     pub words: Words,
     /// The pages the App opens.
@@ -132,7 +140,10 @@ pub const MACOS: OsProfile = OsProfile {
     target: TargetKind::Folders,
     login_rule: Rule::MacBundle,
     prompt_needs_window: false,
+    folder_panel: true,
     words: Words {
+        computer: "this Mac",
+        asks_with: "Touch ID or your login password",
         file_manager: "Finder",
         item_place: "the menu bar",
         sign_in: "log in",
@@ -166,7 +177,10 @@ pub const WINDOWS: OsProfile = OsProfile {
     target: TargetKind::DriveLetters,
     login_rule: Rule::WindowsProgram,
     prompt_needs_window: true,
+    folder_panel: false,
     words: Words {
+        computer: "this PC",
+        asks_with: "Windows Hello",
         file_manager: "File Explorer",
         item_place: "the notification area",
         sign_in: "sign in",
@@ -192,6 +206,8 @@ mod tests {
 
     fn words(w: &Words) -> Vec<&'static str> {
         let mut all = vec![
+            w.computer,
+            w.asks_with,
             w.file_manager,
             w.item_place,
             w.sign_in,

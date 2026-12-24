@@ -16,10 +16,12 @@
 //! popover window made on the app's one `Gpu` and `TextCache`, placement from
 //! the item's rect, and the surface hidden on focus loss.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lune_ui::clipboard::Clipboard;
 use lune_ui::frame::{FrameParams, FrameRenderer};
 use lune_ui::gpu::Gpu;
 use lune_ui::input::{OutputState, Repaint, Translator, control_flow, keymap};
@@ -147,6 +149,7 @@ pub fn run(prepared: Prepared, launch: &Launch) -> Result<(), HostError> {
         login: launch.login,
         asked_mount_at_start: false,
         waiting_open: Vec::new(),
+        locks_seen: HashMap::new(),
         panel_open: false,
         home: home.clone(),
         start: Instant::now(),
@@ -157,6 +160,7 @@ pub fn run(prepared: Prepared, launch: &Launch) -> Result<(), HostError> {
         window_view: window::View {
             images: images::View::loading(),
             settings: settings::view(&snapshot, &home, profile),
+            profile,
         },
         snapshot,
     };
@@ -248,6 +252,8 @@ struct App {
     /// Files Finder asked to open before the first snapshot: whether they are
     /// known images isn't decidable until it arrives.
     waiting_open: Vec<PathBuf>,
+    /// The locked outcomes already asked about, by image.
+    locks_seen: HashMap<PathBuf, u64>,
     /// An open panel is on screen: a second request is ignored, and its answer
     /// is the one the pending request asked for.
     panel_open: bool,
@@ -425,6 +431,16 @@ impl App {
             Choice::Folder(_) => platform::choose_folder(move |path| {
                 let _ = proxy.send_event(AppEvent::Picked(kind, path));
             }),
+            Choice::KeyFile => {
+                let shown = platform::services::choose_key_file(None, move |path| {
+                    let _ = proxy.send_event(AppEvent::Picked(kind, path));
+                });
+                if let Err(why) = shown {
+                    self.panel_open = false;
+                    tracing::warn!(?kind, %why, "the file panel could not be shown");
+                    return false;
+                }
+            }
         }
         true
     }
@@ -440,6 +456,12 @@ impl App {
             }
             window::Action::ChooseDefaultFolder => {
                 self.choose(Choice::Folder(FolderPurpose::DefaultFolder));
+            }
+            window::Action::ChooseKeyFile => {
+                self.choose(Choice::KeyFile);
+            }
+            window::Action::ChooseKeyFolder => {
+                self.choose(Choice::Folder(FolderPurpose::KeyFolder));
             }
             other => {
                 if let Some(command) = other.command() {
@@ -463,6 +485,18 @@ impl App {
             (Choice::Folder(FolderPurpose::DefaultFolder), Some(folder)) => {
                 self.controller
                     .send(Command::SetDefaultFolder(Some(folder)));
+            }
+            (Choice::Folder(FolderPurpose::KeyFolder), Some(folder)) => {
+                if let Some(main) = self.running.as_mut().and_then(|r| r.main.as_mut()) {
+                    main.state.picked_key_folder(&folder);
+                    main.redraw();
+                }
+            }
+            (Choice::KeyFile, Some(file)) => {
+                if let Some(main) = self.running.as_mut().and_then(|r| r.main.as_mut()) {
+                    main.state.picked_key_file(&file);
+                    main.redraw();
+                }
             }
             (_, None) => {}
         }
@@ -580,6 +614,14 @@ impl ApplicationHandler<AppEvent> for App {
                 self.route(event_loop, Trigger::OpenWindow);
                 return;
             }
+            AppEvent::Unlock(image) => {
+                self.route(event_loop, Trigger::OpenWindow);
+                if let Some(main) = self.running.as_mut().and_then(|r| r.main.as_mut()) {
+                    main.state.ask_unlock(image);
+                    main.redraw();
+                }
+                return;
+            }
             AppEvent::Snapshot(snapshot) => {
                 tracing::debug!(
                     rows = snapshot.rows.len(),
@@ -590,6 +632,17 @@ impl ApplicationHandler<AppEvent> for App {
                 self.view = menubar::view(&snapshot, self.profile);
                 self.window_view = window::view(&snapshot, &self.home, self.profile);
                 self.snapshot = snapshot;
+                // A volume the user asked to mount turned out locked: the
+                // window asks what opens it.
+                let locked = window::new_locks(&self.snapshot, &mut self.locks_seen);
+                if !locked.is_empty() {
+                    self.show_window(event_loop);
+                    if let Some(main) = self.running.as_mut().and_then(|r| r.main.as_mut()) {
+                        for image in locked {
+                            main.state.found_locked(image);
+                        }
+                    }
+                }
                 // The controller has read the App's files: Mount at start can
                 // run (it waits for the registry's first reading itself).
                 if !self.asked_mount_at_start {
@@ -684,6 +737,9 @@ impl ApplicationHandler<AppEvent> for App {
                     Some(Action::OpenWindow) => {
                         let _ = self.proxy.send_event(AppEvent::OpenWindow);
                     }
+                    Some(Action::Unlock(image)) => {
+                        let _ = self.proxy.send_event(AppEvent::Unlock(image));
+                    }
                     Some(action) => {
                         if let Some(command) = action.command() {
                             self.controller.send(command);
@@ -762,6 +818,8 @@ struct MainWindow {
     store: UiStore,
     translator: Translator,
     output: OutputState,
+    /// Copy (the recovery code) and paste in the sheets' fields.
+    clipboard: Clipboard,
     strings: StringTable,
     shortcuts: Shortcuts,
     mods: ModifiersState,
@@ -798,6 +856,7 @@ impl MainWindow {
             store: UiStore::default(),
             translator,
             output: OutputState::new(),
+            clipboard: Clipboard::new(),
             strings: StringTable::default(),
             shortcuts: Shortcuts::default(),
             mods: ModifiersState::empty(),
@@ -889,6 +948,10 @@ impl MainWindow {
         });
         let (display, out) = ui.finish();
         self.output.apply(&self.window, &out, scale);
+        self.clipboard.service(&out, &mut self.translator);
+        if !out.clipboard.is_empty() {
+            self.window.request_redraw();
+        }
         let params = FrameParams {
             size,
             scale,
