@@ -405,11 +405,14 @@ fn terminate(child: &mut platform::Detached) -> String {
     }
 }
 
-/// What is said of a mount process that never served and doesn't stop either.
+/// What is said of a mount process that wasn't ready in time and doesn't stop
+/// either. It may have mounted since, or be stuck in an unmount; to look could
+/// hang on just such a mount, so nothing is claimed.
 fn left_running(pid: u32) -> String {
     format!(
-        ". Nothing is mounted, but the mount process (pid {pid}) is still running and was left \
-         alone: the image stays in use until that process ends; restarting the computer ends it"
+        ". The mount process (pid {pid}) is still running and was left alone, and whether it has \
+         mounted anything can't be told: the image stays in use until that process ends; \
+         restarting the computer ends it"
     )
 }
 
@@ -829,6 +832,19 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use chonkfs_registry::CLI_MOUNT_LONGEST;
+
+    /// The process may have mounted after the time limit, or be stuck in the
+    /// unmount; nobody looked.
+    #[test]
+    fn a_mount_process_left_running_is_not_said_to_have_mounted_nothing() {
+        let said = left_running(7);
+        assert!(said.contains("(pid 7) is still running"), "{said}");
+        assert!(said.contains("can't be told"), "{said}");
+        assert!(
+            !said.to_lowercase().contains("nothing is mounted"),
+            "{said}"
+        );
+    }
 
     #[test]
     fn a_warning_is_one_prefixed_line_the_parent_can_read_back() {
