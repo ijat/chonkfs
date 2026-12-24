@@ -1065,7 +1065,8 @@ fn write_encrypted_fixture() {
     let Unlock::KeyFile(key) = key_way() else {
         unreachable!("a key file secret");
     };
-    key.create(&key_path).unwrap();
+    key.create(&key_path, |path| std::fs::File::create_new(path))
+        .unwrap();
     let Unlock::RecoveryCode(code) = code_way() else {
         unreachable!("a recovery code secret");
     };
