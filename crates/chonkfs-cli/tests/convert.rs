@@ -1297,11 +1297,8 @@ fn a_new_file_moved_over_the_image_is_said_to_be_the_volume_and_what_opens_it() 
     }
 }
 
-/// The App keeps the first `LINE_KEPT` characters of the last line. With
-/// paths of 200 characters the file to keep and what opens it are in them.
-#[test]
-fn a_half_way_line_with_long_paths_keeps_its_start_for_what_must_not_be_lost() {
-    use chonkfs_registry::convert::LINE_KEPT;
+/// A volume, and a place for its key file, with paths of 200 characters.
+fn with_long_paths() -> (Fixture, PathBuf) {
     let mut f = Fixture::new();
     let base = f.env.dir().canonicalize().unwrap();
     let base = PathBuf::from(base.to_string_lossy().replace(r"\\?\", ""));
@@ -1317,7 +1314,36 @@ fn a_half_way_line_with_long_paths_keeps_its_start_for_what_must_not_be_lost() {
     assert_eq!(key.to_string_lossy().chars().count(), 200);
     fs::rename(&f.image, &image).unwrap();
     f.image = image;
+    (f, key)
+}
 
+/// With long paths the App still gets the sentence that something is left of
+/// the new volume, by name.
+#[test]
+fn what_is_left_of_the_new_volume_is_said_before_the_long_paths() {
+    use chonkfs_registry::convert::LINE_KEPT;
+    let (f, key) = with_long_paths();
+    let cmd = Machine::encrypt(&f, &key);
+    let mut machine = Machine::start(&f, cmd, Some("copied"));
+    let made = f.image.with_extension("chonk.converting");
+    fs::hard_link(made, f.env.dir().join("second")).unwrap();
+    machine.running.say("stop");
+    assert_eq!(machine.running.code(), Some(2));
+    let said = machine.running.errors();
+    let last = said.lines().last().unwrap();
+    assert!(last.chars().count() > LINE_KEPT, "not a long one: {last}");
+    let kept: String = last.chars().take(LINE_KEPT).collect();
+    let sentence = " is unchanged; something is left of the unfinished new volume, made as \
+                    v.chonk.converting; the key file ";
+    assert!(kept.contains(sentence), "{kept}");
+}
+
+/// The App keeps the first `LINE_KEPT` characters of the last line. With
+/// paths of 200 characters the file to keep and what opens it are in them.
+#[test]
+fn a_half_way_line_with_long_paths_keeps_its_start_for_what_must_not_be_lost() {
+    use chonkfs_registry::convert::LINE_KEPT;
+    let (mut f, key) = with_long_paths();
     let mut cmd = Machine::encrypt(&f, &key);
     cmd.env(RENAME, "before");
     let mut machine = Machine::start(&f, cmd, Some("swapping"));

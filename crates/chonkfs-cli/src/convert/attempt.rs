@@ -344,6 +344,12 @@ impl State {
     /// under that name. The code opens nothing only if nothing remains.
     fn left(&self, remains: Option<&Path>) -> String {
         let mut left = String::new();
+        if let Some(name) = remains.and_then(Path::file_name) {
+            // Said here too, not only in a warning: `-q` drops those, and an
+            // app shows the last line alone. First and without the folder,
+            // because an app keeps only the start of the line.
+            left.push_str(&format!("; {NEW_LEFT}{}", name.display()));
+        }
         if let Some(kept) = &self.kept {
             left.push_str("; ");
             left.push_str(kept);
@@ -355,11 +361,6 @@ impl State {
             } else {
                 CODE_LEFT
             });
-        }
-        if let Some(made) = remains {
-            // Said here too, not only in a warning: `-q` drops those, and an
-            // app shows the last line alone.
-            left.push_str(&format!("; {NEW_LEFT}{}", made.display()));
         }
         left
     }
@@ -1001,13 +1002,8 @@ mod tests {
     fn nothing_is_called_void_while_the_new_file_may_be_somewhere() {
         let kept = format!("the key file k was made and is kept {KEY_FILE_HINT}");
         let void = format!("v is unchanged; {kept}; {CODE_VOID}");
-        let left = |t: &Try| {
-            let made = shown(&t.new);
-            format!(
-                "v is unchanged; {kept}; {CODE_LEFT}; {NEW_LEFT}{}",
-                made.display()
-            )
-        };
+        let alone = format!("v is unchanged; {NEW_LEFT}v.chonk.converting");
+        let left = format!("{alone}; {kept}; {CODE_LEFT}");
 
         // None was made; one was, and is removed.
         assert_eq!(ended(&Try::start()), (void.clone(), true));
@@ -1019,24 +1015,20 @@ mod tests {
         let t = Try::filled();
         let second = t.dir.path().join("second");
         fs::hard_link(&t.new, &second).unwrap();
-        assert_eq!(ended(&t), (left(&t), false));
+        assert_eq!(ended(&t), (left.clone(), false));
         assert_eq!(Try::read(&second), text("new"));
 
         // Somebody moved it away.
         let t = Try::filled();
         fs::rename(&t.new, &second).unwrap();
-        assert_eq!(ended(&t), (left(&t), false));
+        assert_eq!(ended(&t), (left, false));
         assert_eq!(Try::read(&second), text("new"));
 
         // With no code there is nothing else that would say it.
         let t = Try::filled();
         fs::rename(&t.new, &second).unwrap();
         let Outcome { text, unchanged } = t.attempt.end();
-        let made = shown(&t.new);
-        assert_eq!(
-            text,
-            format!("v is unchanged; {NEW_LEFT}{}", made.display())
-        );
+        assert_eq!(text, alone);
         assert!(!unchanged);
 
         // Somebody deleted it: nothing false is said, wherever the system

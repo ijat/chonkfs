@@ -44,7 +44,7 @@ use chonkfs_core::{CoreError, Progress, ProgressState, convert, create_target, e
 use chonkfs_crypt::{KeyFile, NewKeys, RecoveryCode, Unlock};
 use chonkfs_format::HeaderSlot;
 use chonkfs_meta::{Meta, WALK_CACHE_BYTES};
-use chonkfs_registry::convert::{ALREADY_ENCRYPTED_LINE, KEY_FILE_LINE, UNCHANGED_LINE};
+use chonkfs_registry::convert::{ALREADY_ENCRYPTED_LINE, KEY_FILE_LINE, NEW_SUFFIX, UNCHANGED_LINE};
 use chonkfs_store::{FileBacking, OpenOptions, PublicHeader, StoreError, read_header_copies};
 
 use self::attempt::{Attempt, Canceller, Outcome};
@@ -55,8 +55,6 @@ use crate::saved::{Saved, saved_slots};
 use crate::unlock::{self as unlocking, Look, UnlockArgs, Wiped};
 use crate::{key, platform, ui};
 
-/// What the new file is called until it is the image.
-const SUFFIX: &str = ".converting";
 /// How often machine mode looks for progress to print.
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 /// Problems of a new file that are listed; the rest is counted.
@@ -285,7 +283,7 @@ fn open_locked(path: &Path) -> Result<(File, FileBacking), StoreError> {
 /// `<path>.converting`.
 fn with_suffix(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
-    name.push(SUFFIX);
+    name.push(NEW_SUFFIX);
     PathBuf::from(name)
 }
 

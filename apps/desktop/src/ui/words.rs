@@ -5,7 +5,9 @@
 
 use std::path::PathBuf;
 
-use chonkfs_registry::convert::{CODE_LEFT, CODE_VOID, KEY_FILE_HINT, MOVED, UNCHANGED};
+use chonkfs_registry::convert::{
+    CODE_LEFT, CODE_VOID, KEY_FILE_HINT, MOVED, NEW_LEFT, NEW_SUFFIX, UNCHANGED,
+};
 use chonkfs_registry::figures;
 use chonkfs_registry::names;
 use chonkfs_registry::status::Squeeze;
@@ -442,6 +444,39 @@ fn locked_line(locked: &Locked, words: &Words) -> Line {
 /// line ([`After`]).
 #[must_use]
 pub fn plain_reason(line: &str) -> Option<String> {
+    let Some((before, left, after)) = split_left(line) else {
+        return cause_of(line);
+    };
+    let cause = cause_of(&format!("{before}{after}"));
+    let alone = [UNCHANGED, MOVED].iter().any(|end| before.ends_with(end));
+    Some(match cause {
+        Some(cause) if alone => format!("{left}: {cause}"),
+        // All of a line that says which file is which.
+        Some(_) => without_os_error(line),
+        None => left.to_owned(),
+    })
+}
+
+/// `line` around the sentence that something is left of the unfinished new
+/// volume, if it has one. The file's name in it can be any text: it ends with
+/// [`NEW_SUFFIX`].
+fn split_left(line: &str) -> Option<(&str, &str, &str)> {
+    let start = line.find(NEW_LEFT)?;
+    let before = line[..start].strip_suffix("; ")?;
+    let end = line[start..]
+        .match_indices(NEW_SUFFIX)
+        .map(|(at, suffix)| start + at + suffix.len())
+        .find(|&end| {
+            let after = &line[end..];
+            after.is_empty() || after.starts_with([';', ':'])
+        })
+        // The line was cut within the name.
+        .unwrap_or(line.len());
+    Some((before, &line[start..end], &line[end..]))
+}
+
+/// [`plain_reason`] of a line that leaves nothing of the new volume.
+fn cause_of(line: &str) -> Option<String> {
     let mut rest = line;
     if let Some((_, after)) = line
         .split_once(UNCHANGED)
@@ -454,7 +489,11 @@ pub fn plain_reason(line: &str) -> Option<String> {
                 break;
             }
         }
-        rest = rest.strip_prefix([':', ';']).unwrap_or(rest);
+        if rest.starts_with(';') {
+            // More of what was left behind, and no cause: the line was cut.
+            return None;
+        }
+        rest = rest.strip_prefix(':').unwrap_or(rest);
     }
     let rest = without_os_error(rest.trim());
     let jargon = ["slot", "master key", "header", "cipher", "unlock-info"];
@@ -1259,11 +1298,41 @@ mod tests {
         assert_eq!(shown("stopped-early").0, None);
         assert_eq!(
             shown("stopped-left").0.as_deref(),
-            Some(
-                "something is left of the unfinished new volume, made as \
-                 /Users/me/v.chonk.converting"
-            )
+            Some("something is left of the unfinished new volume, made as v.chonk.converting")
         );
+        // With a cause, any name, a line that was cut, and a line that is shown
+        // whole.
+        let left = |name: &str| format!("{NEW_LEFT}{name}.converting");
+        let kept = format!("the key file /k was made and is kept {KEY_FILE_HINT}; {CODE_LEFT}");
+        for name in [
+            "v.chonk",
+            "a `--b` header; the key file: c",
+            "x.converting.chonk",
+        ] {
+            let left = left(name);
+            for (line, want) in [
+                (
+                    format!("/v{UNCHANGED}; {left}; {kept}: no room"),
+                    format!("{left}: no room"),
+                ),
+                (
+                    format!("/v{UNCHANGED}; {left}: no room"),
+                    format!("{left}: no room"),
+                ),
+                (
+                    format!("/v{MOVED}; {left}; {kept}: bad header"),
+                    left.clone(),
+                ),
+                (format!("/v{UNCHANGED}; {left}; the key fi"), left.clone()),
+                (format!("/v{UNCHANGED}; {left}"), left.clone()),
+            ] {
+                assert_eq!(plain_reason(&line), Some(want), "{line}");
+            }
+            let whole = format!("/v was not converted as planned: it is called /w now; {left}");
+            assert_eq!(plain_reason(&whole).as_ref(), Some(&whole));
+        }
+        let cut = format!("/v{UNCHANGED}; {NEW_LEFT}v.cho");
+        assert_eq!(plain_reason(&cut), Some(format!("{NEW_LEFT}v.cho")));
         for whole in ["half-way", "taken-over"] {
             let (reason, line) = shown(whole);
             assert_eq!(reason, Some(line), "{whole}");

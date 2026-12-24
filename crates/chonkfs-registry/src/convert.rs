@@ -34,6 +34,9 @@ pub const KEY_FILE_LINE: &str = "key-file";
 /// found it encrypted already: nothing was made.
 pub const ALREADY_ENCRYPTED_LINE: &str = "already-encrypted";
 
+/// Ends the name of the file the new volume is made as, beside the image.
+pub const NEW_SUFFIX: &str = ".converting";
+
 /// How much of the CLI's last line an app keeps for sure, in characters. What
 /// its user must not lose (which file to keep, and what opens it) comes
 /// within that.
@@ -64,5 +67,7 @@ pub const CODE_VOID: &str = "the recovery code just shown opens nothing";
 pub const CODE_LEFT: &str = "the recovery code just shown opens only the unfinished new volume";
 
 /// Starts what is said of an unfinished new volume that is not known to be gone;
-/// the name it was made under follows.
+/// the name of the file it was made as follows, which ends in [`NEW_SUFFIX`].
+/// It comes right after what is said of the image, so that it is within
+/// [`LINE_KEPT`] whatever else stays behind.
 pub const NEW_LEFT: &str = "something is left of the unfinished new volume, made as ";

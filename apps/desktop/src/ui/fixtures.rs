@@ -1164,7 +1164,9 @@ impl SealFixture {
                 seen.push(code);
                 seen.push(working(42));
                 Some(failed(
-                    format!("{unchanged}{kept}; {CODE_LEFT}; {NEW_LEFT}{IMAGE}.converting"),
+                    format!(
+                        "{unchanged}; {NEW_LEFT}Photos 2024.chonk.converting{kept}; {CODE_LEFT}"
+                    ),
                     None,
                     After::Found { encrypted: false },
                 ))
