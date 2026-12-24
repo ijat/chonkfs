@@ -35,9 +35,7 @@ use super::unlock::{
 use super::window::Action;
 use super::words::{percent, plain_reason, sentence};
 use crate::controller::Command;
-use crate::model::{
-    ConvertKind, ConvertStep, EncryptKey, Lock, RowState, Secret, WayKind, as_it_was,
-};
+use crate::model::{After, ConvertKind, ConvertStep, EncryptKey, Lock, RowState, Secret, WayKind};
 use crate::platform::profile::OsProfile;
 
 /// What a key file is named, after the volume. (`.key` opens in Keynote.)
@@ -67,10 +65,18 @@ const STOP_NOTE: &str = "If you stop, the volume stays as it was.";
 const STOPPING_NOTE: &str = "This can take a moment.";
 const OLD_COPIES: &str = "Older copies are not encrypted. Backups, snapshots, cloud versions and other copies of this file can still be read, and so may traces on this disk. For sensitive files, encrypt a volume before you put them in it.";
 const DECRYPTED_MESSAGE: &str = "Anyone who can read the file can now read the volume. Older, encrypted copies still open with its key file and recovery code, so keep those as long as you keep the copies.";
+/// Said only where the volume is proven to be as it was ([`After::AsItWas`]).
+const AS_IT_WAS: &str = "The volume is as it was.";
+/// Said only with that proof too.
 const CODE_VOID: &str =
     "The recovery code you saved opens nothing. Throw it away; the next try makes a new one.";
-const NOT_AS_IT_WAS: &str =
-    "Something else moved or changed the volume's file meanwhile. It is left as it is now.";
+const CODE_KEEP: &str =
+    "Keep the recovery code you saved until a new try has worked; that try makes a new one.";
+const LOOKING: &str = "Checking what the volume is now\u{2026}";
+const NOT_KNOWN: &str = "chonkfs can't tell what the volume is now. Mount it to see.";
+const NOT_BEGUN: &str = "chonkfs stopped before it began.";
+const DECRYPT_KEEP: &str =
+    "Keep its key file and recovery code: the volume may still open with nothing else.";
 const NAME_TAKEN: &str =
     "Didn't start: there is already a file with this name. Choose another name.";
 const NEW_KEY_NOTE: &str = "chonkfs makes this file. It opens the volume; there is no password.";
@@ -96,15 +102,16 @@ pub enum Page {
         /// Saving a key on this computer was asked for and didn't happen.
         save_failed: bool,
     },
-    /// It didn't, or it was stopped.
+    /// The CLI didn't say that it worked, or it was stopped.
     Failed {
         /// The user pressed Stop.
         stopped: bool,
         /// Why, in words; `None` when the CLI's line says nothing for a person.
         reason: Option<String>,
-        /// The volume is as it was. If not, the reason says what is known, and
-        /// what was made for it may be needed.
-        as_it_was: bool,
+        /// What is known of the volume. Only [`After::AsItWas`] lets the page
+        /// say that it is as it was and that the code opens nothing; while it
+        /// isn't known, the page says to keep what may open it.
+        after: After,
     },
 }
 
@@ -169,6 +176,9 @@ pub struct Sheet {
     made: bool,
     /// The recovery code was shown.
     code_shown: bool,
+    /// Made anew for a running conversion: whether its first sheet showed a
+    /// code isn't known.
+    lost: bool,
     /// The user pressed Stop.
     stopped: bool,
     /// The "I saved it" tick.
@@ -205,6 +215,7 @@ impl Sheet {
             page: Page::Form,
             made: false,
             code_shown: false,
+            lost: false,
             stopped: false,
             saved_it: false,
             copied: None,
@@ -227,6 +238,7 @@ impl Sheet {
             tried: None,
         });
         sheet.page = Page::Working;
+        sheet.lost = true;
         sheet
     }
 
@@ -427,7 +439,18 @@ impl Sheet {
                 }
                 return false;
             }
-            Page::Failed { .. } => return false,
+            Page::Failed { after, .. } => {
+                // The App's own look at the volume ends after the conversion.
+                if let RowState::ConvertFailed {
+                    kind, after: now, ..
+                } = row
+                    && *kind == self.kind
+                    && *after == After::Looking
+                {
+                    *after = *now;
+                }
+                return false;
+            }
             _ => {}
         }
         let Some(sent) = &mut self.sent else {
@@ -463,19 +486,34 @@ impl Sheet {
                     save_failed: *save_failed,
                 };
             }
-            RowState::ConvertFailed { kind, line, why }
-                if *kind == self.kind && (sent.seen || sent.stale.as_ref() != Some(line)) =>
-            {
-                let (line, why) = (line.clone(), *why);
-                self.failed(&line, why);
+            RowState::ConvertFailed {
+                kind,
+                line,
+                why,
+                after,
+            } if *kind == self.kind && (sent.seen || sent.stale.as_ref() != Some(line)) => {
+                let (line, why, after) = (line.clone(), *why, *after);
+                self.failed(&line, why, after);
+            }
+            RowState::ConvertStopped { kind, .. } if *kind == self.kind && sent.seen => {
+                // Stopped, and the controller has the proof.
+                if self.kind == ConvertKind::Decrypt {
+                    return true;
+                }
+                self.page = Page::Failed {
+                    stopped: true,
+                    reason: None,
+                    after: After::AsItWas,
+                };
             }
             _ if sent.seen => {
-                // The row no longer says anything about it: cancelled.
+                // The row no longer says anything about it, so nothing is
+                // known of how it ended.
                 if self.stopped && self.kind == ConvertKind::Encrypt {
                     self.page = Page::Failed {
                         stopped: true,
                         reason: None,
-                        as_it_was: true,
+                        after: After::NotKnown,
                     };
                 } else {
                     return true;
@@ -495,15 +533,17 @@ impl Sheet {
         false
     }
 
-    /// The CLI ended without converting.
-    fn failed(&mut self, line: &str, why: Option<Lock>) {
+    /// The CLI ended without saying that it converted.
+    fn failed(&mut self, line: &str, why: Option<Lock>, after: After) {
         self.made |= line.contains("was made and is kept");
         let tried = self.sent.as_ref().and_then(|s| s.tried);
-        if self.page != Page::Form || self.made {
+        // It had been told to go, and what it did then isn't proven undone.
+        let begun = !matches!(after, After::AsItWas | After::NotBegun);
+        if self.page != Page::Form || self.made || begun {
             self.page = Page::Failed {
                 stopped: self.stopped,
                 reason: plain_reason(line),
-                as_it_was: as_it_was(line),
+                after,
             };
             return;
         }
@@ -636,8 +676,8 @@ pub fn draw(
         Page::Failed {
             stopped,
             reason,
-            as_it_was,
-        } => failed(ui, sheet, stopped, reason.as_deref(), as_it_was),
+            after,
+        } => failed(ui, sheet, stopped, reason.as_deref(), after),
     }
 }
 
@@ -1258,48 +1298,107 @@ fn callout_height(ui: &mut Ui<'_>, words: &str, width: f32) -> f32 {
 
 // ---- E5 --------------------------------------------------------------------------------------
 
+/// The title, the message and the lines under it of the page for a conversion
+/// that didn't end with the CLI's `done`.
+///
+/// The rule of [`After`] in words: "as it was" and "opens nothing" are said
+/// for [`After::AsItWas`] alone. A volume found converted all the same is
+/// called that, with what opens it. While nothing is known, the page says to
+/// keep the key file and the code.
+fn failed_words(
+    sheet: &Sheet,
+    stopped: bool,
+    reason: Option<&str>,
+    after: After,
+) -> (String, String, Vec<String>) {
+    let encrypting = sheet.kind == ConvertKind::Encrypt;
+    let converted = after.converted(sheet.kind);
+    let name = &sheet.name;
+    let title = match (after, encrypting) {
+        (After::AsItWas, true) if stopped => "Encryption stopped".to_owned(),
+        (After::AsItWas, false) if stopped => "Decryption stopped".to_owned(),
+        (_, true) if converted => format!("\u{201c}{name}\u{201d} is encrypted"),
+        (_, false) if converted => format!("\u{201c}{name}\u{201d} is not encrypted any more"),
+        (After::Looking | After::NotKnown, true) => "Encryption not confirmed".to_owned(),
+        (After::Looking | After::NotKnown, false) => "Decryption not confirmed".to_owned(),
+        (_, true) => format!("\u{201c}{name}\u{201d} wasn't encrypted"),
+        (_, false) => format!("\u{201c}{name}\u{201d} wasn't decrypted"),
+    };
+    let found = match after {
+        After::AsItWas => AS_IT_WAS,
+        After::NotBegun => "",
+        After::Looking => LOOKING,
+        After::NotKnown => NOT_KNOWN,
+        After::Found { encrypted: true } if encrypting => "The volume is encrypted now.",
+        After::Found { encrypted: true } => "The volume is still encrypted.",
+        After::Found { encrypted: false } if encrypting => "The volume is not encrypted.",
+        After::Found { encrypted: false } => {
+            "The volume is not encrypted any more. Anyone who can read the file can read it."
+        }
+    };
+    let reason = reason.filter(|_| !(stopped && after == After::AsItWas));
+    let message = match reason {
+        Some(reason) => format!("{} {found}", sentence(reason)),
+        None if found.is_empty() => NOT_BEGUN.to_owned(),
+        None => found.to_owned(),
+    };
+    let key = sheet.sent.as_ref().and_then(|s| s.key.as_ref());
+    let key = key.map(|path| tilde(path, &sheet.home));
+    let unknown = matches!(after, After::Looking | After::NotKnown);
+    let mut lines = Vec::new();
+    if !encrypting {
+        if unknown {
+            lines.push(DECRYPT_KEEP.to_owned());
+        }
+    } else if unknown || converted {
+        // The new volume is, or may be, the only one: what opens it is named
+        // whether or not this sheet saw it made.
+        let mut what = key.map_or_else(
+            || "the key file".to_owned(),
+            |key| format!("the key file at {key}"),
+        );
+        if sheet.code_shown {
+            what.push_str(" and the recovery code you saved");
+        } else if sheet.lost {
+            what.push_str(" and the recovery code, if you saved one");
+        }
+        lines.push(if converted {
+            format!("Keep {what}. Nothing else opens this volume.")
+        } else {
+            format!("Keep {what}: the volume may open with nothing else.")
+        });
+    } else {
+        if sheet.made
+            && let Some(key) = key
+        {
+            lines.push(format!(
+                "The key file stays at {key}. Trying again uses it."
+            ));
+        }
+        if sheet.code_shown {
+            let code = if after == After::AsItWas {
+                CODE_VOID
+            } else {
+                CODE_KEEP
+            };
+            lines.push(code.to_owned());
+        }
+    }
+    (title, message, lines)
+}
+
 fn failed(
     ui: &mut Ui<'_>,
     sheet: &mut Sheet,
     stopped: bool,
     reason: Option<&str>,
-    as_it_was: bool,
+    after: After,
 ) -> Outcome {
     let t = *ui.theme();
     let w = body_width();
-    let encrypting = sheet.kind == ConvertKind::Encrypt;
-    let title = match (stopped && as_it_was, encrypting) {
-        (true, true) => "Encryption stopped".to_owned(),
-        (true, false) => "Decryption stopped".to_owned(),
-        (false, true) => format!("\u{201c}{}\u{201d} wasn't encrypted", sheet.name),
-        (false, false) => format!("\u{201c}{}\u{201d} wasn't decrypted", sheet.name),
-    };
-    let message = match (as_it_was, reason) {
-        (true, Some(reason)) if !stopped => {
-            format!("{} The volume is as it was.", sentence(reason))
-        }
-        (true, _) => "The volume is as it was.".to_owned(),
-        (false, Some(reason)) => sentence(reason),
-        (false, None) => NOT_AS_IT_WAS.to_owned(),
-    };
-    let mut lines = Vec::new();
-    if sheet.made
-        && let Some(path) = sheet.sent.as_ref().and_then(|s| s.key.as_ref())
-    {
-        let again = if as_it_was {
-            " Trying again uses it."
-        } else {
-            ""
-        };
-        lines.push(format!(
-            "The key file stays at {}.{again}",
-            tilde(path, &sheet.home)
-        ));
-    }
-    // Otherwise the code may open what the message names.
-    if sheet.code_shown && as_it_was {
-        lines.push(CODE_VOID.to_owned());
-    }
+    let (title, message, lines) = failed_words(sheet, stopped, reason, after);
+    // Found converted all the same: there is nothing to try again.
+    let converted = after.converted(sheet.kind);
     let para = |ui: &mut Ui<'_>, words: &str| {
         let spec = Spec::plain(words, style(t.font_base, 20.0, t.fg_secondary)).wrapped(w);
         ui.painter().measure(&spec).1.max(20.0)
@@ -1310,13 +1409,18 @@ fn failed(
     } else {
         MESSAGE_GAP + heights.iter().sum::<f32>() + 8.0 * (lines.len() - 1) as f32
     };
+    let (confirm, cancel) = if converted {
+        ("Done", Cancel::None)
+    } else {
+        ("Try again", Cancel::Label("Close"))
+    };
     let response = dialog(
         ui,
         &title,
         &message,
         extra_h,
-        "Try again",
-        Cancel::Label("Close"),
+        confirm,
+        cancel,
         true,
         |ui, x, y, w| {
             let mut at = y + MESSAGE_GAP;
@@ -1334,11 +1438,11 @@ fn failed(
             }
         },
     );
-    if response.confirmed {
+    if response.confirmed && !converted {
         sheet.try_again();
     }
     Outcome {
-        close: response.cancelled,
+        close: response.cancelled || (converted && response.confirmed),
         ..Outcome::default()
     }
 }
@@ -1349,7 +1453,7 @@ mod tests {
     use lune_ui::input::{Key, NamedKey};
 
     use super::*;
-    use crate::model::Converting;
+    use crate::model::{Converting, NO_WORD, said};
     use crate::platform::profile::{MACOS, WINDOWS};
     use crate::ui::fixtures::{MADE_UP_CODE, SealFixture, on_this_os};
     use crate::ui::unlock::tests::{Rig, node};
@@ -1382,6 +1486,65 @@ mod tests {
     fn row_says(r: &mut Rig, state: RowState) {
         r.view.images.items[0].row = state;
     }
+
+    /// Everything on the sheet, as one text.
+    fn all_said(r: &mut Rig) -> String {
+        let nodes = r.settle();
+        let said = nodes
+            .iter()
+            .flat_map(|n| [Some(n.name.as_str()), n.description.as_deref()])
+            .flatten();
+        said.collect::<Vec<_>>().join("\n")
+    }
+
+    /// The sheet of a conversion that has shown its code, if it makes one,
+    /// and is half way; stopped by the user if `stop`.
+    fn half_way(kind: ConvertKind, stop: bool) -> Rig {
+        let fixture = match kind {
+            ConvertKind::Encrypt => SealFixture::CodeCopiedTicked,
+            ConvertKind::Decrypt => SealFixture::Decrypting,
+        };
+        let mut r = Rig::new(fixture, &MACOS);
+        r.settle();
+        row_says(
+            &mut r,
+            RowState::Converting(Converting {
+                kind,
+                step: ConvertStep::Working {
+                    done: 42,
+                    total: 100,
+                },
+                cancelling: false,
+            }),
+        );
+        r.settle();
+        if stop {
+            r.click("Stop");
+        }
+        r
+    }
+
+    /// The row the controller shows for a conversion that ended as the real
+    /// CLI did in `outcome` (its tests/outcomes.txt), with what the
+    /// controller knows of the volume then.
+    fn ended_as(kind: ConvertKind, outcome: &str, after: After) -> RowState {
+        let said = said::outcome(outcome, "/Users/me");
+        // As the controller does: only a CLI that ended by itself gave an
+        // account of itself.
+        let line = match said.end {
+            "killed" => NO_WORD.to_owned(),
+            _ => said.err,
+        };
+        RowState::ConvertFailed {
+            kind,
+            line,
+            why: None,
+            after,
+        }
+    }
+
+    /// What the page may say only on proof.
+    const ON_PROOF_ONLY: [&str; 4] = ["as it was", "opens nothing", "Throw it away", " stopped"];
 
     #[test]
     fn encrypt_waits_for_a_key_file_and_names_it_after_the_volume() {
@@ -1533,60 +1696,248 @@ mod tests {
         assert!(disabled(&mut r, "Stop"));
         let nodes = r.settle();
         assert!(nodes.iter().any(|n| n.name == "Stopping\u{2026}"));
-        row_says(&mut r, RowState::NotMounted { last_figures: None });
-        r.settle();
-        assert!(matches!(
+        // Stopped, and proven as it was by the CLI.
+        let stopped = RowState::ConvertStopped {
+            kind: ConvertKind::Encrypt,
+            last_figures: None,
+        };
+        row_says(&mut r, stopped);
+        let said = all_said(&mut r);
+        assert_eq!(
             sheet(&r).page(),
-            Page::Failed { stopped: true, .. }
-        ));
+            &Page::Failed {
+                stopped: true,
+                reason: None,
+                after: After::AsItWas
+            }
+        );
+        for part in ["Encryption stopped", AS_IT_WAS, "Trying again uses it."] {
+            assert!(said.contains(part), "no {part:?} in {said}");
+        }
     }
 
-    /// A last step that went half way: the message has to say which file is
-    /// which, and must not send the user away from the code that opens it.
+    /// A row that merely says nothing of the conversion any more is no proof
+    /// of anything.
     #[test]
-    fn a_failure_that_left_something_else_is_not_called_as_it_was() {
-        for stopped in [false, true] {
-            let mut r = Rig::new(SealFixture::CodeCopiedTicked, &MACOS);
-            r.settle();
-            row_says(
-                &mut r,
-                RowState::Converting(Converting {
-                    kind: ConvertKind::Encrypt,
-                    step: ConvertStep::Working {
-                        done: 42,
-                        total: 100,
-                    },
-                    cancelling: false,
-                }),
-            );
-            r.settle();
-            if stopped {
-                r.click("Stop");
+    fn a_stop_without_the_clis_proof_is_not_called_as_it_was() {
+        let mut r = half_way(ConvertKind::Encrypt, true);
+        row_says(&mut r, RowState::NotMounted { last_figures: None });
+        let said = all_said(&mut r);
+        assert_eq!(
+            sheet(&r).page(),
+            &Page::Failed {
+                stopped: true,
+                reason: None,
+                after: After::NotKnown
             }
-            row_says(
-                &mut r,
-                RowState::ConvertFailed {
-                    kind: ConvertKind::Encrypt,
-                    line: "/v.chonk was not converted as planned: nothing is called /v.chonk any \
-                           more, and the converted volume is complete and is called \
-                           /v.chonk.converting: keep that file: disk gone"
+        );
+        for wrong in ON_PROOF_ONLY {
+            assert!(!said.contains(wrong), "{wrong}: {said}");
+        }
+        assert!(said.contains(NOT_KNOWN), "{said}");
+    }
+
+    /// The positive case: the CLI's proof, and the words it allows.
+    #[test]
+    fn with_the_clis_proof_the_page_says_as_it_was_and_voids_the_code() {
+        let mut r = half_way(ConvertKind::Encrypt, false);
+        let row = ended_as(ConvertKind::Encrypt, "failed", After::AsItWas);
+        row_says(&mut r, row);
+        let said = all_said(&mut r);
+        for part in [
+            "\u{201c}Photos 2024\u{201d} wasn't encrypted",
+            "A test made it fail at checked. The volume is as it was.",
+            "The key file stays at ~/Keys/Photos 2024.chonk-key. Trying again uses it.",
+            CODE_VOID,
+            "Try again",
+        ] {
+            assert!(said.contains(part), "no {part:?} in {said}");
+        }
+    }
+
+    /// Each end of the real CLI that proves nothing, with what the controller
+    /// then found: the page says that, never that the volume is as it was,
+    /// and never sends the user away from what may open it.
+    #[test]
+    fn without_proof_the_page_says_what_was_found_and_to_keep_what_opens_it() {
+        let name = "\u{201c}Photos 2024\u{201d}";
+        let keep = "Keep the key file at ~/Keys/Photos 2024.chonk-key and the recovery code you \
+                    saved";
+        let found = |encrypted| After::Found { encrypted };
+        let cases: [(&str, After, Vec<String>); 6] = [
+            (
+                // Killed after the swap, a warning as its last line.
+                "killed-swapped",
+                found(true),
+                vec![
+                    format!("{name} is encrypted"),
+                    "Stopped unexpectedly. The volume is encrypted now.".into(),
+                    format!("{keep}. Nothing else opens this volume."),
+                    "Done".into(),
+                ],
+            ),
+            (
+                // Killed before it.
+                "killed-copied",
+                found(false),
+                vec![
+                    format!("{name} wasn't encrypted"),
+                    "Stopped unexpectedly. The volume is not encrypted.".into(),
+                    "The key file stays at ~/Keys/Photos 2024.chonk-key. Trying again uses it."
                         .into(),
-                    why: None,
-                },
-            );
-            let nodes = r.settle();
-            let said: Vec<&str> = nodes
-                .iter()
-                .flat_map(|n| [Some(n.name.as_str()), n.description.as_deref()])
-                .flatten()
-                .collect();
-            let said = said.join("\n");
-            assert!(said.contains("is called /v.chonk.converting"), "{said}");
-            assert!(said.contains("wasn't encrypted"), "{said}");
-            for wrong in ["as it was", "opens nothing", "stopped", "Trying again"] {
-                assert!(!said.contains(wrong), "{wrong}: {said}");
+                    CODE_KEEP.into(),
+                    "Try again".into(),
+                ],
+            ),
+            (
+                // The last step went half way; the image has no name.
+                "half-way",
+                After::NotKnown,
+                vec![
+                    "Encryption not confirmed".into(),
+                    "Keep /Users/me/v.chonk.converting, which opens with the key file".into(),
+                    NOT_KNOWN.into(),
+                    format!("{keep}: the volume may open with nothing else."),
+                ],
+            ),
+            (
+                // Something else moved the new file over the image.
+                "taken-over",
+                found(true),
+                vec![
+                    format!("{name} is encrypted"),
+                    "something else put the new volume under its name after it had passed its \
+                     check"
+                        .into(),
+                    "The volume is encrypted now.".into(),
+                    format!("{keep}. Nothing else opens this volume."),
+                ],
+            ),
+            (
+                // Nothing found yet.
+                "killed-swapped",
+                After::Looking,
+                vec![
+                    "Encryption not confirmed".into(),
+                    LOOKING.into(),
+                    format!("{keep}: the volume may open with nothing else."),
+                ],
+            ),
+            (
+                // The line was written, and then a signal ended it.
+                "failed",
+                found(false),
+                vec![format!("{name} wasn't encrypted"), CODE_KEEP.into()],
+            ),
+        ];
+        for stop in [false, true] {
+            for (outcome, after, parts) in &cases {
+                let mut r = half_way(ConvertKind::Encrypt, stop);
+                let mut row = ended_as(ConvertKind::Encrypt, outcome, *after);
+                if let ("failed", RowState::ConvertFailed { line, .. }) = (*outcome, &mut row) {
+                    NO_WORD.clone_into(line);
+                }
+                row_says(&mut r, row);
+                let said = all_said(&mut r);
+                for part in parts {
+                    assert!(
+                        said.contains(part.as_str()),
+                        "{outcome}: no {part:?} in {said}"
+                    );
+                }
+                for wrong in ON_PROOF_ONLY {
+                    assert!(!said.contains(wrong), "{outcome}: {wrong}: {said}");
+                }
+                assert_eq!(
+                    said.contains("Try again"),
+                    !after.converted(ConvertKind::Encrypt),
+                    "{outcome}: {said}"
+                );
             }
         }
+    }
+
+    /// The App's look ends after the conversion: the page follows it, and a
+    /// volume found converted has nothing to try again.
+    #[test]
+    fn the_page_follows_the_look_at_the_volume() {
+        let mut r = half_way(ConvertKind::Encrypt, false);
+        let row = |after| ended_as(ConvertKind::Encrypt, "killed-swapped", after);
+        row_says(&mut r, row(After::Looking));
+        assert!(all_said(&mut r).contains(LOOKING));
+        row_says(&mut r, row(After::Found { encrypted: true }));
+        let said = all_said(&mut r);
+        assert!(said.contains("The volume is encrypted now."), "{said}");
+        assert!(!said.contains(LOOKING), "{said}");
+        r.click("Done");
+        assert!(r.state.modal.is_none());
+    }
+
+    /// A decryption that was killed: a volume found readable by anyone is
+    /// said to be so, and while nothing is known its keys are to be kept.
+    #[test]
+    fn a_decryption_without_proof_says_what_the_volume_is_now() {
+        let row = |after| ended_as(ConvertKind::Decrypt, "decrypt-killed-swapped", after);
+        for (after, parts) in [
+            (
+                After::Found { encrypted: false },
+                vec![
+                    "\u{201c}Photos 2024\u{201d} is not encrypted any more",
+                    "Anyone who can read the file can read it.",
+                    "Done",
+                ],
+            ),
+            (
+                After::Found { encrypted: true },
+                vec!["wasn't decrypted", "The volume is still encrypted."],
+            ),
+            (
+                After::Looking,
+                vec!["Decryption not confirmed", DECRYPT_KEEP],
+            ),
+            (After::NotKnown, vec![NOT_KNOWN, DECRYPT_KEEP]),
+        ] {
+            let mut r = half_way(ConvertKind::Decrypt, false);
+            row_says(&mut r, row(after));
+            let said = all_said(&mut r);
+            for part in parts {
+                assert!(said.contains(part), "{after:?}: no {part:?} in {said}");
+            }
+            assert!(!said.contains("as it was"), "{after:?}: {said}");
+        }
+        let mut r = half_way(ConvertKind::Decrypt, false);
+        let failed = ended_as(ConvertKind::Decrypt, "decrypt-failed", After::AsItWas);
+        row_says(&mut r, failed);
+        let said = all_said(&mut r);
+        assert!(
+            said.contains("A test made it fail at checked. The volume is as it was."),
+            "{said}"
+        );
+    }
+
+    /// A conversion that had begun never goes back to the form as if it had
+    /// not started, even if the sheet never saw it run.
+    #[test]
+    fn an_end_after_go_is_not_shown_as_a_refusal() {
+        let mut r = Rig::new(SealFixture::EncryptFilled, &MACOS);
+        r.click("Encrypt");
+        let ended = ended_as(ConvertKind::Encrypt, "killed-swapped", After::Looking);
+        row_says(&mut r, ended);
+        let said = all_said(&mut r);
+        assert!(matches!(sheet(&r).page(), Page::Failed { .. }), "{said}");
+        assert!(!said.contains("Didn't start"), "{said}");
+
+        // Before `go` it is a refusal, and the form says only that.
+        let mut r = Rig::new(SealFixture::EncryptFilled, &MACOS);
+        r.click("Encrypt");
+        let ended = ended_as(ConvertKind::Encrypt, "killed-swapped", After::NotBegun);
+        row_says(&mut r, ended);
+        let said = all_said(&mut r);
+        assert_eq!(sheet(&r).page(), &Page::Form);
+        assert!(
+            said.contains("Didn't start: stopped unexpectedly"),
+            "{said}"
+        );
     }
 
     #[test]

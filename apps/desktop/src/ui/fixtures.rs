@@ -9,7 +9,7 @@ use chonkfs_registry::status::Squeeze;
 
 use crate::login;
 use crate::model::{
-    Attention, ConvertKind, ConvertStep, Converting, EjectNote, Lock, Locked, Row, RowState,
+    After, Attention, ConvertKind, ConvertStep, Converting, EjectNote, Lock, Locked, Row, RowState,
     Secret, Setup, Snapshot, SqueezeView, UnlockInfo, WayKind, menu_of,
 };
 use crate::mountpoint::TargetKind;
@@ -1016,7 +1016,12 @@ impl SealFixture {
         };
         let working = |done| converting(ConvertStep::Working { done, total: 100 }, false);
         let code = converting(ConvertStep::SaveCode(Secret::new(MADE_UP_CODE)), false);
-        let failed = |line: String, why| RowState::ConvertFailed { kind, line, why };
+        let failed = |line: String, why, after| RowState::ConvertFailed {
+            kind,
+            line,
+            why,
+            after,
+        };
         let unchanged = format!("{IMAGE} is unchanged");
         let kept = format!(
             "; the key file {KEY_FILE} was made and is kept (--use-key-file takes it next time)"
@@ -1037,6 +1042,7 @@ impl SealFixture {
                     "{unchanged}: can't create the key file {KEY_FILE}: File exists (os error 17)"
                 ),
                 None,
+                After::AsItWas,
             )),
             SealFixture::EncryptCannotSave => {
                 // The CLI's own lines where its key store can't ask.
@@ -1050,11 +1056,16 @@ impl SealFixture {
                 Some(failed(
                     format!("can't save a key on this computer: {why}"),
                     None,
+                    After::NotBegun,
                 ))
             }
             SealFixture::EncryptAgain => {
                 seen.push(working(10));
-                Some(failed(format!("{unchanged}{kept}: {full}"), None))
+                Some(failed(
+                    format!("{unchanged}{kept}: {full}"),
+                    None,
+                    After::AsItWas,
+                ))
             }
             SealFixture::Code | SealFixture::CodeCopiedTicked => Some(code),
             SealFixture::Starting => Some(converting(
@@ -1089,22 +1100,31 @@ impl SealFixture {
             SealFixture::FailedWithCode => {
                 seen.push(code);
                 seen.push(working(42));
-                Some(failed(format!("{unchanged}{kept}{void}: {full}"), None))
+                Some(failed(
+                    format!("{unchanged}{kept}{void}: {full}"),
+                    None,
+                    After::AsItWas,
+                ))
             }
             SealFixture::FailedEarly => {
                 seen.push(working(3));
                 Some(failed(
                     format!("{unchanged}{kept}: can't read the volume: Input/output error"),
                     None,
+                    After::AsItWas,
                 ))
             }
             SealFixture::Stopped => {
                 seen.push(working(42));
-                Some(RowState::NotMounted { last_figures: None })
+                Some(RowState::ConvertStopped {
+                    kind,
+                    last_figures: None,
+                })
             }
             SealFixture::DecryptWrongKey => Some(failed(
                 format!("{unchanged}: the key doesn't open it"),
                 Some(Lock::WrongKey),
+                After::NotBegun,
             )),
             _ => None,
         };

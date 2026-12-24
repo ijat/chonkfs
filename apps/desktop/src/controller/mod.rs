@@ -47,8 +47,8 @@ use self::poller::Polled;
 use self::setup::Trial;
 use crate::login::{self, LoginItems};
 use crate::model::{
-    self, Activity, ConvertKind, ConvertStep, Converting, EjectNote, EncryptKey, Inputs, Live,
-    Setup, Snapshot, UnlockInfo, Way,
+    self, Activity, After, ConvertKind, ConvertStep, Converting, EjectNote, EncryptKey, Inputs,
+    Live, Setup, Snapshot, UnlockInfo, Way,
 };
 use crate::mountpoint::{self, LettersInUse, ResolveError, Target, TargetKind};
 use crate::platform;
@@ -457,6 +457,14 @@ enum OpKind {
     SavedCheck { image: PathBuf },
     /// `unlock-info` for whether this computer can save a key.
     CanSave,
+    /// `unlock-info` after a conversion that ended without saying how: what
+    /// the volume is now.
+    LookAfter {
+        image: PathBuf,
+        kind: ConvertKind,
+        /// The key file to remember if the volume turns out encrypted.
+        key_file: Option<PathBuf>,
+    },
 }
 
 impl OpKind {
@@ -827,6 +835,19 @@ impl State {
                 {
                     self.can_save = Some(info.cannot_save.is_none());
                 }
+            }
+            OpKind::LookAfter {
+                image,
+                kind,
+                key_file,
+            } => {
+                let encrypted = match result {
+                    Ok(OpResult::Answer(Exit::Code { code: 0, .. }, output)) => {
+                        UnlockInfo::decode(&output).ok().map(|info| info.encrypted)
+                    }
+                    _ => None,
+                };
+                self.looked_after(&image, kind, key_file, encrypted);
             }
             OpKind::Mkdir { job, dir } => match result {
                 Ok(OpResult::Made(Ok(()))) => self.start_mount_child(job, Some(&dir)),
@@ -1633,9 +1654,14 @@ impl State {
                 self.show_converting(&image, kind, ConvertStep::Preparing, false);
             }
             Err(line) => {
-                let why = None;
-                self.activity
-                    .insert(image, Activity::ConvertFailed { kind, line, why });
+                // It never ran.
+                let failed = Activity::ConvertFailed {
+                    kind,
+                    line,
+                    why: None,
+                    after: After::NotBegun,
+                };
+                self.activity.insert(image, failed);
             }
         }
     }
@@ -1704,6 +1730,11 @@ impl State {
                     conversion.done = true;
                 }
             }
+            convert::Event::Unchanged => {
+                if let Some(conversion) = self.converts.get_mut(image) {
+                    conversion.unchanged = true;
+                }
+            }
             convert::Event::Ended(exit) => self.conversion_ended(image, &exit),
             convert::Event::Code(_) | convert::Event::Ready => {}
         }
@@ -1740,6 +1771,9 @@ impl State {
         self.show_converting(image, kind, step, true);
     }
 
+    /// A conversion's child is gone. What the App says of the volume then
+    /// follows [`After`]: "as it was" only on the CLI's `unchanged` line and
+    /// an exit by itself; anything else is not known, and the App looks.
     fn conversion_ended(&mut self, image: &Path, exit: &Exit) {
         let Some(conversion) = self.converts.remove(image) else {
             return;
@@ -1748,21 +1782,37 @@ impl State {
         let worked = conversion.done || matches!(exit, Exit::Code { code: 0, .. });
         tracing::info!(image = %image.display(), ?kind, worked, "conversion ended");
         if !worked {
-            let line = jobs::cli_line(exit);
-            // A cancel that came too late for a last step that then failed is
-            // a failure the user has to read about.
-            if conversion.cancelled && line.as_deref().is_none_or(crate::model::as_it_was) {
-                self.activity.remove(image);
+            // Its last line is its own account only if it ended by itself:
+            // before a signal it may be any warning.
+            let by_itself = matches!(exit, Exit::Code { .. });
+            let proven = conversion.unchanged && by_itself;
+            if proven && conversion.cancelled {
+                self.activity
+                    .insert(image.to_owned(), Activity::ConvertStopped { kind });
+                return;
+            }
+            // A cancel that came too late, or one whose end proves nothing,
+            // is a failure the user has to read about.
+            let after = if proven {
+                After::AsItWas
+            } else if conversion.started {
+                After::Looking
             } else {
-                let line = line.unwrap_or_else(|| crate::model::NO_WORD.into());
-                let why = match exit {
+                After::NotBegun
+            };
+            let line = by_itself.then(|| jobs::cli_line(exit)).flatten();
+            let failed = Activity::ConvertFailed {
+                kind,
+                line: line.unwrap_or_else(|| crate::model::NO_WORD.into()),
+                why: match exit {
                     Exit::Code { code, .. } => jobs::lock_of(*code),
                     _ => None,
-                };
-                self.activity.insert(
-                    image.to_owned(),
-                    Activity::ConvertFailed { kind, line, why },
-                );
+                },
+                after,
+            };
+            self.activity.insert(image.to_owned(), failed);
+            if after == After::Looking {
+                self.look_after(image, &conversion.request);
             }
             return;
         }
@@ -1794,6 +1844,72 @@ impl State {
                 r.key_file = None;
                 r.use_saved_key = false;
             }),
+        }
+    }
+
+    /// Asks what `image` is after a conversion that didn't say how it ended.
+    /// The CLI had been told to go, so it got past its refusals: the volume
+    /// was plain before an encryption, and encrypted before a decryption.
+    fn look_after(&mut self, image: &Path, request: &Request) {
+        let kind = request.kind();
+        let key_file = match request {
+            Request::Encrypt {
+                key: EncryptKey::New(path) | EncryptKey::Existing(path),
+                keep_key_file: true,
+                ..
+            } => Some(path.clone()),
+            _ => None,
+        };
+        let cmd = match self.cli(&["unlock-info"], &[image]) {
+            Ok(cmd) => cmd,
+            Err(why) => {
+                tracing::warn!(%why, "can't look at a volume after its conversion");
+                return self.looked_after(image, kind, key_file, None);
+            }
+        };
+        let bound = self.cfg.limits.unlock_info;
+        let io = Io {
+            input: None,
+            capture: true,
+        };
+        let image = image.to_owned();
+        let look = OpKind::LookAfter {
+            image,
+            kind,
+            key_file,
+        };
+        self.launch_child_io(look, cmd, bound, io);
+    }
+
+    /// The App's own look at a volume whose conversion ended without proof:
+    /// `encrypted` is what it is now, `None` if that can't be told. A volume
+    /// found converted is recorded as such.
+    fn looked_after(
+        &mut self,
+        image: &Path,
+        kind: ConvertKind,
+        key_file: Option<PathBuf>,
+        encrypted: Option<bool>,
+    ) {
+        // Only while the row waits for it: a new try may have begun since.
+        let Some(Activity::ConvertFailed {
+            kind: of, after, ..
+        }) = self.activity.get_mut(image)
+        else {
+            return;
+        };
+        if *of != kind || *after != After::Looking {
+            return;
+        }
+        let found = encrypted.map_or(After::NotKnown, |encrypted| After::Found { encrypted });
+        *after = found;
+        tracing::info!(image = %image.display(), ?kind, ?found, "looked after a conversion");
+        if found.converted(kind) {
+            self.edit_record(image, |r| {
+                r.encrypted = kind == ConvertKind::Encrypt;
+                r.key_file = key_file;
+                r.use_saved_key = false;
+            });
         }
     }
 
@@ -2016,13 +2132,20 @@ mod tests {
     //! script that answers by the image's name (`ok…` exits 0, `refuse…` 2,
     //! `unsure…` 3, `hang…` waits while its flag file exists). Teardown removes
     //! every flag and waits for the scripts to end, so nothing is left running.
+    //!
+    //! Where the fake ends a conversion without `done`, it says what the real
+    //! CLI says: `replay NAME` writes the lines of an outcome of the CLI's
+    //! `tests/outcomes.txt` (`crate::model::said`) and ends as it did. The
+    //! modes `replay:NAME` and `stopped:NAME` (after it was told to stop) pick
+    //! one; `mute` ends without a word after a stop, and the `die-…` modes are
+    //! a child that breaks, with a line no CLI says.
 
     use std::fs::{self, File};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc::Receiver;
 
     use super::*;
-    use crate::model::{Attention, Lock, Locked, RowState, Secret};
+    use crate::model::{Attention, Lock, Locked, RowState, Secret, said};
 
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -2040,6 +2163,7 @@ case "$cmd" in
 --version) exit 0 ;;
 unlock-info)
   name=$(basename "$1" .chonk)
+  if [ -e "$d/info/$name.none" ]; then echo "chonkfs: can't open $1" >&2; exit 2; fi
   if [ -e "$d/info/$name" ]; then cat "$d/info/$name"; else
     printf 'encrypted=no\nways=\nsaved_key=no\ncan_save=no\n'; fi
   exit 0 ;;
@@ -2055,23 +2179,34 @@ encrypt|decrypt)
   mode=$(cat "$d/convert/$name" 2>/dev/null)
   say() { printf '%s\n' "$1"; }
   die() { echo "chonkfs: $name broke $mode" >&2; exit 2; }
+  replay() {
+    cat "$d/replay/$1.err" >&2
+    cat "$d/replay/$1.out"
+    end=$(cat "$d/replay/$1.end")
+    [ "$end" = killed ] && kill -9 $$
+    exit "$end"
+  }
   [ "$mode" = die-early ] && die
   if [ "$cmd" = encrypt ]; then say "recovery-code CODE-$name"; fi
   [ "$mode" = die-code ] && die
   say ready
   [ "$mode" = die-ready ] && die
-  IFS= read -r line || { echo eof >> "$d/cancelled"; exit 2; }
-  [ "$line" = go ] || { echo "$line" >> "$d/cancelled"; exit 2; }
+  IFS= read -r line || { echo eof >> "$d/cancelled"; replay stopped; }
+  [ "$line" = go ] || { echo "$line" >> "$d/cancelled"; replay stopped; }
   echo "$line" >> "$d/go"
   say "progress 5 10"
   case "$mode" in
   die-progress) die ;;
   slow)
     while IFS= read -r line; do echo "$line" >> "$d/cancelled"; done
-    echo eof >> "$d/cancelled"; exit 2 ;;
-  half-way)
+    echo eof >> "$d/cancelled"; replay stopped ;;
+  replay:*) replay "${mode#replay:}" ;;
+  stopped:*)
     while IFS= read -r line; do :; done
-    echo "chonkfs: $name was not converted as planned: look" >&2; exit 2 ;;
+    replay "${mode#stopped:}" ;;
+  mute)
+    while IFS= read -r line; do :; done
+    exit 2 ;;
   held) while [ -e "$d/flags/$name" ]; do sleep 0.05; done ;;
   esac
   say done
@@ -2140,9 +2275,12 @@ exit 1
             let dir = tempfile::tempdir().expect("tempdir");
             let d = dir.path();
             for sub in [
-                "home", "images", "running", "flags", "trial", "cli", "info", "convert",
+                "home", "images", "running", "flags", "trial", "cli", "info", "convert", "replay",
             ] {
                 fs::create_dir(d.join(sub)).expect("mkdir");
+            }
+            for said in said::all(&d.join("images").display().to_string()) {
+                write_replay(d, &said);
             }
             let cli = d.join("cli/chonkfs");
             fs::write(&cli, script.replace("@DIR@", &d.display().to_string())).expect("script");
@@ -2231,6 +2369,24 @@ exit 1
         /// How the fake `encrypt` and `decrypt` of `name` behave.
         fn convert_mode(&self, name: &str, mode: &str) {
             fs::write(self.path(&format!("convert/{name}")), mode).expect("mode");
+        }
+
+        /// Makes the conversion of `name` end as the real CLI did in
+        /// `outcome` (at once after `go` with `replay`, once it is told to
+        /// stop with `stopped`), and `unlock-info` find what it left.
+        fn ends_as(&self, name: &str, how: &str, outcome: &str) -> said::Outcome {
+            let said = said::outcome(outcome, &self.path("images").display().to_string());
+            self.convert_mode(name, &format!("{how}:{outcome}"));
+            self.found_after(name, said.after);
+            said
+        }
+
+        /// What `unlock-info` finds `name` to be: `plain`, `encrypted`, `none`.
+        fn found_after(&self, name: &str, after: &str) {
+            match after {
+                "none" => fs::write(self.path(&format!("info/{name}.none")), b"").expect("info"),
+                _ => self.info(name, after == "encrypted", false),
+            }
         }
 
         /// What the fake wrote to `file` (`stdin`, `go`, `cancelled`).
@@ -2453,6 +2609,26 @@ exit 1
         fs::write(dir.join(format!("info/{name}")), text).expect("info");
     }
 
+    /// What the fake's `replay` says and how it ends, for one outcome.
+    fn write_replay(dir: &Path, said: &said::Outcome) {
+        // The CLI's own lines carry its name; its warnings don't.
+        let err = match said.err.strip_prefix("warning: ") {
+            Some(_) => format!("{}\n", said.err),
+            None => format!("chonkfs: {}\n", said.err),
+        };
+        let out = match said.out {
+            "-" => String::new(),
+            line => format!("{line}\n"),
+        };
+        for (kind, text) in [
+            ("err", err.as_str()),
+            ("out", out.as_str()),
+            ("end", said.end),
+        ] {
+            fs::write(dir.join(format!("replay/{}.{kind}", said.name)), text).expect("replay");
+        }
+    }
+
     /// The registry's spelling of image `name` under `dir` (as a record
     /// written by an earlier session holds it).
     fn image_path(dir: &Path, name: &str) -> PathBuf {
@@ -2467,6 +2643,23 @@ exit 1
 
     fn not_mounted(s: &Snapshot, name: &str) -> bool {
         matches!(row(s, name), Some(RowState::NotMounted { .. }))
+    }
+
+    /// The conversion of `name` was stopped, and proven to have left the
+    /// volume as it was.
+    fn stopped(s: &Snapshot, name: &str) -> bool {
+        matches!(row(s, name), Some(RowState::ConvertStopped { .. }))
+    }
+
+    /// The row of `name` once its conversion has failed and nothing is being
+    /// looked at any more.
+    fn failed_row(h: &Harness, name: &str) -> RowState {
+        let settled = |s: &Snapshot| {
+            matches!(row(s, name), Some(RowState::ConvertFailed { after, .. })
+                if *after != After::Looking)
+        };
+        let s = h.wait("failed", settled);
+        row(&s, name).expect("row").clone()
     }
 
     #[test]
@@ -3543,17 +3736,23 @@ exit 1
             if mode == "die-progress" {
                 confirm(&h, mode);
             }
-            let s = h.wait("failed", |s| {
-                matches!(row(s, mode), Some(RowState::ConvertFailed { .. }))
-            });
+            // Before `go` it can't have begun. After it nothing says how it
+            // ended, so the App looks: the volume is not encrypted.
+            let after = match mode {
+                "die-progress" => After::Found { encrypted: false },
+                _ => After::NotBegun,
+            };
             assert_eq!(
-                row(&s, mode),
-                Some(&RowState::ConvertFailed {
+                failed_row(&h, mode),
+                RowState::ConvertFailed {
                     kind: ConvertKind::Encrypt,
                     line: format!("{mode} broke {mode}"),
                     why: None,
-                })
+                    after,
+                }
             );
+            let looks = usize::from(mode == "die-progress");
+            assert_eq!(h.calls_of("unlock-info", mode).len(), looks, "{mode}");
             assert!(h.record(mode).is_some_and(|r| !r.encrypted), "{mode}");
             h.mount(mode);
             h.wait_calls("the volume mounts", |_| h.mounts_of(mode) == 1);
@@ -3624,7 +3823,7 @@ exit 1
         h.ctl().send(Command::CancelConvert {
             image: image_path(h.dir.path(), "enc-early"),
         });
-        h.wait("gone", |s| not_mounted(s, "enc-early"));
+        h.wait("stopped", |s| stopped(s, "enc-early"));
         assert_eq!(h.lines("cancelled"), ["stop"]);
         assert!(h.lines("go").is_empty());
 
@@ -3637,8 +3836,12 @@ exit 1
         h.ctl().send(Command::CancelConvert {
             image: image_path(h.dir.path(), "enc-slow"),
         });
-        h.wait("gone", |s| not_mounted(s, "enc-slow"));
+        h.wait("stopped", |s| stopped(s, "enc-slow"));
         assert_eq!(h.lines("cancelled"), ["stop", "eof"]);
+        // Proven by the CLI, so nothing had to be looked at; it mounts again.
+        assert!(h.calls_of("unlock-info", "enc-slow").is_empty());
+        h.mount("enc-slow");
+        h.wait_calls("the volume mounts", |_| h.mounts_of("enc-slow") == 1);
 
         // Quitting the App.
         fs::remove_file(h.path("cancelled")).expect("reset");
@@ -3651,22 +3854,141 @@ exit 1
         assert!(h.record("enc-quit").is_some_and(|r| !r.encrypted));
     }
 
-    /// The CLI takes no cancel once it has begun its last step; if that goes
-    /// wrong, the user has to read what it left.
+    /// The CLI's `unchanged` line and its exit by itself are the only proof
+    /// that the volume is as it was.
     #[test]
-    fn a_cancel_does_not_hide_a_last_step_that_went_half_way() {
+    fn a_failure_the_cli_proves_harmless_is_as_it_was_without_a_look() {
         let h = Harness::new(test_limits());
-        h.convert_mode("enc-half", "half-way");
-        encrypt(&h, "enc-half", false);
-        confirm(&h, "enc-half");
-        h.wait("half way", |s| working_at_half(s, "enc-half"));
-        h.ctl().send(Command::CancelConvert {
-            image: image_path(h.dir.path(), "enc-half"),
-        });
-        h.wait("failed", |s| {
-            matches!(row(s, "enc-half"), Some(RowState::ConvertFailed { line, .. })
-                if line == "enc-half was not converted as planned: look")
-        });
+        let said = h.ends_as("enc-failed", "replay", "failed");
+        encrypt(&h, "enc-failed", false);
+        confirm(&h, "enc-failed");
+        assert_eq!(
+            failed_row(&h, "enc-failed"),
+            RowState::ConvertFailed {
+                kind: ConvertKind::Encrypt,
+                line: said.err,
+                why: None,
+                after: After::AsItWas,
+            }
+        );
+        assert!(h.calls_of("unlock-info", "enc-failed").is_empty());
+        assert!(h.record("enc-failed").is_some_and(|r| !r.encrypted));
+    }
+
+    /// Every end without that proof, each as the real CLI gave it: a kill
+    /// after the swap (with a warning as its last line), the same after Stop,
+    /// a kill before the swap, a last step that went half way (also after
+    /// Stop: the CLI takes no cancel by then), the new file moved over the
+    /// image, a Stop answered without a word, and the line followed by a
+    /// signal. None is called as it was; the App looks and says what it found.
+    #[test]
+    fn an_end_without_proof_is_looked_at_and_never_called_as_it_was() {
+        let h = Harness::new(test_limits());
+        let late = said::Outcome {
+            name: "line-then-killed",
+            end: "killed",
+            out: "unchanged",
+            after: "plain",
+            err: "warning: something".into(),
+        };
+        write_replay(h.dir.path(), &late);
+        let found = |encrypted| After::Found { encrypted };
+        for (name, how, outcome, after) in [
+            ("enc-killed", "replay", "killed-swapped", found(true)),
+            ("enc-stop-killed", "stopped", "killed-swapped", found(true)),
+            ("enc-warned", "replay", "killed-copied", found(false)),
+            ("enc-half", "replay", "half-way", After::NotKnown),
+            ("enc-stop-half", "stopped", "half-way", After::NotKnown),
+            ("enc-over", "replay", "taken-over", found(true)),
+            ("enc-mute", "mute", "", found(false)),
+            ("enc-late", "replay", "line-then-killed", found(false)),
+        ] {
+            let said = match outcome {
+                "" => {
+                    h.convert_mode(name, how);
+                    None
+                }
+                "line-then-killed" => {
+                    h.convert_mode(name, "replay:line-then-killed");
+                    Some(late.clone())
+                }
+                _ => Some(h.ends_as(name, how, outcome)),
+            };
+            encrypt(&h, name, false);
+            confirm(&h, name);
+            if how != "replay" {
+                h.wait("half way", |s| working_at_half(s, name));
+                h.ctl().send(Command::CancelConvert {
+                    image: image_path(h.dir.path(), name),
+                });
+            }
+            // A line counts as the CLI's account only if it ended by itself.
+            let line = match &said {
+                Some(said) if said.end != "killed" => said.err.clone(),
+                _ => crate::model::NO_WORD.to_owned(),
+            };
+            assert_eq!(
+                failed_row(&h, name),
+                RowState::ConvertFailed {
+                    kind: ConvertKind::Encrypt,
+                    line,
+                    why: None,
+                    after,
+                },
+                "{name}"
+            );
+            assert_eq!(h.calls_of("unlock-info", name).len(), 1, "{name}");
+            // A volume found encrypted is recorded so, with its key file.
+            let record = h.record(name).expect("record");
+            assert_eq!(record.encrypted, after == found(true), "{name}");
+            let key = record.encrypted.then(|| h.path("new.key"));
+            assert_eq!(record.key_file, key, "{name}");
+        }
+    }
+
+    /// A decryption that was killed after its swap left a volume anyone can
+    /// read: the App finds and records that.
+    #[test]
+    fn a_decryption_that_ends_without_proof_is_looked_at_too() {
+        let (dir, cli) = Harness::prepare(FAKE);
+        let home = dir.path().join("home");
+        let mut images = Images::new();
+        for name in ["dec-killed", "dec-failed"] {
+            fs::write(dir.path().join(format!("images/{name}.chonk")), b"").expect("image");
+            let record = stored(dir.path(), name, 1, |r| {
+                r.encrypted = true;
+                r.key_file = Some("/k/a.key".into());
+            });
+            images.put(record).expect("put");
+        }
+        fs::create_dir_all(state::state_dir(&home)).expect("state dir");
+        images.save(&state::images_path(&home)).expect("save");
+        let h = Harness::start(dir, cli, test_limits(), false);
+        for (name, outcome, after, encrypted) in [
+            (
+                "dec-killed",
+                "decrypt-killed-swapped",
+                After::Found { encrypted: false },
+                false,
+            ),
+            ("dec-failed", "decrypt-failed", After::AsItWas, true),
+        ] {
+            h.ends_as(name, "replay", outcome);
+            h.ctl().send(Command::Decrypt {
+                image: image_path(h.dir.path(), name),
+                way: Way::KeyFile("/k/a.key".into()),
+            });
+            let RowState::ConvertFailed {
+                kind, after: got, ..
+            } = failed_row(&h, name)
+            else {
+                unreachable!("failed_row gives a failed row");
+            };
+            assert_eq!((kind, got), (ConvertKind::Decrypt, after), "{name}");
+            let record = h.record(name).expect("record");
+            assert_eq!(record.encrypted, encrypted, "{name}");
+            assert_eq!(record.key_file.is_some(), encrypted, "{name}");
+        }
     }
 
     #[test]

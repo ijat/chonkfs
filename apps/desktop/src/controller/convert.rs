@@ -7,10 +7,14 @@
 //! is written there once the recovery code is safe, and closing it cancels
 //! (before the new volume is swapped in; after that the CLI finishes). A
 //! dropped [`Conversion`] closes it, as does the App ending, so quitting
-//! cancels and the volume stays as it was.
+//! cancels.
 //!
 //! The lines: `recovery-code CODE` (when one is made), `ready`,
-//! `progress DONE TOTAL`, `done`.
+//! `progress DONE TOTAL`, and at the end `done` (the image is the new volume)
+//! or `unchanged` (the CLI looked: the image is the volume as it was, and
+//! nothing is left of a new one). A conversion that ends with neither says
+//! nothing of the image, whatever it wrote on standard error
+//! ([`crate::model::After`]).
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -18,6 +22,8 @@ use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::Duration;
+
+use chonkfs_registry::convert::UNCHANGED_LINE;
 
 use super::child::{self, Exit, Stderr};
 use super::jobs;
@@ -121,6 +127,9 @@ pub(crate) enum Event {
     },
     /// The new volume is in place.
     Done,
+    /// The CLI looked: the volume is as it was, and nothing is left of a new
+    /// one. Proof only together with an exit by itself.
+    Unchanged,
     /// The child ended; nothing follows.
     Ended(Exit),
 }
@@ -134,13 +143,18 @@ pub(crate) struct Conversion {
     stdin: Option<ChildStdin>,
     /// Cancel was asked.
     pub cancelled: bool,
+    /// `go` was sent. Before it the CLI makes nothing but the key file.
+    pub started: bool,
     /// The `done` line came.
     pub done: bool,
+    /// The `unchanged` line came.
+    pub unchanged: bool,
 }
 
 impl Conversion {
     /// Says `go`: the user has the recovery code, or there is none.
     pub(crate) fn go(&mut self) {
+        self.started = true;
         if let Some(stdin) = &mut self.stdin
             && let Err(e) = writeln!(stdin, "go")
         {
@@ -222,7 +236,9 @@ pub(crate) fn start(
         request,
         stdin,
         cancelled: false,
+        started: false,
         done: false,
+        unchanged: false,
     })
 }
 
@@ -240,6 +256,7 @@ fn parse(line: &[u8]) -> Option<Event> {
         }
         None if line == "ready" => Some(Event::Ready),
         None if line == "done" => Some(Event::Done),
+        None if line == UNCHANGED_LINE => Some(Event::Unchanged),
         _ => None,
     }
 }
@@ -262,8 +279,11 @@ mod tests {
             Some(Event::Progress { done: 3, total: 10 })
         );
         assert_eq!(parse(b"done"), Some(Event::Done));
+        assert_eq!(parse(b"unchanged"), Some(Event::Unchanged));
         for other in [
             "",
+            "unchanged ",
+            "v.chonk is unchanged",
             "recovery-code ",
             "progress 3",
             "progress a b",

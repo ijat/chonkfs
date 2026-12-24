@@ -292,6 +292,7 @@ pub fn actions(state: &RowState, known: bool, encrypted: bool) -> (Vec<Button>, 
         RowState::Mounted { .. } => (vec![b(Btn::Open, true), b(Btn::Eject, true)], Vec::new()),
         RowState::NotMounted { .. }
         | RowState::Converted { .. }
+        | RowState::ConvertStopped { .. }
         | RowState::ConvertFailed { .. } => (vec![b(Btn::Mount, true)], more()),
         RowState::Locked(locked) if locked.why == Lock::Downgraded => {
             (vec![b(Btn::MountAsk, true)], more())
@@ -339,7 +340,9 @@ fn location_words(
 fn progress_of(state: &RowState) -> Progress {
     match state {
         RowState::Mounted { .. } => Progress::Mounted,
-        RowState::NotMounted { .. } | RowState::Converted { .. } => Progress::Idle,
+        RowState::NotMounted { .. }
+        | RowState::Converted { .. }
+        | RowState::ConvertStopped { .. } => Progress::Idle,
         RowState::Waiting | RowState::Mounting | RowState::Ejecting | RowState::Converting(_) => {
             Progress::Busy
         }

@@ -5,15 +5,15 @@
 
 use std::path::PathBuf;
 
-use chonkfs_registry::convert::{MOVED, UNCHANGED};
+use chonkfs_registry::convert::{CODE_LEFT, CODE_VOID, KEY_FILE_HINT, MOVED, UNCHANGED};
 use chonkfs_registry::figures;
 use chonkfs_registry::names;
 use chonkfs_registry::status::Squeeze;
 use lune_ui::widgets::tone::Tone;
 
 use crate::model::{
-    Attention, ConvertKind, ConvertStep, Converting, EjectNote, Lock, Locked, Menu, Row, RowState,
-    Snapshot, SqueezeView, WayKind,
+    After, Attention, ConvertKind, ConvertStep, Converting, EjectNote, Lock, Locked, Menu, Row,
+    RowState, Snapshot, SqueezeView, WayKind,
 };
 use crate::platform::profile::Words;
 use crate::state::images::Totals;
@@ -338,7 +338,7 @@ pub fn row_state(state: &RowState, words: &Words) -> Line {
                 None => Line::plain("Mounted"),
             }
         }
-        RowState::NotMounted { last_figures } => {
+        RowState::NotMounted { last_figures } | RowState::ConvertStopped { last_figures, .. } => {
             let known = last_figures
                 .filter(|t| t.logical_bytes == 0 || t.image_bytes > 0)
                 .map(|t| format!(" \u{b7} {} when last mounted", ratio(&t)));
@@ -353,12 +353,32 @@ pub fn row_state(state: &RowState, words: &Words) -> Line {
             ConvertKind::Encrypt => "Encrypted",
             ConvertKind::Decrypt => "Decrypted",
         }),
-        RowState::ConvertFailed { kind, line, .. } => {
-            let what = match kind {
-                ConvertKind::Encrypt => "Didn't encrypt",
-                ConvertKind::Decrypt => "Didn't decrypt",
+        RowState::ConvertFailed {
+            kind, line, after, ..
+        } => {
+            // "Didn't" is said only where that is known (`After`).
+            let encrypt = *kind == ConvertKind::Encrypt;
+            let (what, tone) = if after.converted(*kind) {
+                let what = if encrypt {
+                    "Encrypted, but not as planned"
+                } else {
+                    "Decrypted, but not as planned"
+                };
+                (what, Tone::Warn)
+            } else if matches!(after, After::Looking | After::NotKnown) {
+                // Not known: what may open the volume is not to be lost.
+                let what = if encrypt {
+                    "Encryption not confirmed, keep the key file and recovery code"
+                } else {
+                    "Decryption not confirmed, keep the key file and recovery code"
+                };
+                (what, Tone::Warn)
+            } else if encrypt {
+                ("Didn't encrypt", Tone::Err)
+            } else {
+                ("Didn't decrypt", Tone::Err)
             };
-            Line::toned(with_reason(what, plain_reason(line)), Tone::Err)
+            Line::toned(with_reason(what, plain_reason(line)), tone)
         }
         RowState::Failed { line, at_start } => Line::toned(
             format!(
@@ -408,6 +428,9 @@ fn locked_line(locked: &Locked, words: &Words) -> Line {
 /// image's own "is unchanged" and what was left behind, which names options.
 /// `None` when what is left still reads like a command line; the names of
 /// files and folders in it don't count, they are the user's own.
+///
+/// For showing only: whether the volume is as it was is never read from a
+/// line ([`After`]).
 #[must_use]
 pub fn plain_reason(line: &str) -> Option<String> {
     let mut rest = line;
@@ -416,10 +439,7 @@ pub fn plain_reason(line: &str) -> Option<String> {
         .or_else(|| line.split_once(MOVED))
     {
         rest = after;
-        for kept in [
-            "the recovery code just shown opens nothing",
-            "(--use-key-file takes it next time)",
-        ] {
+        for kept in [CODE_VOID, CODE_LEFT, KEY_FILE_HINT] {
             if let Some((_, cause)) = rest.split_once(kept) {
                 rest = cause;
                 break;
@@ -1213,32 +1233,89 @@ mod tests {
         }
     }
 
+    /// What is shown of the real CLI's last lines (its tests/outcomes.txt):
+    /// the cause alone where the rest is said by the App, and all of a line
+    /// that says which file is which.
     #[test]
-    fn the_volume_is_as_it_was_only_if_the_cli_says_nothing_else() {
-        use crate::model::{NO_WORD, as_it_was};
-        use chonkfs_registry::convert::UNCLEAR;
-        let cause = "it was changed or replaced meanwhile by something else";
-        let kept = "the key file /k was made and is kept (--use-key-file takes it next time)";
-        let moved = format!("/a.chonk{MOVED}; {kept}: {cause}");
-        assert!(!as_it_was(&moved));
-        assert_eq!(plain_reason(&moved).as_deref(), Some(cause));
-
-        // Which file is which has to reach the user, whole.
-        let unclear = format!(
-            "/a.chonk{UNCLEAR}: nothing is called /a.chonk any more, and the converted volume is \
-             complete and is called /a.chonk.converting: keep that file, and give it the \
-             volume's name once nothing else has it; keep the key file /k and the recovery code \
-             just shown, which it opens with: can't put the new volume in its place: \
-             Input/output error (os error 5)"
+    fn the_clis_last_lines_are_shown_as_a_cause_or_whole() {
+        use crate::model::said;
+        let shown = |name| {
+            let said = said::outcome(name, "/Users/me");
+            (plain_reason(&said.err), said.err)
+        };
+        let cause = Some("a test made it fail at checked".to_owned());
+        assert_eq!(shown("failed").0, cause);
+        assert_eq!(shown("decrypt-failed").0, cause);
+        assert_eq!(shown("stopped").0, None);
+        for whole in ["half-way", "taken-over"] {
+            let (reason, line) = shown(whole);
+            assert_eq!(reason, Some(line), "{whole}");
+        }
+        // With paths that look like the words kept from people, too.
+        let moved = format!(
+            "/a/slots/v.chonk{MOVED}; the key file /k was made and is kept {KEY_FILE_HINT}; \
+             {CODE_LEFT}: it was changed or replaced meanwhile by something else"
         );
-        assert!(!as_it_was(&unclear));
         assert_eq!(
-            plain_reason(&unclear),
-            Some(unclear.replace(" (os error 5)", ""))
+            plain_reason(&moved).as_deref(),
+            Some("it was changed or replaced meanwhile by something else")
         );
-        assert!(!as_it_was(NO_WORD));
-        assert!(as_it_was("/a.chonk is unchanged: disk full"));
-        assert!(as_it_was("/a.chonk is already encrypted"));
+    }
+
+    /// A row says "Didn't" only where that is known.
+    #[test]
+    fn a_failed_conversions_row_says_only_what_is_known() {
+        let row = |kind, after| {
+            said(&RowState::ConvertFailed {
+                kind,
+                line: crate::model::NO_WORD.into(),
+                why: None,
+                after,
+            })
+            .text
+        };
+        let found = |encrypted| After::Found { encrypted };
+        for (after, encrypt, decrypt) in [
+            (After::AsItWas, "Didn't encrypt", "Didn't decrypt"),
+            (After::NotBegun, "Didn't encrypt", "Didn't decrypt"),
+            (
+                After::Looking,
+                "Encryption not confirmed, keep the key file and recovery code",
+                "Decryption not confirmed, keep the key file and recovery code",
+            ),
+            (
+                After::NotKnown,
+                "Encryption not confirmed, keep the key file and recovery code",
+                "Decryption not confirmed, keep the key file and recovery code",
+            ),
+            (
+                found(true),
+                "Encrypted, but not as planned",
+                "Didn't decrypt",
+            ),
+            (
+                found(false),
+                "Didn't encrypt",
+                "Decrypted, but not as planned",
+            ),
+        ] {
+            for (kind, what) in [
+                (ConvertKind::Encrypt, encrypt),
+                (ConvertKind::Decrypt, decrypt),
+            ] {
+                assert_eq!(
+                    row(kind, after),
+                    format!("{what}: stopped unexpectedly"),
+                    "{after:?}"
+                );
+            }
+        }
+        // A stop the CLI proved harmless leaves the row as it was before.
+        let stopped = RowState::ConvertStopped {
+            kind: ConvertKind::Encrypt,
+            last_figures: None,
+        };
+        assert_eq!(said(&stopped).text, "Not mounted");
     }
 
     #[test]

@@ -205,28 +205,68 @@ pub enum Activity {
         /// Saving a key on this computer was asked for and didn't happen.
         save_failed: bool,
     },
-    /// The last conversion didn't work. [`as_it_was`] tells from the line
-    /// whether the volume is as it was.
+    /// The last conversion was stopped by the user, and the CLI proved that
+    /// the volume is as it was ([`After::AsItWas`]).
+    ConvertStopped {
+        /// Which way it went.
+        kind: ConvertKind,
+    },
+    /// The last conversion didn't end with the CLI's `done`.
     ConvertFailed {
         /// Which way it went.
         kind: ConvertKind,
-        /// The CLI's line.
+        /// The CLI's line, to show; it decides nothing.
         line: String,
         /// The CLI's exit code said the volume stayed locked, and how.
         why: Option<Lock>,
+        /// What is known of the volume.
+        after: After,
     },
 }
 
-/// The line of a [`RowState::ConvertFailed`] whose CLI ended without a word.
+/// The line of a [`RowState::ConvertFailed`] whose CLI didn't end by itself,
+/// or ended without a word.
 pub const NO_WORD: &str = "stopped unexpectedly";
 
-/// Whether the CLI's last line lets the App say that the volume is as it was
-/// after a conversion that didn't work: not when the CLI found it otherwise,
-/// and not when it ended without a word.
-#[must_use]
-pub fn as_it_was(line: &str) -> bool {
-    use chonkfs_registry::convert::{MOVED, UNCLEAR};
-    !(line.contains(MOVED) || line.contains(UNCLEAR) || line == NO_WORD)
+/// What the App knows of a volume whose conversion ended without the CLI's
+/// `done`.
+///
+/// The rule (`chonkfs_registry::convert`): that the volume is as it was, and
+/// that what was made to open a new one opens nothing, is said only on proof.
+/// The proof is the CLI's `unchanged` line and its exit by itself, with a
+/// code. A signal, no line, another line, a line cut short, a CLI that can't
+/// be watched: not known, and silence is never read as "nothing happened".
+/// The App then looks at the volume itself and says what it found; until it
+/// knows, it tells its user to keep the key file and the recovery code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum After {
+    /// Proven: the volume is as it was, and nothing is left of a new one.
+    AsItWas,
+    /// The CLI ended before the App told it to go. It makes nothing but the
+    /// key file before that, so the conversion didn't begin; no more is
+    /// claimed.
+    NotBegun,
+    /// Not known: the App is looking at the volume.
+    Looking,
+    /// Not known from the CLI. The App looked, and the volume is encrypted or
+    /// not.
+    Found {
+        /// What `unlock-info` said.
+        encrypted: bool,
+    },
+    /// Not known, and the App's look didn't tell either.
+    NotKnown,
+}
+
+impl After {
+    /// Whether the volume was found to be what a conversion of `kind` makes
+    /// it, though the CLI never said `done`.
+    #[must_use]
+    pub fn converted(self, kind: ConvertKind) -> bool {
+        self == Self::Found {
+            encrypted: kind == ConvertKind::Encrypt,
+        }
+    }
 }
 
 /// Why an eject left the volume mounted.
@@ -368,14 +408,25 @@ pub enum RowState {
         /// Saving a key on this computer was asked for and didn't happen.
         save_failed: bool,
     },
-    /// The last conversion didn't work.
+    /// The user stopped the last conversion, and the volume is proven to be
+    /// as it was. Shown like [`RowState::NotMounted`]; the conversion sheet
+    /// takes its words from it.
+    ConvertStopped {
+        /// Which way it went.
+        kind: ConvertKind,
+        /// As for [`RowState::NotMounted`].
+        last_figures: Option<Totals>,
+    },
+    /// The last conversion didn't end with the CLI's `done`.
     ConvertFailed {
         /// Which way it went.
         kind: ConvertKind,
-        /// The CLI's line.
+        /// The CLI's line, to show; it decides nothing.
         line: String,
         /// The CLI's exit code said the volume stayed locked, and how.
         why: Option<Lock>,
+        /// What is known of the volume.
+        after: After,
     },
 }
 
@@ -571,10 +622,20 @@ fn state_of_idle(activity: Option<&Activity>, last_figures: Option<Totals>) -> R
             kind: *kind,
             save_failed: *save_failed,
         },
-        Some(Activity::ConvertFailed { kind, line, why }) => RowState::ConvertFailed {
+        Some(Activity::ConvertStopped { kind }) => RowState::ConvertStopped {
+            kind: *kind,
+            last_figures,
+        },
+        Some(Activity::ConvertFailed {
+            kind,
+            line,
+            why,
+            after,
+        }) => RowState::ConvertFailed {
             kind: *kind,
             line: line.clone(),
             why: *why,
+            after: *after,
         },
     }
 }
@@ -792,6 +853,54 @@ fn attention_of(rows: &[Row]) -> Vec<Attention> {
         }
     }
     items
+}
+
+/// How the real CLI ends a conversion that it doesn't call done: its
+/// `tests/outcomes.txt`, which its own tests compare with what it says and
+/// leaves. The App's tests take the CLI's words from here, never made-up ones.
+#[cfg(test)]
+pub(crate) mod said {
+    /// One end of a conversion, as the App sees it.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct Outcome {
+        /// Its name in the list.
+        pub name: &'static str,
+        /// The exit status, or `killed`.
+        pub end: &'static str,
+        /// `unchanged` if that was its last line on standard output, else `-`.
+        pub out: &'static str,
+        /// What `unlock-info` finds afterwards: `plain`, `encrypted`, `none`.
+        pub after: &'static str,
+        /// Its last line on standard error, without `chonkfs: `.
+        pub err: String,
+    }
+
+    /// Every listed end, with `dir` as the image's folder.
+    pub(crate) fn all(dir: &str) -> Vec<Outcome> {
+        let listed = include_str!("../../../crates/chonkfs-cli/tests/outcomes.txt");
+        let lines = listed.lines().filter(|l| !l.starts_with('#'));
+        lines
+            .map(|line| {
+                let fields: Vec<&str> = line.splitn(5, '|').collect();
+                let [name, end, out, after, err] = fields[..] else {
+                    panic!("five fields: {line}");
+                };
+                Outcome {
+                    name,
+                    end,
+                    out,
+                    after,
+                    err: err.replace("{dir}", dir),
+                }
+            })
+            .collect()
+    }
+
+    /// The end called `name`.
+    pub(crate) fn outcome(name: &str, dir: &str) -> Outcome {
+        let found = all(dir).into_iter().find(|o| o.name == name);
+        found.unwrap_or_else(|| panic!("no outcome {name}"))
+    }
 }
 
 #[cfg(test)]

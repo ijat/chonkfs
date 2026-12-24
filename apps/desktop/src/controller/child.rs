@@ -32,8 +32,9 @@ const POLL_EVERY: Duration = Duration::from_millis(20);
 /// mount daemon doesn't (`chonkfs-cli/src/mount.rs`: its stdin is null, its
 /// stdout a pipe to the CLI, its stderr the log file).
 const READER_GRACE: Duration = Duration::from_millis(500);
-/// The longest line kept from a child's stderr, in characters.
-const MAX_LINE_CHARS: usize = 512;
+/// The longest line kept from a child's stderr, in characters: what the CLI
+/// is told an app keeps, so it puts first what must not be lost.
+const MAX_LINE_CHARS: usize = chonkfs_registry::convert::LINE_KEPT;
 /// The most bytes of one line buffered before the rest of it is dropped.
 const MAX_LINE_BYTES: usize = 4 * MAX_LINE_CHARS;
 /// The most bytes of a child's stdout that are kept when it is captured: an
@@ -547,6 +548,28 @@ mod tests {
             "{:?}",
             r.exit
         );
+    }
+
+    /// The line of a last step that went half way, as the real CLI says it
+    /// (its tests/outcomes.txt), with paths of 200 characters: what is kept
+    /// of it still names the file to keep and what opens it.
+    #[test]
+    fn what_is_kept_of_a_long_line_names_the_file_to_keep_and_what_opens_it() {
+        let dir = format!("/{}", "d".repeat(191));
+        assert_eq!(format!("{dir}/v.chonk").len(), 200);
+        let said = crate::model::said::outcome("half-way", &dir);
+        let line = format!("chonkfs: {}\n", said.err);
+        assert!(line.len() > MAX_LINE_CHARS);
+        let kept = Arc::new(Mutex::new(Said::default()));
+        let (tx, _eof) = mpsc::channel();
+        read_lines(line.as_bytes(), Some((Arc::clone(&kept), tx)));
+        let last = kept.lock().expect("lock").last.clone().expect("a line");
+        assert_eq!(last.chars().count(), MAX_LINE_CHARS);
+        let start = format!(
+            "chonkfs: keep {dir}/v.chonk.converting, which opens with the key file \
+             {dir}/keys/v.key and the recovery code just shown: "
+        );
+        assert!(last.starts_with(&start), "{last}");
     }
 
     #[test]

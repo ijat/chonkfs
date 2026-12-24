@@ -731,7 +731,7 @@ impl Sheet {
                 }
                 None => true,
             },
-            RowState::NotMounted { .. } => match self.submitted {
+            RowState::NotMounted { .. } | RowState::ConvertStopped { .. } => match self.submitted {
                 Some(submitted) if !submitted.seen_busy => {
                     self.let_go_after_grace(now);
                     false

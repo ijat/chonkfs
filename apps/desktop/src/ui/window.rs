@@ -836,6 +836,7 @@ fn route_image(routing: &mut Routing, snapshot: &Snapshot, target: TargetKind, i
             matches!(
                 r.state,
                 RowState::NotMounted { .. }
+                    | RowState::ConvertStopped { .. }
                     | RowState::Failed { .. }
                     | RowState::Unconfirmed { .. }
             ) && r
