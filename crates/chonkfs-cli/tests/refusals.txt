@@ -3,9 +3,10 @@
 # the format. tests/convert.rs provokes each and compares; the App's
 # words.rs feeds them to its filter from folders with awkward names. {dir} is
 # the image's folder, with / between names.
-shown|{dir}/v.chonk.converting is in the way, and can't be told to be an unfinished conversion of this volume; if you don't need it, delete it and run this again
-shown|{dir}/v.chonk.converting is in the way, and can't be told to be an unfinished conversion of this volume (it is another volume); if you don't need it, delete it and run this again
-shown|{dir}/v.chonk.converting is in the way, and can't be told to be an unfinished conversion of this volume (it is in use); if you don't need it, delete it and run this again
+shown|{dir}/v.chonk.converting is in the way, and can't be told to be an unfinished conversion of this volume; give it another name, then run this again, and look at what is in it before you delete it
+shown|{dir}/v.chonk.converting is in the way, and can't be told to be an unfinished conversion of this volume (it is another volume); give it another name, then run this again, and look at what is in it before you delete it
+shown|{dir}/v.chonk.converting is in the way, and can't be told to be an unfinished conversion of this volume (it is in use); give it another name, then run this again, and look at what is in it before you delete it
+shown|{dir}/v.chonk.converting is in the way, and can't be told to be an unfinished conversion of this volume (it may be a whole copy of it, even a newer one); give it another name, then run this again, and look at what is in it before you delete it
 shown|{dir}/v.chonk.converting is in the way
 shown|{dir}/v.chonk has 2 names (hard links), and only this one would be converted: the others would keep the volume as it is now; remove them first
 shown|{dir}/v.chonk is not encrypted

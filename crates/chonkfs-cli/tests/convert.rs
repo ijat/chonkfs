@@ -434,13 +434,49 @@ fn what_cannot_be_converted_is_refused_before_anything_is_made() {
     let held = Held::new(&f.temporary(), false);
     refused("in use");
     drop(held);
-    // Not in use: what an interrupted conversion leaves.
-    assert_exit(
-        &run_bounded(&mut f.encrypt()),
-        0,
-        "left by an interrupted conversion",
-    );
-    f.assert_whole(true);
+}
+
+/// A name that a conversion's new file has can also be the volume's own, or a
+/// copy's: somebody may have moved it there, and it has the same id. It isn't
+/// deleted, whatever the direction, and once it has another name both files
+/// are whole.
+#[test]
+fn a_copy_of_the_volume_under_the_new_files_name_is_never_deleted() {
+    let f = Fixture::new();
+    let older = f.env.dir().join("older");
+    let newer = f.env.dir().join("newer.chonk");
+    for encrypted in [false, true] {
+        fs::copy(&f.image, &older).unwrap();
+        // One more file, so the moved volume is the only one with it.
+        let source = f.env.dir().join("text");
+        let named = format!("late-{encrypted}");
+        let late = f.env.dir().join(&named);
+        fs::copy(&source, &late).unwrap();
+        let mut import = f.env.command();
+        import.arg("import").arg(&f.image).arg(&late);
+        if encrypted {
+            import.arg("--key-file").arg(&f.key);
+        }
+        assert_exit(&run_bounded(&mut import), 0, "imported");
+        fs::rename(&f.image, f.temporary()).unwrap();
+        fs::copy(&older, &f.image).unwrap();
+        let moved = fs::read(f.temporary()).unwrap();
+        let had_key = f.key.exists();
+
+        let o = run_bounded(&mut f.convert(encrypted));
+        assert_exit(&o, 2, "may be a whole copy of it");
+        assert!(!text(&o.stderr).contains("removed"), "{o:?}");
+        assert!(fs::read(f.temporary()).unwrap() == moved, "{encrypted}");
+        assert!(fs::read(&f.image).unwrap() == fs::read(&older).unwrap());
+        assert_eq!(f.key.exists(), had_key, "a key file was made");
+
+        // What it says to do.
+        fs::rename(f.temporary(), &newer).unwrap();
+        assert_exit(&run_bounded(&mut f.convert(encrypted)), 0, "crypted ");
+        f.assert_whole(!encrypted);
+        let read = read_file(&newer, encrypted.then_some(&f.key), &named);
+        assert!(read == fs::read(&late).unwrap());
+    }
 }
 
 /// The refusals the App's words are tested with are the ones really said.
@@ -480,6 +516,8 @@ fn the_refusals_the_app_is_tested_with_are_the_ones_said() {
     let held = Held::new(&f.temporary(), false);
     refused(f.encrypt());
     drop(held);
+    fs::copy(&f.image, f.temporary()).unwrap();
+    refused(f.encrypt());
     fs::remove_file(f.temporary()).unwrap();
     fs::create_dir(f.temporary()).unwrap();
     refused(f.encrypt());

@@ -254,10 +254,11 @@ impl Source {
         )
         .with_context(|| format!("can't open {}", image.display()))?;
         let uuid = store.header()?.image_uuid;
+        let encrypted = store.keys().is_some();
         let meta = Meta::open_with_cache(Arc::new(store), WALK_CACHE_BYTES)?;
 
         let temporary = with_suffix(&path);
-        remove_leftover(&temporary, &uuid)?;
+        remove_leftover(&temporary, &uuid, !encrypted)?;
         let needed = estimate(&meta)?;
         if let Some(space) = meta.store().host_space()? {
             enough_space(needed, space.avail)?;
@@ -301,9 +302,11 @@ fn enough_space(needed: u64, free: u64) -> Result<()> {
     Ok(())
 }
 
-/// Removes the unfinished new file of an interrupted conversion of the volume
-/// `uuid`. Anything else at `path` ends the command.
-fn remove_leftover(path: &Path, uuid: &[u8; 16]) -> Result<()> {
+/// Removes the new file of an interrupted conversion of the volume `uuid`,
+/// which would have become `encrypted` or not. Anything else at `path` ends the
+/// command: the volume as it was has the same id, and somebody may have moved
+/// it, or a copy of it, there.
+fn remove_leftover(path: &Path, uuid: &[u8; 16], encrypted: bool) -> Result<()> {
     let shown = attempt::shown(path);
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -313,11 +316,12 @@ fn remove_leftover(path: &Path, uuid: &[u8; 16]) -> Result<()> {
     }
     let ours = open_locked(path).and_then(|(file, backing)| {
         let header = PublicHeader::from_copies(&read_header_copies(&backing)?)?;
-        Ok((header.header().image_uuid == *uuid).then_some(file))
+        let same_volume = header.header().image_uuid == *uuid;
+        Ok((file, same_volume, header.is_encrypted() == encrypted))
     });
     let why = match ours {
         // `file` holds the lock until the file is gone.
-        Ok(Some(file)) => {
+        Ok((file, true, true)) => {
             attempt::remove(path, file)
                 .with_context(|| format!("can't remove the unfinished {}", shown.display()))?;
             crate::step!(
@@ -326,18 +330,20 @@ fn remove_leftover(path: &Path, uuid: &[u8; 16]) -> Result<()> {
             );
             return Ok(());
         }
-        Ok(None) => " (it is another volume)",
+        Ok((_, true, false)) => " (it may be a whole copy of it, even a newer one)",
+        Ok((_, false, _)) => " (it is another volume)",
         Err(StoreError::Locked) => " (it is in use)",
         Err(e) => {
             // About its header, which says nothing to somebody who is only to
-            // decide whether to delete the file.
+            // decide what to do with the file.
             tracing::warn!(path = %shown.display(), %e, "not a volume");
             ""
         }
     };
     bail!(
         "{} is in the way, and can't be told to be an unfinished conversion of this \
-         volume{why}; if you don't need it, delete it and run this again",
+         volume{why}; give it another name, then run this again, and look at what is in it \
+         before you delete it",
         shown.display()
     )
 }
