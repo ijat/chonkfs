@@ -134,8 +134,12 @@ impl Fixture {
     }
 
     fn assert_opens(&self, encrypted: bool) {
+        self.assert_holds_all(&self.image, encrypted);
+    }
+
+    fn assert_holds_all(&self, image: &Path, encrypted: bool) {
         let mut check = self.env.command();
-        check.arg("check").arg(&self.image);
+        check.arg("check").arg(image);
         let bare = run_bounded(&mut check);
         if encrypted {
             assert_eq!(bare.status.code(), Some(20), "{bare:?}");
@@ -145,7 +149,7 @@ impl Fixture {
             assert_exit(&bare, 0, "\nOK\n");
         }
         for (name, content) in &self.files {
-            let read = read_file(&self.image, encrypted.then_some(&self.key), name);
+            let read = read_file(image, encrypted.then_some(&self.key), name);
             assert!(read == *content, "{name} differs");
         }
     }
@@ -565,11 +569,14 @@ fn a_folder_that_takes_no_new_file_is_refused() {
 }
 
 /// The crash test: killed at each stage, in both directions, the image's name
-/// leads to a whole volume, and the next run finishes the job.
+/// leads to a whole volume, and the next run finishes the job. It removes a new
+/// file that was still being copied. One that was complete could be the only
+/// volume with the latest files by then, so it is named and kept.
 #[test]
 fn killed_at_any_stage_the_image_is_the_old_volume_or_the_new_one() {
     let f = Fixture::new();
     let marker = f.env.dir().join("paused");
+    let kept = f.env.dir().join("kept.chonk");
     let mut encrypted = false;
     for _ in 0..2 {
         for stage in BEFORE {
@@ -579,14 +586,31 @@ fn killed_at_any_stage_the_image_is_the_old_volume_or_the_new_one() {
             assert!(fs::read(&f.image).unwrap() == before, "{stage}");
             f.assert_opens(encrypted);
             assert_eq!(f.temporary().exists(), stage != "keyed", "{stage}");
-            if stage == "created" {
+            if stage == "keyed" {
+                continue;
+            }
+            let left = fs::read(f.temporary()).unwrap();
+            // Ends right after it has looked at what is left.
+            let mut again = f.convert(encrypted);
+            let o = run_bounded(again.env(HOOK, "fail:keyed"));
+            match stage {
                 // Empty: nothing says whose it is.
-                let o = run_bounded(&mut f.convert(encrypted));
-                assert_exit(&o, 2, "v.chonk.converting is in the way");
-                fs::remove_file(f.temporary()).unwrap();
+                "created" => assert_exit(&o, 2, "v.chonk.converting is in the way"),
+                "copying" => {
+                    assert_exit(&o, 2, "left by an interrupted conversion");
+                    assert!(!f.temporary().exists());
+                    continue;
+                }
+                _ => assert_exit(&o, 2, "it may be a whole copy of it"),
+            }
+            assert!(fs::read(f.temporary()).unwrap() == left, "{stage}");
+            // What it says to do.
+            fs::rename(f.temporary(), &kept).unwrap();
+            if stage != "created" {
+                f.assert_holds_all(&kept, !encrypted);
             }
         }
-        // What the last one left is cleared, and the run finishes.
+        // Nothing is in the way, and the run finishes.
         let running = Running::paused(f.convert(encrypted), AFTER, &marker);
         assert!(!f.temporary().exists());
         running.kill();

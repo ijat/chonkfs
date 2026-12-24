@@ -5,7 +5,8 @@
 //! volume is copied into `<image>.converting` beside it, that file is checked
 //! in full and made durable, and one rename puts it in the image's place. A
 //! crash or power cut before the rename leaves the old volume (and a
-//! `.converting` file the next run removes), one after it the new volume. The
+//! `.converting` file, which the next run removes if its copying was never
+//! finished, and otherwise names), one after it the new volume. The
 //! image is locked from before the first refusal is decided until the rename
 //! is durable, so no mount can write to a volume that is about to be replaced.
 //! Everything read from it, its access rules too, is read from that open file:
@@ -42,7 +43,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use chonkfs_core::{CoreError, Progress, ProgressState, convert, create_target, estimate};
 use chonkfs_crypt::{KeyFile, NewKeys, RecoveryCode, Unlock};
-use chonkfs_format::HeaderSlot;
+use chonkfs_format::{HeaderSlot, VolumeState};
 use chonkfs_meta::{Meta, WALK_CACHE_BYTES};
 use chonkfs_registry::convert::{
     ALREADY_ENCRYPTED_LINE, KEY_FILE_LINE, NEW_SUFFIX, UNCHANGED_LINE,
@@ -302,10 +303,12 @@ fn enough_space(needed: u64, free: u64) -> Result<()> {
     Ok(())
 }
 
-/// Removes the new file of an interrupted conversion of the volume `uuid`,
-/// which would have become `encrypted` or not. Anything else at `path` ends the
-/// command: the volume as it was has the same id, and somebody may have moved
-/// it, or a copy of it, there.
+/// Removes the unfinished new file of an interrupted conversion of the volume
+/// `uuid`, which would have become `encrypted` or not. Anything else at `path`
+/// ends the command. The volume as it was has the same id, and somebody may
+/// have moved it, or a copy of it, there; and a new file is closed as soon as
+/// everything is copied, so one that was closed is a whole volume, which may be
+/// the only one with the latest files.
 fn remove_leftover(path: &Path, uuid: &[u8; 16], encrypted: bool) -> Result<()> {
     let shown = attempt::shown(path);
     match fs::symlink_metadata(path) {
@@ -317,7 +320,9 @@ fn remove_leftover(path: &Path, uuid: &[u8; 16], encrypted: bool) -> Result<()> 
     let ours = open_locked(path).and_then(|(file, backing)| {
         let header = PublicHeader::from_copies(&read_header_copies(&backing)?)?;
         let same_volume = header.header().image_uuid == *uuid;
-        Ok((file, same_volume, header.is_encrypted() == encrypted))
+        let unfinished =
+            header.is_encrypted() == encrypted && header.header().state == VolumeState::Open;
+        Ok((file, same_volume, unfinished))
     });
     let why = match ours {
         // `file` holds the lock until the file is gone.
@@ -556,6 +561,8 @@ fn fill(
             report.healed
         ));
     }
+    // Marks it as closed only now: that is how `remove_leftover` knows a whole
+    // volume.
     Arc::into_inner(target)
         .context("the new file is still in use after the copy")?
         .close()?;
