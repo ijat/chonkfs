@@ -407,6 +407,74 @@ fn what_cannot_be_converted_is_refused_before_anything_is_made() {
     f.assert_whole(true);
 }
 
+/// The refusals the App's words are tested with are the ones really said.
+#[test]
+fn the_refusals_the_app_is_tested_with_are_the_ones_said() {
+    let f = Fixture::new();
+    let listed: Vec<&str> = include_str!("refusals.txt")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| l.split_once('|').unwrap().1)
+        .collect();
+    let mut said = std::collections::BTreeSet::new();
+    let mut dirs = vec![f.env.dir().canonicalize().unwrap(), f.env.dir().to_owned()];
+    // Without the prefix Windows gives a canonical path.
+    let bare = dirs[0].to_string_lossy().replace(r"\\?\", "");
+    dirs.push(PathBuf::from(bare));
+    let mut heard = |stderr: String| {
+        let last = stderr.lines().last().unwrap();
+        let mut line = last.strip_prefix("chonkfs: ").unwrap().to_owned();
+        for dir in &dirs {
+            line = line.replace(&*dir.to_string_lossy(), "{dir}");
+        }
+        let line = line.replace('\\', "/");
+        assert!(listed.contains(&line.as_str()), "not listed: {line}");
+        said.insert(line);
+    };
+    let mut refused = |mut cmd: Command| {
+        let o = run_bounded(&mut cmd);
+        assert!(!o.status.success(), "{o:?}");
+        heard(text(&o.stderr));
+    };
+
+    fs::write(f.temporary(), "").unwrap();
+    refused(f.encrypt());
+    fs::copy(f.env.image("other"), f.temporary()).unwrap();
+    refused(f.encrypt());
+    let held = FileBacking::open(&f.temporary(), false).unwrap();
+    refused(f.encrypt());
+    drop(held);
+    fs::remove_file(f.temporary()).unwrap();
+    fs::create_dir(f.temporary()).unwrap();
+    refused(f.encrypt());
+    fs::remove_dir(f.temporary()).unwrap();
+    let second = f.env.dir().join("second.chonk");
+    fs::hard_link(&f.image, &second).unwrap();
+    refused(f.encrypt());
+    fs::remove_file(&second).unwrap();
+
+    let bare = |command: &str| {
+        let mut cmd = f.env.command();
+        cmd.arg(command).arg(&f.image);
+        cmd
+    };
+    refused(bare("decrypt"));
+    assert_exit(&run_bounded(&mut f.encrypt()), 0, "encrypted ");
+    refused(bare("decrypt"));
+    refused(f.encrypt());
+
+    let marker = f.env.dir().join("paused");
+    let mut running = Running::paused(f.decrypt(), "created", &marker);
+    fs::remove_file(f.temporary()).unwrap();
+    fs::write(f.temporary(), "").unwrap();
+    fs::remove_file(&marker).unwrap();
+    assert_eq!(running.code(), Some(2));
+    heard(running.errors());
+
+    let unsaid: Vec<_> = listed.iter().filter(|l| !said.contains(**l)).collect();
+    assert!(unsaid.is_empty(), "nothing says {unsaid:?}");
+}
+
 // only-on: macos, linux: permission bits
 #[cfg(unix)]
 #[test]

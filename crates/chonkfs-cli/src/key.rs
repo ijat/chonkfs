@@ -133,17 +133,19 @@ fn change_slots<T>(
 /// `chonkfs key add IMAGE`.
 pub(crate) fn add(image: &Path, new: &NewWayArgs, args: &UnlockArgs) -> Result<u8> {
     let way = key_to_change(image, args)?;
-    let (added, code) = change_slots(image, &way, |store| {
+    let mut made = None;
+    let changed = change_slots(image, &way, |store| {
         // Before a key file is made for it.
         if store.slots()?.len() >= MAX_KEY_SLOTS {
             bail!("a volume has at most {MAX_KEY_SLOTS} ways in: remove one first");
         }
         let mut code = None;
         let (new_way, label) = match (&new.new_key_file, &new.from_key_file) {
-            (Some(path), _) => (
-                Unlock::KeyFile(make_key_file(path, image)?),
-                file_label(path)?,
-            ),
+            (Some(path), _) => {
+                let key = make_key_file(path, image)?;
+                made = Some(path);
+                (Unlock::KeyFile(key), file_label(path)?)
+            }
             (None, Some(path)) => (
                 Unlock::KeyFile(unlocking::read_key_file(path)?),
                 file_label(path)?,
@@ -158,14 +160,28 @@ pub(crate) fn add(image: &Path, new: &NewWayArgs, args: &UnlockArgs) -> Result<u
         let slot = keys.new_slot(&store.header()?.image_uuid, &new_way, &label)?;
         let id = slot.id();
         store.edit_slots(|slots| slots.push(slot))?;
-        Ok(((id, new_way.kind()), code))
+        Ok((id, new_way.kind(), code))
+    });
+    let (id, kind, code) = changed.map_err(|e| match made {
+        Some(path) => with_kept_key_file(e, path),
+        None => e,
     })?;
-    let (id, kind) = added;
     crate::out!("added     {} {id} to {}", way_name(kind), image.display());
     if let Some(code) = code {
         print_code(code.expose_secret())?;
     }
     Ok(0)
+}
+
+/// `error` of an addition that came after the key file at `path` was made. The
+/// file is kept: the image may hold its slot all the same, if only the last
+/// flush failed.
+fn with_kept_key_file(error: anyhow::Error, path: &Path) -> anyhow::Error {
+    error.context(format!(
+        "the key file {} was made and is kept, but don't count on it to open the volume yet \
+         (--from-key-file adds it next time; `key list` shows what opens the volume)",
+        path.display()
+    ))
 }
 
 /// The slot id `which` names, if it is one: 16 hexadecimal digits.
@@ -372,11 +388,12 @@ pub(crate) fn forget(image: &Path, args: &UnlockArgs) -> Result<u8> {
 pub(crate) fn unlock_info(image: &Path) -> Result<u8> {
     let info = match unlocking::look(&UnlockArgs::default(), image)? {
         Look::Unreadable(why) => bail!(why),
+        // Whether this computer could keep a key for it, once it is encrypted.
         Look::Plain => UnlockInfo {
             encrypted: false,
             ways: Vec::new(),
             saved_key: false,
-            cannot_save: Some("the volume is not encrypted".to_owned()),
+            cannot_save: Saved::open(None).can_save().err().map(|e| e.to_string()),
         },
         Look::Locked(header) | Look::Open { header, .. } => {
             let (saved_key, cannot_save) = Saved::open(None)
@@ -570,6 +587,21 @@ mod tests {
             "+0ff10ab00000001",
         ] {
             assert_eq!(slot_id(Path::new(path)), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_failed_addition_says_what_became_of_the_new_key_file() {
+        let said = format!(
+            "{:#}",
+            with_kept_key_file(anyhow!("disk gone"), Path::new("/k/new.key"))
+        );
+        for needle in [
+            "/k/new.key was made and is kept",
+            "--from-key-file",
+            "disk gone",
+        ] {
+            assert!(said.contains(needle), "{said}");
         }
     }
 

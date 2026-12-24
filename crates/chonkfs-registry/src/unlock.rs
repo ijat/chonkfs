@@ -69,7 +69,9 @@ pub struct UnlockInfo {
     pub ways: Vec<WayKind>,
     /// Whether this computer holds a saved key for the image.
     pub saved_key: bool,
-    /// Why a key can't be saved for it here; `None` if one can.
+    /// Why this computer can't save a key; `None` if it can. The answer is
+    /// about the computer, so it is given for an image that isn't encrypted
+    /// too.
     pub cannot_save: Option<String>,
 }
 

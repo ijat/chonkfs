@@ -203,6 +203,8 @@ pub struct View {
     /// The drive letters in use now (the snapshot's); 0 where mount points
     /// are folders.
     pub letters_in_use: LettersInUse,
+    /// Whether this computer can save a key, once known.
+    pub can_save: Option<bool>,
     /// What the empty list says under its title (the OS's file manager is in
     /// it).
     pub empty_subtitle: String,
@@ -221,6 +223,7 @@ impl View {
             default_folder: None,
             target: TargetKind::Folders,
             letters_in_use: 0,
+            can_save: None,
             empty_subtitle: String::new(),
         }
     }
@@ -389,6 +392,7 @@ pub fn view(snapshot: &Snapshot, home: &Path, profile: &OsProfile) -> View {
         default_folder: snapshot.default_folder.clone(),
         target: profile.target,
         letters_in_use: snapshot.letters_in_use,
+        can_save: snapshot.can_save,
         empty_subtitle: format!(
             "Double-click a .chonk file in {} to mount it, or choose one here.",
             profile.words.file_manager

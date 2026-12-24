@@ -184,6 +184,7 @@ fn empty_snapshot() -> Snapshot {
         attention: Vec::new(),
         default_folder: None,
         letters_in_use: 0,
+        can_save: None,
     }
 }
 

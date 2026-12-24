@@ -53,6 +53,24 @@ impl Volume {
         }
     }
 
+    /// Changes every header copy as something without the key would, and
+    /// returns the image.
+    fn alter_header(&self) -> Vec<u8> {
+        let mut bytes = fs::read(&self.image).unwrap();
+        let tail = bytes.len() - HEADER_SIZE;
+        for at in [0, HEADER_SIZE, tail] {
+            let Ok(mut header) = Header::decode(&bytes[at..at + HEADER_SIZE]) else {
+                continue;
+            };
+            header.writer_version.push('x');
+            let forged = header.encode_checked(|_| Ok::<_, chonkfs_format::FormatError>([0; 32]));
+            let forged = forged.unwrap();
+            bytes[at..at + HEADER_SIZE].copy_from_slice(&forged);
+        }
+        fs::write(&self.image, &bytes).unwrap();
+        bytes
+    }
+
     /// `chonkfs <args…> <image> [after…]`.
     fn run(&self, args: &[&str], after: &[&str]) -> Output {
         let mut cmd = self.env.command();
@@ -439,18 +457,7 @@ fn an_altered_header_is_said_to_be_altered() {
     assert_eq!(o.status.code(), Some(2), "{o:?}");
     assert!(text(&o.stderr).contains("cannot be used with"), "{o:?}");
 
-    let mut bytes = fs::read(&v.image).unwrap();
-    let tail = bytes.len() - HEADER_SIZE;
-    for at in [0, HEADER_SIZE, tail] {
-        let Ok(mut header) = Header::decode(&bytes[at..at + HEADER_SIZE]) else {
-            continue;
-        };
-        header.writer_version.push('x');
-        let forged = header.encode_checked(|_| Ok::<_, chonkfs_format::FormatError>([0; 32]));
-        let forged = forged.unwrap();
-        bytes[at..at + HEADER_SIZE].copy_from_slice(&forged);
-    }
-    fs::write(&v.image, &bytes).unwrap();
+    let bytes = v.alter_header();
     for args in [&["check"][..], &["squeeze"], &["mount"]] {
         let o = v.keyed(args, &[]);
         assert_exit(&o, 2, "altered");
@@ -481,7 +488,16 @@ fn unlock_info_says_what_opening_takes() {
     assert_eq!(got.cannot_save, None);
     let got = info(&v.env.image("plain"));
     assert!(!got.encrypted && got.ways.is_empty());
-    assert!(got.cannot_save.is_some());
+    // Asked before an encryption: the computer's answer, not the volume's.
+    #[cfg(debug_assertions)]
+    {
+        assert_eq!(got.cannot_save, None);
+        let store = v.env.dir().join("keystore");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("behaviour"), "cannot-ask").unwrap();
+        let reason = info(&v.env.dir().join("plain.chonk")).cannot_save.unwrap();
+        assert!(reason.contains("can't ask"), "{reason}");
+    }
 
     let o = v
         .env
@@ -783,6 +799,16 @@ mod saved_key {
         fs::write(&item, &secret).unwrap();
         assert_eq!(v.run(&["check"], &[]).status.code(), Some(0));
         assert!(fs::read(&v.image).unwrap() == image, "the image changed");
+
+        // The right key on an altered header: said as with a key file, since
+        // no other key would help.
+        v.alter_header();
+        for args in [&["check"][..], &["check", "--saved-key"]] {
+            let o = v.run(args, &[]);
+            assert_exit(&o, 2, "altered");
+            assert!(!text(&o.stderr).contains("--key-file"), "{o:?}");
+        }
+        assert_eq!(v.items(), [item]);
     }
 
     #[test]

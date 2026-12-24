@@ -303,6 +303,12 @@ pub enum Command {
         /// The way in.
         way: Way,
     },
+    /// The encrypt sheet opened for this volume: ask whether this computer could
+    /// save a key.
+    AskCanSave {
+        /// The image, as the snapshot gives it.
+        image: PathBuf,
+    },
     /// The user saved the recovery code: the conversion may start.
     ConfirmCodeSaved {
         /// The image being encrypted.
@@ -449,6 +455,8 @@ enum OpKind {
     Login,
     /// `unlock-info` after an encryption that was to save a key.
     SavedCheck { image: PathBuf },
+    /// `unlock-info` for whether this computer can save a key.
+    CanSave,
 }
 
 impl OpKind {
@@ -550,6 +558,8 @@ struct State {
     poll_error: Option<String>,
     /// The drive letters in use at the poller's last reading.
     letters_in_use: LettersInUse,
+    /// Whether this computer can save a key, as `unlock-info` last said.
+    can_save: Option<bool>,
 }
 
 fn unix_now() -> u64 {
@@ -611,6 +621,7 @@ impl State {
             last_published: None,
             poll_error: None,
             letters_in_use,
+            can_save: None,
         }
     }
 
@@ -810,6 +821,13 @@ impl State {
                 };
                 self.key_checked(&image, saved);
             }
+            OpKind::CanSave => {
+                if let Ok(OpResult::Answer(Exit::Code { code: 0, .. }, output)) = result
+                    && let Ok(info) = UnlockInfo::decode(&output)
+                {
+                    self.can_save = Some(info.cannot_save.is_none());
+                }
+            }
             OpKind::Mkdir { job, dir } => match result {
                 Ok(OpResult::Made(Ok(()))) => self.start_mount_child(job, Some(&dir)),
                 Ok(OpResult::Made(Err(why))) | Err(Lost::NoWorker(why)) => {
@@ -952,6 +970,7 @@ impl State {
             Command::Decrypt { image, way } => {
                 self.start_conversion(image, Request::Decrypt { way });
             }
+            Command::AskCanSave { image } => self.ask_can_save(&image),
             Command::ConfirmCodeSaved { image } => self.code_saved(&image),
             Command::CancelConvert { image } => self.cancel_conversion(&image),
             Command::Eject { mountpoint } => self.eject(mountpoint),
@@ -1370,6 +1389,7 @@ impl State {
             Ok(info) => info,
             Err(e) => return self.ended(&job, MountOutcome::Failed(e.to_string())),
         };
+        self.can_save = Some(info.cannot_save.is_none());
         if info.encrypted {
             self.remember_encrypted(&job.image);
         }
@@ -1774,6 +1794,26 @@ impl State {
         }
     }
 
+    /// Asks whether this computer can save a key. No answer leaves it unknown,
+    /// and then none is offered. Asked again each time a sheet needs it: the
+    /// owner may have set up Windows Hello meanwhile.
+    fn ask_can_save(&mut self, image: &Path) {
+        let asked = |op: &Op| matches!(op.kind, OpKind::CanSave);
+        if self.ops.values().any(asked) {
+            return;
+        }
+        let cmd = match self.cli(&["unlock-info"], &[image]) {
+            Ok(cmd) => cmd,
+            Err(why) => return tracing::warn!(%why, "can't ask whether a key can be saved"),
+        };
+        let bound = self.cfg.limits.unlock_info;
+        let io = Io {
+            input: None,
+            capture: true,
+        };
+        self.launch_child_io(OpKind::CanSave, cmd, bound, io);
+    }
+
     /// The CLI saves a key after `done`, so whether it did is asked.
     fn check_saved_key(&mut self, image: &Path) {
         let cmd = match self.cli(&["unlock-info"], &[image]) {
@@ -1925,6 +1965,7 @@ impl State {
                 login_error: self.login_error.as_deref(),
                 target: self.cfg.target,
                 letters_in_use: self.letters_in_use,
+                can_save: self.can_save,
             },
             unix_now(),
         );
@@ -3648,6 +3689,22 @@ exit 1
             });
             assert!(h.calls_of("encrypt", name)[0].contains("--save-key"));
         }
+    }
+
+    #[test]
+    fn whether_a_key_can_be_saved_is_asked_for_a_plain_volume_too() {
+        let h = Harness::new(test_limits());
+        let image = h.image("ok-plain");
+        h.wait("loaded", |s| s.can_save.is_none());
+        for can in ["yes", "no\ncan_save_reason=no Hello here"] {
+            let said = format!("encrypted=no\nways=\nsaved_key=no\ncan_save={can}\n");
+            fs::write(h.path("info/ok-plain"), said).expect("info");
+            h.ctl().send(Command::AskCanSave {
+                image: image.clone(),
+            });
+            h.wait("known", |s| s.can_save == Some(can == "yes"));
+        }
+        assert_eq!(h.calls_of("unlock-info", "ok-plain").len(), 2);
     }
 
     #[test]

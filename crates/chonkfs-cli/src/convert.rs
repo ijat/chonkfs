@@ -35,7 +35,9 @@ use chonkfs_core::{CoreError, Progress, ProgressState, convert, create_target, e
 use chonkfs_crypt::{KeyFile, NewKeys, RecoveryCode, Unlock};
 use chonkfs_format::HeaderSlot;
 use chonkfs_meta::{Meta, WALK_CACHE_BYTES};
-use chonkfs_store::{Backing, FileBacking, OpenOptions, PublicHeader, read_header_copies};
+use chonkfs_store::{
+    Backing, FileBacking, OpenOptions, PublicHeader, StoreError, read_header_copies,
+};
 
 use self::attempt::{Attempt, Canceller};
 use self::stage::{Stage, reached};
@@ -305,12 +307,18 @@ fn remove_leftover(path: &Path, uuid: &[u8; 16]) -> Result<()> {
             );
             return Ok(());
         }
-        Ok(None) => "it is another volume".to_owned(),
-        Err(e) => e.to_string(),
+        Ok(None) => " (it is another volume)",
+        Err(StoreError::Locked) => " (it is in use)",
+        Err(e) => {
+            // About its header, which says nothing to somebody who is only to
+            // decide whether to delete the file.
+            tracing::warn!(path = %shown.display(), %e, "not a volume");
+            ""
+        }
     };
     bail!(
-        "{} is in the way, and can't be told to be an unfinished conversion of this volume \
-         ({why}); if you don't need it, delete it and run this again",
+        "{} is in the way, and can't be told to be an unfinished conversion of this \
+         volume{why}; if you don't need it, delete it and run this again",
         shown.display()
     )
 }

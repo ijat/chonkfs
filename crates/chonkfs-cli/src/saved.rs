@@ -12,13 +12,16 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chonkfs_crypt::{SavedSecret, Slot, SlotId, SlotKind, Unlock, Unlocked};
+use chonkfs_crypt::{CryptError, SavedSecret, Slot, SlotId, SlotKind, Unlock, Unlocked};
 use chonkfs_keystore::{Item, KeyStore, KeyStoreError};
 use chonkfs_registry::{EXIT_KEY_CANCELLED, EXIT_SAVED_KEY, UNLOCK_PROMPT_LONGEST};
-use chonkfs_store::PublicHeader;
+use chonkfs_store::{PublicHeader, StoreError};
 
 /// Longest wait for a question to the store that shows nothing.
 pub(crate) const STORE_QUERY: Duration = Duration::from_secs(5);
+
+/// The exit status of every failure without one of its own.
+const EXIT_FAILED: u8 = 2;
 
 /// Past a prompt's own limit, so that the store can close the prompt first.
 const PROMPT_GRACE: Duration = Duration::from_secs(3);
@@ -36,12 +39,17 @@ pub(crate) enum SavedError {
     /// The stored secret opens none of the volume's saved-key slots.
     #[error("the saved key doesn't open this volume")]
     Wrong,
+    /// The stored secret is right and the header is not: no other key would
+    /// open the volume either.
+    #[error(transparent)]
+    Header(StoreError),
 }
 
 impl SavedError {
     /// The exit status that names it.
     pub(crate) fn code(&self) -> u8 {
         match self {
+            Self::Header(_) => EXIT_FAILED,
             Self::Store(KeyStoreError::Cancelled | KeyStoreError::TimedOut { .. }) => {
                 EXIT_KEY_CANCELLED
             }
@@ -180,17 +188,18 @@ impl Saved {
             format!("open the encrypted volume {name} with the key saved on this computer");
         let (store, limit) = (self.store.clone(), left());
         within(limit + PROMPT_GRACE, move || store.ask(&reason, limit))?;
-        let mut wrong = SavedError::Wrong;
         for slot in here {
             let (store, item) = (self.store.clone(), Item::new(&volume, slot));
             let secret = within(left(), move || store.load(&item))?;
             let way = Unlock::Saved(secret);
             match header.try_unlock(&way) {
                 Ok(unlocked) => return Ok(Some((way, unlocked))),
-                Err(_) => wrong = SavedError::Wrong,
+                // An item of another volume's life: the next may be right.
+                Err(StoreError::Crypt(CryptError::CannotUnlock)) => {}
+                Err(e) => return Err(SavedError::Header(e)),
             }
         }
-        Err(wrong)
+        Err(SavedError::Wrong)
     }
 
     /// Stores `secret` for the slot `slot` of `volume`, then runs `write`,

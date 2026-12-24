@@ -1,0 +1,14 @@
+# What `chonkfs encrypt` and `decrypt` say when they refuse, and whether the App
+# shows it: "shown" lines read as words, "hidden" ones name the command line or
+# the format. tests/convert.rs provokes each and compares; the App's
+# words.rs feeds them to its filter from folders with awkward names. {dir} is
+# the image's folder, with / between names.
+shown|{dir}/v.chonk.converting is in the way, and can't be told to be an unfinished conversion of this volume; if you don't need it, delete it and run this again
+shown|{dir}/v.chonk.converting is in the way, and can't be told to be an unfinished conversion of this volume (it is another volume); if you don't need it, delete it and run this again
+shown|{dir}/v.chonk.converting is in the way, and can't be told to be an unfinished conversion of this volume (it is in use); if you don't need it, delete it and run this again
+shown|{dir}/v.chonk.converting is in the way
+shown|{dir}/v.chonk has 2 names (hard links), and only this one would be converted: the others would keep the volume as it is now; remove them first
+shown|{dir}/v.chonk is not encrypted
+shown|{dir}/v.chonk is unchanged: {dir}/v.chonk.converting was replaced meanwhile by something else, which is left as it is
+hidden|{dir}/v.chonk is already encrypted; `chonkfs key` changes what opens it, and to give it a new master key decrypt it, then encrypt it again
+hidden|{dir}/v.chonk is encrypted: give --key-file PATH or --recovery-code

@@ -405,7 +405,8 @@ fn locked_line(locked: &Locked, words: &Words) -> Line {
 
 /// What a CLI line says once the parts meant for a terminal are cut: the
 /// image's own "is unchanged" and what was left behind, which names options.
-/// `None` when what is left still reads like a command line.
+/// `None` when what is left still reads like a command line; the names of
+/// files and folders in it don't count, they are the user's own.
 #[must_use]
 pub fn plain_reason(line: &str) -> Option<String> {
     let mut rest = line;
@@ -423,16 +424,68 @@ pub fn plain_reason(line: &str) -> Option<String> {
         rest = rest.strip_prefix(':').unwrap_or(rest);
     }
     let rest = without_os_error(rest.trim());
-    let jargon = [
-        "--",
-        "`",
-        "slot",
-        "master key",
-        "header",
-        "cipher",
-        "unlock-info",
+    let jargon = ["slot", "master key", "header", "cipher", "unlock-info"];
+    let words = without_paths(&rest);
+    let technical = rest.contains('`')
+        || rest.split_whitespace().any(is_option)
+        || jargon.iter().any(|word| words.contains(word));
+    (!rest.is_empty() && !technical).then_some(rest)
+}
+
+/// Whether `word` names a command-line option (`--key-file`, or in brackets or
+/// before a comma). A part of a file name can start with dashes too, but then
+/// more of the path follows it, or it isn't made of lower-case words.
+fn is_option(word: &str) -> bool {
+    let bare = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+    bare.strip_prefix("--").is_some_and(|name| {
+        name.starts_with(|c: char| c.is_ascii_lowercase())
+            && name
+                .split('=')
+                .next()
+                .is_some_and(|name| name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'))
+    })
+}
+
+/// `line` without the absolute paths in it. A path may hold spaces, so one ends
+/// where the CLI's sentence goes on: at one of the few things that follow a
+/// path in its messages.
+fn without_paths(line: &str) -> String {
+    const AFTER: [&str; 14] = [
+        ": ",
+        "; ",
+        ", ",
+        " (",
+        "\" ",
+        " is ",
+        " has ",
+        " was ",
+        " can't ",
+        " doesn't ",
+        " belongs ",
+        " changed ",
+        " keeps ",
+        " and ",
     ];
-    (!rest.is_empty() && !jargon.iter().any(|word| rest.contains(word))).then_some(rest)
+    let starts = |rest: &str| {
+        let b = rest.as_bytes();
+        matches!(b, [b'/', ..] | [b'\\', b'\\', ..])
+            || matches!(b, [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic())
+    };
+    let mut out = String::new();
+    let mut rest = line;
+    let mut at_word = true;
+    while let Some(c) = rest.chars().next() {
+        if at_word && starts(rest) {
+            let end = AFTER.iter().filter_map(|a| rest.find(a)).min();
+            rest = &rest[end.unwrap_or(rest.len())..];
+            at_word = false;
+            continue;
+        }
+        at_word = !c.is_alphanumeric();
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 /// `line` without the OS's error numbers, " (os error 28)", which say nothing
@@ -1118,6 +1171,42 @@ mod tests {
         );
         assert_eq!(sentence("disk gone"), "Disk gone.");
         assert_eq!(sentence("Disk gone."), "Disk gone.");
+    }
+
+    /// The CLI's own refusals (its `tests/convert.rs` says each of them), from
+    /// folders whose names look like the words that are kept from people.
+    #[test]
+    fn the_clis_refusals_are_shown_or_not_whatever_the_folder_is_called() {
+        let listed = include_str!("../../../../crates/chonkfs-cli/tests/refusals.txt");
+        let mut seen = [0, 0];
+        for line in listed.lines().filter(|l| !l.starts_with('#')) {
+            let (what, line) = line.split_once('|').expect("shown or hidden");
+            let shown = what == "shown";
+            assert!(shown || what == "hidden", "{what}");
+            seen[usize::from(shown)] += 1;
+            for dir in [
+                "/Users/me",
+                "/Users/me/photos--2024",
+                "/Users/me/slots",
+                "/Users/me/My header --files/old slot",
+                "C:\\Users\\me\\master key slots",
+                "\\\\server\\header files\\cipher",
+            ] {
+                let line = line.replace("{dir}", dir);
+                let reason = plain_reason(&line);
+                assert_eq!(reason.is_some(), shown, "{line}");
+                // The reason alone, or all of a line that is one.
+                assert!(reason.is_none_or(|r| line.ends_with(&r)), "{line}");
+            }
+        }
+        assert!(seen.iter().all(|&n| n >= 2), "{seen:?}");
+        for hidden in [
+            "can't open /a/b.chonk: no valid chonkfs header found",
+            "/a/b.chonk was left (pass --recovery, or --size=5)",
+            "the key file /a/slots/k was made and is kept, but no slot is free",
+        ] {
+            assert_eq!(plain_reason(hidden), None, "{hidden}");
+        }
     }
 
     #[test]

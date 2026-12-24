@@ -82,7 +82,11 @@ fn failure(code: u8, message: String) -> anyhow::Error {
 }
 
 /// The key saved on this computer couldn't be used.
-fn saved_failed(image: &Path, error: &SavedError) -> anyhow::Error {
+fn saved_failed(image: &Path, error: SavedError) -> anyhow::Error {
+    if let SavedError::Header(e) = error {
+        // As with a key file: another key would not help.
+        return anyhow!(e).context(format!("can't open {}", image.display()));
+    }
     failure(
         error.code(),
         format!(
@@ -165,7 +169,7 @@ pub(crate) fn look_at(
     if args.saved_key {
         let (way, unlocked) = Saved::open(args.prompt_window)
             .unlock(image, &header, true)
-            .map_err(|e| saved_failed(image, &e))?
+            .map_err(|e| saved_failed(image, e))?
             .ok_or_else(|| {
                 failure(
                     EXIT_SAVED_KEY,
@@ -207,7 +211,7 @@ pub(crate) fn look_at(
 pub(crate) fn from_saved(args: &UnlockArgs, image: &Path, header: &PublicHeader) -> Result<Unlock> {
     let found = Saved::open(args.prompt_window)
         .unlock(image, header, false)
-        .map_err(|e| saved_failed(image, &e))?;
+        .map_err(|e| saved_failed(image, e))?;
     found.map(|(way, _)| way).ok_or_else(|| key_needed(image))
 }
 

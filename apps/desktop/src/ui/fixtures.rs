@@ -204,6 +204,7 @@ fn snapshot(rows: Vec<Row>, attention: Vec<Attention>) -> Snapshot {
         attention,
         default_folder: None,
         letters_in_use: 0,
+        can_save: Some(true),
     }
 }
 

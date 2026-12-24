@@ -453,6 +453,10 @@ pub fn draw(ui: &mut Ui<'_>, area: Rect, view: &View, state: &mut State) -> Fram
             Action::Encrypt(image) => {
                 state.menu = None;
                 open_convert_sheet(state, &view.images, &image, ConvertKind::Encrypt);
+                // Whether its form offers to save a key.
+                frame
+                    .actions
+                    .push(Action::Send(Command::AskCanSave { image }));
             }
             Action::Decrypt(image) => {
                 state.menu = None;
@@ -656,6 +660,7 @@ fn modal_frame(ui: &mut Ui<'_>, view: &View, state: &mut State, frame: &mut Fram
             }
         }
         Modal::Convert(sheet) => {
+            sheet.set_can_save(view.images.can_save);
             let out = convert::draw(ui, sheet, &item.row, view.profile);
             frame.actions.extend(out.actions);
             if out.close {

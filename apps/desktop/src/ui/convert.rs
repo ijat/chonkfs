@@ -148,6 +148,8 @@ pub struct Sheet {
     pub keep_key_file: bool,
     /// Save a key on this computer too.
     pub save_key: bool,
+    /// This computer can save a key ([`Self::set_can_save`]).
+    can_save: bool,
     /// The CLI's reason why no key can be saved here, once it said so.
     save_refused: Option<String>,
     /// The way into an encrypted volume (Decrypt).
@@ -188,6 +190,7 @@ impl Sheet {
             recovery_code: true,
             keep_key_file: false,
             save_key: false,
+            can_save: false,
             save_refused: None,
             picker: WayPicker::new(info, item.saved_key, item.key_file.as_deref(), home),
             note: None,
@@ -250,6 +253,21 @@ impl Sheet {
             return Some(typed.join(self.suggested_name()));
         }
         Some(typed)
+    }
+
+    /// Whether this computer can save a key, as the snapshot says now. Until it
+    /// is known none is offered.
+    pub fn set_can_save(&mut self, can_save: Option<bool>) {
+        self.can_save = can_save == Some(true);
+        if !self.can_save && self.sent.is_none() {
+            self.save_key = false;
+        }
+    }
+
+    /// The form has the box to save a key. A refusal that came after all keeps
+    /// it, dimmed, with the reason.
+    fn offers_save(&self) -> bool {
+        self.can_save || self.save_refused.is_some()
     }
 
     fn suggested_name(&self) -> String {
@@ -679,15 +697,19 @@ fn encrypt_height(ui: &mut Ui<'_>, sheet: &Sheet, profile: &OsProfile, w: f32) -
         + form_field::GAP
         + note_height(ui, &note, w);
     let (_, recovery) = recovery_tick(sheet);
-    let (_, save, _) = sheet.save_tick(profile);
+    let save = if sheet.offers_save() {
+        let (_, save, _) = sheet.save_tick(profile);
+        TICK_GAP + tick_height(ui, Some(&save), w)
+    } else {
+        0.0
+    };
     MESSAGE_GAP
         + field
         + START_GAP
         + tick_height(ui, Some(recovery.0), w)
         + TICK_GAP
         + tick_height(ui, Some(KEEP_NOTE), w)
-        + TICK_GAP
-        + tick_height(ui, Some(&save), w)
+        + save
 }
 
 fn recovery_tick(sheet: &Sheet) -> (&'static str, (&'static str, Ink)) {
@@ -699,7 +721,7 @@ fn recovery_tick(sheet: &Sheet) -> (&'static str, (&'static str, Ink)) {
     (RECOVERY, note)
 }
 
-/// The key file row, then the three ticks. Returns whether Enter was pressed
+/// The key file row, then the ticks. Returns whether Enter was pressed
 /// in the field.
 fn encrypt_body(
     ui: &mut Ui<'_>,
@@ -784,6 +806,9 @@ fn encrypt_body(
         (KEEP, true),
         Some((KEEP_NOTE, Ink::Hint)),
     );
+    if !sheet.offers_save() {
+        return response.submitted;
+    }
     y += h + TICK_GAP;
     let (label, text, ink) = sheet.save_tick(profile);
     let h = tick_height(ui, Some(&text), at.w);
@@ -1527,6 +1552,29 @@ mod tests {
             }
             assert!(nodes.iter().any(|n| n.role == Role::Progress));
         }
+    }
+
+    #[test]
+    fn a_key_is_offered_to_be_saved_only_where_the_computer_can() {
+        let label = "Save a key on this Mac";
+        let offered = |r: &mut Rig| r.settle().iter().any(|n| n.name == label);
+        let mut r = Rig::new(SealFixture::EncryptFilled, &MACOS);
+        assert!(offered(&mut r));
+        r.click(label);
+        assert!(sheet(&r).save_key);
+        for unknown_or_not in [None, Some(false)] {
+            r.view.images.can_save = unknown_or_not;
+            assert!(!offered(&mut r), "{unknown_or_not:?}");
+        }
+        assert!(!sheet(&r).save_key, "a tick nobody sees counts for nothing");
+        let actions = r.click("Encrypt");
+        assert!(matches!(
+            commands(&actions)[..],
+            [Command::Encrypt {
+                save_key: false,
+                ..
+            }]
+        ));
     }
 
     #[test]

@@ -408,8 +408,8 @@ pub struct Menu {
 /// Something that needs the user's eye.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attention {
-    /// Images that didn't mount at start (failed, unconfirmed or no answer),
-    /// counted as one item.
+    /// Images that didn't mount at start (failed, unconfirmed, no answer, or
+    /// encrypted once and not any more), counted as one item.
     StartFailures {
         /// How many.
         count: usize,
@@ -456,6 +456,9 @@ pub struct Snapshot {
     /// The drive letters in use when the registry was last read; 0 where
     /// mount points are folders.
     pub letters_in_use: LettersInUse,
+    /// Whether this computer can save a key, as `unlock-info` last said;
+    /// `None` until it was asked.
+    pub can_save: Option<bool>,
 }
 
 /// What [`build`] reads.
@@ -480,6 +483,8 @@ pub struct Inputs<'a> {
     pub target: TargetKind,
     /// The drive letters in use (the poller's reading).
     pub letters_in_use: LettersInUse,
+    /// Whether this computer can save a key, once known.
+    pub can_save: Option<bool>,
 }
 
 fn totals_of(status: &Status) -> Option<Totals> {
@@ -636,6 +641,7 @@ pub fn build(inputs: &Inputs<'_>, now: u64) -> Snapshot {
         login_error: inputs.login_error.map(str::to_owned),
         default_folder: inputs.default_folder.map(Path::to_owned),
         letters_in_use: inputs.letters_in_use,
+        can_save: inputs.can_save,
     }
 }
 
@@ -727,6 +733,13 @@ fn attention_of(rows: &[Row]) -> Vec<Attention> {
                 RowState::Failed { at_start: true, .. }
                     | RowState::Unconfirmed { at_start: true, .. }
                     | RowState::NoAnswer { at_start: true }
+                    // Unlike a volume that is merely locked: somebody may have
+                    // replaced the file.
+                    | RowState::Locked(Locked {
+                        at_start: true,
+                        why: Lock::Downgraded,
+                        ..
+                    })
             )
         })
         .count();
@@ -844,6 +857,7 @@ mod tests {
                     login_error: None,
                     target: TargetKind::Folders,
                     letters_in_use: 0,
+                    can_save: None,
                 },
                 now,
             )
@@ -1043,6 +1057,9 @@ mod tests {
             ("/i/f2.chonk", 2),
             ("/i/f3.chonk", 3),
             ("/i/click.chonk", 4),
+            ("/i/plain-now.chonk", 5),
+            ("/i/locked.chonk", 6),
+            ("/i/plain-click.chonk", 7),
         ]));
         w.activity.insert(
             "/i/f1.chonk".into(),
@@ -1060,6 +1077,24 @@ mod tests {
         );
         w.activity
             .insert("/i/f3.chonk".into(), Activity::NoAnswer { at_start: true });
+        // A volume that is no longer encrypted counts, one that waits for its
+        // key doesn't (it has a line of its own).
+        for (image, why, at_start) in [
+            ("/i/plain-now.chonk", Lock::Downgraded, true),
+            ("/i/locked.chonk", Lock::NeedsKey, true),
+            ("/i/plain-click.chonk", Lock::Downgraded, false),
+        ] {
+            let locked = Locked {
+                why,
+                line: None,
+                info: None,
+                tried: None,
+                open_after: false,
+                at_start,
+                serial: 1,
+            };
+            w.activity.insert(image.into(), Activity::Locked(locked));
+        }
         // A failure of the user's own click isn't a Mount-at-start failure.
         w.activity.insert(
             "/i/click.chonk".into(),
@@ -1091,7 +1126,7 @@ mod tests {
         ];
         let s = w.snapshot(now);
         assert_eq!(s.attention.len(), 3, "{:?}", s.attention);
-        assert_eq!(s.attention[0], Attention::StartFailures { count: 3 });
+        assert_eq!(s.attention[0], Attention::StartFailures { count: 4 });
         assert!(s.attention.contains(&Attention::Damage {
             image: "/i/hurt.chonk".into(),
             healed: 2,
@@ -1426,6 +1461,7 @@ mod tests {
             login_error: None,
             target,
             letters_in_use: 0b1100,
+            can_save: None,
         };
         let on_folders = build(&inputs(TargetKind::Folders), base());
         assert_eq!(
@@ -1454,6 +1490,7 @@ mod tests {
                 login_error: Some("can't write the plist"),
                 target: TargetKind::Folders,
                 letters_in_use: 0,
+                can_save: None,
             },
             base(),
         );
