@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use chonkfs_registry::convert::{MOVED, UNCHANGED};
 use chonkfs_registry::figures;
 use chonkfs_registry::names;
 use chonkfs_registry::status::Squeeze;
@@ -410,7 +411,10 @@ fn locked_line(locked: &Locked, words: &Words) -> Line {
 #[must_use]
 pub fn plain_reason(line: &str) -> Option<String> {
     let mut rest = line;
-    if let Some((_, after)) = line.split_once(" is unchanged") {
+    if let Some((_, after)) = line
+        .split_once(UNCHANGED)
+        .or_else(|| line.split_once(MOVED))
+    {
         rest = after;
         for kept in [
             "the recovery code just shown opens nothing",
@@ -1207,6 +1211,34 @@ mod tests {
         ] {
             assert_eq!(plain_reason(hidden), None, "{hidden}");
         }
+    }
+
+    #[test]
+    fn the_volume_is_as_it_was_only_if_the_cli_says_nothing_else() {
+        use crate::model::{NO_WORD, as_it_was};
+        use chonkfs_registry::convert::UNCLEAR;
+        let cause = "it was changed or replaced meanwhile by something else";
+        let kept = "the key file /k was made and is kept (--use-key-file takes it next time)";
+        let moved = format!("/a.chonk{MOVED}; {kept}: {cause}");
+        assert!(!as_it_was(&moved));
+        assert_eq!(plain_reason(&moved).as_deref(), Some(cause));
+
+        // Which file is which has to reach the user, whole.
+        let unclear = format!(
+            "/a.chonk{UNCLEAR}: nothing is called /a.chonk any more, and the converted volume is \
+             complete and is called /a.chonk.converting: keep that file, and give it the \
+             volume's name once nothing else has it; keep the key file /k and the recovery code \
+             just shown, which it opens with: can't put the new volume in its place: \
+             Input/output error (os error 5)"
+        );
+        assert!(!as_it_was(&unclear));
+        assert_eq!(
+            plain_reason(&unclear),
+            Some(unclear.replace(" (os error 5)", ""))
+        );
+        assert!(!as_it_was(NO_WORD));
+        assert!(as_it_was("/a.chonk is unchanged: disk full"));
+        assert!(as_it_was("/a.chonk is already encrypted"));
     }
 
     #[test]

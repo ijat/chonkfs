@@ -11,6 +11,7 @@ use std::time::Duration;
 mod error;
 mod platform;
 
+pub mod convert;
 pub mod entry;
 pub mod figures;
 pub mod kv;

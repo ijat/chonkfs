@@ -25,6 +25,8 @@ use chonkfs_vfs::{Ctx, Filesystem, Ino, OpenFlags};
 use common::{BOUND, Env, POLL, run_bounded, run_input, text, wait_child};
 
 const HOOK: &str = "CHONKFS_TEST_CONVERT";
+/// What the rename of the swap does instead (same file).
+const RENAME: &str = "CHONKFS_TEST_CONVERT_RENAME";
 /// Every stage before the swap, in order, and the one after it.
 const BEFORE: [&str; 7] = [
     "keyed", "created", "copying", "copied", "checked", "dressed", "swapping",
@@ -235,15 +237,20 @@ impl Running {
     fn paused(mut cmd: Command, stage: &str, marker: &Path) -> Self {
         cmd.env(HOOK, format!("pause:{stage}:{}", marker.display()));
         let mut running = Self::start(cmd);
+        running.wait_for(marker);
+        running
+    }
+
+    /// Waits until it paused and made `marker`.
+    fn wait_for(&mut self, marker: &Path) {
         let end = Instant::now() + BOUND;
         while !marker.exists() {
-            if let Some(status) = running.child.try_wait().unwrap() {
-                panic!("ended before {stage}: {status}: {}", running.errors());
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("ended before it paused: {status}: {}", self.errors());
             }
-            assert!(Instant::now() < end, "never got to {stage}");
+            assert!(Instant::now() < end, "it never paused");
             std::thread::sleep(Duration::from_millis(5));
         }
-        running
     }
 
     fn line(&self) -> String {
@@ -610,6 +617,8 @@ fn an_image_replaced_meanwhile_is_not_overwritten() {
     assert_eq!(running.code(), Some(2));
     let said = running.errors();
     assert!(said.contains("changed or replaced meanwhile"), "{said}");
+    assert!(said.contains("v.chonk was not converted, and "), "{said}");
+    assert!(!said.contains("unchanged"), "{said}");
     assert_eq!(fs::read(&f.image).unwrap(), b"a newer state");
     assert!(!f.temporary().exists());
 }
@@ -838,6 +847,60 @@ fn a_file_planted_under_the_new_ones_name_is_not_filled_used_or_removed() {
     }
 }
 
+/// The rename of the swap reports an error. What the names lead to afterwards
+/// decides what is said and what is removed.
+#[test]
+fn a_swap_that_reports_an_error_is_judged_by_what_it_did() {
+    let f = Fixture::new();
+    let marker = f.env.dir().join("paused");
+    let mut encrypted = false;
+    for _ in 0..2 {
+        let before = fs::read(&f.image).unwrap();
+        let o = run_bounded(f.convert(encrypted).env(RENAME, "before"));
+        assert_exit(&o, 2, "v.chonk is unchanged");
+        assert_exit(&o, 2, "a test made it fail before the rename");
+        assert!(fs::read(&f.image).unwrap() == before);
+        f.assert_whole(encrypted);
+
+        // Half way: the old volume is gone and the new one not renamed.
+        let mut cmd = f.convert(encrypted);
+        cmd.env(RENAME, "before");
+        let mut running = Running::paused(cmd, "swapping", &marker);
+        fs::remove_file(&f.image).unwrap();
+        fs::remove_file(&marker).unwrap();
+        assert_eq!(running.code(), Some(2));
+        let said = running.errors();
+        for part in [
+            "v.chonk was not converted as planned: nothing is called ",
+            "the converted volume is complete and is called ",
+            "a test made it fail before the rename",
+        ] {
+            assert!(said.contains(part), "no {part:?} in {said}");
+        }
+        assert!(!said.contains("unchanged"), "{said}");
+        assert_eq!(said.contains("keep the key file "), !encrypted, "{said}");
+        // As the message says.
+        fs::rename(f.temporary(), &f.image).unwrap();
+        encrypted = !encrypted;
+        f.assert_whole(encrypted);
+
+        // Done, and reported as failed.
+        let o = run_bounded(f.convert(encrypted).env(RENAME, "after"));
+        assert_exit(&o, 0, "crypted ");
+        assert_exit(&o, 0, "the last step reported an error");
+        encrypted = !encrypted;
+        f.assert_whole(encrypted);
+
+        // Somebody else did it.
+        let mut running = Running::paused(f.convert(encrypted), "swapping", &marker);
+        fs::rename(f.temporary(), &f.image).unwrap();
+        fs::remove_file(&marker).unwrap();
+        assert_eq!(running.code(), Some(0), "{}", running.errors());
+        encrypted = !encrypted;
+        f.assert_whole(encrypted);
+    }
+}
+
 /// Access rules as the system's own tools set and show them.
 mod access {
     use super::*;
@@ -853,6 +916,29 @@ mod access {
     pub fn open_folder(folder: &Path) {
         let rule = "everyone allow read,execute,file_inherit,directory_inherit";
         tool(Command::new("/bin/chmod").args(["+a", rule]).arg(folder));
+    }
+
+    /// Lets others read `file`.
+    pub fn open_file(file: &Path) {
+        let mut cmd;
+        #[cfg(target_os = "macos")]
+        {
+            cmd = Command::new("/bin/chmod");
+            cmd.args(["+a", "everyone allow read"]);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            cmd = Command::new("setfacl");
+            cmd.args(["-m", "u:65534:r"]);
+        }
+        #[cfg(windows)]
+        {
+            cmd = Command::new("icacls");
+        }
+        cmd.arg(file);
+        #[cfg(windows)]
+        cmd.args(["/grant", "*S-1-1-0:R"]);
+        tool(&mut cmd);
     }
 
     /// Everything that says who may open `path`.
@@ -979,6 +1065,81 @@ fn private_files_take_nothing_from_a_folder_open_to_others() {
     for encrypted in [false, true] {
         assert_exit(&run_bounded(&mut f.convert(encrypted)), 0, "crypted ");
         assert_eq!(rules(&f.image), before);
+    }
+}
+
+/// Somebody who may write to the folder puts a file with rules of theirs under
+/// the image's name, for the new volume to take them over: it takes the
+/// image's.
+#[test]
+fn rules_planted_under_the_images_name_are_not_taken_over() {
+    use access::{open_file, rules};
+    let f = Fixture::new();
+    // The group's bits are what would bring a planted entry to life on Linux.
+    #[cfg(unix)]
+    fs::set_permissions(
+        &f.image,
+        std::os::unix::fs::PermissionsExt::from_mode(0o640),
+    )
+    .unwrap();
+    let theirs = f.env.dir().join("theirs");
+    fs::write(&theirs, "theirs").unwrap();
+    open_file(&theirs);
+    // Something of its own that the new volume must have, and something of
+    // theirs that it must not have.
+    #[cfg(unix)]
+    let (set, has) = {
+        use rustix::fs::{XattrFlags, getxattr, setxattr};
+        (
+            |path: &Path, name: &str| {
+                setxattr(path, format!("user.{name}"), b"x", XattrFlags::empty()).unwrap();
+            },
+            |path: &Path, name: &str| getxattr(path, format!("user.{name}"), &mut [0u8; 8]).is_ok(),
+        )
+    };
+    #[cfg(windows)]
+    let (set, has) = {
+        let stream = |path: &Path| format!("{}:Zone.Identifier", path.display());
+        (
+            move |path: &Path, name: &str| fs::write(stream(path), name).unwrap(),
+            move |path: &Path, name: &str| {
+                fs::read_to_string(stream(path)).is_ok_and(|mark| mark == name)
+            },
+        )
+    };
+    set(&f.image, "own");
+    set(&theirs, "theirs");
+    let before = rules(&f.image);
+    assert_ne!(rules(&theirs), before);
+
+    let [checked, dressed] = ["checked", "dressed"].map(|s| f.env.dir().join(s));
+    let aside = f.env.dir().join("aside");
+    for encrypted in [false, true] {
+        let mut cmd = f.convert(encrypted);
+        cmd.env(
+            HOOK,
+            format!(
+                "pause:checked:{}\npause:dressed:{}",
+                checked.display(),
+                dressed.display()
+            ),
+        );
+        let mut running = Running::start(cmd);
+        running.wait_for(&checked);
+        fs::rename(&f.image, &aside).unwrap();
+        fs::rename(&theirs, &f.image).unwrap();
+        fs::remove_file(&checked).unwrap();
+        running.wait_for(&dressed);
+        assert_eq!(rules(&f.temporary()), before);
+        assert!(has(&f.temporary(), "own") && !has(&f.temporary(), "theirs"));
+        // Put back in time, nobody can tell.
+        fs::rename(&f.image, &theirs).unwrap();
+        fs::rename(&aside, &f.image).unwrap();
+        fs::remove_file(&dressed).unwrap();
+        assert_eq!(running.code(), Some(0), "{}", running.errors());
+        assert_eq!(rules(&f.image), before);
+        assert!(has(&f.image, "own") && !has(&f.image, "theirs"));
+        f.assert_whole(!encrypted);
     }
 }
 
@@ -1146,9 +1307,9 @@ struct Disk {
 
 #[cfg(target_os = "macos")]
 impl Disk {
-    fn new(env: &Env, megabytes: u32) -> Self {
-        let file = env.dir().join("disk.dmg");
-        let at = env.dir().join("disk");
+    fn new(env: &Env, format: &str, megabytes: u32) -> Self {
+        let file = env.dir().join(format!("{format}.dmg"));
+        let at = env.dir().join(format);
         fs::create_dir(&at).unwrap();
         let hdiutil = |args: &[&std::ffi::OsStr]| {
             let o = run_bounded(Command::new("hdiutil").args(args));
@@ -1160,9 +1321,9 @@ impl Disk {
             "-size".as_ref(),
             size.as_ref(),
             "-fs".as_ref(),
-            "HFS+".as_ref(),
+            format.as_ref(),
             "-volname".as_ref(),
-            "chonkfs-test".as_ref(),
+            "CHONKFS".as_ref(),
             file.as_os_str(),
         ]);
         hdiutil(&[
@@ -1191,7 +1352,7 @@ impl Drop for Disk {
 #[test]
 fn a_disk_without_room_is_refused_and_one_that_fills_up_loses_nothing() {
     let mut f = Fixture::new();
-    let disk = Disk::new(&f.env, 12);
+    let disk = Disk::new(&f.env, "HFS+", 12);
     let image = disk.at.join("v.chonk");
     fs::copy(&f.image, &image).unwrap();
     f.image = image;
@@ -1233,6 +1394,70 @@ fn a_disk_without_room_is_refused_and_one_that_fills_up_loses_nothing() {
     fs::remove_file(filler).unwrap();
     assert!(fs::read(&f.image).unwrap() == before);
     f.assert_opens(false);
+}
+
+/// The file systems of USB disks give an empty file no number of its own, keep
+/// no permissions and take attributes as files beside the file.
+// only-on: macos: a disk image is mounted without privileges
+#[cfg(target_os = "macos")]
+#[test]
+fn a_volume_on_a_usb_disk_is_converted_and_a_cancel_leaves_nothing() {
+    use rustix::process::{Pid, Signal, kill_process};
+    for format in ["MS-DOS FAT32", "ExFAT"] {
+        let mut f = Fixture::new();
+        let disk = Disk::new(&f.env, format, 64);
+        let image = disk.at.join("v.chonk");
+        fs::copy(&f.image, &image).unwrap();
+        f.image = image;
+        f.key = disk.at.join("v.key");
+        let temporary = disk.at.join("v.chonk.converting");
+        // Without what the system keeps there.
+        let names = || {
+            let mut names: Vec<String> = fs::read_dir(&disk.at)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| !n.starts_with('.'))
+                .collect();
+            names.sort();
+            names
+        };
+        let marker = f.env.dir().join("paused");
+        for encrypted in [false, true] {
+            let before = fs::read(&f.image).unwrap();
+            for stage in [
+                "keyed", "created", "copying", "copied", "checked", "dressed",
+            ] {
+                let mut running = Running::paused(f.convert(encrypted), stage, &marker);
+                assert_eq!(temporary.exists(), stage != "keyed", "{format} {stage}");
+                let pid = Pid::from_raw(i32::try_from(running.child.id()).unwrap()).unwrap();
+                kill_process(pid, Signal::INT).unwrap();
+                assert_eq!(running.code(), Some(2), "{format} {stage}");
+                let said = running.errors();
+                assert!(said.contains("v.chonk is unchanged"), "{format}: {said}");
+                fs::remove_file(&marker).unwrap();
+                assert_eq!(names(), ["v.chonk", "v.key"], "{format} {stage}");
+                assert!(fs::read(&f.image).unwrap() == before, "{format} {stage}");
+            }
+            // Somebody else's file in its place, as empty as ours.
+            let mut running = Running::paused(f.convert(encrypted), "created", &marker);
+            fs::remove_file(&temporary).unwrap();
+            fs::write(&temporary, "").unwrap();
+            fs::remove_file(&marker).unwrap();
+            assert_eq!(running.code(), Some(2), "{format}");
+            let said = running.errors();
+            assert!(said.contains("was replaced meanwhile"), "{format}: {said}");
+            assert_eq!(names(), ["v.chonk", "v.chonk.converting", "v.key"]);
+            fs::remove_file(&temporary).unwrap();
+
+            let o = run_bounded(f.convert(encrypted).env(RENAME, "before"));
+            assert_exit(&o, 2, "v.chonk is unchanged");
+            assert_eq!(names(), ["v.chonk", "v.key"], "{format}");
+
+            assert_exit(&run_bounded(&mut f.convert(encrypted)), 0, "crypted ");
+            assert_eq!(names(), ["v.chonk", "v.key"], "{format}");
+            f.assert_opens(!encrypted);
+        }
+    }
 }
 
 /// A mounted volume can't be converted. Gated like the mount suites.

@@ -35,7 +35,9 @@ use super::unlock::{
 use super::window::Action;
 use super::words::{percent, plain_reason, sentence};
 use crate::controller::Command;
-use crate::model::{ConvertKind, ConvertStep, EncryptKey, Lock, RowState, Secret, WayKind};
+use crate::model::{
+    ConvertKind, ConvertStep, EncryptKey, Lock, RowState, Secret, WayKind, as_it_was,
+};
 use crate::platform::profile::OsProfile;
 
 /// What a key file is named, after the volume. (`.key` opens in Keynote.)
@@ -67,6 +69,8 @@ const OLD_COPIES: &str = "Older copies are not encrypted. Backups, snapshots, cl
 const DECRYPTED_MESSAGE: &str = "Anyone who can read the file can now read the volume. Older, encrypted copies still open with its key file and recovery code, so keep those as long as you keep the copies.";
 const CODE_VOID: &str =
     "The recovery code you saved opens nothing. Throw it away; the next try makes a new one.";
+const NOT_AS_IT_WAS: &str =
+    "Something else moved or changed the volume's file meanwhile. It is left as it is now.";
 const NAME_TAKEN: &str =
     "Didn't start: there is already a file with this name. Choose another name.";
 const NEW_KEY_NOTE: &str = "chonkfs makes this file. It opens the volume; there is no password.";
@@ -98,6 +102,9 @@ pub enum Page {
         stopped: bool,
         /// Why, in words; `None` when the CLI's line says nothing for a person.
         reason: Option<String>,
+        /// The volume is as it was. If not, the reason says what is known, and
+        /// what was made for it may be needed.
+        as_it_was: bool,
     },
 }
 
@@ -468,6 +475,7 @@ impl Sheet {
                     self.page = Page::Failed {
                         stopped: true,
                         reason: None,
+                        as_it_was: true,
                     };
                 } else {
                     return true;
@@ -495,6 +503,7 @@ impl Sheet {
             self.page = Page::Failed {
                 stopped: self.stopped,
                 reason: plain_reason(line),
+                as_it_was: as_it_was(line),
             };
             return;
         }
@@ -624,7 +633,11 @@ pub fn draw(
         Page::Code => code(ui, sheet, &ctx),
         Page::Working => working(ui, sheet, &ctx),
         Page::Done { save_failed } => done(ui, sheet, &ctx, save_failed),
-        Page::Failed { stopped, reason } => failed(ui, sheet, stopped, reason.as_deref()),
+        Page::Failed {
+            stopped,
+            reason,
+            as_it_was,
+        } => failed(ui, sheet, stopped, reason.as_deref(), as_it_was),
     }
 }
 
@@ -1245,30 +1258,46 @@ fn callout_height(ui: &mut Ui<'_>, words: &str, width: f32) -> f32 {
 
 // ---- E5 --------------------------------------------------------------------------------------
 
-fn failed(ui: &mut Ui<'_>, sheet: &mut Sheet, stopped: bool, reason: Option<&str>) -> Outcome {
+fn failed(
+    ui: &mut Ui<'_>,
+    sheet: &mut Sheet,
+    stopped: bool,
+    reason: Option<&str>,
+    as_it_was: bool,
+) -> Outcome {
     let t = *ui.theme();
     let w = body_width();
     let encrypting = sheet.kind == ConvertKind::Encrypt;
-    let title = match (stopped, encrypting) {
+    let title = match (stopped && as_it_was, encrypting) {
         (true, true) => "Encryption stopped".to_owned(),
         (true, false) => "Decryption stopped".to_owned(),
         (false, true) => format!("\u{201c}{}\u{201d} wasn't encrypted", sheet.name),
         (false, false) => format!("\u{201c}{}\u{201d} wasn't decrypted", sheet.name),
     };
-    let message = match reason.filter(|_| !stopped) {
-        Some(reason) => format!("{} The volume is as it was.", sentence(reason)),
-        None => "The volume is as it was.".to_owned(),
+    let message = match (as_it_was, reason) {
+        (true, Some(reason)) if !stopped => {
+            format!("{} The volume is as it was.", sentence(reason))
+        }
+        (true, _) => "The volume is as it was.".to_owned(),
+        (false, Some(reason)) => sentence(reason),
+        (false, None) => NOT_AS_IT_WAS.to_owned(),
     };
     let mut lines = Vec::new();
     if sheet.made
         && let Some(path) = sheet.sent.as_ref().and_then(|s| s.key.as_ref())
     {
+        let again = if as_it_was {
+            " Trying again uses it."
+        } else {
+            ""
+        };
         lines.push(format!(
-            "The key file stays at {}. Trying again uses it.",
+            "The key file stays at {}.{again}",
             tilde(path, &sheet.home)
         ));
     }
-    if sheet.code_shown {
+    // Otherwise the code may open what the message names.
+    if sheet.code_shown && as_it_was {
         lines.push(CODE_VOID.to_owned());
     }
     let para = |ui: &mut Ui<'_>, words: &str| {
@@ -1320,6 +1349,7 @@ mod tests {
     use lune_ui::input::{Key, NamedKey};
 
     use super::*;
+    use crate::model::Converting;
     use crate::platform::profile::{MACOS, WINDOWS};
     use crate::ui::fixtures::{MADE_UP_CODE, SealFixture, on_this_os};
     use crate::ui::unlock::tests::{Rig, node};
@@ -1509,6 +1539,54 @@ mod tests {
             sheet(&r).page(),
             Page::Failed { stopped: true, .. }
         ));
+    }
+
+    /// A last step that went half way: the message has to say which file is
+    /// which, and must not send the user away from the code that opens it.
+    #[test]
+    fn a_failure_that_left_something_else_is_not_called_as_it_was() {
+        for stopped in [false, true] {
+            let mut r = Rig::new(SealFixture::CodeCopiedTicked, &MACOS);
+            r.settle();
+            row_says(
+                &mut r,
+                RowState::Converting(Converting {
+                    kind: ConvertKind::Encrypt,
+                    step: ConvertStep::Working {
+                        done: 42,
+                        total: 100,
+                    },
+                    cancelling: false,
+                }),
+            );
+            r.settle();
+            if stopped {
+                r.click("Stop");
+            }
+            row_says(
+                &mut r,
+                RowState::ConvertFailed {
+                    kind: ConvertKind::Encrypt,
+                    line: "/v.chonk was not converted as planned: nothing is called /v.chonk any \
+                           more, and the converted volume is complete and is called \
+                           /v.chonk.converting: keep that file: disk gone"
+                        .into(),
+                    why: None,
+                },
+            );
+            let nodes = r.settle();
+            let said: Vec<&str> = nodes
+                .iter()
+                .flat_map(|n| [Some(n.name.as_str()), n.description.as_deref()])
+                .flatten()
+                .collect();
+            let said = said.join("\n");
+            assert!(said.contains("is called /v.chonk.converting"), "{said}");
+            assert!(said.contains("wasn't encrypted"), "{said}");
+            for wrong in ["as it was", "opens nothing", "stopped", "Trying again"] {
+                assert!(!said.contains(wrong), "{wrong}: {said}");
+            }
+        }
     }
 
     #[test]

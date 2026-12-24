@@ -158,11 +158,10 @@ pub(crate) fn quarantine_of(image: &Path, attribute: &str) -> Result<Option<Vec<
     }
 }
 
-/// Why the caller may not replace the file `meta` describes: it isn't its own,
-/// as every file it creates is. Follows the file's name in a message.
-#[allow(clippy::unnecessary_wraps)] // the Windows side can fail
-pub(crate) fn not_the_callers(_path: &Path, meta: &Metadata) -> io::Result<Option<String>> {
-    let own = meta.uid() == rustix::process::geteuid().as_raw();
+/// Why the caller may not replace the open `file`: it isn't its own, as every
+/// file it creates is. Follows the file's name in a message.
+pub(crate) fn not_the_callers(_path: &Path, file: &File) -> io::Result<Option<String>> {
+    let own = file.metadata()?.uid() == rustix::process::geteuid().as_raw();
     Ok((!own).then(|| super::ANOTHER_USERS.to_owned()))
 }
 
@@ -174,31 +173,40 @@ pub(crate) fn folder_writable(folder: &Path) -> io::Result<()> {
     )?)
 }
 
-/// Gives the new file `to`, open as `file`, the extended attributes, group,
-/// permission bits and access list of the image `from`, which `meta` describes;
-/// `file` has no access list yet ([`create_private`](super::create_private)).
-/// Returns what could not be carried over, in words, except for the attribute
-/// `must_keep`, without which a new file would pass for one that never had it,
-/// and the access list, without which it might be open to more people: those
-/// fail.
+/// Opens the file at `path` for reading: `path` itself if it is a link (which
+/// fails), and without waiting for the other end of a pipe.
+pub(crate) fn open_itself(path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    Ok(rustix::fs::open(path, flags, Mode::empty())?.into())
+}
+
+/// Gives the new file `to` the extended attributes, group, permission bits and
+/// access list of the open image `from`, which messages call `image`; `to` has
+/// no access list yet ([`create_private`](super::create_private)). Both are
+/// open files, since their names may lead elsewhere by now. Returns what could
+/// not be carried over, in words, except for the attribute `must_keep`, without
+/// which a new file would pass for one that never had it, and the access list,
+/// without which it might be open to more people: those fail.
 pub(crate) fn copy_attributes(
-    from: &Path,
-    meta: &Metadata,
-    to: &Path,
-    file: &File,
+    from: &File,
+    image: &Path,
+    to: &File,
     must_keep: &str,
 ) -> Result<Vec<String>> {
     let mut missed = Vec::new();
-    for name in xattr_names(from)
-        .with_context(|| format!("can't read the extended attributes of {}", from.display()))?
-    {
+    let names =
+        listed_names(|names| rustix::fs::flistxattr(from, rustix::buffer::spare_capacity(names)))
+            .with_context(|| format!("can't read the extended attributes of {}", image.display()))?;
+    for name in names {
         if SYSTEM_ATTRIBUTES.contains(&name.as_slice()) || name == must_keep.as_bytes() {
             continue;
         }
-        if let Err(e) = copy_xattr(from, file, &name) {
+        if let Err(e) = copy_xattr(from, to, &name) {
             if ACCESS_ATTRIBUTES.contains(&name.as_slice()) {
-                return Err(e)
-                    .with_context(|| format!("can't copy the access rules of {}", from.display()));
+                return Err(e).with_context(|| {
+                    format!("can't copy the access rules of {}", image.display())
+                });
             }
             missed.push(format!(
                 "the extended attribute {:?} could not be kept: {e}",
@@ -206,16 +214,12 @@ pub(crate) fn copy_attributes(
             ));
         }
     }
-    if let Some(mark) = quarantine_of(from, must_keep)? {
-        rustix::fs::fsetxattr(file, must_keep, &mark, XattrFlags::empty())
-            .with_context(|| format!("can't copy the quarantine of {}", from.display()))?;
-        if quarantine_of(to, must_keep)?.as_ref() != Some(&mark) {
-            bail!("can't copy the quarantine of {}", from.display());
-        }
-    }
+    copy_quarantine(from, to, must_keep)
+        .with_context(|| format!("can't copy the quarantine of {}", image.display()))?;
+    let meta = from.metadata()?;
     let mut mode = meta.mode() & 0o7777;
-    if file.metadata()?.gid() != meta.gid()
-        && let Err(e) = std::os::unix::fs::fchown(file, None, Some(meta.gid()))
+    if to.metadata()?.gid() != meta.gid()
+        && let Err(e) = std::os::unix::fs::fchown(to, None, Some(meta.gid()))
     {
         // The bits were meant for that group, not for the one the file has.
         mode &= !0o2070;
@@ -223,27 +227,46 @@ pub(crate) fn copy_attributes(
             "the image's group could not be kept ({e}), so its group has no access any more"
         ));
     }
-    file.set_permissions(fs::Permissions::from_mode(mode))
+    to.set_permissions(fs::Permissions::from_mode(mode))
         .context("can't set the permissions of the new file")?;
     // Last: a rule in it may forbid what was done above.
-    super::copy_access_rules(from, file)
-        .with_context(|| format!("can't copy the access rules of {}", from.display()))?;
+    super::copy_access_rules(from, to)
+        .with_context(|| format!("can't copy the access rules of {}", image.display()))?;
     Ok(missed)
 }
 
+/// Gives `to` the attribute `attribute` of `from`, if it has it, and reads it
+/// back.
+fn copy_quarantine(from: &File, to: &File, attribute: &str) -> io::Result<()> {
+    let of = |file: &File| match xattr_of(file, attribute.as_bytes(), MAX_QUARANTINE_LEN) {
+        // A file system without attributes.
+        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::NOTSUP.raw_os_error()) => Ok(None),
+        other => other,
+    };
+    let Some(mark) = of(from)? else {
+        return Ok(());
+    };
+    rustix::fs::fsetxattr(to, attribute, &mark, XattrFlags::empty())?;
+    if of(to)?.as_ref() != Some(&mark) {
+        return Err(io::Error::other("it isn't on the new file afterwards"));
+    }
+    Ok(())
+}
+
 /// Copies the extended attribute `name`, whatever its size.
-fn copy_xattr(from: &Path, to: &File, name: &[u8]) -> io::Result<()> {
+fn copy_xattr(from: &File, to: &File, name: &[u8]) -> io::Result<()> {
     let text = OsStr::from_bytes(name);
-    let len = rustix::fs::lgetxattr(from, text, &mut [0u8; 0])?;
+    let len = rustix::fs::fgetxattr(from, text, &mut [0u8; 0])?;
     // One that grew since fails, and one that is gone is nothing to copy.
-    if let Some(value) = xattr_value(from, name, len.max(1))? {
+    if let Some(value) = xattr_of(from, name, len.max(1))? {
         rustix::fs::fsetxattr(to, text, &value, XattrFlags::empty())?;
     }
     Ok(())
 }
 
 /// Puts the file `from` in the place of `to`, in one step: whatever happens,
-/// `to` names the one or the other. An error means that nothing changed.
+/// `to` names the one or the other. An error doesn't say which: a server can do
+/// it and lose the answer.
 pub(crate) fn replace(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
@@ -441,12 +464,19 @@ pub(crate) fn special_kind(meta: &Metadata) -> Option<(FileKind, u64)> {
 
 /// The names of `path`'s extended attributes, not following a symlink.
 pub(crate) fn xattr_names(path: &Path) -> io::Result<Vec<Vec<u8>>> {
+    listed_names(|names| rustix::fs::llistxattr(path, rustix::buffer::spare_capacity(names)))
+}
+
+/// The names `list` puts into the buffer it is given, one after the other.
+fn listed_names(
+    list: impl Fn(&mut Vec<u8>) -> rustix::io::Result<usize>,
+) -> io::Result<Vec<Vec<u8>>> {
     let mut cap = 4096;
     loop {
-        let mut list = Vec::with_capacity(cap);
-        match rustix::fs::llistxattr(path, rustix::buffer::spare_capacity(&mut list)) {
+        let mut names = Vec::with_capacity(cap);
+        match list(&mut names) {
             Ok(_) => {
-                return Ok(list
+                return Ok(names
                     .split(|&b| b == 0)
                     .filter(|n| !n.is_empty())
                     .map(<[u8]>::to_vec)
@@ -464,10 +494,24 @@ pub(crate) fn xattr_names(path: &Path) -> io::Result<Vec<Vec<u8>>> {
 /// symlink; `None` if it is gone. A value longer than `limit` fails with an
 /// error [`xattr_too_large`] recognises.
 pub(crate) fn xattr_value(path: &Path, name: &[u8], limit: usize) -> io::Result<Option<Vec<u8>>> {
-    let name = OsStr::from_bytes(name);
     let mut value = Vec::with_capacity(limit);
-    match rustix::fs::lgetxattr(path, name, rustix::buffer::spare_capacity(&mut value)) {
-        Ok(_) => Ok(Some(value)),
+    let buffer = rustix::buffer::spare_capacity(&mut value);
+    let read = rustix::fs::lgetxattr(path, OsStr::from_bytes(name), buffer);
+    if_there(read.map(|_| value))
+}
+
+/// As [`xattr_value`], of an open file.
+fn xattr_of(file: &File, name: &[u8], limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let mut value = Vec::with_capacity(limit);
+    let buffer = rustix::buffer::spare_capacity(&mut value);
+    let read = rustix::fs::fgetxattr(file, OsStr::from_bytes(name), buffer);
+    if_there(read.map(|_| value))
+}
+
+/// `None` for an attribute that isn't there.
+fn if_there(read: rustix::io::Result<Vec<u8>>) -> io::Result<Option<Vec<u8>>> {
+    match read {
+        Ok(value) => Ok(Some(value)),
         Err(e) if e == NO_ATTRIBUTE => Ok(None),
         Err(e) => Err(e.into()),
     }

@@ -205,7 +205,8 @@ pub enum Activity {
         /// Saving a key on this computer was asked for and didn't happen.
         save_failed: bool,
     },
-    /// The last conversion didn't work; the volume is as it was.
+    /// The last conversion didn't work. [`as_it_was`] tells from the line
+    /// whether the volume is as it was.
     ConvertFailed {
         /// Which way it went.
         kind: ConvertKind,
@@ -214,6 +215,18 @@ pub enum Activity {
         /// The CLI's exit code said the volume stayed locked, and how.
         why: Option<Lock>,
     },
+}
+
+/// The line of a [`RowState::ConvertFailed`] whose CLI ended without a word.
+pub const NO_WORD: &str = "stopped unexpectedly";
+
+/// Whether the CLI's last line lets the App say that the volume is as it was
+/// after a conversion that didn't work: not when the CLI found it otherwise,
+/// and not when it ended without a word.
+#[must_use]
+pub fn as_it_was(line: &str) -> bool {
+    use chonkfs_registry::convert::{MOVED, UNCLEAR};
+    !(line.contains(MOVED) || line.contains(UNCLEAR) || line == NO_WORD)
 }
 
 /// Why an eject left the volume mounted.

@@ -8,7 +8,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
@@ -20,8 +20,9 @@ use chonkfs_mount_dokany::DokanyBackend;
 use chonkfs_registry::entry::{self as registry, Entry};
 use chonkfs_vfs::{FileKind, MountBackend, ServingBackend, Timestamp, UnmountOutcome};
 use chonkfs_win32::{
-    DetachedChild, FileOwner, StopRequest, drive_letter_in_use, request_stop,
-    spawn_with_own_handles, supports_named_streams,
+    DetachedChild, FileOwner, StopRequest, create_stream, drive_letter_in_use,
+    file_supports_named_streams, open_stream, request_stop, spawn_with_own_handles,
+    supports_named_streams,
 };
 use winapi_util::{Handle, file::information};
 
@@ -319,17 +320,20 @@ fn unreadable_mark(
 /// would accept.
 const MAX_COPIED_MARK: u64 = 1024 * 1024;
 
-/// The `Zone.Identifier` stream of `path`, whatever it says; `None` if it has
-/// none or its volume can't hold one.
-fn mark_of(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    let file = match File::open(mark_stream(path)) {
-        Ok(file) => file,
+/// The stream that holds the Mark-of-the-Web.
+const MARK: &str = "Zone.Identifier";
+
+/// The `Zone.Identifier` stream of the open `file`, whatever it says; `None` if
+/// it has none or its volume can't hold one.
+fn mark_of(file: &File) -> io::Result<Option<Vec<u8>>> {
+    let stream = match open_stream(file, MARK) {
+        Ok(stream) => stream,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) if matches!(supports_named_streams(path), Ok(false)) => return Ok(None),
+        Err(_) if matches!(file_supports_named_streams(file), Ok(false)) => return Ok(None),
         Err(e) => return Err(e),
     };
     let mut bytes = Vec::new();
-    file.take(MAX_COPIED_MARK + 1).read_to_end(&mut bytes)?;
+    stream.take(MAX_COPIED_MARK + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_COPIED_MARK {
         return Err(io::Error::other("it is longer than 1 MiB"));
     }
@@ -338,7 +342,8 @@ fn mark_of(path: &Path) -> io::Result<Option<Vec<u8>>> {
 
 fn mark_stream(path: &Path) -> OsString {
     let mut stream = path.as_os_str().to_owned();
-    stream.push(":Zone.Identifier");
+    stream.push(":");
+    stream.push(MARK);
     stream
 }
 
@@ -348,10 +353,10 @@ pub(crate) fn create_private(path: &Path) -> io::Result<File> {
     chonkfs_win32::create_private(path)
 }
 
-/// Why the caller may not replace the file at `path`: it isn't its own, as
-/// every file it creates is. Follows the file's name in a message.
-pub(crate) fn not_the_callers(path: &Path, _meta: &Metadata) -> io::Result<Option<String>> {
-    Ok(match chonkfs_win32::owner_of(path)? {
+/// Why the caller may not replace `file`, open from `path`: it isn't its own,
+/// as every file it creates is. Follows the file's name in a message.
+pub(crate) fn not_the_callers(path: &Path, file: &File) -> io::Result<Option<String>> {
+    Ok(match chonkfs_win32::owner_of(file)? {
         FileOwner::Caller => None,
         FileOwner::Administrators => {
             let path = registry::normalize(path).unwrap_or_else(|_| path.to_owned());
@@ -385,27 +390,40 @@ pub(crate) fn folder_writable(folder: &Path) -> io::Result<()> {
         .map(drop)
 }
 
-/// Gives the new file `to`, open as `file`, the Mark-of-the-Web, the owner and
-/// the access rules of the image `from`, or fails: without the mark the file
-/// would pass for a local one, and with other rules it might be open to more
-/// people.
+/// `FILE_FLAG_OPEN_REPARSE_POINT`.
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Opens the file at `path` for reading: `path` itself if it is a link.
+pub(crate) fn open_itself(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+/// Gives the new file `to` the Mark-of-the-Web, the owner and the access rules
+/// of the open image `from`, which messages call `image`, or fails: without the
+/// mark the file would pass for a local one, and with other rules it might be
+/// open to more people. Both are open files, since their names may lead
+/// elsewhere by now.
 pub(crate) fn copy_attributes(
-    from: &Path,
-    _meta: &Metadata,
-    to: &Path,
-    file: &File,
+    from: &File,
+    image: &Path,
+    to: &File,
     _must_keep: &str,
 ) -> Result<Vec<String>> {
-    let failed = || format!("can't copy the Mark-of-the-Web of {}", from.display());
+    let failed = || format!("can't copy the Mark-of-the-Web of {}", image.display());
     if let Some(mark) = mark_of(from).with_context(failed)? {
-        std::fs::write(mark_stream(to), &mark).with_context(failed)?;
+        create_stream(to, MARK)
+            .and_then(|mut stream| stream.write_all(&mark))
+            .with_context(failed)?;
         if mark_of(to).with_context(failed)?.as_ref() != Some(&mark) {
             bail!(failed());
         }
     }
     // Last: they may forbid what was done above.
-    chonkfs_win32::copy_access(from, file)
-        .with_context(|| format!("can't copy the access rules of {}", from.display()))?;
+    chonkfs_win32::copy_access(from, to)
+        .with_context(|| format!("can't copy the access rules of {}", image.display()))?;
     Ok(Vec::new())
 }
 
@@ -414,14 +432,16 @@ pub(crate) fn full_sync(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
-/// Removes a file of chonkfs's own that an interrupted or failed conversion
-/// left.
-pub(crate) fn remove_unfinished(path: &Path) -> io::Result<()> {
-    std::fs::remove_file(path)
+/// Whoever may delete in the folder may delete the file here, whatever rules it
+/// took over.
+#[allow(clippy::unnecessary_wraps)] // the macOS side can fail
+pub(crate) fn allow_removal(_file: &File) -> io::Result<()> {
+    Ok(())
 }
 
 /// Puts the file `from` in the place of `to`, in one step: whatever happens,
-/// `to` names the one or the other. An error means that nothing changed.
+/// `to` names the one or the other. An error doesn't say which: a server can do
+/// it and lose the answer.
 pub(crate) fn replace(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::rename(from, to)
 }

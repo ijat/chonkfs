@@ -26,7 +26,8 @@
 //! encrypted volume is made.
 //!
 //! What a conversion needs to replace an image: its owner and access rules,
-//! and files that are this user's alone ([`replace`]), and being told of Ctrl-C ([`interrupt`]).
+//! and files that are this user's alone ([`replace`]), the streams of an open
+//! file ([`stream`]), and being told of Ctrl-C ([`interrupt`]).
 //!
 //! It also starts a background mount's serving child with exactly the handles
 //! it needs ([`spawn`]): it must not carry its starter's captured output
@@ -46,6 +47,7 @@ pub mod replace;
 pub mod shell;
 pub mod spawn;
 pub mod stop;
+pub mod stream;
 pub mod volume;
 
 pub use console::{EchoOff, echo_off};
@@ -55,4 +57,8 @@ pub use replace::{FileOwner, copy_access, create_private, owner_of};
 pub use shell::{allow_any_foreground, app_user_model_id, set_app_user_model_id, windows_dir};
 pub use spawn::{DetachedChild, spawn_with_own_handles};
 pub use stop::{StopEvent, StopRequest, request_stop};
-pub use volume::{VolumeSpace, keeps_permissions, space_of_file, supports_named_streams};
+pub use stream::{create_stream, open_stream};
+pub use volume::{
+    VolumeSpace, file_supports_named_streams, keeps_permissions, space_of_file,
+    supports_named_streams,
+};

@@ -8,6 +8,8 @@
 //! `.converting` file the next run removes), one after it the new volume. The
 //! image is locked from before the first refusal is decided until the rename
 //! is durable, so no mount can write to a volume that is about to be replaced.
+//! Everything read from it, its access rules too, is read from that open file:
+//! whoever may write to the folder can put another file under its name.
 //!
 //! Until the rename is decided a conversion can be cancelled ([`attempt`]):
 //! by Ctrl-C, or in machine mode by the line `stop` or the end of standard
@@ -35,12 +37,10 @@ use chonkfs_core::{CoreError, Progress, ProgressState, convert, create_target, e
 use chonkfs_crypt::{KeyFile, NewKeys, RecoveryCode, Unlock};
 use chonkfs_format::HeaderSlot;
 use chonkfs_meta::{Meta, WALK_CACHE_BYTES};
-use chonkfs_store::{
-    Backing, FileBacking, OpenOptions, PublicHeader, StoreError, read_header_copies,
-};
+use chonkfs_store::{FileBacking, OpenOptions, PublicHeader, StoreError, read_header_copies};
 
 use self::attempt::{Attempt, Canceller};
-use self::stage::{Stage, reached};
+use self::stage::{Stage, reached, renaming};
 use crate::mount::QUARANTINE;
 use crate::preflight::{self, Headers};
 use crate::saved::{Saved, saved_slots};
@@ -181,8 +181,8 @@ struct Source {
     /// Where the new file is made.
     temporary: PathBuf,
     copies: Copies,
-    host: fs::Metadata,
-    id: platform::FileId,
+    /// The open image: what its name leads to can change.
+    file: File,
     uuid: [u8; 16],
     /// Holds the exclusive lock, though it only reads.
     meta: Meta,
@@ -199,7 +199,7 @@ impl Source {
             .with_context(|| format!("can't open {}", image.display()))?;
         // Writable for the lock alone: exclusive, so a mounted image (or one
         // another command has open) is refused, and stays out until the end.
-        let backing = FileBacking::open(&path, true)
+        let (file, backing) = open_locked(&path)
             .with_context(|| format!("can't open {} for writing", image.display()))?;
         if read_header_copies(&backing)? != copies {
             bail!(
@@ -207,20 +207,19 @@ impl Source {
                 image.display()
             );
         }
-        let host = fs::metadata(&path)?;
-        let identity = platform::identity(&path, &host)?;
-        if !host.is_file() {
+        if !file.metadata()?.is_file() {
             bail!("{} is not a regular file", image.display());
         }
-        if identity.links > 1 {
+        let links = platform::identity_of(&file)?.links;
+        if links > 1 {
             bail!(
                 "{} has {} names (hard links), and only this one would be converted: the \
                  others would keep the volume as it is now; remove them first",
                 image.display(),
-                identity.links
+                links
             );
         }
-        if let Some(why) = platform::not_the_callers(&path, &host)
+        if let Some(why) = platform::not_the_callers(&path, &file)
             .with_context(|| format!("can't tell who owns {}", image.display()))?
         {
             bail!("{} {why}", image.display());
@@ -255,12 +254,19 @@ impl Source {
             path,
             temporary,
             copies,
-            host,
-            id: identity.id,
+            file,
             uuid,
             meta,
         })
     }
+}
+
+/// Opens the volume at `path` for reading and writing, and locks it. The lock
+/// goes with the last handle to the open file.
+fn open_locked(path: &Path) -> Result<(File, FileBacking), StoreError> {
+    let file = File::options().read(true).write(true).open(path)?;
+    let backing = FileBacking::from_file(file.try_clone()?, true)?;
+    Ok((file, backing))
 }
 
 /// `<path>.converting`.
@@ -285,21 +291,21 @@ fn enough_space(needed: u64, free: u64) -> Result<()> {
 /// Removes the unfinished new file of an interrupted conversion of the volume
 /// `uuid`. Anything else at `path` ends the command.
 fn remove_leftover(path: &Path, uuid: &[u8; 16]) -> Result<()> {
-    let shown = chonkfs_registry::entry::normalize(path).unwrap_or_else(|_| path.to_owned());
+    let shown = attempt::shown(path);
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e).with_context(|| format!("can't look at {}", shown.display())),
         Ok(meta) if !meta.is_file() => bail!("{} is in the way", shown.display()),
         Ok(_) => {}
     }
-    // The lock is held until the file is gone.
-    let ours = FileBacking::open(path, true)
-        .and_then(|backing| Ok((read_header_copies(&backing)?, backing)))
-        .and_then(|(copies, backing)| Ok((PublicHeader::from_copies(&copies)?, backing)))
-        .map(|(header, backing)| (header.header().image_uuid == *uuid).then_some(backing));
+    let ours = open_locked(path).and_then(|(file, backing)| {
+        let header = PublicHeader::from_copies(&read_header_copies(&backing)?)?;
+        Ok((header.header().image_uuid == *uuid).then_some(file))
+    });
     let why = match ours {
-        Ok(Some(_locked)) => {
-            platform::remove_unfinished(path)
+        // `file` holds the lock until the file is gone.
+        Ok(Some(file)) => {
+            attempt::remove(path, file)
                 .with_context(|| format!("can't remove the unfinished {}", shown.display()))?;
             crate::step!(
                 "removed {}, left by an interrupted conversion",
@@ -344,22 +350,18 @@ impl NewWays {
 
 /// Converts `source` and says what came of it.
 fn run(source: Source, wanted: Wanted, machine: bool) -> Result<u8> {
-    let attempt = Attempt::default();
-    let front = Front::start(machine, attempt.canceller(&source.image))?;
+    let attempt = Attempt::new(&source.image, &source.path, source.file.try_clone()?);
+    let front = Front::start(machine, attempt.canceller())?;
     let image = source.image.clone();
     let verb = wanted.verb();
-    let new = carry_out(source, wanted, &attempt, &front).map_err(|e| {
-        let left = attempt
-            .left()
-            .map_or_else(String::new, |left| format!("; {left}"));
-        e.context(format!("{} is unchanged{left}", image.display()))
-    })?;
+    let new =
+        carry_out(source, wanted, &attempt, &front).map_err(|e| e.context(attempt.outcome()))?;
     front.finished(&image, verb, new.as_ref())?;
     Ok(0)
 }
 
-/// The conversion itself. An error means that the image is as it was; once it
-/// is replaced nothing is an error any more.
+/// The conversion itself. After an error [`Attempt::outcome`] says what the
+/// image is; once it is replaced nothing is an error any more.
 fn carry_out(
     source: Source,
     wanted: Wanted,
@@ -424,6 +426,12 @@ fn make_keys(
         }
     };
     keys.add(Unlock::KeyFile(key), key::file_label(&path)?);
+    let and_code = if recovery_code {
+        " and the recovery code just shown"
+    } else {
+        ""
+    };
+    attempt.opens_with(format!("the key file {}{and_code}", path.display()));
     let code = recovery_code
         .then(|| key::add_recovery_code(&mut keys))
         .transpose()?;
@@ -543,13 +551,7 @@ fn check(
 /// Gives the new file what the image has besides its contents, and makes it
 /// durable.
 fn dress(source: &Source, file: &File) -> Result<()> {
-    let missed = platform::copy_attributes(
-        &source.path,
-        &source.host,
-        &source.temporary,
-        file,
-        QUARANTINE,
-    )?;
+    let missed = platform::copy_attributes(&source.file, &source.image, file, QUARANTINE)?;
     for what in missed {
         ui::ui().warning(format_args!("{what}"));
     }
@@ -563,35 +565,27 @@ fn replace(source: Source, attempt: &Attempt) -> Result<()> {
     let Source {
         image,
         path,
-        temporary,
         copies,
-        id,
+        file,
         meta,
         ..
     } = source;
+    // Only the attempt and the lock keep the image open, and the swap can let
+    // go of both.
+    drop(file);
     let held = Arc::into_inner(meta.close()?)
         .context("the image is still in use after the copy")?
         .into_backing();
-    let unchanged = || -> Result<()> {
-        let now = platform::identity(&path, &fs::symlink_metadata(&path)?)?;
-        if now.id != id || now.links != 1 || read_header_copies(&held)? != copies {
-            bail!("it was changed or replaced meanwhile by something else");
-        }
-        Ok(())
-    };
-    unchanged()?;
+    attempt.verify_image(read_header_copies(&held)? != copies)?;
     attempt.verify()?;
     attempt.decide();
     reached(Stage::Swapping)?;
-    let mut held = Some(held);
-    attempt
-        .swap(|| {
-            replace_held(
-                &mut held,
-                || platform::replace(&temporary, &path),
-                platform::replaces_only_closed,
-            )
-        })
+    let held = attempt
+        .swap(
+            held,
+            |from, to| renaming(|| platform::replace(from, to)),
+            platform::replaces_only_closed,
+        )
         .context("can't put the new volume in its place")?;
     if let Err(e) = reached(Stage::Swapped).and_then(|()| Ok(platform::sync_replaced(&path)?)) {
         ui::ui().warning(format_args!(
@@ -602,23 +596,6 @@ fn replace(source: Source, attempt: &Attempt) -> Result<()> {
     }
     drop(held);
     Ok(())
-}
-
-/// Runs `rename`, which replaces the file `held` holds open and locked. Where
-/// the file system can only replace a closed file, `held` is closed right
-/// before a second try.
-fn replace_held(
-    held: &mut Option<Box<dyn Backing>>,
-    rename: impl Fn() -> io::Result<()>,
-    only_closed: impl Fn(&io::Error) -> bool,
-) -> io::Result<()> {
-    match rename() {
-        Err(e) if only_closed(&e) => {
-            drop(held.take());
-            rename()
-        }
-        other => other,
-    }
 }
 
 /// The two long parts of a conversion.
@@ -846,61 +823,5 @@ mod tests {
         let said = enough_space(10 << 20, 3 << 20).unwrap_err().to_string();
         assert!(said.contains("at most 10.00 MiB"), "{said}");
         assert!(said.contains("3.00 MiB are free"), "{said}");
-    }
-
-    /// The image is replaced while this process holds it open and locked, so
-    /// nothing else can take it in between.
-    #[test]
-    fn a_locked_open_file_is_replaced_without_closing_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let (new, image) = (dir.path().join("new"), dir.path().join("image"));
-        fs::write(&new, "new").unwrap();
-        let mut held: Option<Box<dyn Backing>> =
-            Some(Box::new(FileBacking::create(&image).unwrap()));
-        replace_held(
-            &mut held,
-            || platform::replace(&new, &image),
-            platform::replaces_only_closed,
-        )
-        .unwrap();
-        assert!(held.is_some(), "it had to be closed first");
-        assert_eq!(fs::read(&image).unwrap(), b"new");
-        assert!(!new.exists());
-        platform::sync_replaced(&image).unwrap();
-    }
-
-    #[test]
-    fn an_open_file_is_closed_only_where_that_is_needed() {
-        let dir = tempfile::tempdir().unwrap();
-        let backing = || -> Option<Box<dyn Backing>> {
-            let path = dir.path().join("held");
-            let _ = fs::remove_file(&path);
-            Some(Box::new(FileBacking::create(&path).unwrap()))
-        };
-        let busy = |e: &io::Error| e.kind() == io::ErrorKind::PermissionDenied;
-
-        let mut held = backing();
-        replace_held(&mut held, || Ok(()), busy).unwrap();
-        assert!(held.is_some());
-
-        // Refused while open: closed, and tried once more.
-        let mut held = backing();
-        let tries = std::cell::Cell::new(0);
-        let rename = || {
-            tries.set(tries.get() + 1);
-            match tries.get() {
-                1 => Err(io::ErrorKind::PermissionDenied.into()),
-                _ => Ok(()),
-            }
-        };
-        replace_held(&mut held, rename, busy).unwrap();
-        assert!(held.is_none());
-        assert_eq!(tries.get(), 2);
-
-        // Any other failure is one, with the lock kept.
-        let mut held = backing();
-        let rename = || Err(io::ErrorKind::StorageFull.into());
-        assert!(replace_held(&mut held, rename, busy).is_err());
-        assert!(held.is_some());
     }
 }

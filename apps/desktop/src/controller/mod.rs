@@ -1748,10 +1748,13 @@ impl State {
         let worked = conversion.done || matches!(exit, Exit::Code { code: 0, .. });
         tracing::info!(image = %image.display(), ?kind, worked, "conversion ended");
         if !worked {
-            if conversion.cancelled {
+            let line = jobs::cli_line(exit);
+            // A cancel that came too late for a last step that then failed is
+            // a failure the user has to read about.
+            if conversion.cancelled && line.as_deref().is_none_or(crate::model::as_it_was) {
                 self.activity.remove(image);
             } else {
-                let line = jobs::cli_line(exit).unwrap_or_else(|| "stopped unexpectedly".into());
+                let line = line.unwrap_or_else(|| crate::model::NO_WORD.into());
                 let why = match exit {
                     Exit::Code { code, .. } => jobs::lock_of(*code),
                     _ => None,
@@ -2066,6 +2069,9 @@ encrypt|decrypt)
   slow)
     while IFS= read -r line; do echo "$line" >> "$d/cancelled"; done
     echo eof >> "$d/cancelled"; exit 2 ;;
+  half-way)
+    while IFS= read -r line; do :; done
+    echo "chonkfs: $name was not converted as planned: look" >&2; exit 2 ;;
   held) while [ -e "$d/flags/$name" ]; do sleep 0.05; done ;;
   esac
   say done
@@ -3643,6 +3649,24 @@ exit 1
         assert!(h.ctl().shutdown());
         h.wait_calls("the cancel", |_| h.lines("cancelled") == ["stop", "eof"]);
         assert!(h.record("enc-quit").is_some_and(|r| !r.encrypted));
+    }
+
+    /// The CLI takes no cancel once it has begun its last step; if that goes
+    /// wrong, the user has to read what it left.
+    #[test]
+    fn a_cancel_does_not_hide_a_last_step_that_went_half_way() {
+        let h = Harness::new(test_limits());
+        h.convert_mode("enc-half", "half-way");
+        encrypt(&h, "enc-half", false);
+        confirm(&h, "enc-half");
+        h.wait("half way", |s| working_at_half(s, "enc-half"));
+        h.ctl().send(Command::CancelConvert {
+            image: image_path(h.dir.path(), "enc-half"),
+        });
+        h.wait("failed", |s| {
+            matches!(row(s, "enc-half"), Some(RowState::ConvertFailed { line, .. })
+                if line == "enc-half was not converted as planned: look")
+        });
     }
 
     #[test]

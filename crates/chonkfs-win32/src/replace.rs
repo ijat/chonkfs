@@ -6,7 +6,8 @@
 //! the image was given; on a decrypted volume that would open its contents to
 //! more people than could read the image. So that file, and a new key file, are
 //! made for this user alone ([`create_private`]). `std` knows neither owners
-//! nor access lists. The rename itself is `std::fs::rename`, which replaces a file
+//! nor access lists. Rules are read from an open file, not from a path, which
+//! somebody else may have given to another file by then. The rename itself is `std::fs::rename`, which replaces a file
 //! that is still open.
 
 use std::ffi::c_void;
@@ -22,7 +23,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, DACL_SECURITY_INFORMATION,
-    EqualSid, GetFileSecurityW, GetLengthSid, GetSecurityDescriptorControl,
+    EqualSid, GetKernelObjectSecurity, GetLengthSid, GetSecurityDescriptorControl,
     GetSecurityDescriptorOwner, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
     IsWellKnownSid, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     PSID, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
@@ -37,7 +38,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use crate::volume::keeps_permissions;
+use crate::volume::file_keeps_permissions;
 
 /// A buffer aligned for any structure the calls here fill in.
 struct Buffer(Vec<u64>);
@@ -83,12 +84,12 @@ fn sized(mut fill: impl FnMut(*mut c_void, u32, &mut u32) -> i32) -> io::Result<
     Ok(buffer)
 }
 
-/// The parts `what` of the security descriptor of `path`.
-fn descriptor(path: &[u16], what: OBJECT_SECURITY_INFORMATION) -> io::Result<Buffer> {
-    // SAFETY: `path` is NUL-terminated (`wide`); `sized` passes a buffer of the
+/// The parts `what` of the security descriptor of `file`.
+fn descriptor(file: &File, what: OBJECT_SECURITY_INFORMATION) -> io::Result<Buffer> {
+    // SAFETY: `file` is open across the calls; `sized` passes a buffer of the
     // size it says, or none with size 0.
     sized(|buffer, size, needed| unsafe {
-        GetFileSecurityW(path.as_ptr(), what, buffer, size, needed)
+        GetKernelObjectSecurity(file.as_raw_handle(), what, buffer, size, needed)
     })
 }
 
@@ -135,16 +136,16 @@ pub enum FileOwner {
     Other,
 }
 
-/// Whose the file at `path` is. A volume without access lists (FAT, exFAT)
-/// knows no owners: everything on it is everybody's.
+/// Whose the open `file` is. A volume without access lists (FAT, exFAT) knows
+/// no owners: everything on it is everybody's.
 ///
 /// # Errors
 /// The OS error when the owner can't be read; the answer is then unknown.
-pub fn owner_of(path: &Path) -> io::Result<FileOwner> {
-    if !keeps_permissions(path)? {
+pub fn owner_of(file: &File) -> io::Result<FileOwner> {
+    if !file_keeps_permissions(file)? {
         return Ok(FileOwner::Caller);
     }
-    let mut descriptor = descriptor(&wide(path)?, OWNER_SECURITY_INFORMATION)?;
+    let mut descriptor = descriptor(file, OWNER_SECURITY_INFORMATION)?;
     let mut owner: PSID = std::ptr::null_mut();
     let mut defaulted = 0;
     // SAFETY: `descriptor` holds the descriptor the call above filled in and
@@ -260,19 +261,19 @@ pub fn create_private(path: &Path) -> io::Result<File> {
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
-/// Gives the file open as `to` the owner and the access list of the file
+/// Gives the file open as `to` the owner and the access list of the one open as
 /// `from`, as they are: inherited entries too, which `to`'s folder might not
 /// give, and none of its own. Does nothing on a volume without access lists.
 ///
 /// # Errors
 /// The OS error when either can't be read or written; `to` then has the rules
 /// it had.
-pub fn copy_access(from: &Path, to: &File) -> io::Result<()> {
-    if !keeps_permissions(from)? {
+pub fn copy_access(from: &File, to: &File) -> io::Result<()> {
+    if !file_keeps_permissions(from)? {
         return Ok(());
     }
     let what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
-    let mut descriptor = descriptor(&wide(from)?, what)?;
+    let mut descriptor = descriptor(from, what)?;
     // "Follows its folder" is kept only when it is asked for.
     const FOLLOWS: u16 = SE_DACL_AUTO_INHERITED;
     const KEEP: u16 = SE_DACL_AUTO_INHERIT_REQ;
@@ -328,6 +329,10 @@ mod tests {
         (dir, a, b)
     }
 
+    fn open(path: &Path) -> File {
+        File::open(path).unwrap()
+    }
+
     /// What `icacls` lists for `path`, without the path.
     fn rules(path: &Path) -> String {
         let o = Command::new("icacls").arg(path).output().unwrap();
@@ -338,11 +343,11 @@ mod tests {
     #[test]
     fn a_new_file_is_the_callers_and_a_system_file_is_not() {
         let (dir, a, _) = files("owner");
-        assert_eq!(owner_of(&a).unwrap(), FileOwner::Caller);
+        assert_eq!(owner_of(&open(&a)).unwrap(), FileOwner::Caller);
         let windows = std::env::var("SystemRoot").unwrap();
         // TrustedInstaller's.
         let theirs = Path::new(&windows).join("explorer.exe");
-        assert_eq!(owner_of(&theirs).unwrap(), FileOwner::Other);
+        assert_eq!(owner_of(&open(&theirs)).unwrap(), FileOwner::Other);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -396,16 +401,16 @@ mod tests {
         let mut back = String::new();
         file.read_to_string(&mut back).unwrap();
         assert_eq!(back, "secret");
-        assert_eq!(owner_of(&path).unwrap(), FileOwner::Caller);
+        assert_eq!(owner_of(&file).unwrap(), FileOwner::Caller);
 
         let again = create_private(&path).unwrap_err();
         assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
 
         // The rules of a file with inherited entries, protected no more.
-        copy_access(&ordinary, &file).unwrap();
+        copy_access(&open(&ordinary), &file).unwrap();
         assert_eq!(sddl(&path), sddl(&ordinary));
         // And of one that has none from its folder.
-        copy_access(&a, &file).unwrap();
+        copy_access(&open(&a), &file).unwrap();
         assert_eq!(sddl(&path), sddl(&a));
         fs::remove_dir_all(dir).unwrap();
     }
@@ -437,7 +442,7 @@ mod tests {
             .unwrap();
         assert!(narrowed.status.success(), "{narrowed:?}");
         assert_ne!(rules(&a), rules(&b));
-        copy_access(&a, &File::open(&b).unwrap()).unwrap();
+        copy_access(&open(&a), &open(&b)).unwrap();
         assert_eq!(rules(&a), rules(&b));
         assert_eq!(sddl(&a), sddl(&b));
         assert_eq!(fs::read(&b).unwrap(), b"b");

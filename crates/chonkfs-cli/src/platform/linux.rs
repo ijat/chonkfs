@@ -54,14 +54,14 @@ pub(crate) fn create_private(path: &Path) -> io::Result<File> {
 
 /// Linux keeps an access list as an extended attribute
 /// ([`ACCESS_ATTRIBUTES`]), which is copied with the others.
-pub(crate) fn copy_access_rules(_from: &Path, _to: &File) -> io::Result<()> {
+pub(crate) fn copy_access_rules(_from: &File, _to: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// Removes a file of chonkfs's own that an interrupted or failed conversion
-/// left.
-pub(crate) fn remove_unfinished(path: &Path) -> io::Result<()> {
-    std::fs::remove_file(path)
+/// Nothing a file carries itself forbids its removal here: the folder decides.
+#[allow(clippy::unnecessary_wraps)] // the macOS side can fail
+pub(crate) fn allow_removal(_file: &File) -> io::Result<()> {
+    Ok(())
 }
 
 /// Every backend, in the order `--help` lists them.

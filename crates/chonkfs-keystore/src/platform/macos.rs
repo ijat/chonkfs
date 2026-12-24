@@ -171,11 +171,6 @@ unsafe extern "C" {
     fn acl_free(object: *mut libc::c_void) -> libc::c_int;
     fn acl_get_fd_np(fd: libc::c_int, kind: libc::c_uint) -> *mut libc::c_void;
     fn acl_set_fd_np(fd: libc::c_int, acl: *mut libc::c_void, kind: libc::c_uint) -> libc::c_int;
-    fn acl_set_file(
-        path: *const libc::c_char,
-        kind: libc::c_uint,
-        acl: *mut libc::c_void,
-    ) -> libc::c_int;
     fn acl_get_flagset_np(object: *mut libc::c_void, flags: *mut *mut libc::c_void) -> libc::c_int;
     fn acl_add_flag_np(flags: *mut libc::c_void, flag: libc::c_uint) -> libc::c_int;
     fn filesec_init() -> *mut libc::c_void;
@@ -338,15 +333,12 @@ pub fn copy_access_rules(from: &File, to: &File) -> io::Result<()> {
     }
 }
 
-/// Removes every entry of the access control list of the file at `path`, so
-/// that an entry that denies deletion can't keep a leftover file of chonkfs's
-/// own in place.
+/// Removes every entry of the access control list of the open `file`, so that
+/// an entry that denies deletion can't keep a leftover file of chonkfs's own in
+/// place.
 ///
 /// # Errors
 /// What the system reports.
-pub fn clear_access_rules(path: &Path) -> io::Result<()> {
-    let path = CString::new(path.as_os_str().as_bytes())?;
-    let none = AccessList::empty()?;
-    // SAFETY: a NUL-terminated path and a list, both valid for the call.
-    done(unsafe { acl_set_file(path.as_ptr(), ACL_TYPE_EXTENDED, none.0) })
+pub fn clear_access_rules(file: &File) -> io::Result<()> {
+    AccessList::empty()?.give_to(file)
 }
