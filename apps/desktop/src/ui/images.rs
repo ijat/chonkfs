@@ -28,7 +28,7 @@ use super::menubar::{name_with_mark, style, text};
 use super::sheet::Progress;
 use super::window::{Action, State};
 use super::words::{self, Line};
-use crate::model::{Lock, RowState, Snapshot};
+use crate::model::{ConvertKind, Lock, RowState, Snapshot};
 use crate::mountpoint::{self, LettersInUse, TargetKind};
 use crate::platform::profile::OsProfile;
 
@@ -256,10 +256,15 @@ fn notice(setup: &crate::model::Setup, profile: &OsProfile) -> Option<String> {
 }
 
 /// Whether a row's volume is encrypted: the App's record says so, unless the
-/// file was just found not to be.
+/// file was just found not to be, or is being converted (it is what it was
+/// until the conversion replaces it).
 #[must_use]
 pub fn is_encrypted(state: &RowState, encrypted: bool) -> bool {
-    encrypted && !matches!(state, RowState::Locked(l) if l.why == Lock::Downgraded)
+    match state {
+        RowState::Locked(locked) => encrypted && locked.why != Lock::Downgraded,
+        RowState::Converting(converting) => converting.kind == ConvertKind::Decrypt,
+        _ => encrypted,
+    }
 }
 
 /// The buttons and menu a row in `state` has (D49: an image that didn't
@@ -994,7 +999,7 @@ mod tests {
     use crate::platform::profile::{MACOS, WINDOWS};
     use chonkfs_registry::status::Squeeze;
 
-    use crate::model::{ConvertKind, ConvertStep, Converting, EjectNote, Locked, Setup};
+    use crate::model::{ConvertStep, Converting, EjectNote, Locked, Setup};
     use crate::ui::fixtures::WindowFixture;
     use crate::ui::theme::THEME;
 
@@ -1510,6 +1515,20 @@ mod tests {
     }
 
     #[test]
+    fn a_converting_row_is_marked_as_what_the_file_still_is() {
+        for (kind, marked) in [(ConvertKind::Encrypt, false), (ConvertKind::Decrypt, true)] {
+            let state = RowState::Converting(Converting {
+                kind,
+                step: ConvertStep::Preparing,
+                cancelling: false,
+            });
+            for record in [false, true] {
+                assert_eq!(is_encrypted(&state, record), marked, "{kind:?} {record}");
+            }
+        }
+    }
+
+    #[test]
     fn an_encrypted_row_is_marked_and_says_so() {
         let view = view_of(WindowFixture::Encrypted);
         let marked: Vec<(&str, bool)> = view
@@ -1518,6 +1537,8 @@ mod tests {
             .map(|i| (i.name.as_str(), i.encrypted))
             .collect();
         assert!(marked.contains(&("Work files", true)));
+        // Being encrypted: not encrypted yet.
+        assert!(marked.contains(&("Datasets", false)));
         // Found not to be encrypted any more: no mark.
         assert!(marked.contains(&("Old laptop backup", false)));
         let mut h = lune_ui::testing::UiHarness::new((900.0, 700.0));

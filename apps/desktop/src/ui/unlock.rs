@@ -54,7 +54,7 @@ const CODE_HINT: &str = "Capitals, spaces and dashes don't matter.";
 const WRONG_KEY_FILE: &str = "This key file doesn't open this volume.";
 const WRONG_CODE: &str = "This code doesn't open this volume. Check each character.";
 const UNREADABLE_KEY_FILE: &str = "chonkfs can't read this key file. Is its disk connected?";
-const CANCELLED: &str = "You weren't asked in time, or cancelled. Nothing was unlocked.";
+const CANCELLED: &str = "The request was cancelled or timed out. Nothing was unlocked.";
 const KEEP_TITLE: &str = "Remember where the key file is";
 pub(super) const KEEP_NOTE: &str =
     "chonkfs keeps its location, not the key. Mount at start needs this or a saved key.";
@@ -65,7 +65,7 @@ pub(super) fn save_words(words: &Words) -> (String, String) {
     (
         format!("Save a key on {}", words.computer),
         format!(
-            "An extra way in; keep the key file or recovery code too. Asks for {} each time.",
+            "Keep the key file or recovery code too. Asks for {} each time.",
             words.asks_with
         ),
     )
@@ -148,22 +148,25 @@ pub(super) fn tick_height(ui: &mut Ui<'_>, text: Option<&str>, width: f32) -> f3
 }
 
 /// A tick box with its label and, under the label, its note, which is also its
-/// accessible description. Returns whether it was flipped.
+/// accessible description. A box that isn't `enabled` is dimmed with its
+/// label; the note, which then says why, stays readable. Returns whether it
+/// was flipped.
 pub(super) fn tick(
     ui: &mut Ui<'_>,
     key: &str,
     at: Rect,
     on: &mut bool,
-    label: &str,
+    (label, enabled): (&str, bool),
     text: Option<(&str, Ink)>,
 ) -> bool {
     let id = ui.id((key, "group"));
     let mut group = Node::new(id, Role::Group, label, at);
     group.description = text.map(|(text, _)| text.to_owned());
     ui.node_container(group, |ui| {
-        let changed = ui
-            .checkbox(key, Rect::new(at.x, at.y, at.w, TICK_LINE), on, label)
-            .changed;
+        let changed = ui.with_enabled(enabled, |ui| {
+            ui.checkbox(key, Rect::new(at.x, at.y, at.w, TICK_LINE), on, label)
+                .changed
+        });
         if let Some((text, ink)) = text {
             note(
                 ui,
@@ -642,13 +645,24 @@ impl Sheet {
         match self.why {
             Lock::Downgraded => "It was encrypted when chonkfs last saw it. If you didn't decrypt it yourself, someone may have replaced the file. Mount it only if you expected this.".to_owned(),
             Lock::SavedKey => format!(
-                "The key saved on {} can't be used now. Use the key file or the recovery code.",
-                words.computer
+                "The key saved on {} can't be used now. {}",
+                words.computer,
+                self.other_ways()
             ),
             _ => format!(
                 "{} is encrypted. Choose what opens it.",
                 self.path_words
             ),
+        }
+    }
+
+    /// What to use instead of a saved key: only the ways this volume has.
+    fn other_ways(&self) -> &'static str {
+        let has = |way| self.picker.offered().contains(&way);
+        match (has(Choice::KeyFile), has(Choice::Code)) {
+            (true, false) => "Use the key file.",
+            (false, true) => "Use the recovery code.",
+            _ => "Use the key file or the recovery code.",
         }
     }
 
@@ -766,7 +780,7 @@ fn ticks(ui: &mut Ui<'_>, sheet: &mut Sheet, at: Rect, words: &Words) {
             "keep",
             r,
             &mut sheet.keep_key_file,
-            KEEP,
+            (KEEP, true),
             Some((KEEP_NOTE, Ink::Hint)),
         );
         y += h + TICK_GAP;
@@ -780,7 +794,7 @@ fn ticks(ui: &mut Ui<'_>, sheet: &mut Sheet, at: Rect, words: &Words) {
             "save",
             r,
             &mut sheet.save_key,
-            &label,
+            (&label, true),
             Some((&text, Ink::Hint)),
         );
     }
@@ -907,7 +921,7 @@ pub(super) mod tests {
 
     use super::*;
     use crate::platform::profile::{MACOS, OsProfile, WINDOWS};
-    use crate::ui::fixtures::{MADE_UP_CODE, SealFixture};
+    use crate::ui::fixtures::{MADE_UP_CODE, SealFixture, on_this_os};
     use crate::ui::theme::THEME;
     use crate::ui::window::{self, Modal};
 
@@ -1040,7 +1054,7 @@ pub(super) mod tests {
                     ] {
                         assert!(!text.contains(word), "{fixture:?}: {word} in {text:?}");
                     }
-                    let other: &[&str] = if profile.folder_panel {
+                    let other: &[&str] = if *profile == MACOS {
                         &["this PC", "Windows Hello", "File Explorer"]
                     } else {
                         &["this Mac", "Touch ID", "Finder"]
@@ -1087,7 +1101,7 @@ pub(super) mod tests {
         else {
             panic!("{actions:?}");
         };
-        assert_eq!(path, Path::new("/Users/me/Keys/Photos 2024.chonk-key"));
+        assert_eq!(*path, on_this_os("/Users/me/Keys/Photos 2024.chonk-key"));
         assert!(r.unlock().is_submitted());
         assert!(r.key(NamedKey::Enter).is_empty(), "sent once");
     }
@@ -1122,6 +1136,33 @@ pub(super) mod tests {
             ),
             "{actions:?}"
         );
+    }
+
+    #[test]
+    fn a_saved_key_that_cannot_be_used_names_only_the_ways_the_volume_has() {
+        for (ways, want) in [
+            (
+                vec![WayKind::KeyFile, WayKind::RecoveryCode],
+                "Use the key file or the recovery code.",
+            ),
+            (vec![WayKind::KeyFile], "Use the key file."),
+            (vec![WayKind::RecoveryCode], "Use the recovery code."),
+        ] {
+            let r = Rig::new(SealFixture::UnlockSavedFailed, &MACOS);
+            let item = r.view.images.items[0].clone();
+            let RowState::Locked(mut locked) = item.row.clone() else {
+                panic!("not locked");
+            };
+            locked.info = Some(UnlockInfo {
+                encrypted: true,
+                ways,
+                saved_key: true,
+                cannot_save: None,
+            });
+            let sheet = Sheet::new(&item, &locked, &r.view.images.home, None, false);
+            let message = sheet.message(&MACOS.words);
+            assert!(message.ends_with(want), "{message}");
+        }
     }
 
     #[test]

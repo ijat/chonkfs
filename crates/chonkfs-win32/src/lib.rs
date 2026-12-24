@@ -22,6 +22,9 @@
 //! What a saved key needs: Credential Manager ([`credential`]) and Windows
 //! Hello as the question asked before it is used ([`consent`]).
 //!
+//! The App's folder dialog ([`folder_dialog`]), where the new key file of an
+//! encrypted volume is made.
+//!
 //! What a conversion needs to replace an image: its owner and access rules
 //! ([`replace`]), and being told of Ctrl-C ([`interrupt`]).
 //!
@@ -37,6 +40,7 @@ pub mod consent;
 pub mod console;
 pub mod credential;
 pub mod drives;
+pub mod folder_dialog;
 pub mod interrupt;
 pub mod replace;
 pub mod shell;

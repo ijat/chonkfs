@@ -691,7 +691,7 @@ fn states() -> Vec<Row> {
 fn encrypted_rows() -> Vec<Row> {
     let long = "Family archive \u{2013} scanned letters and photographs 1962\u{2013}1998";
     let idle_state = RowState::NotMounted { last_figures: None };
-    let rows = [
+    let mut rows = [
         window_row(
             "Work files",
             locked_state(Lock::NeedsKey, None, false, None),
@@ -731,7 +731,12 @@ fn encrypted_rows() -> Vec<Row> {
             false,
         ),
     ];
-    rows.into_iter().map(encrypted_row).collect()
+    // The last is being encrypted: not encrypted yet.
+    let converting = rows.len() - 1;
+    for row in rows.iter_mut().take(converting) {
+        row.encrypted = true;
+    }
+    rows.into()
 }
 
 // ---- the unlock and conversion sheets ------------------------------------------------------------
@@ -739,6 +744,13 @@ fn encrypted_rows() -> Vec<Row> {
 /// A made-up recovery code for pictures and tests: it has the shape of one and
 /// is not one.
 pub const MADE_UP_CODE: &str = "7K3M-9QXT-B2VD-HW5N-0RJ8-C4YE-P6GS-TZ1A";
+
+/// `path`, absolute where the sheets' fields want it: the fixtures' paths are
+/// written as the Mac has them, and Windows puts them on the current drive.
+#[must_use]
+pub fn on_this_os(path: &str) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path))
+}
 
 /// Where the pictures' volume and its key file are.
 const IMAGE: &str = "/Users/me/Photos 2024.chonk";
@@ -885,7 +897,7 @@ impl SealFixture {
         let mut rows = vec![row];
         rows.extend(three().into_iter().skip(1));
         let snapshot = snapshot(rows, Vec::new());
-        let view = window::view(&snapshot, Path::new(HOME), profile);
+        let view = window::view(&snapshot, &on_this_os(HOME), profile);
         let mut state = window::State::default();
         state.modal = Some(modal);
         (view, state)
@@ -893,16 +905,16 @@ impl SealFixture {
 
     fn row(encrypted: bool, saved_key: bool, state: RowState) -> Row {
         let mut row = window_row("Photos 2024", state, None, false);
-        row.image = PathBuf::from(IMAGE);
+        row.image = on_this_os(IMAGE);
         row.encrypted = encrypted;
-        row.key_file = encrypted.then(|| PathBuf::from(KEY_FILE));
+        row.key_file = encrypted.then(|| on_this_os(KEY_FILE));
         row.saved_key = saved_key;
         row
     }
 
     fn item(row: &Row, profile: &'static OsProfile) -> images::Item {
         let snapshot = snapshot(vec![row.clone()], Vec::new());
-        images::view(&snapshot, Path::new(HOME), profile)
+        images::view(&snapshot, &on_this_os(HOME), profile)
             .items
             .remove(0)
     }
@@ -947,7 +959,7 @@ impl SealFixture {
         let RowState::Locked(locked) = &item.row else {
             unreachable!("the row was built locked");
         };
-        let mut sheet = unlock::Sheet::new(&item, locked, Path::new(HOME), None, false);
+        let mut sheet = unlock::Sheet::new(&item, locked, &on_this_os(HOME), None, false);
         match self {
             SealFixture::UnlockCode | SealFixture::UnlockWrongCode => {
                 sheet.picker.choose(Choice::Code);
@@ -982,19 +994,11 @@ impl SealFixture {
         let saved = self == SealFixture::DecryptThreeWays;
         let idle = Self::row(decrypt, saved, RowState::NotMounted { last_figures: None });
         let item = Self::item(&idle, profile);
-        let mut sheet = convert::Sheet::new(&item, kind, Path::new(HOME));
-        // Where there is no folder panel the field holds a typed folder.
-        let folder = |dir: &str| {
-            if profile.folder_panel {
-                format!("{dir}/Photos 2024.chonk-key")
-            } else {
-                dir.to_owned()
-            }
-        };
+        let mut sheet = convert::Sheet::new(&item, kind, &on_this_os(HOME));
         match self {
             SealFixture::EncryptEmpty | SealFixture::DecryptThreeWays => {}
-            SealFixture::EncryptBeside => sheet.key_path = folder("~"),
-            _ => sheet.key_path = folder("~/Keys"),
+            SealFixture::EncryptBeside => sheet.key_path = "~/Photos 2024.chonk-key".to_owned(),
+            _ => sheet.key_path = "~/Keys/Photos 2024.chonk-key".to_owned(),
         }
         if self == SealFixture::EncryptNoCode || self == SealFixture::EncryptedNoCode {
             sheet.recovery_code = false;
@@ -1033,10 +1037,20 @@ impl SealFixture {
                 ),
                 None,
             )),
-            SealFixture::EncryptCannotSave => Some(failed(
-                "can't save a key on this computer: this computer has no Secure Enclave".to_owned(),
-                None,
-            )),
+            SealFixture::EncryptCannotSave => {
+                // The CLI's own lines where its key store can't ask.
+                let why = if *profile == crate::platform::profile::MACOS {
+                    "this Mac can't ask you (Touch ID or login password; LocalAuthentication \
+                     error -1004)"
+                } else {
+                    "Windows Hello is not set up for this account (Settings > Accounts > \
+                     Sign-in options)"
+                };
+                Some(failed(
+                    format!("can't save a key on this computer: {why}"),
+                    None,
+                ))
+            }
             SealFixture::EncryptAgain => {
                 seen.push(working(10));
                 Some(failed(format!("{unchanged}{kept}: {full}"), None))
@@ -1096,7 +1110,7 @@ impl SealFixture {
         let Some(now) = now else {
             return (idle, window::Modal::Convert(sheet));
         };
-        let _ = sheet.confirm(Duration::ZERO, &idle.state, profile);
+        let _ = sheet.confirm(Duration::ZERO, &idle.state);
         for state in &seen {
             sheet.observe(Duration::ZERO, state);
         }

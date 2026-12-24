@@ -422,7 +422,7 @@ pub fn plain_reason(line: &str) -> Option<String> {
         }
         rest = rest.strip_prefix(':').unwrap_or(rest);
     }
-    let rest = rest.trim();
+    let rest = without_os_error(rest.trim());
     let jargon = [
         "--",
         "`",
@@ -432,7 +432,32 @@ pub fn plain_reason(line: &str) -> Option<String> {
         "cipher",
         "unlock-info",
     ];
-    (!rest.is_empty() && !jargon.iter().any(|word| rest.contains(word))).then(|| rest.to_owned())
+    (!rest.is_empty() && !jargon.iter().any(|word| rest.contains(word))).then_some(rest)
+}
+
+/// `line` without the OS's error numbers, " (os error 28)", which say nothing
+/// to the person reading.
+fn without_os_error(line: &str) -> String {
+    const OPEN: &str = " (os error ";
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some((head, tail)) = rest.split_once(OPEN) {
+        out.push_str(head);
+        match tail.split_once(')') {
+            Some((number, after))
+                if !number.is_empty()
+                    && number.bytes().all(|b| b.is_ascii_digit() || b == b'-') =>
+            {
+                rest = after;
+            }
+            _ => {
+                out.push_str(OPEN);
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `reason` as a sentence of its own: it starts with a capital and ends with a
@@ -1083,6 +1108,14 @@ mod tests {
         ] {
             assert_eq!(plain_reason(line), None, "{line:?}");
         }
+        assert_eq!(
+            plain_reason("No space left on device (os error 28)").as_deref(),
+            Some("No space left on device")
+        );
+        assert_eq!(
+            plain_reason("a (os error 5): b (os error 112) (os error x)").as_deref(),
+            Some("a: b (os error x)")
+        );
         assert_eq!(sentence("disk gone"), "Disk gone.");
         assert_eq!(sentence("Disk gone."), "Disk gone.");
     }

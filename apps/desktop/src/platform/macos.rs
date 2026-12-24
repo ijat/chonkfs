@@ -82,8 +82,9 @@ pub fn set_regular(on: bool) {
 
 /// Shows a folder panel and returns at once; `done` gets the folder, or `None`
 /// when the panel was cancelled. The host lets one panel be open at a time
-/// (its `panel_open`), across this and the image panel.
-pub fn choose_folder(done: impl FnOnce(Option<PathBuf>) + 'static) {
+/// (its `panel_open`), across this and the image panel. The panel stands alone:
+/// `_owner` is Windows' window handle.
+pub fn choose_folder(_owner: Option<u64>, done: impl FnOnce(Option<PathBuf>) + Send + 'static) {
     let Some(mtm) = MainThreadMarker::new() else {
         tracing::error!("open panel asked for off the main thread");
         done(None);

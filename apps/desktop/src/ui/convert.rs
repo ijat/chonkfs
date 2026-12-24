@@ -17,7 +17,7 @@ use lune_ui::access::{Node, Role, Value};
 use lune_ui::paint::Rect;
 use lune_ui::text::{Spec, Style};
 use lune_ui::ui::Ui;
-use lune_ui::widgets::button::{ButtonKind, ButtonOptions, button_width_with};
+use lune_ui::widgets::button::{ButtonKind, ButtonOptions, SMALL_PADDING, button_width_with};
 use lune_ui::widgets::callout::CalloutOptions;
 use lune_ui::widgets::dialog::{Cancel, Dialog, DialogGlass, DialogOptions, DialogWidth};
 use lune_ui::widgets::field::FieldOptions;
@@ -49,7 +49,6 @@ const COPIED_FOR: Duration = Duration::from_secs(2);
 /// buttons).
 const FOOTER_DROP: f32 = 24.0 + 18.0;
 const BUTTON_HEIGHT: f32 = 32.0;
-const BUTTON_MIN_WIDTH: f32 = 80.0;
 /// The box the recovery code is shown in.
 const BOX_PAD: f32 = 16.0;
 const CODE_SIZE: f32 = 20.0;
@@ -63,6 +62,7 @@ const DECRYPT_MESSAGE: &str = "chonkfs makes a readable copy, checks it, then re
 const DECRYPT_AFTER: &str = "Afterwards anyone who can read the file can read the volume.";
 const WORKING_MESSAGE: &str = "You can hide this and go on working. Keep chonkfs open; the volume can't be mounted until this is done.";
 const STOP_NOTE: &str = "If you stop, the volume stays as it was.";
+const STOPPING_NOTE: &str = "This can take a moment.";
 const OLD_COPIES: &str = "Older copies are not encrypted. Backups, snapshots, cloud versions and other copies of this file can still be read, and so may traces on this disk. For sensitive files, encrypt a volume before you put them in it.";
 const DECRYPTED_MESSAGE: &str = "Anyone who can read the file can now read the volume. Older, encrypted copies still open with its key file and recovery code, so keep those as long as you keep the copies.";
 const CODE_VOID: &str =
@@ -268,39 +268,26 @@ impl Sheet {
         self.note = None;
     }
 
-    /// Where the OS has no folder panel, the field holds a folder.
-    fn key_file_in(&self, profile: &OsProfile) -> Option<PathBuf> {
-        let file = self.key_file()?;
-        let named = file
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().ends_with(KEY_SUFFIX));
-        if profile.folder_panel || named || self.existing.as_ref() == Some(&file) {
-            Some(file)
-        } else {
-            Some(file.join(self.suggested_name()))
-        }
-    }
-
     /// Encrypt or Decrypt can be pressed.
     #[must_use]
-    pub fn can_confirm(&self, profile: &OsProfile) -> bool {
+    pub fn can_confirm(&self) -> bool {
         if self.sent.is_some() {
             return false;
         }
         match self.kind {
-            ConvertKind::Encrypt => self.key_file_in(profile).is_some(),
+            ConvertKind::Encrypt => self.key_file().is_some(),
             ConvertKind::Decrypt => self.picker.way(&self.home).is_some(),
         }
     }
 
     /// The form's confirm: what to send.
-    pub fn confirm(&mut self, now: Duration, row: &RowState, profile: &OsProfile) -> Outcome {
-        if !self.can_confirm(profile) {
+    pub fn confirm(&mut self, now: Duration, row: &RowState) -> Outcome {
+        if !self.can_confirm() {
             return Outcome::default();
         }
         let (command, key, tried) = match self.kind {
             ConvertKind::Encrypt => {
-                let Some(path) = self.key_file_in(profile) else {
+                let Some(path) = self.key_file() else {
                     return Outcome::default();
                 };
                 let key = if self.existing.as_ref() == Some(&path) {
@@ -516,11 +503,11 @@ impl Sheet {
     }
 
     /// The note under the key file field and its colour (Encrypt).
-    fn key_note(&self, profile: &OsProfile) -> (String, Ink) {
+    fn key_note(&self) -> (String, Ink) {
         if let Some(note) = &self.note {
             return (note.clone(), Ink::Err);
         }
-        let file = self.key_file_in(profile);
+        let file = self.key_file();
         if file.is_some() && file == self.existing {
             return (AGAIN_NOTE.to_owned(), Ink::Hint);
         }
@@ -530,23 +517,19 @@ impl Sheet {
         {
             return (BESIDE_NOTE.to_owned(), Ink::Warn);
         }
-        if profile.folder_panel {
-            (NEW_KEY_NOTE.to_owned(), Ink::Hint)
-        } else {
-            (
-                format!(
-                    "chonkfs makes {} in this folder. It opens the volume; there is no password.",
-                    self.suggested_name()
-                ),
-                Ink::Hint,
-            )
-        }
+        (NEW_KEY_NOTE.to_owned(), Ink::Hint)
     }
 
     fn save_tick(&self, profile: &OsProfile) -> (String, String, Ink) {
         let (label, note) = save_words(&profile.words);
         match &self.save_refused {
-            Some(reason) => (label, reason.clone(), Ink::Hint),
+            Some(reason) => {
+                let why = profile
+                    .words
+                    .cannot_save
+                    .map_or_else(|| reason.clone(), str::to_owned);
+                (label, why, Ink::Hint)
+            }
             None => (label, note, Ink::Hint),
         }
     }
@@ -672,8 +655,14 @@ fn stop_button(ui: &mut Ui<'_>, x: f32, y: f32, enabled: bool) -> bool {
         small: false,
         icon: None,
     };
-    let w = button_width_with(ui.painter(), LABEL, &opts).max(BUTTON_MIN_WIDTH);
-    let r = Rect::new(x, y, w, BUTTON_HEIGHT);
+    // A small button's padding, started that far left of the margin, so the
+    // word lines up with the text above (as the row's "Check setup…" does).
+    let narrow = ButtonOptions {
+        small: true,
+        ..opts
+    };
+    let w = button_width_with(ui.painter(), LABEL, &narrow);
+    let r = Rect::new(x - SMALL_PADDING, y, w, BUTTON_HEIGHT);
     ui.with_enabled(enabled, |ui| {
         ui.button_with("stop", r, LABEL, &opts).clicked
     })
@@ -683,7 +672,7 @@ fn stop_button(ui: &mut Ui<'_>, x: f32, y: f32, enabled: bool) -> bool {
 
 /// The height of the encrypt form's body.
 fn encrypt_height(ui: &mut Ui<'_>, sheet: &Sheet, profile: &OsProfile, w: f32) -> f32 {
-    let (note, _) = sheet.key_note(profile);
+    let (note, _) = sheet.key_note();
     let field = form_field::LABEL_LINE
         + form_field::GAP
         + FIELD_HEIGHT
@@ -730,25 +719,17 @@ fn encrypt_body(
         y,
     );
     y += form_field::LABEL_LINE + form_field::GAP;
-    let choose_w = if profile.folder_panel {
-        button_width_with(ui.painter(), CHOOSE, &CHOOSE_OPTIONS) + GAP
-    } else {
-        0.0
-    };
+    let choose_w = button_width_with(ui.painter(), CHOOSE, &CHOOSE_OPTIONS) + GAP;
     let rect = Rect::new(at.x, y, at.w - choose_w, FIELD_HEIGHT);
-    let (key_note, ink) = sheet.key_note(profile);
-    let placeholder = if profile.folder_panel {
-        "Choose a folder for the key file"
-    } else {
-        "Type a folder for the key file"
-    };
+    let (key_note, ink) = sheet.key_note();
+
     // A path longer than the field shows its end: that is where the name is.
     let response = ui.text_field_with(
         "new-key",
         rect,
         &mut sheet.key_path,
         &FieldOptions {
-            placeholder,
+            placeholder: "Choose a folder for the key file",
             error: ink == Ink::Err,
             label: Some("Key file"),
             ..FieldOptions::default()
@@ -764,20 +745,19 @@ fn encrypt_body(
         ui.painter()
             .ring(rect, t.item_radius, form_field::RING, t.err, false);
     }
-    if profile.folder_panel
-        && ui
-            .button_with(
-                "choose-folder",
-                Rect::new(
-                    at.x + at.w - choose_w + GAP,
-                    y,
-                    choose_w - GAP,
-                    FIELD_HEIGHT,
-                ),
-                CHOOSE,
-                &CHOOSE_OPTIONS,
-            )
-            .clicked
+    if ui
+        .button_with(
+            "choose-folder",
+            Rect::new(
+                at.x + at.w - choose_w + GAP,
+                y,
+                choose_w - GAP,
+                FIELD_HEIGHT,
+            ),
+            CHOOSE,
+            &CHOOSE_OPTIONS,
+        )
+        .clicked
     {
         asks.push(Action::ChooseKeyFolder);
     }
@@ -791,7 +771,7 @@ fn encrypt_body(
         "recovery",
         Rect::new(at.x, y, at.w, h),
         &mut sheet.recovery_code,
-        label,
+        (label, true),
         Some((text, ink)),
     );
     y += h + TICK_GAP;
@@ -801,23 +781,21 @@ fn encrypt_body(
         "keep",
         Rect::new(at.x, y, at.w, h),
         &mut sheet.keep_key_file,
-        KEEP,
+        (KEEP, true),
         Some((KEEP_NOTE, Ink::Hint)),
     );
     y += h + TICK_GAP;
     let (label, text, ink) = sheet.save_tick(profile);
     let h = tick_height(ui, Some(&text), at.w);
-    let off = sheet.save_refused.is_some();
-    ui.with_enabled(!off, |ui| {
-        tick(
-            ui,
-            "save",
-            Rect::new(at.x, y, at.w, h),
-            &mut sheet.save_key,
-            &label,
-            Some((&text, ink)),
-        );
-    });
+    let offered = sheet.save_refused.is_none();
+    tick(
+        ui,
+        "save",
+        Rect::new(at.x, y, at.w, h),
+        &mut sheet.save_key,
+        (&label, offered),
+        Some((&text, ink)),
+    );
     response.submitted
 }
 
@@ -854,7 +832,7 @@ fn form(ui: &mut Ui<'_>, sheet: &mut Sheet, ctx: &Ctx<'_>) -> Outcome {
             + START_GAP
             + note_height(ui, DECRYPT_AFTER, w)
     };
-    let enabled = sheet.can_confirm(profile);
+    let enabled = sheet.can_confirm();
     let mut enter = false;
     let mut asks = Vec::new();
     let response = dialog(
@@ -894,8 +872,8 @@ fn form(ui: &mut Ui<'_>, sheet: &mut Sheet, ctx: &Ctx<'_>) -> Outcome {
             out.actions = sheet.stop().actions;
         }
         out.close = true;
-    } else if response.confirmed || (enter && sheet.can_confirm(profile)) {
-        out = sheet.confirm(now, ctx.row, profile);
+    } else if response.confirmed || (enter && sheet.can_confirm()) {
+        out = sheet.confirm(now, ctx.row);
     }
     out.actions.extend(asks);
     out
@@ -951,7 +929,7 @@ fn code(ui: &mut Ui<'_>, sheet: &mut Sheet, ctx: &Ctx<'_>) -> Outcome {
                 "saved-it",
                 Rect::new(x, below, w, h),
                 &mut sheet.saved_it,
-                SAVED_IT,
+                (SAVED_IT, true),
                 None,
             );
             // Last, so that Tab goes Copy, tick, Stop, Encrypt.
@@ -1112,7 +1090,8 @@ fn working(ui: &mut Ui<'_>, sheet: &mut Sheet, ctx: &Ctx<'_>) -> Outcome {
                 },
             );
             at += h + 8.0;
-            note(ui, "stop-note", (x, at), w, STOP_NOTE, Ink::Hint);
+            let after = if stopping { STOPPING_NOTE } else { STOP_NOTE };
+            note(ui, "stop-note", (x, at), w, after, Ink::Hint);
             stop = stop_button(ui, x, y + extra_h + FOOTER_DROP, !stopping);
         },
     );
@@ -1140,7 +1119,7 @@ fn done(ui: &mut Ui<'_>, sheet: &mut Sheet, ctx: &Ctx<'_>, save_failed: bool) ->
         let tail = if sheet.code_shown {
             "Without the key file or the recovery code, nothing in this volume can ever be read."
         } else {
-            "Without it, nothing in this volume can ever be read."
+            "Without it, this volume can never be read."
         };
         (
             format!("\u{201c}{}\u{201d} is encrypted", sheet.name),
@@ -1317,7 +1296,7 @@ mod tests {
 
     use super::*;
     use crate::platform::profile::{MACOS, WINDOWS};
-    use crate::ui::fixtures::{MADE_UP_CODE, SealFixture};
+    use crate::ui::fixtures::{MADE_UP_CODE, SealFixture, on_this_os};
     use crate::ui::unlock::tests::{Rig, node};
     use crate::ui::window::Modal;
 
@@ -1353,8 +1332,9 @@ mod tests {
     fn encrypt_waits_for_a_key_file_and_names_it_after_the_volume() {
         let mut r = Rig::new(SealFixture::EncryptEmpty, &MACOS);
         assert!(disabled(&mut r, "Encrypt"));
-        r.state.picked_key_folder(Path::new("/Users/me/Keys"));
-        assert_eq!(sheet(&r).key_path, "~/Keys/Photos 2024.chonk-key");
+        r.state.picked_key_folder(&on_this_os("/Users/me/Keys"));
+        assert!(sheet(&r).key_path.ends_with("Photos 2024.chonk-key"));
+        assert_eq!(sheet(&r).key_file(), Some(on_this_os(KEY)));
         let actions = r.click("Encrypt");
         assert!(
             matches!(
@@ -1365,25 +1345,11 @@ mod tests {
                     keep_key_file: false,
                     save_key: false,
                     ..
-                }] if path == Path::new(KEY)
+                }] if *path == on_this_os(KEY)
             ),
             "{actions:?}"
         );
         assert!(disabled(&mut r, "Preparing\u{2026}"));
-    }
-
-    #[test]
-    fn a_typed_folder_gets_the_name_where_there_is_no_folder_panel() {
-        let mut r = Rig::new(SealFixture::EncryptFilled, &WINDOWS);
-        assert_eq!(sheet(&r).key_path, "~/Keys");
-        let actions = r.click("Encrypt");
-        assert!(
-            matches!(
-                commands(&actions)[..],
-                [Command::Encrypt { key: EncryptKey::New(path), .. }] if path == Path::new(KEY)
-            ),
-            "{actions:?}"
-        );
     }
 
     #[test]
@@ -1397,8 +1363,19 @@ mod tests {
         let nodes = r.settle();
         assert_eq!(sheet(&r).page(), &Page::Form);
         assert!(!sheet(&r).save_key);
-        node(&nodes, "This computer has no Secure Enclave.");
+        node(
+            &nodes,
+            "This Mac can't ask for Touch ID or your login password now.",
+        );
         assert!(disabled(&mut r, "Save a key on this Mac"));
+
+        // Elsewhere the CLI's reason says what to do.
+        let mut r = Rig::new(SealFixture::EncryptCannotSave, &WINDOWS);
+        let nodes = r.settle();
+        node(
+            &nodes,
+            "Windows Hello is not set up for this account (Settings > Accounts > Sign-in options).",
+        );
     }
 
     #[test]
@@ -1410,7 +1387,7 @@ mod tests {
         assert!(
             matches!(
                 commands(&actions)[..],
-                [Command::Encrypt { key: EncryptKey::Existing(path), .. }] if path == Path::new(KEY)
+                [Command::Encrypt { key: EncryptKey::Existing(path), .. }] if *path == on_this_os(KEY)
             ),
             "{actions:?}"
         );

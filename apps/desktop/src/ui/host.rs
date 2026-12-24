@@ -428,9 +428,16 @@ impl App {
                     return false;
                 }
             }
-            Choice::Folder(_) => platform::choose_folder(move |path| {
-                let _ = proxy.send_event(AppEvent::Picked(kind, path));
-            }),
+            Choice::Folder(_) => {
+                let owner = self
+                    .running
+                    .as_ref()
+                    .and_then(|r| r.main.as_ref())
+                    .and_then(|main| platform::services::prompt_window_of(&main.window));
+                platform::choose_folder(owner, move |path| {
+                    let _ = proxy.send_event(AppEvent::Picked(kind, path));
+                });
+            }
             Choice::KeyFile => {
                 let shown = platform::services::choose_key_file(None, move |path| {
                     let _ = proxy.send_event(AppEvent::Picked(kind, path));
