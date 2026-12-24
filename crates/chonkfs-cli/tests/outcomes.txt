@@ -1,0 +1,17 @@
+# How `chonkfs encrypt --machine` and `decrypt --machine` end when they don't
+# say `done`, as the App sees it: name|end|out|after|err.
+#   end    its exit status, or "killed"
+#   out    its last line on standard output if that is `unchanged`, else "-"
+#   after  what `unlock-info` finds the image to be then: plain, encrypted, none
+#   err    its last line on standard error, without "chonkfs: "
+# tests/convert.rs provokes each with the real CLI and compares; the App's
+# controller and sheet are tested with these lines, not with made-up ones.
+# {dir} is the image's folder, with / between names.
+failed|2|unchanged|plain|{dir}/v.chonk is unchanged; the key file {dir}/keys/v.key was made and is kept (--use-key-file takes it next time); the recovery code just shown opens nothing: a test made it fail at checked
+stopped|2|unchanged|plain|cancelled: {dir}/v.chonk is unchanged; the key file {dir}/keys/v.key was made and is kept (--use-key-file takes it next time); the recovery code just shown opens nothing
+taken-over|2|-|encrypted|{dir}/v.chonk was not converted as planned: something else put the new volume under its name after it had passed its check; keep the key file {dir}/keys/v.key and the recovery code just shown, which it opens with: {dir}/v.chonk.converting was replaced meanwhile by something else, which is left as it is
+half-way|2|-|none|keep {dir}/v.chonk.converting, which opens with the key file {dir}/keys/v.key and the recovery code just shown: it is the converted volume, complete, and nothing has the volume's own name any more; give it that name once nothing else has it: can't put the new volume in its place: a test made it fail before the rename
+killed-swapped|killed|-|encrypted|warning: the last step reported an error (a test made it fail after the rename), but {dir}/v.chonk is the converted volume
+killed-copied|killed|-|plain|warning: the key file is in the image's own folder: whoever copies the folder can open the volume, so keep it somewhere else
+decrypt-failed|2|unchanged|encrypted|{dir}/v.chonk is unchanged: a test made it fail at checked
+decrypt-killed-swapped|killed|-|plain|warning: the last step reported an error (a test made it fail after the rename), but {dir}/v.chonk is the converted volume

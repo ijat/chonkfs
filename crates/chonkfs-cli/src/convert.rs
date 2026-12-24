@@ -17,9 +17,14 @@
 //!
 //! Machine mode (`--machine`, for the App) prints only these lines on standard
 //! output: `recovery-code <code>` if one was made, `ready`, `progress <done>
-//! <total>` as it goes, `done`. After `ready` it waits for the line `go` on
-//! standard input. Failures are told on standard error and by the exit status,
-//! as always.
+//! <total>` as it goes, and at the end `done` once the image is the new
+//! volume. After `ready` it waits for the line `go` on standard input, and
+//! makes nothing but the key file before it. Failures are told on standard
+//! error and by the exit status, as always. A conversion that fails or is
+//! cancelled ends with the line `unchanged` if, and only if, the image was
+//! then seen to be the volume as it was and nothing is left of a new one
+//! (`chonkfs_registry::convert`); with neither `done` nor `unchanged`, the
+//! App knows nothing of the image and has to look.
 
 mod attempt;
 mod stage;
@@ -37,9 +42,10 @@ use chonkfs_core::{CoreError, Progress, ProgressState, convert, create_target, e
 use chonkfs_crypt::{KeyFile, NewKeys, RecoveryCode, Unlock};
 use chonkfs_format::HeaderSlot;
 use chonkfs_meta::{Meta, WALK_CACHE_BYTES};
+use chonkfs_registry::convert::{KEY_FILE_HINT, UNCHANGED_LINE};
 use chonkfs_store::{FileBacking, OpenOptions, PublicHeader, StoreError, read_header_copies};
 
-use self::attempt::{Attempt, Canceller};
+use self::attempt::{Attempt, Canceller, Outcome};
 use self::stage::{Stage, reached, renaming};
 use crate::mount::QUARANTINE;
 use crate::preflight::{self, Headers};
@@ -354,14 +360,30 @@ fn run(source: Source, wanted: Wanted, machine: bool) -> Result<u8> {
     let front = Front::start(machine, attempt.canceller())?;
     let image = source.image.clone();
     let verb = wanted.verb();
-    let new =
-        carry_out(source, wanted, &attempt, &front).map_err(|e| e.context(attempt.outcome()))?;
+    let new = match carry_out(source, wanted, &attempt, &front) {
+        Ok(new) => new,
+        Err(e) => {
+            // The clean-up and the look first: the words follow what was seen.
+            let outcome = attempt.end();
+            tell(machine, &outcome);
+            return Err(e.context(outcome.text));
+        }
+    };
     front.finished(&image, verb, new.as_ref())?;
     Ok(0)
 }
 
-/// The conversion itself. After an error [`Attempt::outcome`] says what the
-/// image is; once it is replaced nothing is an error any more.
+/// Tells the App of a conversion that ended without converting the image: the
+/// line `unchanged` if that is proven, and nothing otherwise.
+fn tell(machine: bool, outcome: &Outcome) {
+    if machine && outcome.unchanged {
+        // An App that is gone needs no answer.
+        let _ = say(&[UNCHANGED_LINE.as_bytes()]);
+    }
+}
+
+/// The conversion itself. After an error [`Attempt::end`] says what the image
+/// is; once it is replaced nothing is an error any more.
 fn carry_out(
     source: Source,
     wanted: Wanted,
@@ -396,6 +418,7 @@ fn carry_out(
         .map_or_else(|| Ok(Vec::new()), NewWays::read_back)?;
     attempt.verify()?;
     check(&source, &file, encrypted, &ways, front)?;
+    attempt.passed_check();
     reached(Stage::Checked)?;
     attempt.verify()?;
     dress(&source, &file)?;
@@ -418,8 +441,8 @@ fn make_keys(
         NewKeyFile::Has(path, key) => (path, key),
         NewKeyFile::Make(path) => {
             let key = key::make_key_file(&path, image)?;
-            attempt.leaves(format!(
-                "the key file {} was made and is kept (--use-key-file takes it next time)",
+            attempt.keeps(format!(
+                "the key file {} was made and is kept {KEY_FILE_HINT}",
                 path.display()
             ));
             (path, key)
@@ -620,7 +643,7 @@ impl Front {
     /// input.
     fn start(machine: bool, canceller: Canceller) -> Result<Self> {
         let interrupted = canceller.clone();
-        platform::on_interrupt(move || interrupted.cancel())
+        platform::on_interrupt(move || interrupted.cancel(|outcome| tell(machine, outcome)))
             .context("can't watch for an interrupt")?;
         if !machine {
             return Ok(Self::Person);
@@ -638,7 +661,7 @@ impl Front {
                         _ => {}
                     }
                 }
-                canceller.cancel();
+                canceller.cancel(|outcome| tell(true, outcome));
             })
             .context("can't start a thread to read standard input")?;
         Ok(Self::Machine {
@@ -651,10 +674,7 @@ impl Front {
     /// conversion may start.
     fn ready(&self, code: Option<&Wiped>, attempt: &Attempt) -> Result<()> {
         if code.is_some() {
-            let kept = attempt
-                .left()
-                .map_or_else(String::new, |l| format!("{l}; "));
-            attempt.leaves(format!("{kept}the recovery code just shown opens nothing"));
+            attempt.shows_code();
         }
         match self {
             Self::Person => {

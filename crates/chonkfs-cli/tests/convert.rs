@@ -696,6 +696,7 @@ fn machine_mode_is_cancelled_by_stop_and_by_the_end_of_input() {
         cancel(&mut running, by_word);
         assert_eq!(running.code(), Some(2));
         assert!(running.errors().contains("cancelled: "));
+        assert_eq!(running.lines.iter().last().unwrap(), "unchanged");
         f.assert_whole(false);
 
         for stage in ["created", "copying", "copied", "checked", "dressed"] {
@@ -714,6 +715,7 @@ fn machine_mode_is_cancelled_by_stop_and_by_the_end_of_input() {
             assert_eq!(running.code(), Some(2), "{stage}");
             let said = running.errors();
             assert!(said.contains("v.chonk is unchanged"), "{stage}: {said}");
+            assert_eq!(running.lines.iter().last().unwrap(), "unchanged", "{stage}");
             fs::remove_file(&marker).unwrap();
             f.assert_whole(false);
         }
@@ -871,14 +873,17 @@ fn a_swap_that_reports_an_error_is_judged_by_what_it_did() {
         assert_eq!(running.code(), Some(2));
         let said = running.errors();
         for part in [
-            "v.chonk was not converted as planned: nothing is called ",
-            "the converted volume is complete and is called ",
+            "chonkfs: keep ",
+            "v.chonk.converting",
+            ": it is the converted volume, complete, and nothing has the volume's own name any \
+             more; give it that name once nothing else has it",
             "a test made it fail before the rename",
         ] {
             assert!(said.contains(part), "no {part:?} in {said}");
         }
         assert!(!said.contains("unchanged"), "{said}");
-        assert_eq!(said.contains("keep the key file "), !encrypted, "{said}");
+        let opens = "v.chonk.converting, which opens with the key file ";
+        assert_eq!(said.contains(opens), !encrypted, "{said}");
         // As the message says.
         fs::rename(f.temporary(), &f.image).unwrap();
         encrypted = !encrypted;
@@ -899,6 +904,273 @@ fn a_swap_that_reports_an_error_is_judged_by_what_it_did() {
         encrypted = !encrypted;
         f.assert_whole(encrypted);
     }
+}
+
+/// A conversion in machine mode, with a recovery code: what the App runs.
+struct Machine {
+    running: Running,
+    /// The recovery code it handed out, if it made one.
+    code: Option<String>,
+    marker: PathBuf,
+}
+
+impl Machine {
+    /// Starts `cmd` with `--machine`, says `go` at `ready`, and returns once
+    /// it pauses at `stage` (at once without one).
+    fn start(f: &Fixture, mut cmd: Command, stage: Option<&str>) -> Self {
+        let marker = f.env.dir().join("paused");
+        cmd.arg("--machine");
+        if let Some(stage) = stage {
+            cmd.env(HOOK, format!("pause:{stage}:{}", marker.display()));
+        }
+        let mut running = Running::start(cmd);
+        let mut code = None;
+        loop {
+            let line = running.line();
+            match line.strip_prefix("recovery-code ") {
+                Some(shown) => code = Some(shown.to_owned()),
+                None => break assert_eq!(line, "ready"),
+            }
+        }
+        running.say("go");
+        if stage.is_some() {
+            running.wait_for(&marker);
+        }
+        Self {
+            running,
+            code,
+            marker,
+        }
+    }
+
+    /// `encrypt IMAGE --machine` with a new key file at `key` and a recovery
+    /// code.
+    fn encrypt(f: &Fixture, key: &Path) -> Command {
+        let mut cmd = f.env.command();
+        cmd.arg("encrypt")
+            .arg(&f.image)
+            .arg("--new-key-file")
+            .arg(key);
+        cmd
+    }
+
+    /// Lets it go on from its pause and waits for its end.
+    fn resume(&mut self) -> Option<i32> {
+        fs::remove_file(&self.marker).unwrap();
+        self.running.code()
+    }
+
+    /// The last line it wrote to standard output.
+    fn last_line(&self) -> String {
+        self.running.lines.iter().last().unwrap_or_default()
+    }
+}
+
+/// Whether `chonkfs unlock-info` finds the image encrypted, plain, or finds
+/// none: what the App asks when the CLI didn't say how it ended.
+fn found(f: &Fixture) -> &'static str {
+    use chonkfs_registry::unlock::UnlockInfo;
+    let o = f
+        .env
+        .chonkfs(&["-q".as_ref(), "unlock-info".as_ref(), f.image.as_os_str()]);
+    if o.status.code() != Some(0) {
+        return "none";
+    }
+    match UnlockInfo::decode(&text(&o.stdout)).unwrap().encrypted {
+        true => "encrypted",
+        false => "plain",
+    }
+}
+
+/// Provokes the outcome `name` of tests/outcomes.txt with the real CLI, and
+/// returns how it ended, its last line on standard output (`-` unless it is
+/// one that says how it ended), what the image is afterwards and its last
+/// line on standard error.
+fn provoke(name: &str) -> (&'static str, String, &'static str, String) {
+    let f = Fixture::new();
+    let beside = f.env.dir().join("v.key");
+    let (stage, rename, key) = match name {
+        "failed" | "decrypt-failed" => (None, None, &f.key),
+        "stopped" => (Some("copied"), None, &f.key),
+        "taken-over" => (Some("checked"), None, &f.key),
+        "half-way" => (Some("swapping"), Some("before"), &f.key),
+        "killed-swapped" | "decrypt-killed-swapped" => (Some(AFTER), Some("after"), &f.key),
+        "killed-copied" => (Some("copied"), None, &beside),
+        _ => panic!("no way to provoke {name}"),
+    };
+    let mut cmd = if name.starts_with("decrypt-") {
+        assert_exit(&run_bounded(&mut f.encrypt()), 0, "encrypted ");
+        f.decrypt()
+    } else {
+        Machine::encrypt(&f, key)
+    };
+    if let Some(rename) = rename {
+        cmd.env(RENAME, rename);
+    }
+    if stage.is_none() {
+        cmd.env(HOOK, "fail:checked");
+    }
+    let mut machine = Machine::start(&f, cmd, stage);
+    let killed = name.starts_with("killed-") || name.starts_with("decrypt-killed-");
+    match name {
+        "stopped" => machine.running.say("stop"),
+        "taken-over" => fs::rename(f.temporary(), &f.image).unwrap(),
+        "half-way" => fs::remove_file(&f.image).unwrap(),
+        _ => {}
+    }
+    let end = if killed {
+        machine.running.child.kill().unwrap();
+        wait_child(&mut machine.running.child).expect("killed and still there");
+        "killed"
+    } else if name == "stopped" {
+        assert_eq!(machine.running.code(), Some(2));
+        "2"
+    } else {
+        let code = match stage {
+            Some(_) => machine.resume(),
+            None => machine.running.code(),
+        };
+        assert_eq!(code, Some(2), "{}", machine.running.errors());
+        "2"
+    };
+    let out = match machine.last_line().as_str() {
+        said @ ("done" | "unchanged") => said.to_owned(),
+        _ => "-".to_owned(),
+    };
+    let after = found(&f);
+    let errors = machine.running.errors();
+    let last = errors.lines().last().unwrap();
+    let mut err = last.strip_prefix("chonkfs: ").unwrap_or(last).to_owned();
+    let mut dirs = vec![f.env.dir().canonicalize().unwrap(), f.env.dir().to_owned()];
+    // Without the prefix Windows gives a canonical path.
+    let bare = dirs[0].to_string_lossy().replace(r"\\?\", "");
+    dirs.push(PathBuf::from(bare));
+    for dir in &dirs {
+        err = err.replace(&*dir.to_string_lossy(), "{dir}");
+    }
+    (end, out, after, err.replace('\\', "/"))
+}
+
+/// The ends of a conversion the App is tested with (tests/outcomes.txt) are
+/// what the CLI really says and leaves in each of them.
+#[test]
+fn the_outcomes_the_app_is_tested_with_are_the_ones_said() {
+    let listed = include_str!("outcomes.txt");
+    let mut seen = 0;
+    for line in listed.lines().filter(|l| !l.starts_with('#')) {
+        let fields: Vec<&str> = line.splitn(5, '|').collect();
+        let [name, end, out, after, err] = fields[..] else {
+            panic!("five fields: {line}");
+        };
+        let got = provoke(name);
+        assert_eq!(
+            (got.0, got.1.as_str(), got.2, got.3.as_str()),
+            (end, out, after, err),
+            "{name}"
+        );
+        // The line that lets the App say "as it was" comes with the proof only.
+        assert_eq!(out == "unchanged", err.contains(" is unchanged"), "{name}");
+        seen += 1;
+    }
+    assert_eq!(seen, 8, "an outcome is gone from the list");
+}
+
+/// Before the swap is decided somebody moves the new file over the image. It
+/// is the volume from then on, so the CLI must not say that nothing was
+/// converted and that the code opens nothing: that very code opens it.
+#[test]
+fn a_new_file_moved_over_the_image_is_said_to_be_the_volume_and_what_opens_it() {
+    for (stage, stop, checked) in [
+        ("copied", false, false),
+        ("checked", false, true),
+        ("dressed", false, true),
+        ("dressed", true, true),
+    ] {
+        let f = Fixture::new();
+        let mut machine = Machine::start(&f, Machine::encrypt(&f, &f.key), Some(stage));
+        fs::rename(f.temporary(), &f.image).unwrap();
+        let code = if stop {
+            machine.running.say("stop");
+            machine.running.code()
+        } else {
+            machine.resume()
+        };
+        assert_eq!(code, Some(2), "{stage}");
+        let said = machine.running.errors();
+        let last = said.lines().last().unwrap();
+        assert_eq!(last.starts_with("chonkfs: cancelled: "), stop, "{last}");
+        let when = if checked {
+            "under its name after it had passed its check; keep the key file "
+        } else {
+            "under its name before it was checked, so it may be incomplete; keep the key file "
+        };
+        for part in [
+            "v.chonk was not converted as planned: something else put the new volume ",
+            when,
+            " and the recovery code just shown, which it opens with",
+        ] {
+            assert!(last.contains(part), "{stage}: no {part:?} in {last}");
+        }
+        for wrong in ["unchanged", "opens nothing", "what has its name now"] {
+            assert!(!said.contains(wrong), "{stage}: {wrong} in {said}");
+        }
+        assert_ne!(machine.last_line(), "unchanged", "{stage}");
+        // Nothing was removed, and what the line says opens it does.
+        assert_eq!(found(&f), "encrypted", "{stage}");
+        let mut check = f.env.command();
+        check.arg("check").arg(&f.image).arg("--recovery-code");
+        let o = run_input(&mut check, machine.code.as_ref().unwrap().as_bytes());
+        assert_exit(&o, 0, "\nOK\n");
+        f.assert_whole(true);
+    }
+}
+
+/// The App keeps the first `LINE_KEPT` characters of the last line. With
+/// paths of 200 characters the file to keep and what opens it are in them.
+#[test]
+fn a_half_way_line_with_long_paths_keeps_its_start_for_what_must_not_be_lost() {
+    use chonkfs_registry::convert::LINE_KEPT;
+    let mut f = Fixture::new();
+    let base = f.env.dir().canonicalize().unwrap();
+    let base = PathBuf::from(base.to_string_lossy().replace(r"\\?\", ""));
+    // `<base>/<dir>/v.chonk` and `<base>/<dir>/v.key`, 200 characters each.
+    let long = |first: char, name: &str| {
+        let pad = 200 - base.to_string_lossy().chars().count() - name.len() - 2;
+        let dir = base.join(first.to_string().repeat(pad));
+        fs::create_dir(&dir).unwrap();
+        dir.join(name)
+    };
+    let (image, key) = (long('i', "v.chonk"), long('k', "v.key"));
+    assert_eq!(image.to_string_lossy().chars().count(), 200);
+    assert_eq!(key.to_string_lossy().chars().count(), 200);
+    fs::rename(&f.image, &image).unwrap();
+    f.image = image;
+
+    let mut cmd = Machine::encrypt(&f, &key);
+    cmd.env(RENAME, "before");
+    let mut machine = Machine::start(&f, cmd, Some("swapping"));
+    fs::remove_file(&f.image).unwrap();
+    assert_eq!(machine.resume(), Some(2));
+    let said = machine.running.errors();
+    let last = said.lines().last().unwrap();
+    let kept: String = last.chars().take(LINE_KEPT).collect();
+    let made = format!("{}.converting", f.image.display());
+    assert!(kept.starts_with("chonkfs: keep "), "{kept}");
+    for part in [
+        format!("{made}, which opens with the key file {}", key.display()),
+        " and the recovery code just shown: ".to_owned(),
+    ] {
+        assert!(kept.contains(&part), "no {part:?} in {kept}");
+    }
+    assert_eq!(
+        last.matches(&*f.image.to_string_lossy()).count(),
+        1,
+        "the image is named once: {last}"
+    );
+    // As the line says.
+    fs::rename(&made, &f.image).unwrap();
+    f.key = key;
+    f.assert_whole(true);
 }
 
 /// Access rules as the system's own tools set and show them.

@@ -1,17 +1,53 @@
-//! What a failed `chonkfs encrypt` or `decrypt` says of the image: each
-//! follows the image's name in the last line on standard error.
+//! What `chonkfs encrypt` and `decrypt` tell of a conversion that didn't
+//! convert the image, and what an app may conclude from it.
 //!
-//! Shared because an app must not tell its user that the volume is as it was
-//! when the CLI didn't say so.
+//! One rule binds the CLI and every app: that the volume is as it was, and
+//! that what was made to open a new one (a recovery code) opens nothing, is
+//! said only on proof, never because nothing was heard to the contrary.
+//!
+//! - The CLI's proof is a look: the image's name was seen to lead to the open
+//!   old file, and the new file was removed while it had one name (or never
+//!   made). Then, and only then, machine mode writes [`UNCHANGED_LINE`].
+//! - An app's proof is that line and an exit of the CLI by itself, with a
+//!   code. A signal, no line, any other line, a line cut short, a CLI that
+//!   can't be watched: not known. The app then has to look at the volume
+//!   itself (`unlock-info`) and tell its user to keep the key file and the
+//!   code.
+//!
+//! The words below are in the last line on standard error. They are for
+//! showing: an app cuts that line at them. They prove nothing.
 
-/// The volume was found as it was.
+/// The line machine mode writes on standard output, after its look and its
+/// clean-up, when the image's name leads to the volume as it was and nothing
+/// is left of a new one. Without it nothing is known of the image.
+pub const UNCHANGED_LINE: &str = "unchanged";
+
+/// How much of the CLI's last line an app keeps for sure, in characters. What
+/// its user must not lose (which file to keep, and what opens it) comes
+/// within that.
+pub const LINE_KEPT: usize = 512;
+
+/// The image's name leads to the volume as it was.
 pub const UNCHANGED: &str = " is unchanged";
 
 /// Something else moved, replaced or changed the image while it was converted.
-/// It was not converted, and the unfinished new volume is gone.
+/// It was not converted; what its name leads to now was not made by the
+/// conversion and is left alone.
 pub const MOVED: &str = " was not converted, and what has its name now is left as it is";
 
-/// The last step went half way: the rest of the line says which file is which.
-/// Nothing was removed, and what was made to open the new volume (key file,
-/// recovery code) may be needed.
+/// It didn't go as planned, and the line says which file is which now: the
+/// new volume may be under the image's name or under its own, and what was
+/// made to open it (key file, recovery code) may be what opens the only whole
+/// volume left.
 pub const UNCLEAR: &str = " was not converted as planned";
+
+/// Ends what is said of a key file that a failed conversion made and left.
+pub const KEY_FILE_HINT: &str = "(--use-key-file takes it next time)";
+
+/// Said of the recovery code once nothing is left of the new volume.
+pub const CODE_VOID: &str = "the recovery code just shown opens nothing";
+
+/// Said of the recovery code while the new volume, or a part of it, may
+/// still be somewhere.
+pub const CODE_LEFT: &str =
+    "the recovery code just shown opens only the unfinished new volume, which is still there";

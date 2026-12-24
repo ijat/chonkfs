@@ -14,6 +14,13 @@
 //! of the swap itself proves nothing either: a server can rename and then lose
 //! its answer. Where the two names lead afterwards decides what is said and
 //! done ([`Attempt::swap`]).
+//!
+//! What is said of an attempt that didn't convert the image ([`Outcome`])
+//! follows one rule: "is unchanged" and "the recovery code opens nothing" are
+//! said on proof only, and the proof is made first. The image's name is looked
+//! up and the new file removed, then the words are chosen from what was seen;
+//! whatever was not seen is not claimed. If the image's name leads to the new
+//! file (something else moved it there), that is said, with what opens it.
 
 use std::fs::{self, File};
 use std::io;
@@ -22,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
-use chonkfs_registry::convert::{MOVED, UNCHANGED, UNCLEAR};
+use chonkfs_registry::convert::{CODE_LEFT, CODE_VOID, MOVED, UNCHANGED, UNCLEAR};
 use chonkfs_store::Backing;
 
 use crate::platform;
@@ -145,13 +152,17 @@ impl NewFile {
         Ok(())
     }
 
-    /// Removes the file, and nothing that took its place.
-    fn discard(self) {
-        let removed = self.in_place().and_then(|ours| {
-            if !ours {
-                return Ok(());
-            }
+    /// Removes the file, and nothing that took its place. Returns whether
+    /// nothing is left of it: `false` whenever it may still be somewhere,
+    /// under any name.
+    fn discard(self) -> bool {
+        let gone = self.in_place().and_then(|ours| {
             let links = platform::identity_of(&self.file)?.links;
+            if !ours {
+                // Somebody took it from its name. With no name left it goes
+                // with this handle; with one, it is wherever they put it.
+                return Ok(links == 0);
+            }
             remove(&self.path, self.file)?;
             if links > 1 {
                 crate::ui::ui().warning(format_args!(
@@ -159,18 +170,19 @@ impl NewFile {
                      else, and is still there under it"
                 ));
             }
-            Ok(())
+            Ok(links == 1)
         });
-        if let Err(e) = removed {
+        gone.unwrap_or_else(|e| {
             crate::ui::ui().warning(format_args!(
                 "can't remove the unfinished {}: {e}; delete it yourself",
                 shown(&self.path).display()
             ));
-        }
+            false
+        })
     }
 }
 
-/// Where a name leads after a swap that reported an error.
+/// Where a name leads at the end of an attempt.
 enum Leads {
     /// To the volume as it was.
     Old,
@@ -183,20 +195,38 @@ enum Leads {
 }
 
 impl Leads {
-    /// Where `path` leads: to the file `new`, to the one whose identity was
-    /// `old` right before the swap, or elsewhere.
-    fn of(path: &Path, old: platform::FileId, new: &File) -> Self {
+    /// Where `path` leads: to the file `new`, to the volume whose identity
+    /// was `old` when it was last held open, or elsewhere. An empty file is
+    /// neither: its number proves nothing, and no volume is empty.
+    fn of(path: &Path, old: platform::FileId, new: Option<&File>) -> Self {
         let found = look(path).and_then(|there| {
-            Ok(match there {
-                There::Nothing => Self::Nowhere,
-                There::NoFile => Self::Else,
-                There::File(file) if same(new, &file)? => Self::New,
-                There::File(file) if platform::identity_of(&file)?.id == old => Self::Old,
-                There::File(_) => Self::Else,
-            })
+            let file = match there {
+                There::Nothing => return Ok(Self::Nowhere),
+                There::NoFile => return Ok(Self::Else),
+                There::File(file) => file,
+            };
+            if let Some(new) = new
+                && same(new, &file)?
+            {
+                return Ok(Self::New);
+            }
+            let old = platform::identity_of(&file)?.id == old && file.metadata()?.len() > 0;
+            Ok(if old { Self::Old } else { Self::Else })
         });
         found.unwrap_or_else(Self::Unknown)
     }
+}
+
+/// How an attempt ended that didn't convert the image.
+#[derive(Debug, Clone)]
+pub(super) struct Outcome {
+    /// What is true of the image now, and what stays behind.
+    pub(super) text: String,
+    /// The proof that nothing happened: the image's name was seen to lead to
+    /// the volume as it was, and nothing is left of a new one. Only then may
+    /// anybody say that the volume is as it was, and that what was made to
+    /// open a new one opens nothing.
+    pub(super) unchanged: bool,
 }
 
 #[derive(Debug)]
@@ -209,14 +239,18 @@ struct State {
     altered: bool,
     /// The new file, from its creation by this process until the swap.
     new_file: Option<NewFile>,
+    /// The new file passed its check: it is a whole volume.
+    checked: bool,
     /// The swap was decided: too late to cancel.
     decided: bool,
-    /// What the user should know if nothing comes of it.
-    left: Option<String>,
+    /// The key file this attempt made, which stays whatever comes of it.
+    kept: Option<String>,
+    /// A recovery code was shown, which opens the new volume only.
+    code_shown: bool,
     /// What opens the new volume, if it is encrypted.
     opened_by: Option<String>,
-    /// What a failed swap was found to have done.
-    ended: Option<String>,
+    /// How it ended without converting the image, once that was settled.
+    ended: Option<Outcome>,
 }
 
 impl State {
@@ -227,55 +261,160 @@ impl State {
         }
     }
 
-    /// `image` with what is true of it now that nothing comes of the attempt,
-    /// and what stays behind.
-    fn outcome(&self) -> String {
+    /// Ends an attempt that didn't convert the image, and says what is true
+    /// now. Settled once: the first answer stands.
+    fn end(&mut self) -> Outcome {
         if let Some(ended) = &self.ended {
             return ended.clone();
         }
-        let unchanged = !self.altered
-            && self.image.as_ref().is_some_and(|image| {
-                matches!(look(&image.path), Ok(There::File(there))
-                    if same(&image.file, &there).unwrap_or(false))
-            });
-        self.say(if unchanged { UNCHANGED } else { MOVED })
+        let outcome = self.settle();
+        self.ended = Some(outcome.clone());
+        outcome
     }
 
-    fn say(&self, what: &str) -> String {
-        let left = self
-            .left
-            .as_ref()
-            .map_or_else(String::new, |left| format!("; {left}"));
-        format!("{}{what}{left}", self.named.display())
-    }
-
-    /// Says which file is which after a swap that went half way: the names lead
-    /// to `image` and `new`, and none of it is touched.
-    fn half_way(&self, new_path: &Path, image: &Leads, new: &Leads) -> String {
-        let named = self.named.display();
-        let image = match image {
-            Leads::Old => format!("{named} is still the volume as it was"),
-            Leads::New => format!("{named} is the converted volume"),
-            Leads::Else => format!("{named} is something else now"),
-            Leads::Nowhere => format!("nothing is called {named} any more"),
-            Leads::Unknown(e) => format!("{named} can't be looked at ({e})"),
+    /// Looks where the image's name leads, removes the new file unless it is
+    /// the image by now, and only then chooses the words.
+    fn settle(&mut self) -> Outcome {
+        let Some(image) = &self.image else {
+            // Only a swap lets go of the image, and it leaves its own outcome.
+            return Outcome {
+                text: format!(
+                    "{}{UNCLEAR}: what became of it was not seen",
+                    self.named.display()
+                ),
+                unchanged: false,
+            };
         };
-        let new_path = shown(new_path);
-        let new_path = new_path.display();
-        let new = match new {
-            Leads::New => format!(
-                "the converted volume is complete and is called {new_path}: keep that file, and \
-                 give it the volume's name once nothing else has it"
-            ),
-            Leads::Unknown(e) => format!("{new_path} can't be looked at ({e})"),
-            Leads::Old | Leads::Else | Leads::Nowhere => {
-                format!("the converted volume is not called {new_path} any more")
+        let new = self.new_file.take();
+        let file = new.as_ref().map(|new| &new.file);
+        // Whether the volume as it was is under the new file's name now.
+        let mut renamed = false;
+        let image = match platform::identity_of(&image.file) {
+            Err(e) => Leads::Unknown(e),
+            Ok(old) => {
+                renamed = new
+                    .as_ref()
+                    .is_some_and(|new| matches!(Leads::of(&new.path, old.id, file), Leads::Old));
+                Leads::of(&image.path, old.id, file)
             }
+        };
+        if matches!(image, Leads::New) {
+            // Something else made the new file the image: nothing is removed.
+            return Outcome {
+                text: self.taken_over(),
+                unchanged: false,
+            };
+        }
+        let made = new.as_ref().map(|new| shown(&new.path));
+        let gone = new.is_none_or(NewFile::discard);
+        match (image, made) {
+            (Leads::Old, _) if !self.altered => Outcome {
+                text: self.say(UNCHANGED, gone),
+                unchanged: gone,
+            },
+            (_, Some(made)) if renamed => Outcome {
+                text: format!(
+                    "{}{UNCLEAR}: the volume as it was is called {} now{}",
+                    self.named.display(),
+                    made.display(),
+                    self.left(gone)
+                ),
+                unchanged: false,
+            },
+            _ => Outcome {
+                text: self.say(MOVED, gone),
+                unchanged: false,
+            },
+        }
+    }
+
+    /// The image's name, `what` is true of it, and what stays behind.
+    fn say(&self, what: &str, gone: bool) -> String {
+        format!("{}{what}{}", self.named.display(), self.left(gone))
+    }
+
+    /// What stays behind when nothing comes of the attempt: the key file it
+    /// made, and a recovery code that opens nothing only if `gone` says that
+    /// nothing is left of the new file.
+    fn left(&self, gone: bool) -> String {
+        let mut left = String::new();
+        if let Some(kept) = &self.kept {
+            left.push_str("; ");
+            left.push_str(kept);
+        }
+        if self.code_shown {
+            left.push_str("; ");
+            left.push_str(if gone { CODE_VOID } else { CODE_LEFT });
+        }
+        left
+    }
+
+    /// Says that something else gave the image's name to the new file before
+    /// the swap was decided: the new file is the image now, whole only if it
+    /// had passed its check, and what was made for it opens it.
+    fn taken_over(&self) -> String {
+        let when = if self.checked {
+            "after it had passed its check"
+        } else {
+            "before it was checked, so it may be incomplete"
         };
         let keep = self.opened_by.as_ref().map_or_else(String::new, |keys| {
             format!("; keep {keys}, which it opens with")
         });
-        format!("{named}{UNCLEAR}: {image}, and {new}{keep}")
+        format!(
+            "{}{UNCLEAR}: something else put the new volume under its name {when}{keep}",
+            self.named.display()
+        )
+    }
+
+    /// Says which file is which after a swap that went half way: the names lead
+    /// to `image` and `new`, and none of it is touched. The file to keep and
+    /// what opens it come first, and the image is named once: an app keeps
+    /// only the start of a long line
+    /// ([`LINE_KEPT`](chonkfs_registry::convert::LINE_KEPT)).
+    fn half_way(&self, new_path: &Path, image: &Leads, new: &Leads) -> String {
+        let new_path = shown(new_path);
+        let new_path = new_path.display();
+        let opens = self.opened_by.as_ref();
+        if let Leads::New = new {
+            let with = opens.map_or_else(String::new, |keys| format!(", which opens with {keys}"));
+            let image = match image {
+                Leads::Old => "the volume's own name still leads to the volume as it was".into(),
+                Leads::New => "the volume's own name leads to it too".into(),
+                Leads::Else => "something else has the volume's own name now".into(),
+                Leads::Nowhere => "nothing has the volume's own name any more".into(),
+                Leads::Unknown(e) => {
+                    format!("what has the volume's own name can't be looked at ({e})")
+                }
+            };
+            return format!(
+                "keep {new_path}{with}: it is the converted volume, complete, and {image}; give \
+                 it that name once nothing else has it"
+            );
+        }
+        let image = match image {
+            Leads::Old => "it is still the volume as it was".into(),
+            Leads::New => "it is the converted volume".into(),
+            Leads::Else => "something else has its name now".into(),
+            Leads::Nowhere => "nothing has its name any more".into(),
+            Leads::Unknown(e) => format!("it can't be looked at ({e})"),
+        };
+        let new = match new {
+            Leads::Old => format!("the volume as it was is called {new_path} now"),
+            Leads::Unknown(e) => {
+                format!("where the converted volume was made can't be looked at ({e})")
+            }
+            Leads::New | Leads::Else | Leads::Nowhere => {
+                "the converted volume is not where it was made any more".into()
+            }
+        };
+        let keep = opens.map_or_else(String::new, |keys| {
+            format!("; keep {keys}, which it opens with")
+        });
+        format!(
+            "{}{UNCLEAR}: {image}, and {new}{keep}",
+            self.named.display()
+        )
     }
 }
 
@@ -307,8 +446,10 @@ impl Attempt {
             }),
             altered: false,
             new_file: None,
+            checked: false,
             decided: false,
-            left: None,
+            kept: None,
+            code_shown: false,
             opened_by: None,
             ended: None,
         })))
@@ -319,14 +460,15 @@ impl Attempt {
         Canceller(self.0.clone())
     }
 
-    /// Notes what stays behind if nothing comes of the attempt.
-    pub(super) fn leaves(&self, what: String) {
-        lock(&self.0).left = Some(what);
+    /// Notes the key file this attempt made, in the words for a failure: it
+    /// stays whatever comes of the attempt.
+    pub(super) fn keeps(&self, what: String) {
+        lock(&self.0).kept = Some(what);
     }
 
-    /// What [`leaves`](Self::leaves) noted.
-    pub(super) fn left(&self) -> Option<String> {
-        lock(&self.0).left.clone()
+    /// Notes that a recovery code is shown: it opens the new volume only.
+    pub(super) fn shows_code(&self) {
+        lock(&self.0).code_shown = true;
     }
 
     /// Notes what opens the new volume.
@@ -334,10 +476,15 @@ impl Attempt {
         lock(&self.0).opened_by = Some(keys);
     }
 
-    /// What became of the image, for the message of a failure: looked up, not
-    /// assumed.
-    pub(super) fn outcome(&self) -> String {
-        lock(&self.0).outcome()
+    /// Notes that the new file passed its check.
+    pub(super) fn passed_check(&self) {
+        lock(&self.0).checked = true;
+    }
+
+    /// Ends an attempt that failed: removes the new file where that is safe,
+    /// and says what became of the image, looked up and not assumed.
+    pub(super) fn end(&self) -> Outcome {
+        lock(&self.0).end()
     }
 
     /// Creates the new file at `path`, which must not exist, open to its owner
@@ -397,7 +544,7 @@ impl Attempt {
     /// - it leads to the old one, and the new file is still where it was made:
     ///   nothing happened, and the new file is removed;
     /// - anything else: nothing is touched, since the new file may be the only
-    ///   whole volume left, and [`outcome`](Self::outcome) says what is where.
+    ///   whole volume left, and [`end`](Self::end) says what is where.
     pub(super) fn swap(
         &self,
         held: Box<dyn Backing>,
@@ -425,9 +572,9 @@ impl Attempt {
         let Err(e) = swapped else {
             return Ok(held);
         };
-        let image = Leads::of(&path, old, &new.file);
-        let made = Leads::of(&new.path, old, &new.file);
-        state.ended = Some(match (&image, &made) {
+        let image = Leads::of(&path, old, Some(&new.file));
+        let made = Leads::of(&new.path, old, Some(&new.file));
+        let outcome = match (&image, &made) {
             (Leads::New, _) => {
                 let also = match made {
                     Leads::New => format!("; it is also called {}", shown(&new.path).display()),
@@ -440,14 +587,21 @@ impl Attempt {
                 ));
                 return Ok(held);
             }
-            (Leads::Old, Leads::New) => {
-                new.discard();
-                state.say(UNCHANGED)
+            // Nothing happened, or somebody took the new file away before the
+            // rename was tried.
+            (Leads::Old, made) if matches!(made, Leads::New) || !tried => {
+                let gone = new.discard();
+                Outcome {
+                    text: state.say(UNCHANGED, gone),
+                    unchanged: gone,
+                }
             }
-            // Somebody took the new file away before the rename was tried.
-            (Leads::Old, _) if !tried => state.say(UNCHANGED),
-            _ => state.half_way(&new.path, &image, &made),
-        });
+            _ => Outcome {
+                text: state.half_way(&new.path, &image, &made),
+                unchanged: false,
+            },
+        };
+        state.ended = Some(outcome);
         Err(e)
     }
 }
@@ -476,16 +630,18 @@ impl Drop for Attempt {
 }
 
 impl Canceller {
-    /// Ends the process with the new file gone and the image as it was, unless
-    /// the swap was decided.
-    pub(super) fn cancel(&self) {
+    /// Ends the attempt and the process, unless the swap was decided: the new
+    /// file is removed, what became of the image is said on standard error,
+    /// and `tell` gets it too before the process ends.
+    pub(super) fn cancel(&self, tell: impl FnOnce(&Outcome)) {
         // Held to the end, so that the conversion can't go on meanwhile.
         let mut state = lock(&self.0);
         if state.decided {
             return;
         }
-        state.discard();
-        crate::ui::ui().last_words(format_args!("chonkfs: cancelled: {}", state.outcome()));
+        let outcome = state.end();
+        crate::ui::ui().last_words(format_args!("chonkfs: cancelled: {}", outcome.text));
+        tell(&outcome);
         std::process::exit(CANCELLED);
     }
 }
@@ -568,7 +724,7 @@ mod tests {
         drop(t.attempt.create(&t.new).unwrap());
         t.attempt.verify().unwrap();
         assert!(t.new.exists());
-        assert_eq!(t.attempt.outcome(), "v is unchanged");
+        assert_eq!(t.attempt.end().text, "v is unchanged");
         assert_eq!(t.end(), (text("old"), None));
         assert_eq!(Try::filled().end(), (text("old"), None));
     }
@@ -596,7 +752,7 @@ mod tests {
                 let said = t.attempt.verify().unwrap_err().to_string();
                 assert!(said.contains("was replaced meanwhile"), "{said}");
                 assert!(t.swap(|_, _| panic!("it was swapped in")).is_err());
-                assert_eq!(t.attempt.outcome(), "v is unchanged");
+                assert_eq!(t.attempt.end().text, "v is unchanged");
                 assert_eq!(t.end(), (text("old"), text(theirs)));
             }
         }
@@ -643,7 +799,7 @@ mod tests {
         let t = Try::filled();
         t.attempt.decide();
         // Too late: this must return, not end the test process.
-        t.attempt.canceller().cancel();
+        t.attempt.canceller().cancel(|_| panic!("it was cancelled"));
         let held = t.swap(platform::replace).unwrap();
         assert!(held.is_some(), "it had to be closed first");
         // Something new under the old temporary name is not ours.
@@ -657,7 +813,7 @@ mod tests {
         let t = Try::filled();
         assert!(t.swap(|_, _| Err(lost_answer())).is_err());
         assert!(!t.new.exists());
-        assert_eq!(t.attempt.outcome(), "v is unchanged");
+        assert_eq!(t.attempt.end().text, "v is unchanged");
         assert_eq!(t.end(), (text("old"), None));
     }
 
@@ -703,21 +859,32 @@ mod tests {
     #[test]
     fn a_swap_that_went_half_way_touches_nothing_and_says_what_is_where() {
         let t = Try::filled();
-        t.attempt.leaves("the code opens nothing".into());
-        t.attempt.opens_with("the key file k".into());
+        t.attempt.shows_code();
+        t.attempt
+            .opens_with("the key file k and the recovery code just shown".into());
         assert!(
             t.swap(|_, to| fs::remove_file(to).and(Err(lost_answer())))
                 .is_err()
         );
-        let said = t.attempt.outcome();
-        for part in [
-            "v was not converted as planned: nothing is called v any more",
-            "the converted volume is complete and is called ",
-            "v.chonk.converting: keep that file",
-            "keep the key file k",
-        ] {
-            assert!(said.contains(part), "no {part:?} in {said}");
-        }
+        let Outcome {
+            text: said,
+            unchanged,
+        } = t.attempt.end();
+        assert!(!unchanged);
+        let (start, rest) = said.split_once(": ").unwrap();
+        assert!(start.starts_with("keep "), "{said}");
+        assert!(
+            start.ends_with(
+                "v.chonk.converting, which opens with the key file k and the recovery code just \
+                 shown"
+            ),
+            "{said}"
+        );
+        assert_eq!(
+            rest,
+            "it is the converted volume, complete, and nothing has the volume's own name any \
+             more; give it that name once nothing else has it"
+        );
         assert!(!said.contains("unchanged") && !said.contains("opens nothing"));
         assert_eq!(t.end(), (None, text("new")));
 
@@ -727,8 +894,11 @@ mod tests {
             fs::write(to, "theirs").and(Err(lost_answer()))
         });
         assert!(failed.is_err());
-        let said = t.attempt.outcome();
-        assert!(said.contains("v is something else now"), "{said}");
+        let said = t.attempt.end().text;
+        assert!(
+            said.contains("something else has the volume's own name now"),
+            "{said}"
+        );
         assert_eq!(t.end(), (text("theirs"), text("new")));
 
         // The new one vanished in the attempt, and the old one is still there:
@@ -736,10 +906,16 @@ mod tests {
         let t = Try::filled();
         let failed = t.swap(|from, _| fs::remove_file(from).and(Err(lost_answer())));
         assert!(failed.is_err());
-        let said = t.attempt.outcome();
-        assert!(said.contains("v is still the volume as it was"), "{said}");
-        assert!(said.contains("is not called "), "{said}");
-        assert!(!said.contains("unchanged"), "{said}");
+        let Outcome {
+            text: said,
+            unchanged,
+        } = t.attempt.end();
+        assert_eq!(
+            said,
+            "v was not converted as planned: it is still the volume as it was, and the \
+             converted volume is not where it was made any more"
+        );
+        assert!(!unchanged);
         assert_eq!(t.end(), (text("old"), None));
     }
 
@@ -754,7 +930,11 @@ mod tests {
         fs::remove_file(&second).unwrap();
 
         assert!(t.attempt.verify_image(true).is_err());
-        assert!(!t.attempt.outcome().contains("unchanged"));
+        let Outcome {
+            text: said,
+            unchanged,
+        } = t.attempt.end();
+        assert!(!said.contains("unchanged") && !unchanged, "{said}");
 
         let t = Try::filled();
         fs::rename(&t.image, &second).unwrap();
@@ -763,10 +943,147 @@ mod tests {
                 fs::write(&t.image, theirs).unwrap();
             }
             assert!(t.attempt.verify_image(false).is_err());
-            let said = t.attempt.outcome();
-            assert!(said.starts_with("v was not converted, and "), "{said}");
         }
+        let Outcome {
+            text: said,
+            unchanged,
+        } = t.attempt.end();
+        assert!(said.starts_with("v was not converted, and "), "{said}");
+        assert!(!unchanged);
         assert_eq!(t.end(), (text("theirs"), None));
+    }
+
+    /// What a failed attempt with a code shown says, and whether it is proof.
+    fn ended(t: &Try) -> (String, bool) {
+        t.attempt
+            .keeps("the key file k was made and is kept".into());
+        t.attempt.shows_code();
+        let Outcome { text, unchanged } = t.attempt.end();
+        // Proof that nothing happened covers the code too.
+        assert!(!unchanged || text.contains(CODE_VOID), "{text}");
+        (text, unchanged)
+    }
+
+    /// "Unchanged" for the App, and "opens nothing" for anybody, need the
+    /// image seen under its name and nothing left of the new file.
+    #[test]
+    fn nothing_is_called_void_while_the_new_file_may_be_somewhere() {
+        let void = format!("v is unchanged; the key file k was made and is kept; {CODE_VOID}");
+        let left = format!("v is unchanged; the key file k was made and is kept; {CODE_LEFT}");
+
+        // None was made; one was, and is removed.
+        assert_eq!(ended(&Try::start()), (void.clone(), true));
+        let t = Try::filled();
+        assert_eq!(ended(&t), (void, true));
+        assert_eq!(t.end(), (text("old"), None));
+
+        // It has a second name, so it is still there.
+        let t = Try::filled();
+        let second = t.dir.path().join("second");
+        fs::hard_link(&t.new, &second).unwrap();
+        assert_eq!(ended(&t), (left.clone(), false));
+        assert_eq!(Try::read(&second), text("new"));
+
+        // Somebody moved it away.
+        let t = Try::filled();
+        fs::rename(&t.new, &second).unwrap();
+        assert_eq!(ended(&t), (left, false));
+        assert_eq!(Try::read(&second), text("new"));
+
+        // Somebody deleted it: nothing false is said, wherever the system
+        // can tell that no name is left.
+        let t = Try::filled();
+        fs::remove_file(&t.new).unwrap();
+        assert!(ended(&t).0.starts_with("v is unchanged; "));
+
+        // What was said first stands.
+        let t = Try::filled();
+        let first = ended(&t);
+        fs::remove_file(&t.image).unwrap();
+        assert_eq!(ended(&t), first);
+    }
+
+    /// Before the swap is decided somebody moves the new file over the image:
+    /// it is the volume now, and the old one has no name.
+    #[test]
+    fn a_new_file_moved_over_the_image_is_said_to_be_the_volume_now() {
+        for checked in [false, true] {
+            let t = Try::filled();
+            t.attempt
+                .opens_with("the key file k and the recovery code just shown".into());
+            if checked {
+                t.attempt.passed_check();
+            }
+            fs::rename(&t.new, &t.image).unwrap();
+            assert!(t.attempt.verify().is_err());
+            let (said, unchanged) = ended(&t);
+            let when = if checked {
+                "after it had passed its check"
+            } else {
+                "before it was checked, so it may be incomplete"
+            };
+            assert_eq!(
+                said,
+                format!(
+                    "v was not converted as planned: something else put the new volume under \
+                     its name {when}; keep the key file k and the recovery code just shown, \
+                     which it opens with"
+                )
+            );
+            assert!(!unchanged);
+            assert_eq!(t.end(), (text("new"), None));
+        }
+
+        // With both names it keeps both: it is not this attempt's to remove.
+        let t = Try::filled();
+        fs::rename(&t.new, &t.image).unwrap();
+        fs::hard_link(&t.image, &t.new).unwrap();
+        assert!(ended(&t).0.contains("put the new volume under its name"));
+        assert_eq!(t.end(), (text("new"), text("new")));
+    }
+
+    /// Somebody moves the image onto the new file's name: the old volume is
+    /// what that name leads to, and it stays.
+    #[test]
+    fn an_image_moved_onto_the_new_files_name_is_found_there_and_kept() {
+        let t = Try::filled();
+        fs::rename(&t.image, &t.new).unwrap();
+        let (said, unchanged) = ended(&t);
+        let (start, rest) = said.split_once(".converting").unwrap();
+        assert!(
+            start.starts_with("v was not converted as planned: the volume as it was is called "),
+            "{said}"
+        );
+        assert!(rest.starts_with(" now; the key file k "), "{said}");
+        assert!(!unchanged);
+        assert_eq!(t.end(), (None, text("old")));
+    }
+
+    /// An app keeps the first [`LINE_KEPT`] characters of the line: the file
+    /// to keep and what opens it have to be within them.
+    #[test]
+    fn a_half_way_line_with_long_paths_starts_with_what_must_not_be_lost() {
+        use chonkfs_registry::convert::LINE_KEPT;
+        let long = |name: &str| format!("/{}/{name}", "d".repeat(200 - 2 - name.len()));
+        let (image, key) = (long("v.chonk"), long("v.key"));
+        assert_eq!((image.len(), key.len()), (200, 200));
+        let made = format!("{image}.converting");
+        let attempt = Attempt::new(
+            Path::new(&image),
+            Path::new(&image),
+            tempfile::tempfile().unwrap(),
+        );
+        let keys = format!("the key file {key} and the recovery code just shown");
+        attempt.opens_with(keys.clone());
+        let said = lock(&attempt.0).half_way(Path::new(&made), &Leads::Nowhere, &Leads::New);
+        let line = format!("chonkfs: {said}: can't put the new volume in its place");
+        let kept: String = line.chars().take(LINE_KEPT).collect();
+        assert!(
+            kept.starts_with(&format!("chonkfs: keep {made}, which opens with {keys}: ")),
+            "{kept}"
+        );
+        // The image is named once, inside the name of the file to keep.
+        assert_eq!(said.matches(&image).count(), 1, "{said}");
     }
 
     #[test]
