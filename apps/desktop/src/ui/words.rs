@@ -356,6 +356,13 @@ pub fn row_state(state: &RowState, words: &Words) -> Line {
         RowState::ConvertFailed {
             kind, line, after, ..
         } => {
+            if *after == After::AlreadyEncrypted {
+                // The CLI's line is about its commands.
+                return Line::toned(
+                    "Already encrypted, keep its key file and recovery code",
+                    Tone::Warn,
+                );
+            }
             // "Didn't" is said only where that is known (`After`).
             let encrypt = *kind == ConvertKind::Encrypt;
             let (what, tone) = if after.converted(*kind) {
@@ -365,7 +372,7 @@ pub fn row_state(state: &RowState, words: &Words) -> Line {
                     "Decrypted, but not as planned"
                 };
                 (what, Tone::Warn)
-            } else if matches!(after, After::Looking | After::NotKnown) {
+            } else if after.unknown() {
                 // Not known: what may open the volume is not to be lost.
                 let what = if encrypt {
                     "Encryption not confirmed, keep the key file and recovery code"
@@ -425,7 +432,9 @@ fn locked_line(locked: &Locked, words: &Words) -> Line {
 }
 
 /// What a CLI line says once the parts meant for a terminal are cut: the
-/// image's own "is unchanged" and what was left behind, which names options.
+/// image's own "is unchanged", and the key file and code that were left behind,
+/// which the App names itself and the line with options. What is left of an
+/// unfinished new volume stays: nothing else says it.
 /// `None` when what is left still reads like a command line; the names of
 /// files and folders in it don't count, they are the user's own.
 ///
@@ -445,7 +454,7 @@ pub fn plain_reason(line: &str) -> Option<String> {
                 break;
             }
         }
-        rest = rest.strip_prefix(':').unwrap_or(rest);
+        rest = rest.strip_prefix([':', ';']).unwrap_or(rest);
     }
     let rest = without_os_error(rest.trim());
     let jargon = ["slot", "master key", "header", "cipher", "unlock-info"];
@@ -1247,6 +1256,14 @@ mod tests {
         assert_eq!(shown("failed").0, cause);
         assert_eq!(shown("decrypt-failed").0, cause);
         assert_eq!(shown("stopped").0, None);
+        assert_eq!(shown("stopped-early").0, None);
+        assert_eq!(
+            shown("stopped-left").0.as_deref(),
+            Some(
+                "something is left of the unfinished new volume, made as \
+                 /Users/me/v.chonk.converting"
+            )
+        );
         for whole in ["half-way", "taken-over"] {
             let (reason, line) = shown(whole);
             assert_eq!(reason, Some(line), "{whole}");
@@ -1271,6 +1288,7 @@ mod tests {
                 line: crate::model::NO_WORD.into(),
                 why: None,
                 after,
+                made_key: None,
             })
             .text
         };
@@ -1285,6 +1303,11 @@ mod tests {
             ),
             (
                 After::NotKnown,
+                "Encryption not confirmed, keep the key file and recovery code",
+                "Decryption not confirmed, keep the key file and recovery code",
+            ),
+            (
+                After::Unresolved,
                 "Encryption not confirmed, keep the key file and recovery code",
                 "Decryption not confirmed, keep the key file and recovery code",
             ),
@@ -1310,9 +1333,14 @@ mod tests {
                 );
             }
         }
+        assert_eq!(
+            row(ConvertKind::Encrypt, After::AlreadyEncrypted),
+            "Already encrypted, keep its key file and recovery code"
+        );
         // A stop the CLI proved harmless leaves the row as it was before.
         let stopped = RowState::ConvertStopped {
             kind: ConvertKind::Encrypt,
+            made_key: None,
             last_figures: None,
         };
         assert_eq!(said(&stopped).text, "Not mounted");

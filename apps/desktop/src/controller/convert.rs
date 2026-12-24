@@ -9,12 +9,13 @@
 //! dropped [`Conversion`] closes it, as does the App ending, so quitting
 //! cancels.
 //!
-//! The lines: `recovery-code CODE` (when one is made), `ready`,
-//! `progress DONE TOTAL`, and at the end `done` (the image is the new volume)
-//! or `unchanged` (the CLI looked: the image is the volume as it was, and
-//! nothing is left of a new one). A conversion that ends with neither says
-//! nothing of the image, whatever it wrote on standard error
-//! ([`crate::model::After`]).
+//! The lines: `key-file` (it made the key file, which stays), `recovery-code
+//! CODE` (when one is made), `ready`, `progress DONE TOTAL`, and at the end
+//! `done` (the image is the new volume) or `unchanged` (the CLI looked: the
+//! image is the volume as it was, and nothing is left of a new one). A
+//! conversion that ends with neither says nothing of the image, whatever it
+//! wrote on standard error ([`crate::model::After`]), unless it refused with
+//! `already-encrypted`.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -23,7 +24,7 @@ use std::process::{ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-use chonkfs_registry::convert::UNCHANGED_LINE;
+use chonkfs_registry::convert::{ALREADY_ENCRYPTED_LINE, KEY_FILE_LINE, UNCHANGED_LINE};
 
 use super::child::{self, Exit, Stderr};
 use super::jobs;
@@ -114,6 +115,8 @@ impl Request {
 /// What a running conversion reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Event {
+    /// The key file was made; it stays however this ends.
+    KeyFile,
     /// The recovery code, to be saved by the user.
     Code(Secret),
     /// It waits for `go`.
@@ -130,6 +133,8 @@ pub(crate) enum Event {
     /// The CLI looked: the volume is as it was, and nothing is left of a new
     /// one. Proof only together with an exit by itself.
     Unchanged,
+    /// The CLI refused: the volume is encrypted already.
+    AlreadyEncrypted,
     /// The child ended; nothing follows.
     Ended(Exit),
 }
@@ -149,9 +154,37 @@ pub(crate) struct Conversion {
     pub done: bool,
     /// The `unchanged` line came.
     pub unchanged: bool,
+    /// The `already-encrypted` line came.
+    pub already: bool,
+    /// The `key-file` line came.
+    pub key_file: bool,
+    /// What the try before this one left of the volume isn't known.
+    pub unresolved: bool,
 }
 
 impl Conversion {
+    /// Remembers what a line says for good.
+    pub(crate) fn note(&mut self, event: &Event) {
+        match event {
+            Event::KeyFile => self.key_file = true,
+            Event::Done => self.done = true,
+            Event::Unchanged => self.unchanged = true,
+            Event::AlreadyEncrypted => self.already = true,
+            _ => {}
+        }
+    }
+
+    /// The key file it made, by its own word.
+    pub(crate) fn made_key(&self) -> Option<PathBuf> {
+        match &self.request {
+            Request::Encrypt {
+                key: EncryptKey::New(path),
+                ..
+            } if self.key_file => Some(path.clone()),
+            _ => None,
+        }
+    }
+
     /// Says `go`: the user has the recovery code, or there is none.
     pub(crate) fn go(&mut self) {
         self.started = true;
@@ -239,6 +272,9 @@ pub(crate) fn start(
         started: false,
         done: false,
         unchanged: false,
+        already: false,
+        key_file: false,
+        unresolved: false,
     })
 }
 
@@ -257,6 +293,8 @@ fn parse(line: &[u8]) -> Option<Event> {
         None if line == "ready" => Some(Event::Ready),
         None if line == "done" => Some(Event::Done),
         None if line == UNCHANGED_LINE => Some(Event::Unchanged),
+        None if line == ALREADY_ENCRYPTED_LINE => Some(Event::AlreadyEncrypted),
+        None if line == KEY_FILE_LINE => Some(Event::KeyFile),
         _ => None,
     }
 }
@@ -280,9 +318,12 @@ mod tests {
         );
         assert_eq!(parse(b"done"), Some(Event::Done));
         assert_eq!(parse(b"unchanged"), Some(Event::Unchanged));
+        assert_eq!(parse(b"already-encrypted"), Some(Event::AlreadyEncrypted));
+        assert_eq!(parse(b"key-file"), Some(Event::KeyFile));
         for other in [
             "",
             "unchanged ",
+            "key-file /k/new.key",
             "v.chonk is unchanged",
             "recovery-code ",
             "progress 3",

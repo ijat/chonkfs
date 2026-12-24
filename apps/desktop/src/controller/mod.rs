@@ -459,12 +459,22 @@ enum OpKind {
     CanSave,
     /// `unlock-info` after a conversion that ended without saying how: what
     /// the volume is now.
-    LookAfter {
-        image: PathBuf,
-        kind: ConvertKind,
-        /// The key file to remember if the volume turns out encrypted.
-        key_file: Option<PathBuf>,
-    },
+    LookAfter(Look),
+}
+
+/// The App's own look at a volume after a conversion.
+#[derive(Debug, Clone)]
+struct Look {
+    image: PathBuf,
+    kind: ConvertKind,
+    /// Tells it from another look at the same volume, after another try.
+    number: u64,
+    /// The CLI gave no account of itself: it was killed, or lost from view.
+    /// Otherwise it ended by itself and claimed nothing, so what is under the
+    /// name now may be anything.
+    killed: bool,
+    /// The key file to remember if the volume turns out encrypted.
+    key_file: Option<PathBuf>,
 }
 
 impl OpKind {
@@ -560,6 +570,10 @@ struct State {
     abandoned: Vec<Child>,
     /// The conversions that run, by image.
     converts: HashMap<PathBuf, Conversion>,
+    /// The number of the look each volume waits for ([`Look::number`]).
+    looks: HashMap<PathBuf, u64>,
+    /// The number of the last look.
+    last_look: u64,
     /// Numbers the locked outcomes.
     locked_serial: u64,
     last_published: Option<Arc<Snapshot>>,
@@ -625,6 +639,8 @@ impl State {
             settling: Vec::new(),
             abandoned: Vec::new(),
             converts: HashMap::new(),
+            looks: HashMap::new(),
+            last_look: 0,
             locked_serial: 0,
             last_published: None,
             poll_error: None,
@@ -836,18 +852,14 @@ impl State {
                     self.can_save = Some(info.cannot_save.is_none());
                 }
             }
-            OpKind::LookAfter {
-                image,
-                kind,
-                key_file,
-            } => {
+            OpKind::LookAfter(look) => {
                 let encrypted = match result {
                     Ok(OpResult::Answer(Exit::Code { code: 0, .. }, output)) => {
                         UnlockInfo::decode(&output).ok().map(|info| info.encrypted)
                     }
                     _ => None,
                 };
-                self.looked_after(&image, kind, key_file, encrypted);
+                self.looked_after(look, encrypted);
             }
             OpKind::Mkdir { job, dir } => match result {
                 Ok(OpResult::Made(Ok(()))) => self.start_mount_child(job, Some(&dir)),
@@ -1641,6 +1653,13 @@ impl State {
         // A row to show it on, and no click of Mount at start meanwhile.
         self.edit_record(&image, |_| {});
         self.autostart.no_prompt_for(&image);
+        // What the try before left is asked no more: the row is this one's.
+        self.looks.remove(&image);
+        let unresolved = matches!(
+            self.activity.get(&image),
+            Some(Activity::ConvertFailed { kind: of, after, .. })
+                if *of == kind && after.unknown()
+        );
         let (args, input) = request.args(self.cfg.prompt_window.get());
         let started = self.cli(&args, &[&image]).and_then(|cmd| {
             let (tx, of) = (self.tx.clone(), image.clone());
@@ -1649,7 +1668,8 @@ impl State {
             })
         });
         match started {
-            Ok(conversion) => {
+            Ok(mut conversion) => {
+                conversion.unresolved = unresolved;
                 self.converts.insert(image.clone(), conversion);
                 self.show_converting(&image, kind, ConvertStep::Preparing, false);
             }
@@ -1659,7 +1679,12 @@ impl State {
                     kind,
                     line,
                     why: None,
-                    after: After::NotBegun,
+                    after: if unresolved {
+                        After::Unresolved
+                    } else {
+                        After::NotBegun
+                    },
+                    made_key: None,
                 };
                 self.activity.insert(image, failed);
             }
@@ -1695,6 +1720,7 @@ impl State {
         let Some(conversion) = self.converts.get_mut(image) else {
             return;
         };
+        conversion.note(&event);
         let kind = conversion.request.kind();
         let cancelling = conversion.cancelled;
         let step = self.convert_step(image).map(|c| c.step.clone());
@@ -1725,18 +1751,9 @@ impl State {
                     self.show_converting(image, kind, working, cancelling);
                 }
             }
-            convert::Event::Done => {
-                if let Some(conversion) = self.converts.get_mut(image) {
-                    conversion.done = true;
-                }
-            }
-            convert::Event::Unchanged => {
-                if let Some(conversion) = self.converts.get_mut(image) {
-                    conversion.unchanged = true;
-                }
-            }
             convert::Event::Ended(exit) => self.conversion_ended(image, &exit),
-            convert::Event::Code(_) | convert::Event::Ready => {}
+            // Noted already, or not wanted now.
+            _ => {}
         }
     }
 
@@ -1786,17 +1803,22 @@ impl State {
             // before a signal it may be any warning.
             let by_itself = matches!(exit, Exit::Code { .. });
             let proven = conversion.unchanged && by_itself;
+            let made_key = conversion.made_key();
             if proven && conversion.cancelled {
-                self.activity
-                    .insert(image.to_owned(), Activity::ConvertStopped { kind });
+                let stopped = Activity::ConvertStopped { kind, made_key };
+                self.activity.insert(image.to_owned(), stopped);
                 return;
             }
             // A cancel that came too late, or one whose end proves nothing,
             // is a failure the user has to read about.
             let after = if proven {
                 After::AsItWas
+            } else if conversion.already && by_itself {
+                After::AlreadyEncrypted
             } else if conversion.started {
                 After::Looking
+            } else if conversion.unresolved {
+                After::Unresolved
             } else {
                 After::NotBegun
             };
@@ -1809,10 +1831,13 @@ impl State {
                     _ => None,
                 },
                 after,
+                made_key,
             };
             self.activity.insert(image.to_owned(), failed);
-            if after == After::Looking {
-                self.look_after(image, &conversion.request);
+            match after {
+                After::Looking => self.look_after(image, &conversion.request, !by_itself),
+                After::AlreadyEncrypted => self.edit_record(image, |r| r.encrypted = true),
+                _ => {}
             }
             return;
         }
@@ -1850,7 +1875,8 @@ impl State {
     /// Asks what `image` is after a conversion that didn't say how it ended.
     /// The CLI had been told to go, so it got past its refusals: the volume
     /// was plain before an encryption, and encrypted before a decryption.
-    fn look_after(&mut self, image: &Path, request: &Request) {
+    /// `killed`: see [`Look::killed`].
+    fn look_after(&mut self, image: &Path, request: &Request, killed: bool) {
         let kind = request.kind();
         let key_file = match request {
             Request::Encrypt {
@@ -1860,11 +1886,20 @@ impl State {
             } => Some(path.clone()),
             _ => None,
         };
+        self.last_look += 1;
+        let look = Look {
+            image: image.to_owned(),
+            kind,
+            number: self.last_look,
+            killed,
+            key_file,
+        };
+        self.looks.insert(look.image.clone(), look.number);
         let cmd = match self.cli(&["unlock-info"], &[image]) {
             Ok(cmd) => cmd,
             Err(why) => {
                 tracing::warn!(%why, "can't look at a volume after its conversion");
-                return self.looked_after(image, kind, key_file, None);
+                return self.looked_after(look, None);
             }
         };
         let bound = self.cfg.limits.unlock_info;
@@ -1872,42 +1907,44 @@ impl State {
             input: None,
             capture: true,
         };
-        let image = image.to_owned();
-        let look = OpKind::LookAfter {
-            image,
-            kind,
-            key_file,
-        };
-        self.launch_child_io(look, cmd, bound, io);
+        self.launch_child_io(OpKind::LookAfter(look), cmd, bound, io);
     }
 
     /// The App's own look at a volume whose conversion ended without proof:
     /// `encrypted` is what it is now, `None` if that can't be told. A volume
-    /// found converted is recorded as such.
-    fn looked_after(
-        &mut self,
-        image: &Path,
-        kind: ConvertKind,
-        key_file: Option<PathBuf>,
-        encrypted: Option<bool>,
-    ) {
-        // Only while the row waits for it: a new try may have begun since.
-        let Some(Activity::ConvertFailed {
-            kind: of, after, ..
-        }) = self.activity.get_mut(image)
-        else {
+    /// found converted is recorded as such, but only what a conversion that was
+    /// killed can have left lowers the guard: after a CLI that ended by itself
+    /// and called nothing its own, a volume that turns up unencrypted is still
+    /// one to ask about before it is mounted (D4), and the key file may be for
+    /// another one.
+    fn looked_after(&mut self, look: Look, encrypted: Option<bool>) {
+        let Look {
+            image,
+            kind,
+            number,
+            killed,
+            key_file,
+        } = look;
+        // Only the look the row waits for: a new try may have begun since, and
+        // have ended with a look of its own.
+        if self.looks.get(&image) != Some(&number) {
+            return;
+        }
+        self.looks.remove(&image);
+        let Some(Activity::ConvertFailed { after, .. }) = self.activity.get_mut(&image) else {
             return;
         };
-        if *of != kind || *after != After::Looking {
+        if *after != After::Looking {
             return;
         }
         let found = encrypted.map_or(After::NotKnown, |encrypted| After::Found { encrypted });
         *after = found;
         tracing::info!(image = %image.display(), ?kind, ?found, "looked after a conversion");
-        if found.converted(kind) {
-            self.edit_record(image, |r| {
-                r.encrypted = kind == ConvertKind::Encrypt;
-                r.key_file = key_file;
+        let encrypting = kind == ConvertKind::Encrypt;
+        if found.converted(kind) && (encrypting || killed) {
+            self.edit_record(&image, |r| {
+                r.encrypted = encrypting;
+                r.key_file = key_file.filter(|_| killed);
                 r.use_saved_key = false;
             });
         }
@@ -2164,8 +2201,13 @@ case "$cmd" in
 unlock-info)
   name=$(basename "$1" .chonk)
   if [ -e "$d/info/$name.none" ]; then echo "chonkfs: can't open $1" >&2; exit 2; fi
-  if [ -e "$d/info/$name" ]; then cat "$d/info/$name"; else
-    printf 'encrypted=no\nways=\nsaved_key=no\ncan_save=no\n'; fi
+  if [ -e "$d/info/$name" ]; then found=$(cat "$d/info/$name"); else
+    found=$(printf 'encrypted=no\nways=\nsaved_key=no\ncan_save=no\n'); fi
+  if hold=$(cat "$d/flags/look-$name" 2>/dev/null); then
+    mv "$d/flags/look-$name" "$d/held-$hold"
+    while [ -e "$d/held-$hold" ]; do sleep 0.05; done
+  fi
+  printf '%s\n' "$found"
   exit 0 ;;
 key)
   name=$(basename "$1" .chonk)
@@ -2187,6 +2229,11 @@ encrypt|decrypt)
     exit "$end"
   }
   [ "$mode" = die-early ] && die
+  case "$mode" in refused:*) replay "${mode#refused:}" ;; esac
+  case "$all" in *--new-key-file*) say key-file ;; esac
+  if [ "$mode" = early ]; then
+    IFS= read -r line; echo "$line" >> "$d/cancelled"; replay stopped-early
+  fi
   if [ "$cmd" = encrypt ]; then say "recovery-code CODE-$name"; fi
   [ "$mode" = die-code ] && die
   say ready
@@ -3749,6 +3796,8 @@ exit 1
                     line: format!("{mode} broke {mode}"),
                     why: None,
                     after,
+                    // The CLI said so before it broke.
+                    made_key: (mode != "die-early").then(|| h.path("new.key")),
                 }
             );
             let looks = usize::from(mode == "die-progress");
@@ -3869,6 +3918,7 @@ exit 1
                 line: said.err,
                 why: None,
                 after: After::AsItWas,
+                made_key: Some(h.path("new.key")),
             }
         );
         assert!(h.calls_of("unlock-info", "enc-failed").is_empty());
@@ -3934,16 +3984,105 @@ exit 1
                     line,
                     why: None,
                     after,
+                    made_key: Some(h.path("new.key")),
                 },
                 "{name}"
             );
             assert_eq!(h.calls_of("unlock-info", name).len(), 1, "{name}");
-            // A volume found encrypted is recorded so, with its key file.
+            // A volume found encrypted is recorded so, with its key file if
+            // nothing but the conversion can have made it that.
             let record = h.record(name).expect("record");
             assert_eq!(record.encrypted, after == found(true), "{name}");
-            let key = record.encrypted.then(|| h.path("new.key"));
+            let ours = record.encrypted && outcome == "killed-swapped";
+            let key = ours.then(|| h.path("new.key"));
             assert_eq!(record.key_file, key, "{name}");
         }
+    }
+
+    /// A conversion cancelled while it was still preparing: the key file it had
+    /// made by then is named with the stop.
+    #[test]
+    fn a_stop_while_preparing_names_the_key_file_that_was_made() {
+        let h = Harness::new(test_limits());
+        h.convert_mode("enc-prep", "early");
+        encrypt(&h, "enc-prep", false);
+        h.wait("it runs", |s| converting(s, "enc-prep").is_some());
+        h.ctl().send(Command::CancelConvert {
+            image: image_path(h.dir.path(), "enc-prep"),
+        });
+        let s = h.wait("stopped", |s| stopped(s, "enc-prep"));
+        let made = match row(&s, "enc-prep") {
+            Some(RowState::ConvertStopped { made_key, .. }) => made_key.clone(),
+            other => panic!("not stopped: {other:?}"),
+        };
+        assert_eq!(made, Some(h.path("new.key")));
+    }
+
+    /// After a try whose end isn't known, a refusal before the next one began
+    /// says nothing new of the volume; that it is encrypted already does.
+    #[test]
+    fn a_new_try_after_an_unknown_end_keeps_or_settles_what_is_known() {
+        let h = Harness::new(test_limits());
+        h.ends_as("enc-again", "replay", "half-way");
+        let ended = |s: &Snapshot, as_: After, with: &str| {
+            matches!(row(s, "enc-again"), Some(RowState::ConvertFailed { after, line, .. })
+                if *after == as_ && line.contains(with))
+        };
+        encrypt(&h, "enc-again", false);
+        confirm(&h, "enc-again");
+        h.wait("not known", |s| ended(s, After::NotKnown, ""));
+        // As often as it is tried.
+        for n in 2..4 {
+            h.convert_mode("enc-again", "die-early");
+            encrypt(&h, "enc-again", false);
+            h.wait("the next try", |s| {
+                h.calls_of("encrypt", "enc-again").len() == n
+                    && ended(s, After::Unresolved, "enc-again broke die-early")
+            });
+        }
+        let said = said::outcome("already", &h.path("images").display().to_string());
+        write_replay(h.dir.path(), &said);
+        h.convert_mode("enc-again", "refused:already");
+        encrypt(&h, "enc-again", false);
+        h.wait("refused", |s| ended(s, After::AlreadyEncrypted, &said.err));
+        let record = h.record("enc-again").expect("record");
+        assert!(record.encrypted, "a plain one is asked about from now on");
+        assert_eq!(record.key_file, None);
+        assert_eq!(h.calls_of("unlock-info", "enc-again").len(), 1);
+    }
+
+    /// The answer of a look that outlived a new try isn't taken for the look
+    /// at what that try left.
+    #[test]
+    fn a_late_look_does_not_answer_for_a_newer_conversion() {
+        let h = Harness::new(test_limits());
+        let name = "enc-late-look";
+        let looking = |s: &Snapshot| {
+            matches!(row(s, name), Some(RowState::ConvertFailed { after, .. })
+                if *after == After::Looking)
+        };
+        // Both looks are slow to answer: the first found an encrypted volume,
+        // the second one that isn't encrypted.
+        for (n, outcome) in [(1, "killed-swapped"), (2, "killed-copied")] {
+            h.ends_as(name, "replay", outcome);
+            fs::write(h.path(&format!("flags/look-{name}")), n.to_string()).expect("flag");
+            encrypt(&h, name, false);
+            confirm(&h, name);
+            h.wait_calls("a look with its answer", |_| {
+                h.path(&format!("held-{n}")).exists()
+            });
+            h.wait("the row waits for it", looking);
+        }
+        fs::remove_file(h.path("held-1")).expect("answer");
+        thread::sleep(Duration::from_millis(600));
+        assert!(looking(&h.latest()), "the first answer was taken");
+        assert!(h.record(name).is_some_and(|r| !r.encrypted));
+        fs::remove_file(h.path("held-2")).expect("answer");
+        let RowState::ConvertFailed { after, .. } = failed_row(&h, name) else {
+            unreachable!("failed_row gives a failed row");
+        };
+        assert_eq!(after, After::Found { encrypted: false });
+        assert!(h.record(name).is_some_and(|r| !r.encrypted));
     }
 
     /// A decryption that was killed after its swap left a volume anyone can
@@ -3953,7 +4092,7 @@ exit 1
         let (dir, cli) = Harness::prepare(FAKE);
         let home = dir.path().join("home");
         let mut images = Images::new();
-        for name in ["dec-killed", "dec-failed"] {
+        for name in ["dec-killed", "dec-failed", "dec-over"] {
             fs::write(dir.path().join(format!("images/{name}.chonk")), b"").expect("image");
             let record = stored(dir.path(), name, 1, |r| {
                 r.encrypted = true;
@@ -3964,16 +4103,27 @@ exit 1
         fs::create_dir_all(state::state_dir(&home)).expect("state dir");
         images.save(&state::images_path(&home)).expect("save");
         let h = Harness::start(dir, cli, test_limits(), false);
+        // It ended by itself and called nothing its own: whatever put a volume
+        // that isn't encrypted there, mounting it is still asked about (D4).
+        let over = said::Outcome {
+            name: "decrypt-over",
+            end: "2",
+            out: "-",
+            after: "plain",
+            err: "something else is there".into(),
+        };
+        write_replay(h.dir.path(), &over);
+        let plain = After::Found { encrypted: false };
         for (name, outcome, after, encrypted) in [
-            (
-                "dec-killed",
-                "decrypt-killed-swapped",
-                After::Found { encrypted: false },
-                false,
-            ),
+            ("dec-killed", "decrypt-killed-swapped", plain, false),
             ("dec-failed", "decrypt-failed", After::AsItWas, true),
+            ("dec-over", "decrypt-over", plain, true),
         ] {
-            h.ends_as(name, "replay", outcome);
+            if outcome == over.name {
+                h.convert_mode(name, "replay:decrypt-over");
+            } else {
+                h.ends_as(name, "replay", outcome);
+            }
             h.ctl().send(Command::Decrypt {
                 image: image_path(h.dir.path(), name),
                 way: Way::KeyFile("/k/a.key".into()),

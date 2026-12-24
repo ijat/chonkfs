@@ -210,6 +210,8 @@ pub enum Activity {
     ConvertStopped {
         /// Which way it went.
         kind: ConvertKind,
+        /// The key file it made, which stays.
+        made_key: Option<PathBuf>,
     },
     /// The last conversion didn't end with the CLI's `done`.
     ConvertFailed {
@@ -221,6 +223,8 @@ pub enum Activity {
         why: Option<Lock>,
         /// What is known of the volume.
         after: After,
+        /// The key file it made (the CLI said so), which stays.
+        made_key: Option<PathBuf>,
     },
 }
 
@@ -246,10 +250,16 @@ pub enum After {
     /// key file before that, so the conversion didn't begin; no more is
     /// claimed.
     NotBegun,
+    /// As [`Self::NotBegun`], and what the try before it left isn't known
+    /// ([`Self::Looking`], [`Self::NotKnown`]): this one learned nothing of it.
+    Unresolved,
+    /// Proven: the CLI refused to encrypt the volume, for it is encrypted
+    /// already. It made nothing.
+    AlreadyEncrypted,
     /// Not known: the App is looking at the volume.
     Looking,
-    /// Not known from the CLI. The App looked, and the volume is encrypted or
-    /// not.
+    /// Not known from the CLI. The App looked, and the file under the volume's
+    /// name is encrypted or not; that it is this volume is not known.
     Found {
         /// What `unlock-info` said.
         encrypted: bool,
@@ -263,9 +273,19 @@ impl After {
     /// it, though the CLI never said `done`.
     #[must_use]
     pub fn converted(self, kind: ConvertKind) -> bool {
-        self == Self::Found {
-            encrypted: kind == ConvertKind::Encrypt,
+        let encrypting = kind == ConvertKind::Encrypt;
+        match self {
+            Self::Found { encrypted } => encrypted == encrypting,
+            Self::AlreadyEncrypted => encrypting,
+            _ => false,
         }
+    }
+
+    /// Whether what the volume is now isn't known, so that nothing that may
+    /// open it is to be lost.
+    #[must_use]
+    pub fn unknown(self) -> bool {
+        matches!(self, Self::Looking | Self::NotKnown | Self::Unresolved)
     }
 }
 
@@ -414,6 +434,8 @@ pub enum RowState {
     ConvertStopped {
         /// Which way it went.
         kind: ConvertKind,
+        /// The key file it made, which stays.
+        made_key: Option<PathBuf>,
         /// As for [`RowState::NotMounted`].
         last_figures: Option<Totals>,
     },
@@ -427,6 +449,8 @@ pub enum RowState {
         why: Option<Lock>,
         /// What is known of the volume.
         after: After,
+        /// The key file it made (the CLI said so), which stays.
+        made_key: Option<PathBuf>,
     },
 }
 
@@ -622,8 +646,9 @@ fn state_of_idle(activity: Option<&Activity>, last_figures: Option<Totals>) -> R
             kind: *kind,
             save_failed: *save_failed,
         },
-        Some(Activity::ConvertStopped { kind }) => RowState::ConvertStopped {
+        Some(Activity::ConvertStopped { kind, made_key }) => RowState::ConvertStopped {
             kind: *kind,
+            made_key: made_key.clone(),
             last_figures,
         },
         Some(Activity::ConvertFailed {
@@ -631,11 +656,13 @@ fn state_of_idle(activity: Option<&Activity>, last_figures: Option<Totals>) -> R
             line,
             why,
             after,
+            made_key,
         }) => RowState::ConvertFailed {
             kind: *kind,
             line: line.clone(),
             why: *why,
             after: *after,
+            made_key: made_key.clone(),
         },
     }
 }
@@ -867,7 +894,7 @@ pub(crate) mod said {
         pub name: &'static str,
         /// The exit status, or `killed`.
         pub end: &'static str,
-        /// `unchanged` if that was its last line on standard output, else `-`.
+        /// Its last line on standard output if that says how it ended, else `-`.
         pub out: &'static str,
         /// What `unlock-info` finds afterwards: `plain`, `encrypted`, `none`.
         pub after: &'static str,

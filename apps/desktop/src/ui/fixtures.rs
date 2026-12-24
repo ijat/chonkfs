@@ -5,12 +5,13 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use chonkfs_registry::convert::{CODE_LEFT, NEW_LEFT};
 use chonkfs_registry::status::Squeeze;
 
 use crate::login;
 use crate::model::{
-    After, Attention, ConvertKind, ConvertStep, Converting, EjectNote, Lock, Locked, Row, RowState,
-    Secret, Setup, Snapshot, SqueezeView, UnlockInfo, WayKind, menu_of,
+    After, Attention, ConvertKind, ConvertStep, Converting, EjectNote, Lock, Locked, NO_WORD, Row,
+    RowState, Secret, Setup, Snapshot, SqueezeView, UnlockInfo, WayKind, menu_of,
 };
 use crate::mountpoint::TargetKind;
 use crate::platform::profile::OsProfile;
@@ -794,13 +795,18 @@ pub enum SealFixture {
     FailedWithCode,
     FailedEarly,
     Stopped,
+    StoppedEarly,
+    NotKnown,
+    FoundEncrypted,
+    Left,
+    Already,
     DecryptThreeWays,
     DecryptWrongKey,
 }
 
 impl SealFixture {
     /// Every fixture, in order.
-    pub const ALL: [SealFixture; 35] = [
+    pub const ALL: [SealFixture; 40] = [
         SealFixture::UnlockSaved,
         SealFixture::UnlockKeyFile,
         SealFixture::UnlockCode,
@@ -834,6 +840,11 @@ impl SealFixture {
         SealFixture::FailedWithCode,
         SealFixture::FailedEarly,
         SealFixture::Stopped,
+        SealFixture::StoppedEarly,
+        SealFixture::NotKnown,
+        SealFixture::FoundEncrypted,
+        SealFixture::Left,
+        SealFixture::Already,
         SealFixture::DecryptThreeWays,
         SealFixture::DecryptWrongKey,
     ];
@@ -882,6 +893,11 @@ impl SealFixture {
             SealFixture::FailedWithCode => "e5-failed-with-code",
             SealFixture::FailedEarly => "e5-failed-early-reason",
             SealFixture::Stopped => "e5-stopped",
+            SealFixture::StoppedEarly => "e5-stopped-early",
+            SealFixture::NotKnown => "e5-not-known",
+            SealFixture::FoundEncrypted => "e5-found-encrypted",
+            SealFixture::Left => "e5-something-left",
+            SealFixture::Already => "e5-already-encrypted",
             SealFixture::DecryptThreeWays => "d1-three-ways",
             SealFixture::DecryptWrongKey => "d1-wrong-key",
         }
@@ -1016,11 +1032,15 @@ impl SealFixture {
         };
         let working = |done| converting(ConvertStep::Working { done, total: 100 }, false);
         let code = converting(ConvertStep::SaveCode(Secret::new(MADE_UP_CODE)), false);
+        // The CLI says that on standard output; the fixtures' lines agree.
         let failed = |line: String, why, after| RowState::ConvertFailed {
             kind,
-            line,
             why,
             after,
+            made_key: line
+                .contains("was made and is kept")
+                .then(|| on_this_os(KEY_FILE)),
+            line,
         };
         let unchanged = format!("{IMAGE} is unchanged");
         let kept = format!(
@@ -1118,8 +1138,36 @@ impl SealFixture {
                 seen.push(working(42));
                 Some(RowState::ConvertStopped {
                     kind,
+                    made_key: None,
                     last_figures: None,
                 })
+            }
+            SealFixture::StoppedEarly => Some(RowState::ConvertStopped {
+                kind,
+                made_key: Some(on_this_os(KEY_FILE)),
+                last_figures: None,
+            }),
+            SealFixture::NotKnown | SealFixture::FoundEncrypted | SealFixture::Already => {
+                seen.push(code);
+                seen.push(working(99));
+                Some(failed(
+                    NO_WORD.to_owned(),
+                    None,
+                    if self == SealFixture::FoundEncrypted {
+                        After::Found { encrypted: true }
+                    } else {
+                        After::NotKnown
+                    },
+                ))
+            }
+            SealFixture::Left => {
+                seen.push(code);
+                seen.push(working(42));
+                Some(failed(
+                    format!("{unchanged}{kept}; {CODE_LEFT}; {NEW_LEFT}{IMAGE}.converting"),
+                    None,
+                    After::Found { encrypted: false },
+                ))
             }
             SealFixture::DecryptWrongKey => Some(failed(
                 format!("{unchanged}: the key doesn't open it"),
@@ -1136,8 +1184,19 @@ impl SealFixture {
             sheet.observe(Duration::ZERO, state);
         }
         match self {
-            SealFixture::Stopped => {
+            SealFixture::Stopped | SealFixture::StoppedEarly => {
                 let _ = sheet.stop();
+            }
+            SealFixture::Already => {
+                sheet.observe(Duration::ZERO, &now);
+                sheet.try_again();
+                let _ = sheet.confirm(Duration::ZERO, &now);
+                let line = format!("{IMAGE} is already encrypted");
+                let refused = failed(line, None, After::AlreadyEncrypted);
+                return (
+                    Self::row(true, saved, refused),
+                    window::Modal::Convert(sheet),
+                );
             }
             SealFixture::EncryptAgain => {
                 sheet.observe(Duration::ZERO, &now);
