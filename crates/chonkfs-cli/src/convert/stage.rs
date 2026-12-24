@@ -23,6 +23,9 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(60);
 /// Where a conversion is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Stage {
+    /// The key file was just made and is not noted yet; the attempt's lock is
+    /// held.
+    Keying,
     /// The key file exists; nothing else does.
     Keyed,
     /// The new file exists, empty.
@@ -39,11 +42,14 @@ pub(super) enum Stage {
     Swapping,
     /// The new file is the image; the folder isn't flushed yet.
     Swapped,
+    /// A cancel has said how it ended, and the process is about to end.
+    Cancelled,
 }
 
 impl Stage {
     fn name(self) -> &'static str {
         match self {
+            Self::Keying => "keying",
             Self::Keyed => "keyed",
             Self::Created => "created",
             Self::Copying => "copying",
@@ -52,6 +58,7 @@ impl Stage {
             Self::Dressed => "dressed",
             Self::Swapping => "swapping",
             Self::Swapped => "swapped",
+            Self::Cancelled => "cancelled",
         }
     }
 }

@@ -103,7 +103,7 @@ impl KeyFile {
 
     /// Writes this key to the new file `new_file` makes at `path`, and succeeds
     /// only once the file is durable and reads back as this key. A half-made
-    /// one is removed.
+    /// one is removed; if it can't be, the error names it.
     ///
     /// `new_file` must fail if the path exists, and must make the file one
     /// that only its owner can read before it returns: a folder's access list
@@ -137,11 +137,15 @@ impl KeyFile {
                 }
             });
         drop(file);
-        if written.is_err() {
-            // This call made the file; the error to report is the first one.
-            let _ = fs::remove_file(path);
-        }
-        written
+        // This call made the file.
+        written.map_err(|failed| match fs::remove_file(path) {
+            Err(left) if left.kind() != io::ErrorKind::NotFound => CryptError::KeyFileLeft {
+                path: path.to_owned(),
+                left,
+                source: Box::new(failed),
+            },
+            _ => failed,
+        })
     }
 
     pub(crate) fn from_secret(secret: &[u8]) -> Result<Self> {

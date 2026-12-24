@@ -278,7 +278,8 @@ impl Drop for Security {
 /// volume that keeps no access lists the mode is all there is.
 ///
 /// # Errors
-/// What the system reports; then no file was made, or it was removed again.
+/// What the system reports; then no file was made, or it was removed again, or
+/// the error says that it is still there.
 pub fn create_private(path: &Path) -> io::Result<File> {
     let folder = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -313,10 +314,15 @@ pub fn create_private(path: &Path) -> io::Result<File> {
         Ok(Some(_)) => AccessList::empty().and_then(|none| none.give_to(&file)),
         Err(e) => Err(e),
     };
-    private.map(|()| file).inspect_err(|_| {
-        // This call made it.
-        let _ = std::fs::remove_file(path);
-    })
+    // This call made it.
+    private
+        .map(|()| file)
+        .map_err(|e| match std::fs::remove_file(path) {
+            Err(left) if left.kind() != io::ErrorKind::NotFound => io::Error::other(format!(
+                "{e}; the empty file can't be removed either ({left}), delete it yourself"
+            )),
+            _ => e,
+        })
 }
 
 /// Makes the access control list of the file open as `to` that of the one open

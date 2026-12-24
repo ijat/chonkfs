@@ -49,6 +49,20 @@ pub enum CryptError {
         #[source]
         source: io::Error,
     },
+    /// Creating a key file failed, and what was made of it is still there.
+    #[error(
+        "the key file {} is unfinished and can't be removed ({left}), delete it yourself",
+        path.display()
+    )]
+    KeyFileLeft {
+        /// The key file.
+        path: PathBuf,
+        /// Why it can't be removed.
+        left: io::Error,
+        /// Why it is unfinished.
+        #[source]
+        source: Box<CryptError>,
+    },
 }
 
 impl From<lunecrypto::Error> for CryptError {

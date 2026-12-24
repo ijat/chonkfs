@@ -9,7 +9,7 @@
 
 mod common;
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
@@ -151,9 +151,38 @@ impl Fixture {
     }
 }
 
+/// A file this test has open and locked. Dropping it gives the lock up for
+/// good: a process that another test is starting right now has a copy of every
+/// open file until it runs its program, and closing this one alone would leave
+/// the lock with that copy for as long.
+struct Held(File);
+
+impl Held {
+    /// Opens and locks `path` as a writer or a reader of an image does.
+    fn new(path: &Path, writable: bool) -> Self {
+        let file = File::options().read(true).write(writable).open(path);
+        let file = file.unwrap();
+        if writable {
+            file.try_lock().unwrap();
+        } else {
+            file.try_lock_shared().unwrap();
+        }
+        Self(file)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.unlock().unwrap();
+    }
+}
+
 /// The content of `/name`, read through the core.
 fn read_file(image: &Path, key: Option<&PathBuf>, name: &str) -> Vec<u8> {
-    let backing = FileBacking::open(image, false).unwrap();
+    let file = File::open(image).unwrap();
+    let backing = FileBacking::from_file(file.try_clone().unwrap(), false).unwrap();
+    // The lock is `file`'s now too, and goes with it.
+    let _held = Held(file);
     let opts = OpenOptions {
         writable: false,
         rollback: 0,
@@ -373,7 +402,7 @@ fn what_cannot_be_converted_is_refused_before_anything_is_made() {
 
     // In use, by a writer and by a reader.
     for writable in [true, false] {
-        let held = FileBacking::open(&f.image, writable).unwrap();
+        let held = Held::new(&f.image, writable);
         let o = run_bounded(&mut f.encrypt());
         assert_exit(&o, 2, "in use");
         drop(held);
@@ -402,7 +431,7 @@ fn what_cannot_be_converted_is_refused_before_anything_is_made() {
 
     // A copy of this volume, but one that is in use.
     fs::copy(&f.image, f.temporary()).unwrap();
-    let held = FileBacking::open(&f.temporary(), false).unwrap();
+    let held = Held::new(&f.temporary(), false);
     refused("in use");
     drop(held);
     // Not in use: what an interrupted conversion leaves.
@@ -448,7 +477,7 @@ fn the_refusals_the_app_is_tested_with_are_the_ones_said() {
     refused(f.encrypt());
     fs::copy(f.env.image("other"), f.temporary()).unwrap();
     refused(f.encrypt());
-    let held = FileBacking::open(&f.temporary(), false).unwrap();
+    let held = Held::new(&f.temporary(), false);
     refused(f.encrypt());
     drop(held);
     fs::remove_file(f.temporary()).unwrap();
@@ -633,6 +662,7 @@ fn machine_mode_speaks_its_lines_and_waits_for_go() {
         .arg(&f.key)
         .arg("--machine");
     let mut running = Running::start(cmd);
+    assert_eq!(running.line(), "key-file");
     let first = running.line();
     let code = first.strip_prefix("recovery-code ").unwrap().to_owned();
     assert_eq!(code.len(), 39, "{code}");
@@ -671,6 +701,115 @@ fn machine_mode_speaks_its_lines_and_waits_for_go() {
     f.assert_whole(false);
 }
 
+/// Reads the lines a conversion says before `ready`; returns the recovery code
+/// if one is among them.
+fn wait_ready(running: &Running) -> Option<String> {
+    let mut code = None;
+    loop {
+        let line = running.line();
+        match line.strip_prefix("recovery-code ") {
+            Some(shown) => code = Some(shown.to_owned()),
+            None if line == "key-file" => {}
+            None => {
+                assert_eq!(line, "ready");
+                return code;
+            }
+        }
+    }
+}
+
+/// `unchanged` is the last line, though the copy still runs, and has something
+/// to say, while a cancel ends the process.
+#[test]
+fn nothing_follows_the_line_that_says_unchanged() {
+    let f = Fixture::new();
+    let [copying, cancelled] = ["copying", "cancelled"].map(|s| f.env.dir().join(s));
+    let mut cmd = f.encrypt();
+    cmd.arg("--machine").env(
+        HOOK,
+        format!(
+            "pause:copying:{}\npause:cancelled:{}",
+            copying.display(),
+            cancelled.display()
+        ),
+    );
+    let mut running = Running::start(cmd);
+    wait_ready(&running);
+    running.say("go");
+    running.wait_for(&copying);
+    running.say("stop");
+    running.wait_for(&cancelled);
+    // The line is written, and the copy goes on to its end: whatever it says
+    // by then would come after it.
+    fs::remove_file(&copying).unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    fs::remove_file(&cancelled).unwrap();
+    assert_eq!(running.code(), Some(2));
+    assert_eq!(running.lines.iter().last().unwrap(), "unchanged");
+    f.assert_whole(false);
+}
+
+/// A cancel that comes while the key file is being made waits for it, and names
+/// it: a file nobody was told of would open nothing, and be in the way of the
+/// next try.
+#[test]
+fn a_cancel_while_the_key_file_is_made_names_it() {
+    for by_word in [true, false] {
+        let f = Fixture::new();
+        let marker = f.env.dir().join("paused");
+        let mut cmd = f.encrypt();
+        cmd.arg("--machine");
+        let mut running = Running::paused(cmd, "keying", &marker);
+        assert!(f.key.exists());
+        if by_word {
+            running.say("stop");
+        } else {
+            running.hang_up();
+        }
+        std::thread::sleep(4 * POLL);
+        assert!(
+            running.child.try_wait().unwrap().is_none(),
+            "it didn't wait"
+        );
+        fs::remove_file(&marker).unwrap();
+        assert_eq!(running.code(), Some(2));
+        let said = running.errors();
+        let last = said.lines().last().unwrap();
+        for part in [
+            "chonkfs: cancelled: ",
+            "v.chonk is unchanged; the key file ",
+            "v.key was made and is kept (--use-key-file takes it next time)",
+        ] {
+            assert!(last.contains(part), "no {part:?} in {last}");
+        }
+        let lines: Vec<String> = running.lines.iter().collect();
+        // It may get as far as `ready` before the cancel has its turn.
+        assert_eq!(lines.first().unwrap(), "key-file", "{lines:?}");
+        assert_eq!(lines.last().unwrap(), "unchanged", "{lines:?}");
+        // As the line says: the next try takes it.
+        assert_exit(&run_bounded(&mut f.encrypt()), 0, "encrypted ");
+        f.assert_whole(true);
+    }
+}
+
+/// A key file that can't be made is not said to be kept.
+#[test]
+fn a_key_file_that_was_not_made_is_not_named_as_kept() {
+    let mut f = Fixture::new();
+    f.key = f.env.dir().join("missing/v.key");
+    let mut cmd = f.encrypt();
+    cmd.arg("--machine");
+    let mut running = Running::start(cmd);
+    assert_eq!(running.code(), Some(2));
+    let said = running.errors();
+    assert!(
+        said.contains("v.chonk is unchanged: can't create the key file"),
+        "{said}"
+    );
+    assert!(!said.contains("is kept"), "{said}");
+    assert_eq!(running.lines.iter().collect::<Vec<_>>(), ["unchanged"]);
+}
+
 /// `stop` or the end of standard input before the swap undoes everything;
 /// after it nothing does.
 #[test]
@@ -692,7 +831,7 @@ fn machine_mode_is_cancelled_by_stop_and_by_the_end_of_input() {
     for by_word in [true, false] {
         // Before go.
         let mut running = Running::start(machine());
-        assert_eq!(running.line(), "ready");
+        wait_ready(&running);
         cancel(&mut running, by_word);
         assert_eq!(running.code(), Some(2));
         assert!(running.errors().contains("cancelled: "));
@@ -703,7 +842,7 @@ fn machine_mode_is_cancelled_by_stop_and_by_the_end_of_input() {
             let mut cmd = machine();
             cmd.env(HOOK, format!("pause:{stage}:{}", marker.display()));
             let mut running = Running::start(cmd);
-            assert_eq!(running.line(), "ready");
+            wait_ready(&running);
             running.say("go");
             let end = Instant::now() + BOUND;
             while !marker.exists() {
@@ -924,14 +1063,7 @@ impl Machine {
             cmd.env(HOOK, format!("pause:{stage}:{}", marker.display()));
         }
         let mut running = Running::start(cmd);
-        let mut code = None;
-        loop {
-            let line = running.line();
-            match line.strip_prefix("recovery-code ") {
-                Some(shown) => code = Some(shown.to_owned()),
-                None => break assert_eq!(line, "ready"),
-            }
-        }
+        let code = wait_ready(&running);
         running.say("go");
         if stage.is_some() {
             running.wait_for(&marker);
@@ -991,7 +1123,8 @@ fn provoke(name: &str) -> (&'static str, String, &'static str, String) {
     let beside = f.env.dir().join("v.key");
     let (stage, rename, key) = match name {
         "failed" | "decrypt-failed" => (None, None, &f.key),
-        "stopped" => (Some("copied"), None, &f.key),
+        "stopped" | "stopped-left" => (Some("copied"), None, &f.key),
+        "stopped-early" | "already" => return provoke_early(name, &f),
         "taken-over" => (Some("checked"), None, &f.key),
         "half-way" => (Some("swapping"), Some("before"), &f.key),
         "killed-swapped" | "decrypt-killed-swapped" => (Some(AFTER), Some("after"), &f.key),
@@ -1014,6 +1147,11 @@ fn provoke(name: &str) -> (&'static str, String, &'static str, String) {
     let killed = name.starts_with("killed-") || name.starts_with("decrypt-killed-");
     match name {
         "stopped" => machine.running.say("stop"),
+        "stopped-left" => {
+            // Somebody else gives the new file a second name.
+            fs::hard_link(f.temporary(), f.env.dir().join("second")).unwrap();
+            machine.running.say("stop");
+        }
         "taken-over" => fs::rename(f.temporary(), &f.image).unwrap(),
         "half-way" => fs::remove_file(&f.image).unwrap(),
         _ => {}
@@ -1022,7 +1160,7 @@ fn provoke(name: &str) -> (&'static str, String, &'static str, String) {
         machine.running.child.kill().unwrap();
         wait_child(&mut machine.running.child).expect("killed and still there");
         "killed"
-    } else if name == "stopped" {
+    } else if name.starts_with("stopped") {
         assert_eq!(machine.running.code(), Some(2));
         "2"
     } else {
@@ -1033,12 +1171,44 @@ fn provoke(name: &str) -> (&'static str, String, &'static str, String) {
         assert_eq!(code, Some(2), "{}", machine.running.errors());
         "2"
     };
-    let out = match machine.last_line().as_str() {
-        said @ ("done" | "unchanged") => said.to_owned(),
+    how_it_ended(end, &machine.running, &f)
+}
+
+/// [`provoke`] for the ends that come before `ready`.
+fn provoke_early(name: &str, f: &Fixture) -> (&'static str, String, &'static str, String) {
+    let mut cmd = Machine::encrypt(f, &f.key);
+    if name == "already" {
+        assert_exit(&run_bounded(&mut f.encrypt()), 0, "encrypted ");
+        cmd = Machine::encrypt(f, &f.env.dir().join("keys/other.key"));
+    }
+    cmd.arg("--machine");
+    let mut running = if name == "already" {
+        Running::start(cmd)
+    } else {
+        // No code: whether it is shown before the cancel has its turn is chance.
+        cmd.arg("--no-recovery-code");
+        let marker = f.env.dir().join("paused");
+        let mut running = Running::paused(cmd, "keying", &marker);
+        running.say("stop");
+        fs::remove_file(&marker).unwrap();
+        running
+    };
+    assert_eq!(running.code(), Some(2));
+    how_it_ended("2", &running, f)
+}
+
+/// What [`provoke`] returns of a process that ended with `end`.
+fn how_it_ended(
+    end: &'static str,
+    running: &Running,
+    f: &Fixture,
+) -> (&'static str, String, &'static str, String) {
+    let out = match running.lines.iter().last().as_deref() {
+        Some(said @ ("done" | "unchanged" | "already-encrypted")) => said.to_owned(),
         _ => "-".to_owned(),
     };
-    let after = found(&f);
-    let errors = machine.running.errors();
+    let after = found(f);
+    let errors = running.errors();
     let last = errors.lines().last().unwrap();
     let mut err = last.strip_prefix("chonkfs: ").unwrap_or(last).to_owned();
     let mut dirs = vec![f.env.dir().canonicalize().unwrap(), f.env.dir().to_owned()];
@@ -1068,11 +1238,13 @@ fn the_outcomes_the_app_is_tested_with_are_the_ones_said() {
             (end, out, after, err),
             "{name}"
         );
-        // The line that lets the App say "as it was" comes with the proof only.
-        assert_eq!(out == "unchanged", err.contains(" is unchanged"), "{name}");
+        // The line that lets the App say "as it was" comes with the proof only:
+        // the image seen, and nothing left of the new volume.
+        let proven = err.contains(" is unchanged") && !err.contains("something is left");
+        assert_eq!(out == "unchanged", proven, "{name}");
         seen += 1;
     }
-    assert_eq!(seen, 8, "an outcome is gone from the list");
+    assert_eq!(seen, 11, "an outcome is gone from the list");
 }
 
 /// Before the swap is decided somebody moves the new file over the image. It
@@ -1655,7 +1827,7 @@ fn a_disk_without_room_is_refused_and_one_that_fills_up_loses_nothing() {
     let mut cmd = f.encrypt();
     cmd.arg("--machine");
     let mut running = Running::start(cmd);
-    assert_eq!(running.line(), "ready", "{}", running.errors());
+    wait_ready(&running);
     let filler = fill(300_000);
     running.say("go");
     assert_eq!(running.code(), Some(2));

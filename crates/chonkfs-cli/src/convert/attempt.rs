@@ -21,6 +21,8 @@
 //! up and the new file removed, then the words are chosen from what was seen;
 //! whatever was not seen is not claimed. If the image's name leads to the new
 //! file (something else moved it there), that is said, with what opens it.
+//! Every file that stays is named: the key file, which is made under the same
+//! lock ([`Attempt::make_key_file`]), and whatever is left of the new file.
 
 use std::fs::{self, File};
 use std::io;
@@ -29,9 +31,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
-use chonkfs_registry::convert::{CODE_LEFT, CODE_VOID, MOVED, UNCHANGED, UNCLEAR};
+use chonkfs_registry::convert::{
+    CODE_LEFT, CODE_VOID, KEY_FILE_HINT, MOVED, NEW_LEFT, UNCHANGED, UNCLEAR,
+};
 use chonkfs_store::Backing;
 
+use super::stage::{Stage, reached};
 use crate::platform;
 
 /// The exit status of a cancelled conversion.
@@ -307,9 +312,10 @@ impl State {
         }
         let made = new.as_ref().map(|new| shown(&new.path));
         let gone = new.is_none_or(NewFile::discard);
-        match (image, made) {
+        let remains = made.as_deref().filter(|_| !gone);
+        match (image, &made) {
             (Leads::Old, _) if !self.altered => Outcome {
-                text: self.say(UNCHANGED, gone),
+                text: self.say(UNCHANGED, remains),
                 unchanged: gone,
             },
             (_, Some(made)) if renamed => Outcome {
@@ -317,26 +323,26 @@ impl State {
                     "{}{UNCLEAR}: the volume as it was is called {} now{}",
                     self.named.display(),
                     made.display(),
-                    self.left(gone)
+                    self.left(remains)
                 ),
                 unchanged: false,
             },
             _ => Outcome {
-                text: self.say(MOVED, gone),
+                text: self.say(MOVED, remains),
                 unchanged: false,
             },
         }
     }
 
     /// The image's name, `what` is true of it, and what stays behind.
-    fn say(&self, what: &str, gone: bool) -> String {
-        format!("{}{what}{}", self.named.display(), self.left(gone))
+    fn say(&self, what: &str, remains: Option<&Path>) -> String {
+        format!("{}{what}{}", self.named.display(), self.left(remains))
     }
 
     /// What stays behind when nothing comes of the attempt: the key file it
-    /// made, and a recovery code that opens nothing only if `gone` says that
-    /// nothing is left of the new file.
-    fn left(&self, gone: bool) -> String {
+    /// made, a recovery code, and what `remains` of a new file that was made
+    /// under that name. The code opens nothing only if nothing remains.
+    fn left(&self, remains: Option<&Path>) -> String {
         let mut left = String::new();
         if let Some(kept) = &self.kept {
             left.push_str("; ");
@@ -344,7 +350,16 @@ impl State {
         }
         if self.code_shown {
             left.push_str("; ");
-            left.push_str(if gone { CODE_VOID } else { CODE_LEFT });
+            left.push_str(if remains.is_none() {
+                CODE_VOID
+            } else {
+                CODE_LEFT
+            });
+        }
+        if let Some(made) = remains {
+            // Said here too, not only in a warning: `-q` drops those, and an
+            // app shows the last line alone.
+            left.push_str(&format!("; {NEW_LEFT}{}", made.display()));
         }
         left
     }
@@ -460,10 +475,22 @@ impl Attempt {
         Canceller(self.0.clone())
     }
 
-    /// Notes the key file this attempt made, in the words for a failure: it
-    /// stays whatever comes of the attempt.
-    pub(super) fn keeps(&self, what: String) {
-        lock(&self.0).kept = Some(what);
+    /// Makes the key file `path` with `make`, which leaves none if it fails, and
+    /// notes that it stays whatever comes of the attempt.
+    pub(super) fn make_key_file<T>(
+        &self,
+        path: &Path,
+        make: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        // Held across it: a cancel waits, and then sees either no key file or a
+        // finished one that it names.
+        let mut state = lock(&self.0);
+        let made = make()?;
+        state.kept = Some(format!(
+            "the key file {} was made and is kept {KEY_FILE_HINT}",
+            path.display()
+        ));
+        Ok(made)
     }
 
     /// Notes that a recovery code is shown: it opens the new volume only.
@@ -590,9 +617,10 @@ impl Attempt {
             // Nothing happened, or somebody took the new file away before the
             // rename was tried.
             (Leads::Old, made) if matches!(made, Leads::New) || !tried => {
+                let made = shown(&new.path);
                 let gone = new.discard();
                 Outcome {
-                    text: state.say(UNCHANGED, gone),
+                    text: state.say(UNCHANGED, (!gone).then_some(&made)),
                     unchanged: gone,
                 }
             }
@@ -632,8 +660,10 @@ impl Drop for Attempt {
 impl Canceller {
     /// Ends the attempt and the process, unless the swap was decided: the new
     /// file is removed, what became of the image is said on standard error,
-    /// and `tell` gets it too before the process ends.
-    pub(super) fn cancel(&self, tell: impl FnOnce(&Outcome)) {
+    /// and `tell` gets it too. What `tell` returns is held until the process
+    /// has ended: the rest of the conversion still runs meanwhile, and must not
+    /// say anything after it.
+    pub(super) fn cancel<T>(&self, tell: impl FnOnce(&Outcome) -> T) {
         // Held to the end, so that the conversion can't go on meanwhile.
         let mut state = lock(&self.0);
         if state.decided {
@@ -641,7 +671,9 @@ impl Canceller {
         }
         let outcome = state.end();
         crate::ui::ui().last_words(format_args!("chonkfs: cancelled: {}", outcome.text));
-        tell(&outcome);
+        let _told = tell(&outcome);
+        // Only a test waits here; it can't fail in any way that matters now.
+        let _ = reached(Stage::Cancelled);
         std::process::exit(CANCELLED);
     }
 }
@@ -955,8 +987,7 @@ mod tests {
 
     /// What a failed attempt with a code shown says, and whether it is proof.
     fn ended(t: &Try) -> (String, bool) {
-        t.attempt
-            .keeps("the key file k was made and is kept".into());
+        t.attempt.make_key_file(Path::new("k"), || Ok(())).unwrap();
         t.attempt.shows_code();
         let Outcome { text, unchanged } = t.attempt.end();
         // Proof that nothing happened covers the code too.
@@ -968,8 +999,15 @@ mod tests {
     /// image seen under its name and nothing left of the new file.
     #[test]
     fn nothing_is_called_void_while_the_new_file_may_be_somewhere() {
-        let void = format!("v is unchanged; the key file k was made and is kept; {CODE_VOID}");
-        let left = format!("v is unchanged; the key file k was made and is kept; {CODE_LEFT}");
+        let kept = format!("the key file k was made and is kept {KEY_FILE_HINT}");
+        let void = format!("v is unchanged; {kept}; {CODE_VOID}");
+        let left = |t: &Try| {
+            let made = shown(&t.new);
+            format!(
+                "v is unchanged; {kept}; {CODE_LEFT}; {NEW_LEFT}{}",
+                made.display()
+            )
+        };
 
         // None was made; one was, and is removed.
         assert_eq!(ended(&Try::start()), (void.clone(), true));
@@ -981,14 +1019,25 @@ mod tests {
         let t = Try::filled();
         let second = t.dir.path().join("second");
         fs::hard_link(&t.new, &second).unwrap();
-        assert_eq!(ended(&t), (left.clone(), false));
+        assert_eq!(ended(&t), (left(&t), false));
         assert_eq!(Try::read(&second), text("new"));
 
         // Somebody moved it away.
         let t = Try::filled();
         fs::rename(&t.new, &second).unwrap();
-        assert_eq!(ended(&t), (left, false));
+        assert_eq!(ended(&t), (left(&t), false));
         assert_eq!(Try::read(&second), text("new"));
+
+        // With no code there is nothing else that would say it.
+        let t = Try::filled();
+        fs::rename(&t.new, &second).unwrap();
+        let Outcome { text, unchanged } = t.attempt.end();
+        let made = shown(&t.new);
+        assert_eq!(
+            text,
+            format!("v is unchanged; {NEW_LEFT}{}", made.display())
+        );
+        assert!(!unchanged);
 
         // Somebody deleted it: nothing false is said, wherever the system
         // can tell that no name is left.
@@ -1001,6 +1050,19 @@ mod tests {
         let first = ended(&t);
         fs::remove_file(&t.image).unwrap();
         assert_eq!(ended(&t), first);
+    }
+
+    /// The key file is named once it is there, and one that wasn't made isn't.
+    #[test]
+    fn a_key_file_is_said_to_be_kept_only_if_it_was_made() {
+        let t = Try::start();
+        let failed = t
+            .attempt
+            .make_key_file(Path::new("k"), || Err::<(), _>(anyhow::anyhow!("no room")));
+        assert!(failed.is_err());
+        let Outcome { text, unchanged } = t.attempt.end();
+        assert_eq!(text, "v is unchanged");
+        assert!(unchanged);
     }
 
     /// Before the swap is decided somebody moves the new file over the image:

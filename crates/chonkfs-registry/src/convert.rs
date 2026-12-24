@@ -20,7 +20,19 @@
 /// The line machine mode writes on standard output, after its look and its
 /// clean-up, when the image's name leads to the volume as it was and nothing
 /// is left of a new one. Without it nothing is known of the image.
+///
+/// Nothing but the same line follows it.
 pub const UNCHANGED_LINE: &str = "unchanged";
+
+/// The line machine mode writes once the key file it was to make is there. It
+/// stays however the conversion ends, so an app names it to its user. Without
+/// the line, and with an exit of the CLI by itself, none was left, or the last
+/// line on standard error names it.
+pub const KEY_FILE_LINE: &str = "key-file";
+
+/// The line machine mode writes when it refuses to encrypt a volume because it
+/// found it encrypted already: nothing was made.
+pub const ALREADY_ENCRYPTED_LINE: &str = "already-encrypted";
 
 /// How much of the CLI's last line an app keeps for sure, in characters. What
 /// its user must not lose (which file to keep, and what opens it) comes
@@ -48,6 +60,9 @@ pub const KEY_FILE_HINT: &str = "(--use-key-file takes it next time)";
 pub const CODE_VOID: &str = "the recovery code just shown opens nothing";
 
 /// Said of the recovery code while the new volume, or a part of it, may
-/// still be somewhere.
-pub const CODE_LEFT: &str =
-    "the recovery code just shown opens only the unfinished new volume, which is still there";
+/// still be somewhere ([`NEW_LEFT`]).
+pub const CODE_LEFT: &str = "the recovery code just shown opens only the unfinished new volume";
+
+/// Starts what is said of an unfinished new volume that is not known to be gone;
+/// the name it was made under follows.
+pub const NEW_LEFT: &str = "something is left of the unfinished new volume, made as ";

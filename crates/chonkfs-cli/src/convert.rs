@@ -16,21 +16,23 @@
 //! input.
 //!
 //! Machine mode (`--machine`, for the App) prints only these lines on standard
-//! output: `recovery-code <code>` if one was made, `ready`, `progress <done>
-//! <total>` as it goes, and at the end `done` once the image is the new
-//! volume. After `ready` it waits for the line `go` on standard input, and
-//! makes nothing but the key file before it. Failures are told on standard
-//! error and by the exit status, as always. A conversion that fails or is
-//! cancelled ends with the line `unchanged` if, and only if, the image was
-//! then seen to be the volume as it was and nothing is left of a new one
-//! (`chonkfs_registry::convert`); with neither `done` nor `unchanged`, the
-//! App knows nothing of the image and has to look.
+//! output: `key-file` once a key file was made, `recovery-code <code>` if one
+//! was made, `ready`, `progress <done> <total>` as it goes, and at the end
+//! `done` once the image is the new volume. After `ready` it waits for the line
+//! `go` on standard input, and makes nothing but the key file before it.
+//! Failures are told on standard error and by the exit status, as always. A
+//! conversion that fails or is cancelled ends with the line `unchanged` if, and
+//! only if, the image was then seen to be the volume as it was and nothing is
+//! left of a new one (`chonkfs_registry::convert`); nothing follows that line
+//! but itself. With neither `done` nor `unchanged`, the App knows nothing of the
+//! image and has to look. An encryption refused because the volume is encrypted
+//! already says `already-encrypted`.
 
 mod attempt;
 mod stage;
 
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, StdoutLock, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -42,7 +44,7 @@ use chonkfs_core::{CoreError, Progress, ProgressState, convert, create_target, e
 use chonkfs_crypt::{KeyFile, NewKeys, RecoveryCode, Unlock};
 use chonkfs_format::HeaderSlot;
 use chonkfs_meta::{Meta, WALK_CACHE_BYTES};
-use chonkfs_registry::convert::{KEY_FILE_HINT, UNCHANGED_LINE};
+use chonkfs_registry::convert::{ALREADY_ENCRYPTED_LINE, KEY_FILE_LINE, UNCHANGED_LINE};
 use chonkfs_store::{FileBacking, OpenOptions, PublicHeader, StoreError, read_header_copies};
 
 use self::attempt::{Attempt, Canceller, Outcome};
@@ -89,11 +91,16 @@ pub(crate) fn encrypt(
     match unlocking::look_at(&UnlockArgs::default(), image, &copies)? {
         Look::Plain => {}
         Look::Unreadable(why) => bail!(why),
-        Look::Locked(_) | Look::Open { .. } => bail!(
-            "{} is already encrypted; `chonkfs key` changes what opens it, and to give it a \
-             new master key decrypt it, then encrypt it again",
-            image.display()
-        ),
+        Look::Locked(_) | Look::Open { .. } => {
+            if machine {
+                let _ = say(&[ALREADY_ENCRYPTED_LINE.as_bytes()]);
+            }
+            bail!(
+                "{} is already encrypted; `chonkfs key` changes what opens it, and to give it a \
+                 new master key decrypt it, then encrypt it again",
+                image.display()
+            )
+        }
     }
     // Before anything is created, so that a refusal leaves nothing behind.
     let saved = save_key
@@ -365,7 +372,7 @@ fn run(source: Source, wanted: Wanted, machine: bool) -> Result<u8> {
         Err(e) => {
             // The clean-up and the look first: the words follow what was seen.
             let outcome = attempt.end();
-            tell(machine, &outcome);
+            drop(tell(machine, &outcome));
             return Err(e.context(outcome.text));
         }
     };
@@ -374,12 +381,15 @@ fn run(source: Source, wanted: Wanted, machine: bool) -> Result<u8> {
 }
 
 /// Tells the App of a conversion that ended without converting the image: the
-/// line `unchanged` if that is proven, and nothing otherwise.
-fn tell(machine: bool, outcome: &Outcome) {
-    if machine && outcome.unchanged {
+/// line `unchanged` if that is proven, and nothing otherwise. Nobody else writes
+/// to standard output while the caller keeps what it returns.
+fn tell(machine: bool, outcome: &Outcome) -> Option<StdoutLock<'static>> {
+    let mut out = machine.then(|| io::stdout().lock())?;
+    if outcome.unchanged {
         // An App that is gone needs no answer.
-        let _ = say(&[UNCHANGED_LINE.as_bytes()]);
+        let _ = write_line(&mut out, &[UNCHANGED_LINE.as_bytes()]);
     }
+    Some(out)
 }
 
 /// The conversion itself. After an error [`Attempt::end`] says what the image
@@ -397,7 +407,7 @@ fn carry_out(
             key_file,
             recovery_code,
         } => {
-            let (keys, new) = make_keys(&source.image, key_file, recovery_code, attempt)?;
+            let (keys, new) = make_keys(&source.image, key_file, recovery_code, attempt, front)?;
             (Some(keys), Some(new))
         }
     };
@@ -435,16 +445,21 @@ fn make_keys(
     key_file: NewKeyFile,
     recovery_code: bool,
     attempt: &Attempt,
+    front: &Front,
 ) -> Result<(NewKeys, NewWays)> {
     let mut keys = NewKeys::generate()?;
     let (path, key) = match key_file {
         NewKeyFile::Has(path, key) => (path, key),
         NewKeyFile::Make(path) => {
-            let key = key::make_key_file(&path, image)?;
-            attempt.keeps(format!(
-                "the key file {} was made and is kept {KEY_FILE_HINT}",
-                path.display()
-            ));
+            // It may ask a mounted volume, which no cancel should wait for.
+            key::check_key_place(&path, image)?;
+            let key = attempt.make_key_file(&path, || {
+                let key = key::create_key_file(&path, image)?;
+                // Only a pause: a failure here would leave the file unsaid.
+                let _ = reached(Stage::Keying);
+                front.made_key_file();
+                Ok(key)
+            })?;
             (path, key)
         }
     };
@@ -670,6 +685,14 @@ impl Front {
         })
     }
 
+    /// Tells the App that the key file is there, so that it can name it however
+    /// this ends.
+    fn made_key_file(&self) {
+        if let Self::Machine { .. } = self {
+            let _ = say(&[KEY_FILE_LINE.as_bytes()]);
+        }
+    }
+
     /// Hands out the recovery code and waits until its owner says that the
     /// conversion may start.
     fn ready(&self, code: Option<&Wiped>, attempt: &Attempt) -> Result<()> {
@@ -757,7 +780,10 @@ impl Front {
 
 /// Writes one line of machine mode.
 fn say(parts: &[&[u8]]) -> io::Result<()> {
-    let mut out = io::stdout().lock();
+    write_line(&mut io::stdout().lock(), parts)
+}
+
+fn write_line(out: &mut impl Write, parts: &[&[u8]]) -> io::Result<()> {
     for part in parts {
         out.write_all(part)?;
     }

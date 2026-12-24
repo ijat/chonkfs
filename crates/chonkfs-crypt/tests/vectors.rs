@@ -599,3 +599,38 @@ fn debug_output_shows_no_secret() {
         assert!(!shown.contains(&format!("{:?}", &bytes[..4]).replace(']', "")));
     }
 }
+
+/// A failure leaves no key file; where that can't be had, the error says that
+/// one is there.
+#[test]
+fn a_key_file_that_fails_is_removed_or_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = KeyFile::generate().unwrap();
+    // Written to a file that isn't under the name, so it doesn't read back.
+    let elsewhere = |path: &Path| fs::File::create_new(path.with_extension("moved"));
+    let path = dir.path().join("a.key");
+    let failed = key.create(&path, |path| {
+        fs::write(path, "")?;
+        elsewhere(path)
+    });
+    assert!(matches!(failed, Err(CryptError::NotAKeyFile)), "{failed:?}");
+    assert!(!path.exists());
+
+    // Nothing removes a folder as a file.
+    let path = dir.path().join("b.key");
+    let failed = key.create(&path, |path| {
+        fs::create_dir(path)?;
+        elsewhere(path)
+    });
+    let failed = failed.unwrap_err();
+    assert!(
+        matches!(failed, CryptError::KeyFileLeft { .. }),
+        "{failed:?}"
+    );
+    let said = failed.to_string();
+    assert!(
+        said.contains("b.key is unfinished and can't be removed"),
+        "{said}"
+    );
+    assert!(path.exists());
+}

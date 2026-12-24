@@ -423,9 +423,15 @@ fn way_kind(kind: SlotKind) -> WayKind {
     }
 }
 
-/// Makes a new key file at `path` for `image`, durably, and tells its user
-/// what they should know about the place.
+/// Makes a new key file at `path` for `image`: [`check_key_place`], then
+/// [`create_key_file`].
 pub(crate) fn make_key_file(path: &Path, image: &Path) -> Result<KeyFile> {
+    check_key_place(path, image)?;
+    create_key_file(path, image)
+}
+
+/// Refuses a place for a key file of `image` where it could never be reached.
+pub(crate) fn check_key_place(path: &Path, image: &Path) -> Result<()> {
     if let Some(mountpoint) = mount_holding(path, image, &registry::list()?) {
         bail!(
             "{} is inside the volume mounted at {}: a key file there is locked in with \
@@ -434,6 +440,12 @@ pub(crate) fn make_key_file(path: &Path, image: &Path) -> Result<KeyFile> {
             mountpoint.display()
         );
     }
+    Ok(())
+}
+
+/// Creates the key file `path` for `image`, durably, and tells its user what
+/// they should know about the place. A failure leaves no file, or names it.
+pub(crate) fn create_key_file(path: &Path, image: &Path) -> Result<KeyFile> {
     let key = KeyFile::generate()?;
     let ui = crate::ui::ui();
     if key.create(path, platform::create_private)? == Flush::Plain {
