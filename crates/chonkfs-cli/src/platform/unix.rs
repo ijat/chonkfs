@@ -266,11 +266,13 @@ fn give_access(
             ));
         }
         Err(e) => {
-            // The list speaks of that group, and may deny it something.
+            // The list speaks of that group, and may deny it something. The words
+            // say what was not done, not who has access: a server's own list may
+            // still hold what the folder handed down.
             mode &= !0o2077;
             lost = Some(format!(
                 "the image's group could not be kept ({e}), nor its access list without it, so \
-                 nobody but its owner has access any more"
+                 what its group, others and those the list named could do was not carried over"
             ));
         }
     }
@@ -725,7 +727,10 @@ mod tests {
         let lost = give_access(&from, &path, &to, &lists, refused)
             .unwrap()
             .unwrap();
-        assert!(lost.contains("nobody but its owner"), "{lost}");
+        assert!(
+            lost.contains("those the list named could do was not carried over"),
+            "{lost}"
+        );
         assert_eq!(bits(&to), 0o600);
         let mut none = [0_u8; 0];
         let list = rustix::fs::fgetxattr(&to, LIST, &mut none);
