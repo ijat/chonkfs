@@ -11,7 +11,7 @@
 //! On an image with the `compressed-meta` feature a block may be stored
 //! compressed (see [`crate::coding`]) and the page table is record kind 3;
 //! without it, blocks are raw and the table is kind 2, exactly as chonkfs
-//! 0.2.0 writes them.
+//! 0.2.0 writes them. On an encrypted image the store seals the table.
 //!
 //! `sync_data` is a no-op: durability comes from the store commit. A flush
 //! is therefore only meaningful between redb transactions (see
@@ -73,7 +73,7 @@ impl Pages {
     /// before any block is read through it (I-META-BOUND); `check` reaches
     /// metadata only through here, so both refuse the same tables.
     pub(crate) fn load(store: Arc<Store>, root: MirrorRef) -> Result<Self> {
-        let table = MetaPageTable::decode(&store.read_mirrored(&root)?)?;
+        let table = MetaPageTable::decode(&store.read_record(&root)?)?;
         if table.coded && !store.features()?.has_compressed_meta() {
             return Err(MetaError::PageTable(
                 "a kind-3 page table on an image without the compressed-meta feature".into(),
@@ -331,7 +331,7 @@ impl Pages {
         if let Some(old) = self.root.take() {
             self.store.free_mirrored(&old)?;
         }
-        let root = self.store.write_mirrored(&encoded)?;
+        let root = self.store.write_record(&encoded)?;
         self.root = Some(root);
         self.dirty.clear();
         Ok(root)
@@ -609,6 +609,41 @@ mod tests {
         p.read(0, &mut out).unwrap();
         assert_eq!(out[..BLOCK as usize], compressible()[..]);
         assert_eq!(out[BLOCK as usize..], noise[..]);
+    }
+
+    /// On an encrypted image the table is stored sealed and loads back, and a
+    /// table in the clear is refused.
+    #[test]
+    fn an_encrypted_image_has_a_sealed_page_table() {
+        use chonkfs_crypt::{Label, NewKeys, SlotKind, Unlock};
+        let mut keys = NewKeys::generate().unwrap();
+        keys.add(
+            Unlock::from_secret(SlotKind::KEY_FILE, &[1; 32]).unwrap(),
+            Label::new("key", 0).unwrap(),
+        );
+        let opts = CreateOptions {
+            features: chonkfs_format::CREATE_FEATURES,
+            ..CreateOptions::default()
+        };
+        let store = Arc::new(Store::create_encrypted(SimDisk::new(), opts, keys).unwrap());
+        let mut p = Pages::empty(store.clone());
+        p.write(0, &compressible()).unwrap();
+        let root = p.flush().unwrap();
+        assert_eq!(&table_bytes(&p)[..2], &4u16.to_le_bytes());
+        let table = store.read_record(&root).unwrap();
+        assert_eq!(&table[..2], &3u16.to_le_bytes());
+        let mut out = vec![0; BLOCK as usize];
+        Pages::load(store.clone(), root)
+            .unwrap()
+            .read(0, &mut out)
+            .unwrap();
+        assert_eq!(out, compressible());
+
+        let clear = store.write_mirrored(&table).unwrap();
+        assert!(matches!(
+            Pages::load(store, clear),
+            Err(MetaError::Store(chonkfs_store::StoreError::Format(_)))
+        ));
     }
 
     /// Level `none` keeps blocks raw, still in a kind-3 table.

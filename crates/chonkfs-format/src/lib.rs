@@ -19,8 +19,8 @@ mod wire;
 pub use error::{FormatError, Result};
 pub use extent::{Checksum, ExtentRef, MirrorRef};
 pub use features::{
-    Access, CREATE_FEATURES, FeatureSet, INCOMPAT_COMPRESSED_META, INCOMPAT_PACKED,
-    KNOWN as KNOWN_FEATURES, RO_COMPAT_RECOVERY, create_features,
+    Access, CREATE_FEATURES, FeatureSet, INCOMPAT_COMPRESSED_META, INCOMPAT_ENCRYPTED,
+    INCOMPAT_PACKED, KNOWN as KNOWN_FEATURES, RO_COMPAT_RECOVERY, create_features,
 };
 pub use fs::{
     ChunkMapping, CodecId, DIRENT_TABLE, DirentRecord, EXTMAP_TABLE, ExtentMapping, FIRST_INO,
@@ -29,8 +29,8 @@ pub use fs::{
     SUPER_TABLE, SYMLINK_TABLE, Timestamp, TransformId, XATTR_TABLE, XattrValue,
 };
 pub use header::{
-    HEADER_SIZE, Header, HeaderSlot, Level, MAGIC, ROOT_RING_LEN, RootSet, Settings, UnknownRecord,
-    VolumeState,
+    CRYPT_ID_LEN, Encryption, EncryptionInfo, HEADER_CHECK_LEN, HEADER_SIZE, Header, HeaderCheck,
+    HeaderSlot, Level, MAGIC, ROOT_RING_LEN, RootSet, Settings, UnknownRecord, VolumeState,
 };
 pub use keys::{
     InodeRange, decode_chunk_key, decode_dirent_key, decode_extmap_key, decode_inode_key,
@@ -44,6 +44,7 @@ pub use packed::{
 };
 pub use record::{
     AllocState, MAX_META_STORED_LEN, MetaBlock, MetaPageTable, PendingFree, Range, RecordKind,
+    SEALED_RECORD_OUTER, decode_sealed_record, encode_sealed_record,
 };
 pub use recovery::{
     MAX_RECOVERY_DATA_SHARDS, RECOVERY_SCHEME, RECOVERY_SHARD_LEN, RECOVERY_TABLE, RecoveryRecord,

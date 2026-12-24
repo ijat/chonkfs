@@ -1,6 +1,6 @@
 # chonkfs on-disk format
 
-Spec for format **v1** (chonkfs 0.1.0, milestones 2–3: container, metadata store and the file system on top of it) plus the feature bits `packed` (chonkfs 0.2.0, milestone 4), `compressed-meta` (chonkfs 0.3.0, [below](#feature-compressed-meta-chonkfs-030)) and `recovery` (chonkfs 0.4.0, [below](#feature-recovery-chonkfs-040)). Nothing has been released, so v1 grew in place: the file-system tables below are part of v1, with no feature bit and no schema bump. Everything `packed` adds is in [Feature `packed`](#feature-packed-chonkfs-020); an image without the bit never has any of it. The code in `crates/chonkfs-format` is the reference; any change to either updates both in the same commit, adds a feature bit (DECISIONS.md → Versioning & upgrades) and a golden fixture under `tests/fixtures/images/<version>/`.
+Spec for format **v1** (chonkfs 0.1.0, milestones 2–3: container, metadata store and the file system on top of it) plus the feature bits `packed` (chonkfs 0.2.0, milestone 4), `compressed-meta` (chonkfs 0.3.0, [below](#feature-compressed-meta-chonkfs-030)), `recovery` (chonkfs 0.4.0, [below](#feature-recovery-chonkfs-040)) and `encrypted` (chonkfs 0.6.0, [below](#feature-encrypted-chonkfs-060)). Nothing has been released, so v1 grew in place: the file-system tables below are part of v1, with no feature bit and no schema bump. Everything `packed` adds is in [Feature `packed`](#feature-packed-chonkfs-020); an image without the bit never has any of it. The code in `crates/chonkfs-format` is the reference; any change to either updates both in the same commit, adds a feature bit (DECISIONS.md → Versioning & upgrades) and a golden fixture under `tests/fixtures/images/<version>/`.
 
 ## Conventions
 - All integers little-endian. Offsets and lengths in bytes.
@@ -46,6 +46,9 @@ Slice id 0 is the image file itself. Split images (DESIGN.md §4.4) will add a s
 | 1 | settings (required) | `level u8` (0 none, 1 balanced, 2 max), `case_sensitive u8` (0/1), `recovery_percent u8`, reserved u8, `max_size u64` (0 = no cap) |
 | 2 | creator version | UTF-8, diagnostics only |
 | 3 | last writer version | UTF-8, diagnostics only |
+| 4 | encryption (feature `encrypted`) | `scheme u16` = 1, reserved u16, `crypt_id [32]` ([below](#feature-encrypted-chonkfs-060)) |
+| 5 | key slot (feature `encrypted`), one record per slot | `id [8]`, `kind u16`, reserved u16, then what the kind defines |
+| 6 | header check (feature `encrypted`) | HMAC-SHA-256, exactly 32 bytes |
 
 ### Feature bits
 A reader refuses an image with unknown `incompat` bits, opens it read-only only with unknown `ro_compat` bits, and ignores unknown `compat` bits. Writers never set new bits on their own: opening or mounting an image never changes its feature bits (no silent upgrades); only `chonkfs create` (new images) and an explicit `chonkfs upgrade` set them.
@@ -54,6 +57,7 @@ A reader refuses an image with unknown `incompat` bits, opens it read-only only 
 |---|---|---|---|
 | `incompat` | 0 (`1 << 0`) | `packed` | The image may hold kind-2 extent mappings, the `fs.chunk` and `fs.pack` tables, `next_pack`, and compressed packs (see [Feature `packed`](#feature-packed-chonkfs-020)). An older build can't read that data, can't keep its reference counts, and must refuse the image. |
 | `incompat` | 1 (`1 << 1`) | `compressed-meta` | Metadata blocks may be stored compressed or transformed, and the metadata page table is record kind 3 (see [Feature `compressed-meta`](#feature-compressed-meta-chonkfs-030)). An older build would hand the stored bytes to redb as pages, so it must refuse the image. |
+| `incompat` | 2 (`1 << 2`) | `encrypted` | The image opens only with a key: header records 4 to 6 exist and structural records are record kind 4 (see [Feature `encrypted`](#feature-encrypted-chonkfs-060)). An older build would take sealed bytes for damage, so it must refuse the image. Requires `packed` and `compressed-meta`. Set only when an image is created. |
 | `ro_compat` | 0 (`1 << 0`) | `recovery` | Packs may have an `fs.recovery` row and a parity extent (see [Feature `recovery`](#feature-recovery-chonkfs-040)). An older build can read everything else in the image, but would free and move packs without their rows, so it may open the image read-only only. Requires `packed`. |
 
 `compat` has no bits yet. Bits are assigned once and never reused. chonkfs 0.2.0 sets `packed` on every image it creates; a 0.1.0 image has no bits.
@@ -66,6 +70,7 @@ Envelope (8 bytes): `kind u16`, `flags u16` (reserved, zero), `len u32` = payloa
 | 1 | allocator state | `count u64` + free ranges `(slice_id u32, offset u64, len u64)`, sorted, coalesced; `count u64` + pending frees `(freed_in u64, slice_id u32, offset u64, len u64)`, oldest first |
 | 2 | metadata page table | `logical_len u64`, `block_size u32` (16384 in v1), `count u64` = ⌈logical_len / block_size⌉, then `count` × `MirrorRef` (all zero = hole, reads as zeros) |
 | 3 | coded metadata page table (feature `compressed-meta`) | `logical_len u64`, `block_size u32` (16384), `count u64` = ⌈logical_len / block_size⌉, then `count` × (`codec u16`, `transform u16`, `MirrorRef`), 100 bytes each. An all-zero entry is a hole; a hole with a nonzero codec or transform is invalid. Limits and decoding: [Feature `compressed-meta`](#feature-compressed-meta-chonkfs-030) |
+| 4 | sealed record (feature `encrypted`) | a box holding another record, its own envelope included; nothing may follow it ([below](#sealed-records)) |
 
 ## Metadata
 The metadata store is a **redb 4.3.0** database file (redb's own format, pinned; a redb format change needs a feature bit and a migration). Its logical bytes are split into 16 KiB blocks, each stored as a mirrored extent of 1 to `block_size` bytes (any other length is invalid; a shorter block is padded with zeros) and listed in the page table; block `i` covers `[i·16384, (i+1)·16384)`. Both copies of a block have the same length. With feature `compressed-meta`, a block may be stored compressed instead ([below](#feature-compressed-meta-chonkfs-030)).
@@ -332,16 +337,87 @@ Reference image: `tests/fixtures/images/0.4.0/fs-recovery.chonk` (an image made 
 - **Release.** Freeing a pack frees its parity and removes its row in the same transaction.
 - **Compaction.** `squeeze --compact` moves parity extents like pack extents and rewrites only the row's `parity` field.
 
+## Feature `encrypted` (chonkfs 0.6.0)
+Incompat bit 2. Requires `packed` and `compressed-meta`. An image is created encrypted or not at all: no upgrade sets the bit, and `Store::enable_features` refuses it. Everything needed to open it is in the header; there is no header field, key or record outside this section.
+
+The cryptography is lunecrypto 1.0.0: XChaCha20-Poly1305 boxes, HKDF-SHA-256, HMAC-SHA-256. `chonkfs-crypt` is the reference for keys, slots and boxes. A **box** is `01 00 01` (box version 1 and algorithm), a random 24-byte nonce, the ciphertext and a 16-byte tag: 43 bytes more than its plaintext.
+
+### Keys
+A volume has one random 32-byte **master key** and one random 32-byte `crypt_id` (record 4). Each key below is HKDF-SHA-256 with the master key as input, `crypt_id` as salt, this ASCII `info`, and 32 bytes of output:
+
+| `info` | Use |
+|---|---|
+| `chonkfs v1 header check` | HMAC-SHA-256 of header copies |
+| `chonkfs v1 structural records` | boxes of sealed records |
+| `chonkfs v1 file data` | boxes of file data and packs |
+| `chonkfs v1 metadata blocks` | boxes of metadata blocks |
+| `chonkfs v1 slot labels` | boxes of slot labels |
+
+`scheme` 1 is all of this section. Any other scheme refuses the image.
+
+### Header records
+- An image with the bit has exactly one record 4 and exactly one record 6. An image without the bit has none of 4, 5 and 6. Record 6 is exactly 32 bytes; record 4 is at least 36 and later bytes are ignored.
+- There is one record 5 per slot. No two slots have the same `id`. Neither the number nor the length of slots is a reason to refuse an image: the record area is the only bound.
+- A header that breaks one of these rules (or the required features) while its BLAKE3 is right is still the copy its sequence number makes it. If it is the newest, the image is refused as corrupt; an older copy isn't used instead.
+
+**Writers.** Slots, like unknown records, are written back byte for byte whether or not the writer knows their kind. chonkfs adds no ninth slot, and none that would leave fewer than 64 bytes of the record area free (a later version text may be longer). It never writes a set of slots without a key file or a recovery code.
+
+### Key slots
+Each slot holds the master key for one way of opening the volume.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | `id`, random |
+| 8 | 2 | `kind`: 1 key file, 2 recovery code, 3 reserved for a password, 4 secret saved on a computer |
+| 10 | 2 | reserved: written 0, ignored on read (the header check covers it) |
+| 12 | 32 | `salt`, random |
+| 44 | 75 | box of the 32-byte master key, sealed with the wrap key |
+| 119 | 107 | box of the 64-byte label, sealed with the slot-label key |
+
+Kinds 1, 2 and 4 are 226 bytes: a shorter one is corrupt, later bytes are ignored. **Of any other kind, 3 included, only the first 12 bytes are defined**; its length is free (at least 12), and it is kept and skipped. A new kind therefore needs no feature bit.
+
+- **Wrap key:** HKDF-SHA-256 with the secret as input, `salt` as salt, `info` = `chonkfs v1 slot wrap: key file`, `chonkfs v1 slot wrap: recovery code` or `chonkfs v1 slot wrap: saved key`, 32 bytes.
+- **Associated data of both boxes:** the ASCII text `chonkfs v1 slot`, the image UUID (16), `crypt_id` (32), `id` (8), `kind` (2, little-endian).
+- **Label plaintext:** creation time in Unix seconds (`u64`), text length (`u8`, at most 55), the UTF-8 text, zeros up to 64 bytes.
+- **Secrets:** a key file's 32 bytes, a recovery code's 18 bytes, a saved secret's 32 bytes. A reader tries a secret only on slots of its own kind.
+
+### Key file and recovery code
+Not part of the image, but frozen with it.
+
+**Key file:** one ASCII line, `chonkfs-key-v1:` + the 32 bytes in 64 lower-case hexadecimal digits + `:` + 8 lower-case hexadecimal digits: the first 4 bytes of the SHA-256 of everything before that second colon. At most one line ending (LF, CRLF or CR) may follow. Anything else, or more than 4096 bytes, is not a key file.
+
+**Recovery code:** 20 bytes in Crockford base32 (`0123456789ABCDEFGHJKMNPQRSTVWXYZ`, most significant bit first), 32 characters written as 8 groups of 4 joined by `-`. The first 18 bytes are the secret, the last 2 their CRC-16 (polynomial 0x1021, initial value 0xFFFF, most significant bit first), big-endian. A reader ignores case, spaces and dashes, and takes O as 0, I and L as 1; U is invalid. A wrong checksum means a mistyped code and is reported before any slot is tried.
+
+### Header check
+Record 6 is the HMAC-SHA-256, under the header-check key, of bytes 0..4064 of its copy **as stored** (bytes after the end marker included), with the record's own 32 payload bytes zero. The BLAKE3 at 4064 is computed after it. The slot byte differs between copies, so each copy has its own check.
+
+The check covers the feature bits, settings, slots and the root ring; the roots name every extent by its BLAKE3-256, and those name others in turn. So changed, moved or swapped extents are refused with no key-dependent data in the pointers, and relocation, mirrors, recovery data and restores work on stored bytes without a key. What it can't show is that a whole image, or its newest commit, was replaced by an older one.
+
+### Sealed pieces
+Every piece is a box with **empty** associated data (its key names the volume and the use) and one padding rule. `outer` is the number of clear bytes stored in front of the box: 8 for a sealed record, 0 for a block transform. The plaintext is the data's length (`u32`), the data, and as many zeros as make `outer` + box length the smallest multiple of 4096 that fits. A reader requires exactly this form: the multiple, a length that fits, no block more than needed, all padding zero. So stored lengths are multiples of 4096 and show a piece's size only in those steps.
+
+### Sealed records
+On an image with the bit the allocator state and the metadata page table are record kind 4: the 8-byte envelope, whose `len` is the box's length, then a box (`outer` = 8, structural-records key) holding the whole inner record of kind 1, 2 or 3 with its envelope. The box ends the extent; trailing bytes are invalid. A record of kind 1, 2 or 3 in the clear is refused on an image with the bit, and kind 4 on an image without it. Both copies of a mirrored record hold the same box.
+
+**Allocator state.** Placing the state's own extents can shorten it. With U the length of the encoded record measured before its extents are carved out of the free list, each copy reserves 8 + 43 + 4 + U rounded up to 4096 bytes; the record encoded afterwards is zero-padded to exactly U and then sealed. Its extent's `len` therefore equals its reservation, and freeing it returns every reserved block.
+
+### Changing the slots
+Adding or removing a slot rewrites the header only, in this order, each step durable before the next: a header-only commit to one start slot, a second one to the other, the tail copy, and the truncation to `data_end + 4096` if the file is longer. It is refused while uncommitted extents exist, because the tail copy would overwrite them. A power cut leaves an image whose newest copy holds the old or the new set; making the same change again finishes it, even if the newest copy already has the new set.
+
+Copies that pass their check but hold other slots than the newest one mark a change that was cut short: `chonkfs check` reports them and `chonkfs scrub` rewrites them. When a change is complete, a removed slot is nowhere in the file. For that, a writer never leaves an old tail copy in free space: the extents that grow over it overwrite it, and where such a write failed, the next commit zeroes the gap.
+
 ## Commit protocol
 1. New extents go to free gaps or `data_end`; nothing referenced by any root in the ring is overwritten.
 2. The old allocator state is freed; the new one is placed (gaps first) and written.
 3. The tail copy is written at the new `data_end`.
 4. **Barrier** (`F_FULLFSYNC` on macOS).
-5. The header goes to slot A if `sequence` is even, B if odd. 
+5. The header goes to slot A if `sequence` is even, B if odd.
 6. **Barrier.**
 7. The file is truncated to `data_end + 4096` if it is longer.
 
-**Header-only commits** (marking the image open/clean, writable rollback) write steps 5–6 only, with the same or a truncated root ring.
+On an image with `encrypted`, step 2 writes a sealed record ([above](#sealed-records)), and every header copy written by any step here gets its own keyed check.
+
+**Header-only commits** (marking the image open/clean, writable rollback, changing key slots) write steps 5–6 only, with the same or a truncated root ring.
 
 **The one exception to step 1: a restore.** `chonkfs scrub` writes bytes over an extent that already exists, in place, with no commit, no new root and no ring slot. Each restore must satisfy all of these, and the store refuses the whole batch before writing anything if one item fails:
 - the bytes equal the extent's checksum and length (so they are exactly what every writer of that extent wrote, zero padding of the last block included);
@@ -356,7 +432,7 @@ Why that is sound for every root in the ring: rule 1 says nothing a ring root re
 
 ## Opening
 1. Decode slots A and B; take the valid copy with the highest sequence number. Only if neither is valid, try the tail copy at `file length − 4096`.
-2. Check feature bits (above).
+2. Check feature bits (above). With `encrypted`: without a key, stop here. Otherwise open a slot of the key's kind with it, derive the keys, and check record 6 of the copy chosen in step 1, on its bytes as read. If no slot opens or the check fails, the image is refused; no other copy is tried. Only then is any root followed. A caller that has a key refuses an image without `encrypted`. The other copies aren't checked when opening; `chonkfs check` does that.
 3. Pick ring entry `rollback` (default 0). The newest root's `data_end` must not exceed the file length (else: truncated image). An older root's may: commits trim the file's tail, and no retained root references what the trim cut off (space reaches the free list only once every root in the ring is newer than the commit that freed it), so its `data_end` is a stale upper bound. Such a root opens if its allocator state and metadata root (both copies of each) lie inside the file, else it is refused as truncated; its allocator then ends at the extent area's real end (free and pending ranges past it are dropped) and its recorded `data_end` is lowered to match.
 4. Read the allocator state (first copy, else the mirror) and release pending frees allowed by the ring.
 5. A writable open performs a header-only commit with state = open; a clean close performs one with state = closed. `chonkfs scrub` and `chonkfs rollback` close with the state the image was opened with, so a crash marker stays: the state is display-only and only `check` shows it.

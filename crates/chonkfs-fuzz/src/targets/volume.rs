@@ -6,7 +6,7 @@ use chonkfs_core::testing::START;
 use chonkfs_core::{
     ManualClock, SqueezeOptions, Volume, VolumeOptions, bounded_walk, fsck, scan_recovery_rows,
 };
-use chonkfs_format::{FeatureSet, KNOWN_FEATURES, RO_COMPAT_RECOVERY, Settings};
+use chonkfs_format::{CREATE_FEATURES, FeatureSet, RO_COMPAT_RECOVERY, Settings};
 use chonkfs_meta::seal_logical;
 use chonkfs_store::testing::SimDisk;
 use chonkfs_store::{CreateOptions, Store};
@@ -91,7 +91,7 @@ pub fn seal(flags: u8, features: u8, logical: &[u8]) -> Option<Vec<u8>> {
                 ..Settings::default()
             },
             features: FeatureSet {
-                incompat: u64::from(features) & KNOWN_FEATURES.incompat,
+                incompat: u64::from(features) & CREATE_FEATURES.incompat,
                 ro_compat: if features & RECOVERY != 0 {
                     RO_COMPAT_RECOVERY
                 } else {

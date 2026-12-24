@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use chonkfs_format::{
-    CHUNK_TABLE, DIRENT_TABLE, DirentRecord, EXTMAP_TABLE, ExtentRef, HEADER_SIZE, INODE_TABLE,
-    KNOWN_FEATURES, Mapping, ORPHAN_TABLE, PACK_TABLE, PackRecord, RECOVERY_SHARD_LEN,
-    RECOVERY_TABLE, RO_COMPAT_RECOVERY, RecoveryRecord, SYMLINK_TABLE, XATTR_TABLE,
+    CHUNK_TABLE, CREATE_FEATURES, DIRENT_TABLE, DirentRecord, EXTMAP_TABLE, ExtentRef, HEADER_SIZE,
+    INODE_TABLE, Mapping, ORPHAN_TABLE, PACK_TABLE, PackRecord, RECOVERY_SHARD_LEN, RECOVERY_TABLE,
+    RO_COMPAT_RECOVERY, RecoveryRecord, SYMLINK_TABLE, XATTR_TABLE,
 };
 use chonkfs_meta::{coded_blocks, logical_bytes, root_mirrors};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
@@ -332,7 +332,7 @@ fn volume_seeds() -> Vec<Vec<u8>> {
             continue;
         };
         let mut features =
-            u8::try_from(header.features.incompat & KNOWN_FEATURES.incompat).unwrap_or_default();
+            u8::try_from(header.features.incompat & CREATE_FEATURES.incompat).unwrap_or_default();
         if header.features.ro_compat & RO_COMPAT_RECOVERY != 0 {
             features |= volume::RECOVERY;
         }
@@ -441,7 +441,7 @@ fn sealed_repair_seed(image: &[u8]) -> Option<Vec<u8>> {
     let header = meta.store().header().ok()?;
     let logical = logical_bytes(&meta).ok()?;
     let mut features =
-        u8::try_from(header.features.incompat & KNOWN_FEATURES.incompat).unwrap_or_default();
+        u8::try_from(header.features.incompat & CREATE_FEATURES.incompat).unwrap_or_default();
     if header.features.ro_compat & RO_COMPAT_RECOVERY != 0 {
         features |= volume::RECOVERY;
     }

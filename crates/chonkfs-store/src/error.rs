@@ -1,3 +1,4 @@
+use chonkfs_crypt::CryptError;
 use chonkfs_format::{FeatureSet, FormatError};
 use thiserror::Error;
 
@@ -10,6 +11,36 @@ pub enum StoreError {
     /// A structure failed to decode.
     #[error(transparent)]
     Format(#[from] FormatError),
+    /// A key operation failed: usually
+    /// [`CannotUnlock`](CryptError::CannotUnlock), the wrong key.
+    #[error(transparent)]
+    Crypt(#[from] CryptError),
+    /// The image is encrypted and was opened without a key.
+    #[error("the volume is encrypted: a key file or recovery code is needed")]
+    KeyNeeded,
+    /// A key was given for an image that isn't encrypted. Refused, because the
+    /// caller believes its data is protected.
+    #[error("a key was given, but the volume is not encrypted")]
+    NotEncrypted,
+    /// The key is right, but the header isn't what the volume's keys signed:
+    /// it was altered, or put together from pieces.
+    #[error("the volume's header was altered by something that doesn't have its key")]
+    HeaderTampered,
+    /// A header copy holds other key slots than the newest header: a change of
+    /// the slots was interrupted. Changing them again, or a scrub, finishes it.
+    #[error("holds an outdated set of key slots")]
+    OutdatedSlots,
+    /// The key slots can't be changed that way; nothing was written.
+    #[error("can't change the volume's keys: {0}")]
+    SlotsRefused(&'static str),
+    /// The `encrypted` feature was asked for without keys, or on an image that
+    /// exists already.
+    #[error("only creating a volume with keys can make it encrypted")]
+    EncryptionNeedsKeys,
+    /// [`Store::create_from`](crate::Store::create_from) was given a header
+    /// with records this build doesn't know, which it would lose.
+    #[error("the volume's header holds records only a newer chonkfs knows")]
+    UnknownHeaderRecords,
     /// None of the header copies is valid: not a chonkfs image, or destroyed.
     #[error("no valid chonkfs header found")]
     NoValidHeader,

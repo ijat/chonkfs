@@ -936,6 +936,7 @@ name = "chonkfs-meta"
 version = "0.5.0"
 dependencies = [
  "chonkfs-codec",
+ "chonkfs-crypt",
  "chonkfs-format",
  "chonkfs-meta",
  "chonkfs-store",
@@ -994,6 +995,7 @@ dependencies = [
 name = "chonkfs-store"
 version = "0.5.0"
 dependencies = [
+ "chonkfs-crypt",
  "chonkfs-format",
  "chonkfs-store",
  "chonkfs-win32",
