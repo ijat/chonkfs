@@ -1,6 +1,11 @@
 //! Converting a volume and checking the copy take the same memory whatever the
 //! volume's size (DECISIONS.md D8). Alone in its binary: it counts every
 //! allocation of the process.
+//!
+//! It does not see the check hold every pack's recovery row again: the two
+//! volumes have 40 and 160 packs, whose rows stay far under [`SLACK`], and
+//! thousands of real packs would make the test slow. `fsck.rs` says what the
+//! check may keep.
 
 #![allow(clippy::unwrap_used)]
 

@@ -401,11 +401,17 @@ fn terminate(child: &mut platform::Detached) -> String {
     if wait_exit(child, EXIT_TIMEOUT) {
         String::new()
     } else {
-        format!(
-            " (the mount process, pid {}, is still running and was left alone)",
-            child.id()
-        )
+        left_running(child.id())
     }
+}
+
+/// What is said of a mount process that never served and doesn't stop either.
+fn left_running(pid: u32) -> String {
+    format!(
+        ". Nothing is mounted, but the mount process (pid {pid}) is still running and was left \
+         alone: the image stays in use until that process ends, and logging out or restarting \
+         ends it"
+    )
 }
 
 fn wait_exit(child: &mut platform::Detached, timeout: Duration) -> bool {
