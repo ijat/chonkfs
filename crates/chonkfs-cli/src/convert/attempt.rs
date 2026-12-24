@@ -1086,6 +1086,19 @@ mod tests {
         assert_eq!(said.matches(&image).count(), 1, "{said}");
     }
 
+    /// An image that something else emptied is the same file, and not the
+    /// volume as it was.
+    #[test]
+    fn an_emptied_image_is_not_called_unchanged() {
+        let t = Try::filled();
+        let emptied = File::options().write(true).truncate(true).open(&t.image);
+        drop(emptied.unwrap());
+        let Outcome { text, unchanged } = t.attempt.end();
+        assert!(text.starts_with("v was not converted, and "), "{text}");
+        assert!(!unchanged);
+        assert_eq!(t.end(), (Some(String::new()), None));
+    }
+
     #[test]
     fn an_open_file_is_closed_only_where_that_is_needed() {
         let busy = |e: &io::Error| e.kind() == io::ErrorKind::PermissionDenied;
