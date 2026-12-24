@@ -99,7 +99,7 @@ fn scratch_log(name: &str) -> (File, PathBuf) {
 
 /// Starts the helper in `mode` through the function under test.
 fn start(mode: &str, extra: &[&str], log: &File) -> DetachedChild {
-    spawn_with_own_handles(&helper_program(), &helper_args(mode, extra), log, 0).unwrap()
+    spawn_with_own_handles(&helper_program(), &helper_args(mode, extra), log, 0, None).unwrap()
 }
 
 fn wait_for_exit(child: &mut DetachedChild, cap: Duration) -> Option<std::process::ExitStatus> {
@@ -150,6 +150,30 @@ fn arguments_reach_the_child_as_given_and_its_stdin_is_empty() {
         text.lines().any(|l| l == "STDIN:0"),
         "stdin should be empty: {text}"
     );
+    assert!(
+        wait_for_exit(&mut child, Duration::from_secs(10))
+            .unwrap()
+            .success()
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn input_reaches_the_child_and_then_its_stdin_ends() {
+    let _guard = SPAWNING.lock().unwrap();
+    let (log, path) = scratch_log("input");
+    let args = helper_args("echo", &[]);
+    let input = [7u8; 39];
+    let mut child =
+        spawn_with_own_handles(&helper_program(), &args, &log, 0, Some(&input)).unwrap();
+    let mut text = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert!(text.lines().any(|l| l == "STDIN:39"), "{text}");
     assert!(
         wait_for_exit(&mut child, Duration::from_secs(10))
             .unwrap()

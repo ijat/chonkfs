@@ -186,7 +186,8 @@ pub(crate) type Detached = DetachedChild;
 /// spawn, and only that) gets a second spawn without the flag, and the
 /// returned warning says the mount then ends with the session.
 ///
-/// The child gets exactly three handles: stdin from `NUL`, stdout into a pipe
+/// The child gets exactly three handles: stdin from `NUL` (or a pipe holding
+/// `input`), stdout into a pipe
 /// the starter reads (`READY` or `ERROR: ...`), stderr into `log`. It does not
 /// inherit anything else the starter holds. Handle inheritance of a plain
 /// spawn would hand it every inheritable handle, and a caller that captured
@@ -197,11 +198,12 @@ pub(crate) type Detached = DetachedChild;
 pub(crate) fn spawn_detached(
     cmd: &mut Command,
     log: File,
+    input: Option<&[u8]>,
 ) -> io::Result<(Detached, Option<String>)> {
     let program = Path::new(cmd.get_program());
     let args: Vec<OsString> = cmd.get_args().map(OsStr::to_owned).collect();
     let (child, breakaway) =
-        spawn_with_fallback(|flags| spawn_with_own_handles(program, &args, &log, flags))?;
+        spawn_with_fallback(|flags| spawn_with_own_handles(program, &args, &log, flags, input))?;
     Ok((child, (!breakaway).then(|| NO_BREAKAWAY.to_owned())))
 }
 
@@ -216,6 +218,20 @@ fn spawn_with_fallback<T>(mut spawn: impl FnMut(u32) -> io::Result<T>) -> io::Re
         }
         Err(e) => Err(e),
     }
+}
+
+/// Keeps what is typed off the console until dropped.
+pub(crate) type HiddenInput = chonkfs_win32::EchoOff;
+
+/// Turns off the echo of the console standard input is.
+pub(crate) fn hide_input() -> io::Result<HiddenInput> {
+    chonkfs_win32::echo_off()
+}
+
+/// Whether the volume the new key file at `path` is on keeps access lists: FAT
+/// and exFAT (a USB stick) don't, so anyone who can reach the file can read it.
+pub(crate) fn keeps_permissions(path: &Path) -> io::Result<bool> {
+    chonkfs_win32::keeps_permissions(path)
 }
 
 /// Detaches the serving child from inside the child: nothing to do, the

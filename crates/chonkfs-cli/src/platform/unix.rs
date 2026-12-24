@@ -3,7 +3,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::process::ExitStatusExt;
@@ -17,6 +17,7 @@ use chonkfs_mount_fuse::FuseBackend;
 use chonkfs_registry::entry::Entry;
 use chonkfs_vfs::{FileKind, ServingBackend, Timestamp, UnmountOutcome};
 use rustix::process::{Pid, Signal, kill_process};
+use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
 
 use super::{Identity, NO_ATTRIBUTE, system_creates_mountpoint_in};
 
@@ -49,18 +50,57 @@ pub(crate) const EJECT_FORCE_HELP: &str =
 pub(crate) type Detached = Child;
 
 /// Starts the serving child of a background mount: a plain spawn on Unix, with
-/// stdin closed, stdout piped to the starter and stderr into `log`; the child
+/// stdin closed (or, with `input`, a pipe that holds those bytes and is then
+/// closed), stdout piped to the starter and stderr into `log`; the child
 /// detaches itself ([`detach_self`]). The second value is a warning for the
 /// user, never set here.
 pub(crate) fn spawn_detached(
     cmd: &mut Command,
     log: File,
+    input: Option<&[u8]>,
 ) -> io::Result<(Detached, Option<String>)> {
-    cmd.stdin(Stdio::null())
+    let stdin = match input {
+        None => Stdio::null(),
+        Some(_) => Stdio::piped(),
+    };
+    let mut child = cmd
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(log)
-        .spawn()
-        .map(|child| (child, None))
+        .spawn()?;
+    if let (Some(bytes), Some(mut pipe)) = (input, child.stdin.take()) {
+        // A child that is gone already reports for itself.
+        let _ = pipe.write_all(bytes);
+    }
+    Ok((child, None))
+}
+
+/// Keeps what is typed off the terminal until dropped.
+pub(crate) struct HiddenInput(Termios);
+
+/// Turns off the echo of the terminal standard input is. An interrupt ends the
+/// process with the echo still off; the shell puts its own modes back.
+pub(crate) fn hide_input() -> io::Result<HiddenInput> {
+    let before = tcgetattr(io::stdin())?;
+    let mut quiet = before.clone();
+    quiet.local_modes.remove(LocalModes::ECHO);
+    tcsetattr(io::stdin(), OptionalActions::Now, &quiet)?;
+    Ok(HiddenInput(before))
+}
+
+impl Drop for HiddenInput {
+    fn drop(&mut self) {
+        if let Err(e) = tcsetattr(io::stdin(), OptionalActions::Now, &self.0) {
+            tracing::warn!("can't turn the terminal's echo back on: {e}");
+        }
+    }
+}
+
+/// Whether the file system kept the new key file at `path` to its owner: FAT
+/// and exFAT (a USB stick) keep no permissions and show every file as
+/// runnable.
+pub(crate) fn keeps_permissions(path: &Path) -> io::Result<bool> {
+    Ok(fs::metadata(path)?.mode() & 0o177 == 0)
 }
 
 /// Detaches the serving child from its starting terminal, from inside the

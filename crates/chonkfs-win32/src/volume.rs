@@ -20,7 +20,7 @@ use std::path::Path;
 use windows_sys::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetFinalPathNameByHandleW, GetVolumeInformationW, GetVolumePathNameW,
 };
-use windows_sys::Win32::System::SystemServices::FILE_NAMED_STREAMS;
+use windows_sys::Win32::System::SystemServices::{FILE_NAMED_STREAMS, FILE_PERSISTENT_ACLS};
 
 /// Longest volume root name `GetVolumePathNameW` is given room for; a root
 /// (`C:\` or `\\?\Volume{guid}\`) is far shorter.
@@ -46,6 +46,21 @@ fn volume_root(path: &[u16]) -> io::Result<Vec<u16>> {
 /// The OS error when `path` has an interior NUL, or the volume can't be
 /// resolved or queried; the answer is then unknown, not "no".
 pub fn supports_named_streams(path: &Path) -> io::Result<bool> {
+    Ok(file_system_flags(path)? & FILE_NAMED_STREAMS != 0)
+}
+
+/// Whether the volume `path` is on keeps access lists
+/// (`FILE_PERSISTENT_ACLS`): on FAT and exFAT anyone who can reach a file can
+/// read it. `path` need not exist, but its folder must.
+///
+/// # Errors
+/// As [`supports_named_streams`].
+pub fn keeps_permissions(path: &Path) -> io::Result<bool> {
+    Ok(file_system_flags(path)? & FILE_PERSISTENT_ACLS != 0)
+}
+
+/// The file system flags of the volume `path` is on.
+fn file_system_flags(path: &Path) -> io::Result<u32> {
     let wide: Vec<u16> = OsStr::new(path)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -76,7 +91,7 @@ pub fn supports_named_streams(path: &Path) -> io::Result<bool> {
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(flags & FILE_NAMED_STREAMS != 0)
+    Ok(flags)
 }
 
 /// Space on a volume, in bytes.

@@ -4,10 +4,13 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use chonkfs_crypt::Unlock;
 use chonkfs_format::{
     FeatureSet, INCOMPAT_COMPRESSED_META, INCOMPAT_PACKED, RO_COMPAT_RECOVERY, create_features,
 };
-use chonkfs_store::{FileBacking, OpenOptions, Store};
+use chonkfs_store::{FileBacking, OpenOptions};
+
+use crate::preflight;
 
 /// Each bit `create` can set, with the oldest chonkfs that can still use an
 /// image that has it. A new bit gets a row here when it joins
@@ -92,8 +95,8 @@ impl Plan {
     }
 }
 
-pub(crate) fn run(path: &Path, dry_run: bool) -> Result<u8> {
-    let plan = read_plan(path)?;
+pub(crate) fn run(path: &Path, dry_run: bool, way: Option<&Unlock>) -> Result<u8> {
+    let plan = read_plan(path, way)?;
     let add = plan.add;
     if add.is_empty() {
         crate::out!(
@@ -121,12 +124,13 @@ pub(crate) fn run(path: &Path, dry_run: bool) -> Result<u8> {
 
     let backing = FileBacking::open(path, true)
         .with_context(|| format!("can't open {} for writing", path.display()))?;
-    let (store, _) = Store::open(
+    let (store, _) = preflight::open_store(
         backing,
         OpenOptions {
             writable: true,
             rollback: 0,
         },
+        way,
     )?;
     store.enable_features(add)?;
     store.close()?;
@@ -148,15 +152,16 @@ pub(crate) fn run(path: &Path, dry_run: bool) -> Result<u8> {
 /// What the image lacks of what `create` would give it. Reads it without
 /// opening it for writing, so a dry run (or nothing to do) leaves the file
 /// untouched, and an image in use elsewhere is refused here, like `check` does.
-fn read_plan(path: &Path) -> Result<Plan> {
+fn read_plan(path: &Path, way: Option<&Unlock>) -> Result<Plan> {
     let backing =
         FileBacking::open(path, false).with_context(|| format!("can't open {}", path.display()))?;
-    let (store, _) = Store::open(
+    let (store, _) = preflight::open_store(
         backing,
         OpenOptions {
             writable: false,
             rollback: 0,
         },
+        way,
     )?;
     let percent = store.header()?.settings.recovery_percent;
     Ok(Plan::new(&store.features()?, percent))

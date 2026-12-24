@@ -30,10 +30,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chonkfs_core::{BackgroundSqueeze, InheritedXattrs, Volume, VolumeOptions};
+use chonkfs_crypt::Unlock;
 use chonkfs_meta::Meta;
 use chonkfs_registry::entry::{self as registry, Entry, Liveness, Registration};
 use chonkfs_registry::names;
-use chonkfs_store::{FileBacking, OpenOptions, Store};
+use chonkfs_store::{FileBacking, OpenOptions};
 use chonkfs_vfs::{Filesystem, MountBackend, MountOptions, ServingBackend, SystemBackend};
 use tracing::{error, info, warn};
 
@@ -42,6 +43,7 @@ use crate::platform;
 use crate::preflight;
 use crate::profile::Profile;
 use crate::status::StatusWriter;
+use crate::unlock::{self, UnlockArgs};
 
 /// How long a background parent waits for its child's `READY`, on top of
 /// the longest its preflight may take.
@@ -91,6 +93,8 @@ pub(crate) struct Args {
     pub detached_child: bool,
     /// Name of the mount backend (`backend::by_name`).
     pub backend: String,
+    /// How an encrypted image is opened.
+    pub unlock: UnlockArgs,
 }
 
 /// `chonkfs mount`'s background squeeze settings; `None` fields take the
@@ -230,6 +234,9 @@ fn resolve(args: &Args) -> Result<Target> {
 
 /// Starts the serving child and waits for its verdict.
 fn background(args: &Args) -> Result<u8> {
+    // Before this process looks at the image in any way, and so that a wrong
+    // key is this process's own exit code.
+    let way = unlock::require(&args.unlock, &args.image)?;
     let target = resolve(args)?;
     // The child screens the image before it mounts (`serve`): its
     // preflight must be able to time out and report that before this wait
@@ -297,14 +304,15 @@ fn background(args: &Args) -> Result<u8> {
             }
         }
     }
+    let input = unlock::pass(&mut cmd, way.as_ref());
     crate::step!(
         "mounting {} at {} (serving process logs to {})",
         target.image.display(),
         target.mountpoint.display(),
         log.display()
     );
-    let (mut child, spawn_warning) =
-        platform::spawn_detached(&mut cmd, log_file).context("can't start the mount process")?;
+    let (mut child, spawn_warning) = platform::spawn_detached(&mut cmd, log_file, input.as_deref())
+        .context("can't start the mount process")?;
     if let Some(warning) = spawn_warning {
         crate::ui::ui().warning(format_args!("{warning}"));
     }
@@ -427,6 +435,13 @@ enum Phase {
 /// `mounted …`.
 fn serve(backend: &'static dyn ServingBackend, args: &Args, detached: bool) -> Result<u8> {
     backend.check_available()?;
+    // A background mount's parent has tried the key; its child is given it.
+    let way = if args.detached_child {
+        unlock::from_stdin(&args.unlock)?
+    } else {
+        unlock::require(&args.unlock, &args.image)?
+    };
+    let way = way.as_ref();
     let target = resolve(args)?;
     refuse_registered(&target.mountpoint)?;
 
@@ -436,16 +451,16 @@ fn serve(backend: &'static dyn ServingBackend, args: &Args, detached: bool) -> R
     // nothing about it. Either way a failed integrity check still allows a
     // read-only mount, with the warning (R1-D4).
     let screened = if args.rollback > 0 {
-        preflight::screen_root(&target.image, args.rollback, false)?
+        preflight::screen_root(&target.image, args.rollback, false, way)?
     } else {
-        preflight::screen(&target.image, !args.read_only)?
+        preflight::screen(&target.image, !args.read_only, way)?
     };
     if let Some(warning) = screened
         && detached
     {
         report_child_warning(&warning);
     }
-    let (volume, uuid) = open_volume(&target.image, args)?;
+    let (volume, uuid) = open_volume(&target.image, args, way)?;
     let volume = Arc::new(volume);
     let entry = Entry::new(
         target.image.clone(),
@@ -595,19 +610,20 @@ fn quarantine_of(image: &Path) -> Result<Option<Vec<u8>>> {
 /// can't be mounted is refused without a byte written. A failure after the
 /// writable open (what only writing can hit) closes the store again, so the
 /// refusal doesn't leave the image looking crashed.
-fn open_volume(image: &Path, args: &Args) -> Result<(Volume, String)> {
+fn open_volume(image: &Path, args: &Args, way: Option<&Unlock>) -> Result<(Volume, String)> {
     let writable = !args.read_only;
     if writable {
-        preflight::probe(image)?;
+        preflight::probe(image, way)?;
     }
     let backing = FileBacking::open(image, writable)
         .with_context(|| format!("can't open {}", image.display()))?;
-    let (store, _) = Store::open(
+    let (store, _) = preflight::open_store(
         backing,
         OpenOptions {
             writable,
             rollback: args.rollback,
         },
+        way,
     )
     .with_context(|| format!("can't open {}", image.display()))?;
     let store = Arc::new(store);
@@ -822,8 +838,10 @@ mod tests {
 
     #[test]
     fn the_longest_mount_fits_the_bound_the_apps_wait_for() {
-        let longest =
-            READY_TIMEOUT + preflight::longest_wait(preflight::DEFAULT_TIMEOUT) + EXIT_TIMEOUT;
+        let longest = preflight::longest_wait(preflight::HEADER_DEADLINE)
+            + READY_TIMEOUT
+            + preflight::longest_wait(preflight::DEFAULT_TIMEOUT)
+            + EXIT_TIMEOUT;
         assert!(
             longest <= CLI_MOUNT_LONGEST,
             "a background mount can take {longest:?}, more than CLI_MOUNT_LONGEST {CLI_MOUNT_LONGEST:?}"

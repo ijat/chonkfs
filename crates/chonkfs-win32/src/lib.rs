@@ -5,6 +5,8 @@
 //! `chonkfs-cli` is not an FFI crate (DECISIONS.md D3 of the Windows port).
 //! Apart from the mount adapters, this is the only crate with `unsafe`.
 //!
+//! Turning a console's echo off while a secret is typed ([`console`]).
+//!
 //! It holds the named stop event ([`stop`]): the way `chonkfs eject` asks a
 //! serving process on Windows to end, without killing it (T1); and which
 //! drive letters are in use ([`drives`]), asked without touching any volume.
@@ -25,14 +27,16 @@
 
 #![cfg(windows)]
 
+pub mod console;
 pub mod drives;
 pub mod shell;
 pub mod spawn;
 pub mod stop;
 pub mod volume;
 
+pub use console::{EchoOff, echo_off};
 pub use drives::drive_letter_in_use;
 pub use shell::{allow_any_foreground, app_user_model_id, set_app_user_model_id, windows_dir};
 pub use spawn::{DetachedChild, spawn_with_own_handles};
 pub use stop::{StopEvent, StopRequest, request_stop};
-pub use volume::{VolumeSpace, space_of_file, supports_named_streams};
+pub use volume::{VolumeSpace, keeps_permissions, space_of_file, supports_named_streams};

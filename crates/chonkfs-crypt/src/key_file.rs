@@ -28,6 +28,26 @@ const BODY_LEN: usize = PREFIX.len() + 2 * SECRET_LEN;
 const LINE_LEN: usize = BODY_LEN + 1 + 2 * CHECK_LEN;
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
+/// How a new key file was made durable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flush {
+    /// Flushed to the medium.
+    Full,
+    /// The volume has no full flush: the system was asked to write it, and a
+    /// power cut soon after may still lose it.
+    Plain,
+}
+
+impl Flush {
+    /// The weaker of the two.
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Full, Self::Full) => Self::Full,
+            _ => Self::Plain,
+        }
+    }
+}
+
 /// The secret of a key file.
 pub struct KeyFile(Secret<SECRET_LEN>);
 
@@ -84,7 +104,11 @@ impl KeyFile {
     /// Writes this key to a new file that only its owner can read (on Unix),
     /// and succeeds only once the file is durable and reads back as this key.
     /// An existing file is never touched; a half-made one is removed.
-    pub fn create(&self, path: &Path) -> Result<()> {
+    ///
+    /// The answer says how durable: a volume without the full flush (some
+    /// network shares) takes a plain flush instead, and the caller should tell
+    /// its user.
+    pub fn create(&self, path: &Path) -> Result<Flush> {
         let failed = |source| io_error("create", path, source);
         let mut file = platform::create_new(path).map_err(failed)?;
         let folder = path
@@ -93,12 +117,12 @@ impl KeyFile {
             .unwrap_or(Path::new("."));
         let written = file
             .write_all(self.line().expose_secret())
-            .and_then(|()| file.sync_all())
-            .and_then(|()| platform::sync_folder(folder))
+            .and_then(|()| platform::flush(&file))
+            .and_then(|flush| Ok(flush.and(platform::sync_folder(folder)?)))
             .map_err(failed)
-            .and_then(|()| {
+            .and_then(|flush| {
                 if Self::read(path)? == *self {
-                    Ok(())
+                    Ok(flush)
                 } else {
                     Err(failed(io::Error::other("it does not read back as written")))
                 }
@@ -193,6 +217,8 @@ mod platform {
     use std::io;
     use std::path::Path;
 
+    use super::Flush;
+
     #[cfg(unix)]
     pub(super) fn create_new(path: &Path) -> io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
@@ -203,10 +229,33 @@ mod platform {
             .open(path)
     }
 
+    /// The full flush, or a plain `fsync` where the volume says it has no
+    /// full one. Any other failure is a failure.
+    #[cfg(unix)]
+    pub(super) fn flush(file: &File) -> io::Result<Flush> {
+        match file.sync_all() {
+            Ok(()) => Ok(Flush::Full),
+            Err(e) if unsupported(&e) => {
+                rustix::fs::fsync(file)?;
+                Ok(Flush::Plain)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether `e` says the file system can't do what was asked at all.
+    #[cfg(unix)]
+    pub(super) fn unsupported(e: &io::Error) -> bool {
+        use rustix::io::Errno;
+        [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOTTY]
+            .iter()
+            .any(|n| e.raw_os_error() == Some(n.raw_os_error()))
+    }
+
     /// Makes the file's name durable.
     #[cfg(unix)]
-    pub(super) fn sync_folder(folder: &Path) -> io::Result<()> {
-        File::open(folder)?.sync_all()
+    pub(super) fn sync_folder(folder: &Path) -> io::Result<Flush> {
+        flush(&File::open(folder)?)
     }
 
     /// The file takes the folder's access rules.
@@ -215,10 +264,36 @@ mod platform {
         OpenOptions::new().write(true).create_new(true).open(path)
     }
 
+    /// `FlushFileBuffers`, which every Windows file system has.
+    #[cfg(windows)]
+    pub(super) fn flush(file: &File) -> io::Result<Flush> {
+        file.sync_all().map(|()| Flush::Full)
+    }
+
     /// Windows has no folder flush; NTFS journals the name.
     #[cfg(windows)]
     #[allow(clippy::unnecessary_wraps)] // the Unix side can fail
-    pub(super) fn sync_folder(_folder: &Path) -> io::Result<()> {
-        Ok(())
+    pub(super) fn sync_folder(_folder: &Path) -> io::Result<Flush> {
+        Ok(Flush::Full)
+    }
+}
+
+// only-on: macos, linux: the error numbers of `fsync`
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    use rustix::io::Errno;
+
+    use super::*;
+
+    #[test]
+    fn only_not_supported_falls_back_to_a_plain_flush() {
+        let e = |n: Errno| io::Error::from_raw_os_error(n.raw_os_error());
+        for n in [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOTTY] {
+            assert!(platform::unsupported(&e(n)), "{n}");
+        }
+        for n in [Errno::IO, Errno::NOSPC, Errno::ROFS, Errno::PERM] {
+            assert!(!platform::unsupported(&e(n)), "{n}");
+        }
     }
 }

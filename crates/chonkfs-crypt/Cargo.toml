@@ -17,6 +17,9 @@ chonkfs-format.workspace = true
 lunecrypto.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
 [dev-dependencies]
 chonkfs-crypt = { path = ".", features = ["testing"] }
 tempfile.workspace = true

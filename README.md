@@ -126,6 +126,22 @@ While a writable volume is mounted and has had no requests for 30 s, chonkfs squ
 
 Space comes back in steps: deleting or squeezing frees the old data only once the 8 rollback slots have moved past it, so the file shrinks as later commits happen. `chonkfs squeeze --compact` gives it back at once by dropping every rollback slot but the newest (it says so), and leaves up to about 1 MB of slack. `chonkfs create` makes images with the `packed` feature that squeeze needs and, since 0.3.0, `compressed-meta`, which stores the metadata compressed too, and, since 0.4.0, `recovery` (unless `--recovery 0`): `squeeze` then writes Reed-Solomon parity for every pack, about 8% more space on a tree like the benchmark's at the default 5% (7.8% on the 36,067-file tree: 6.9% parity, 0.9% metadata; DECISIONS.md → "M5 M2"), and `chonkfs check` prints how many packs are protected. `scrub` and reads use that data to repair a pack. `chonkfs upgrade` adds what an older image lacks and says which older chonkfs can no longer open it afterwards (0.1.x for `packed`, 0.2.x for `compressed-meta`; for `recovery` any older chonkfs opens the image read-only only); there is no downgrade, so keep a copy if you may need one. On an upgraded image metadata is compressed as it changes, and `chonkfs squeeze --compact` converts the rest at once.
 
+### Encrypted volumes
+
+```sh
+chonkfs create --encrypt --new-key-file ~/keys/work.key work.chonk   # also prints a recovery code, once (--no-recovery-code to skip it)
+chonkfs mount work.chonk --key-file ~/keys/work.key                  # or --recovery-code: typed at a hidden prompt, or one line on stdin
+chonkfs key list work.chonk                                          # the ways in: their kinds; with a key, ids, dates and labels
+chonkfs key add work.chonk --key-file ~/keys/work.key --new-key-file /Volumes/USB/work.key   # or --from-key-file PATH, --new-recovery-code
+chonkfs key remove work.chonk 3455c8fa9544ef6f --key-file ~/keys/work.key   # a slot id, or the key file to take out
+```
+
+Every command that opens an image takes `--key-file PATH` or `--recovery-code`; a volume opens with any one of its ways in (there is no password). **Without a key file or the recovery code the data is gone for good.** A key file is one line of random text that chonkfs made; keep it apart from the image (chonkfs warns when it is in the same folder, or on a drive such as a FAT or exFAT stick that keeps no file permissions). Without a key, `chonkfs info` shows only the header: the image's id, features, versions and that it is encrypted; `key list` shows how many ways in there are and of what kind.
+
+`key add` and `key remove` change only the header and need the image unmounted; a key file or recovery code must always remain. Removing a way in does not lock it out of a copy of the image made before, or of an older state of the file.
+
+These exit codes mean the key, for every command: 20 the image is encrypted and no key was given; 21 it doesn't open the image (a mistyped recovery code too); 22 nothing was entered at the prompt; 23 the key file is missing, unreadable or not a chonkfs key file. A key given for an image that is not encrypted is refused (exit 2), since the file may not be the one you think. A key reaches the processes chonkfs starts on their standard input, never in arguments or environment.
+
 ### When your data reaches the disk
 
 chonkfs commits about 1 s after activity stops, at least every 5 s while busy, and on eject. A crash or power loss rolls the volume back to its last commit: consistent and in order, but later changes are lost. **On macOS**, `fsync`/`F_FULLFSYNC` succeed without forcing a commit, because macOS's FSKit backend doesn't pass them to FUSE file systems. Use `chonkfs eject` (or mount with `--sync`, slower) when data must be on disk now. **On Linux**, an application's `fsync`, `fdatasync` and directory `fsync` are delivered and each one commits before it returns, so a program that syncs often is as slow as one commit per call; `chonkfs eject` and `--sync` work as above.

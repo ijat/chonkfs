@@ -7,7 +7,7 @@
 //! `try_wait`, drains the pipes on threads it never joins, and on timeout
 //! signals the child and walks away.
 
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -89,16 +89,26 @@ impl Drain {
     }
 }
 
-/// Runs `cmd` with stdin closed, stdout and stderr captured (`capture`) or
-/// inherited, until it exits or `deadline` (`None`: no deadline) passes.
+/// Runs `cmd` with stdin closed (or, with `input`, a pipe that holds those
+/// bytes and is then closed; they must be few enough to fit a pipe's buffer),
+/// stdout and stderr captured (`capture`) or inherited, until it exits or
+/// `deadline` (`None`: no deadline) passes.
 ///
 /// Never blocks on the child longer than `deadline` + 3 s + 0.5 s per
 /// captured pipe: on expiry it sends SIGTERM, waits ≤ 2 s, sends SIGKILL
 /// (the child never serves a mount, so this is allowed: CLAUDE.md T1),
 /// waits ≤ 1 s more, then returns [`Ended::TimedOut`] without waiting
 /// further.
-pub(crate) fn run(mut cmd: Command, deadline: Option<Duration>, capture: bool) -> Result<Ended> {
-    cmd.stdin(Stdio::null());
+pub(crate) fn run(
+    mut cmd: Command,
+    deadline: Option<Duration>,
+    capture: bool,
+    input: Option<&[u8]>,
+) -> Result<Ended> {
+    cmd.stdin(match input {
+        None => Stdio::null(),
+        Some(_) => Stdio::piped(),
+    });
     if capture {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     }
@@ -106,6 +116,10 @@ pub(crate) fn run(mut cmd: Command, deadline: Option<Duration>, capture: bool) -
     let mut child = cmd
         .spawn()
         .with_context(|| format!("can't start {:?}", cmd.get_program()))?;
+    if let (Some(bytes), Some(mut pipe)) = (input, child.stdin.take()) {
+        // A child that is gone already shows in how it ended.
+        let _ = pipe.write_all(bytes);
+    }
     let drains = match (child.stdout.take(), child.stderr.take()) {
         (Some(out), Some(err)) => match Drain::start(out).and_then(|o| Ok((o, Drain::start(err)?)))
         {
@@ -187,8 +201,13 @@ fn log_stderr(stderr: &[u8]) {
 /// Runs `cmd` as a preflight child (see [`run`]; output captured if
 /// `capture`) and classifies how it ended: exit 0 passed, 10 damaged, 11
 /// refused (each with the first line of its stdout), anything else crashed.
-pub(crate) fn supervise(cmd: Command, deadline: Duration, capture: bool) -> Result<Verdict> {
-    Ok(match run(cmd, Some(deadline), capture)? {
+pub(crate) fn supervise(
+    cmd: Command,
+    deadline: Duration,
+    capture: bool,
+    input: Option<&[u8]>,
+) -> Result<Verdict> {
+    Ok(match run(cmd, Some(deadline), capture, input)? {
         Ended::TimedOut => Verdict::TimedOut(deadline),
         Ended::Exited { status, stdout, .. } => {
             let line = || {
@@ -234,17 +253,20 @@ mod tests {
 
     #[test]
     fn exit_0_passes() {
-        assert_eq!(supervise(sh("exit 0"), T, true).unwrap(), Verdict::Passed);
+        assert_eq!(
+            supervise(sh("exit 0"), T, true, None).unwrap(),
+            Verdict::Passed
+        );
     }
 
     #[test]
     fn exit_10_and_11_carry_their_line() {
         assert_eq!(
-            supervise(sh("echo 'metadata damaged: x'; exit 10"), T, true).unwrap(),
+            supervise(sh("echo 'metadata damaged: x'; exit 10"), T, true, None).unwrap(),
             Verdict::Damaged("metadata damaged: x".into())
         );
         assert_eq!(
-            supervise(sh("echo \"can't open a: in use\"; exit 11"), T, true).unwrap(),
+            supervise(sh("echo \"can't open a: in use\"; exit 11"), T, true, None).unwrap(),
             Verdict::Refused("can't open a: in use".into())
         );
     }
@@ -252,11 +274,17 @@ mod tests {
     #[test]
     fn any_other_exit_code_is_a_crash() {
         assert_eq!(
-            supervise(sh("echo 'thread main panicked' >&2; exit 101"), T, true).unwrap(),
+            supervise(
+                sh("echo 'thread main panicked' >&2; exit 101"),
+                T,
+                true,
+                None
+            )
+            .unwrap(),
             Verdict::Crashed("exit code 101".into())
         );
         assert_eq!(
-            supervise(sh("exit 1"), T, true).unwrap(),
+            supervise(sh("exit 1"), T, true, None).unwrap(),
             Verdict::Crashed("exit code 1".into())
         );
     }
@@ -264,7 +292,7 @@ mod tests {
     #[test]
     fn an_abort_is_a_crash_naming_the_signal() {
         assert_eq!(
-            supervise(sh("kill -ABRT $$"), T, true).unwrap(),
+            supervise(sh("kill -ABRT $$"), T, true, None).unwrap(),
             Verdict::Crashed("SIGABRT".into())
         );
     }
@@ -272,7 +300,7 @@ mod tests {
     #[test]
     fn a_child_past_its_deadline_is_abandoned_promptly() {
         let started = Instant::now();
-        let v = supervise(sh("exec /bin/sleep 30"), Duration::from_secs(1), true).unwrap();
+        let v = supervise(sh("exec /bin/sleep 30"), Duration::from_secs(1), true, None).unwrap();
         assert_eq!(v, Verdict::TimedOut(Duration::from_secs(1)));
         assert!(
             started.elapsed() < Duration::from_secs(5),
@@ -284,7 +312,13 @@ mod tests {
     #[test]
     fn a_child_ignoring_sigterm_is_killed() {
         let started = Instant::now();
-        let v = supervise(sh("trap '' TERM; sleep 30"), Duration::from_secs(1), true).unwrap();
+        let v = supervise(
+            sh("trap '' TERM; sleep 30"),
+            Duration::from_secs(1),
+            true,
+            None,
+        )
+        .unwrap();
         assert_eq!(v, Verdict::TimedOut(Duration::from_secs(1)));
         assert!(
             started.elapsed() < Duration::from_secs(5),
@@ -299,6 +333,7 @@ mod tests {
             sh("head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2; exit 0"),
             T,
             true,
+            None,
         )
         .unwrap();
         assert_eq!(v, Verdict::Passed);
@@ -307,7 +342,7 @@ mod tests {
     #[test]
     fn output_is_kept_up_to_64_kib() {
         let Ended::Exited { stdout, .. } =
-            run(sh("head -c 1048576 /dev/zero"), Some(T), true).unwrap()
+            run(sh("head -c 1048576 /dev/zero"), Some(T), true, None).unwrap()
         else {
             panic!("timed out");
         };
@@ -317,7 +352,7 @@ mod tests {
     #[test]
     fn a_grandchild_holding_the_pipe_does_not_hold_the_verdict() {
         let started = Instant::now();
-        let v = supervise(sh("echo done; sleep 30 & exit 0"), T, true).unwrap();
+        let v = supervise(sh("echo done; sleep 30 & exit 0"), T, true, None).unwrap();
         assert_eq!(v, Verdict::Passed);
         assert!(
             started.elapsed() < Duration::from_secs(2),
@@ -328,7 +363,8 @@ mod tests {
 
     #[test]
     fn without_capture_the_status_still_comes_back() {
-        let Ended::Exited { status, stdout, .. } = run(sh("exit 2"), None, false).unwrap() else {
+        let Ended::Exited { status, stdout, .. } = run(sh("exit 2"), None, false, None).unwrap()
+        else {
             panic!("timed out");
         };
         assert_eq!(status.code(), Some(2));
@@ -357,17 +393,20 @@ mod windows_tests {
 
     #[test]
     fn exit_0_passes() {
-        assert_eq!(supervise(cmd("exit 0"), T, true).unwrap(), Verdict::Passed);
+        assert_eq!(
+            supervise(cmd("exit 0"), T, true, None).unwrap(),
+            Verdict::Passed
+        );
     }
 
     #[test]
     fn exit_10_and_11_carry_their_line() {
         assert_eq!(
-            supervise(cmd("echo metadata damaged: x& exit 10"), T, true).unwrap(),
+            supervise(cmd("echo metadata damaged: x& exit 10"), T, true, None).unwrap(),
             Verdict::Damaged("metadata damaged: x".into())
         );
         assert_eq!(
-            supervise(cmd("echo can't open a: in use& exit 11"), T, true).unwrap(),
+            supervise(cmd("echo can't open a: in use& exit 11"), T, true, None).unwrap(),
             Verdict::Refused("can't open a: in use".into())
         );
     }
@@ -375,11 +414,11 @@ mod windows_tests {
     #[test]
     fn any_other_exit_code_is_a_crash() {
         assert_eq!(
-            supervise(cmd("exit 101"), T, true).unwrap(),
+            supervise(cmd("exit 101"), T, true, None).unwrap(),
             Verdict::Crashed("exit code 101".into())
         );
         assert_eq!(
-            supervise(cmd("exit 1"), T, true).unwrap(),
+            supervise(cmd("exit 1"), T, true, None).unwrap(),
             Verdict::Crashed("exit code 1".into())
         );
     }
@@ -388,7 +427,7 @@ mod windows_tests {
     fn an_access_violation_is_a_crash_in_hex() {
         // 0xC0000005, as the system ends a process that touches bad memory.
         assert_eq!(
-            supervise(cmd("exit 3221225477"), T, true).unwrap(),
+            supervise(cmd("exit 3221225477"), T, true, None).unwrap(),
             Verdict::Crashed("exit code 0xC0000005".into())
         );
     }
@@ -398,7 +437,7 @@ mod windows_tests {
         let mut sleeper = Command::new("powershell");
         sleeper.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 60"]);
         let started = Instant::now();
-        let v = supervise(sleeper, Duration::from_secs(2), true).unwrap();
+        let v = supervise(sleeper, Duration::from_secs(2), true, None).unwrap();
         assert_eq!(v, Verdict::TimedOut(Duration::from_secs(2)));
         assert!(
             started.elapsed() < Duration::from_secs(8),
@@ -409,7 +448,8 @@ mod windows_tests {
 
     #[test]
     fn without_capture_the_status_still_comes_back() {
-        let Ended::Exited { status, stdout, .. } = run(cmd("exit 2"), None, false).unwrap() else {
+        let Ended::Exited { status, stdout, .. } = run(cmd("exit 2"), None, false, None).unwrap()
+        else {
             panic!("timed out");
         };
         assert_eq!(status.code(), Some(2));

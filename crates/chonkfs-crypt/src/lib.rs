@@ -18,7 +18,7 @@ mod slot;
 mod unlock;
 
 pub use error::{CryptError, Result};
-pub use key_file::{KeyFile, MAX_KEY_FILE_LEN};
+pub use key_file::{Flush, KeyFile, MAX_KEY_FILE_LEN};
 pub use keys::{CRYPT_ID_LEN, HEADER_TAG_LEN, MASTER_KEY_LEN, MasterKey, NewKeys, VolumeKeys};
 pub use recovery_code::RecoveryCode;
 pub use seal::{Purpose, sealed_len};

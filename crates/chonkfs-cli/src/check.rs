@@ -13,20 +13,22 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chonkfs_core::{FsStats, Progress, fsck_with};
+use chonkfs_crypt::Unlock;
 use chonkfs_format::{Level, VolumeState};
 use chonkfs_meta::{Meta, MetaError};
-use chonkfs_store::{FileBacking, OpenOptions, Store};
+use chonkfs_store::{FileBacking, OpenOptions};
 
 use crate::preflight::{self, Ended, Verdict};
 use crate::ui::Verbosity;
+use crate::unlock;
 
 /// `chonkfs check` as the user runs it: screens `path` in the preflight
 /// child, then checks it in a second child whose output goes straight to
 /// this process's stdout and stderr. Returns the exit status. The second
 /// child has no deadline (it reads every extent, so its time grows with the
 /// image); Ctrl-C reaches it, as it shares this process group.
-pub(crate) fn supervise(path: &Path, rollback: usize) -> Result<u8> {
-    match preflight::preflight_root(path, rollback)? {
+pub(crate) fn supervise(path: &Path, rollback: usize, way: Option<&Unlock>) -> Result<u8> {
+    match preflight::preflight_root(path, rollback, way)? {
         Verdict::Crashed(kind) => return Ok(crashed(&kind)),
         Verdict::TimedOut(deadline) => {
             return Ok(crashed(&format!(
@@ -50,17 +52,19 @@ pub(crate) fn supervise(path: &Path, rollback: usize) -> Result<u8> {
         }
     }
     cmd.args(["check", "--supervised-child"])
-        .arg(format!("--rollback={rollback}"))
-        .arg("--")
-        .arg(path);
-    Ok(match preflight::run_supervised(cmd, None, false)? {
-        Ended::Exited { status, .. } => match status.code().map(u8::try_from) {
-            Some(Ok(code @ 0..=2)) => code,
-            _ => crashed(&preflight::describe(status)),
+        .arg(format!("--rollback={rollback}"));
+    let input = unlock::pass(&mut cmd, way);
+    cmd.arg("--").arg(path);
+    Ok(
+        match preflight::run_supervised(cmd, None, false, input.as_deref())? {
+            Ended::Exited { status, .. } => match status.code().map(u8::try_from) {
+                Some(Ok(code @ 0..=2)) => code,
+                _ => crashed(&preflight::describe(status)),
+            },
+            // Unreachable without a deadline; a crash all the same.
+            Ended::TimedOut => crashed("timed out"),
         },
-        // Unreachable without a deadline; a crash all the same.
-        Ended::TimedOut => crashed("timed out"),
-    })
+    )
 }
 
 /// Prints the problem line for a child that crashed (or timed out) and
@@ -71,15 +75,16 @@ pub(crate) fn crashed(kind: &str) -> u8 {
 }
 
 /// The check itself, in the child [`supervise`] starts; `Ok(true)` if clean.
-pub(crate) fn run(path: &Path, rollback: usize) -> Result<bool> {
+pub(crate) fn run(path: &Path, rollback: usize, way: Option<&Unlock>) -> Result<bool> {
     let backing =
         FileBacking::open(path, false).with_context(|| format!("can't open {}", path.display()))?;
-    let (store, report) = Store::open(
+    let (store, report) = preflight::open_store(
         backing,
         OpenOptions {
             writable: false,
             rollback,
         },
+        way,
     )?;
     let header = store.header()?;
     let mut problems = Vec::new();
@@ -280,15 +285,18 @@ fn recovery_line(s: &FsStats) -> String {
     )
 }
 
+/// `text` from inside an image with its control characters as `?`, so a
+/// crafted image can't write terminal escapes.
+pub(crate) fn plain(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
 /// The header's version line. The two strings are image-controlled text (any
 /// UTF-8 the header decoder accepts), so control characters print as `?`, as
 /// the fsck paths do: a crafted image must not write terminal escapes.
 pub(crate) fn versions_line(creator: &str, writer: &str) -> String {
-    let plain = |s: &str| -> String {
-        s.chars()
-            .map(|c| if c.is_control() { '?' } else { c })
-            .collect()
-    };
     format!(
         "versions  created by {}, last written by {}",
         plain(creator),

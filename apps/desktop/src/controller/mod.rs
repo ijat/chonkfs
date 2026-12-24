@@ -2406,7 +2406,7 @@ mod portable_tests {
             ))
         );
         let d = Limits::default();
-        assert_eq!(d.mount, Duration::from_secs(120));
+        assert_eq!(d.mount, Duration::from_secs(134));
         assert_eq!(d.eject, Duration::from_secs(90));
         assert_eq!(
             (d.short, d.poll, d.login_retry),

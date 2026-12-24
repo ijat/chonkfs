@@ -19,6 +19,8 @@ use std::time::SystemTime;
 
 use anyhow::{Result, bail};
 use chonkfs_core::{Volume, VolumeOptions};
+use chonkfs_crypt::Unlock;
+use chonkfs_format::Header;
 use chonkfs_meta::Meta;
 use chonkfs_registry::entry::{self as registry, Entry, Liveness};
 use chonkfs_registry::status as file;
@@ -27,9 +29,10 @@ use crate::check::{crashed, hex, versions_line};
 use crate::preflight::{self, Ended, Verdict};
 use crate::status::{contents_line, totals_line, unix};
 use crate::ui::Verbosity;
+use crate::unlock::{self, Look, UnlockArgs};
 
 /// `chonkfs info IMAGE` as the user runs it.
-pub(crate) fn run(image: &Path) -> Result<u8> {
+pub(crate) fn run(image: &Path, args: &UnlockArgs) -> Result<u8> {
     let image = registry::normalize(image)?;
     let entries: Vec<(Entry, Liveness)> = registry::list()?
         .into_iter()
@@ -47,7 +50,18 @@ pub(crate) fn run(image: &Path) -> Result<u8> {
             entry.mountpoint.display()
         );
     }
-    unmounted(&image)
+    unmounted(&image, args)
+}
+
+/// The facts of the header every image has: its identity and versions.
+fn print_header(image: &Path, header: &Header) {
+    crate::out!("image     {}", image.display());
+    crate::out!("uuid      {}", hex(&header.image_uuid));
+    crate::out!("features  {}", header.features.describe());
+    crate::out!(
+        "{}",
+        versions_line(&header.creator_version, &header.writer_version)
+    );
 }
 
 /// The image is served by a running daemon: what its status file says.
@@ -78,8 +92,21 @@ fn mounted(entry: &Entry) -> Result<u8> {
 }
 
 /// Screens `image` in the preflight child, then reads it in a second child.
-fn unmounted(image: &Path) -> Result<u8> {
-    match preflight::preflight_root(image, 0)? {
+/// An encrypted image without a key shows what its header says, unproven.
+fn unmounted(image: &Path, args: &UnlockArgs) -> Result<u8> {
+    let way = match unlock::look(args, image)? {
+        Look::Locked(header) => {
+            print_header(image, header.header());
+            crate::out!(
+                "encrypted yes: give --key-file PATH or --recovery-code to see its contents"
+            );
+            return Ok(0);
+        }
+        Look::Open { way, .. } => Some(way),
+        Look::Plain | Look::Unreadable(_) => None,
+    };
+    let way = way.as_ref();
+    match preflight::preflight_root(image, 0, way)? {
         Verdict::Crashed(kind) => return Ok(crashed(&kind)),
         Verdict::TimedOut(deadline) => {
             return Ok(crashed(&format!(
@@ -101,29 +128,26 @@ fn unmounted(image: &Path) -> Result<u8> {
             cmd.arg(format!("-{}", "v".repeat(usize::from(n))));
         }
     }
-    cmd.args(["info", "--supervised-child", "--"]).arg(image);
-    Ok(match preflight::run_supervised(cmd, None, false)? {
-        Ended::Exited { status, .. } => match status.code().map(u8::try_from) {
-            Some(Ok(code @ (0 | 2))) => code,
-            _ => crashed(&preflight::describe(status)),
+    cmd.args(["info", "--supervised-child"]);
+    let input = unlock::pass(&mut cmd, way);
+    cmd.arg("--").arg(image);
+    Ok(
+        match preflight::run_supervised(cmd, None, false, input.as_deref())? {
+            Ended::Exited { status, .. } => match status.code().map(u8::try_from) {
+                Some(Ok(code @ (0 | 2))) => code,
+                _ => crashed(&preflight::describe(status)),
+            },
+            // Unreachable without a deadline; a crash all the same.
+            Ended::TimedOut => crashed("timed out"),
         },
-        // Unreachable without a deadline; a crash all the same.
-        Ended::TimedOut => crashed("timed out"),
-    })
+    )
 }
 
 /// The read itself, in the child [`unmounted`] starts: the image's identity
 /// and its contents, from a read-only open.
-pub(crate) fn run_child(image: &Path) -> Result<u8> {
-    let store = preflight::open_store_read_only(image, 0)?;
-    let header = store.header()?;
-    crate::out!("image     {}", image.display());
-    crate::out!("uuid      {}", hex(&header.image_uuid));
-    crate::out!("features  {}", header.features.describe());
-    crate::out!(
-        "{}",
-        versions_line(&header.creator_version, &header.writer_version)
-    );
+pub(crate) fn run_child(image: &Path, way: Option<&Unlock>) -> Result<u8> {
+    let store = preflight::open_store_read_only(image, 0, way)?;
+    print_header(image, &store.header()?);
     let volume = Volume::open(Meta::open(Arc::new(store))?, VolumeOptions::default())?;
     let counted = volume.totals(&AtomicBool::new(false));
     if let Err(e) = volume.close() {
