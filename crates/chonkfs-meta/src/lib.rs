@@ -88,7 +88,7 @@ impl Meta {
         if store.meta_root()?.is_some() {
             return Err(MetaError::AlreadyExists);
         }
-        let backend = Backend::new(Pages::empty(store.clone()));
+        let backend = Backend::new(pages_for(Pages::empty(store.clone()), cache));
         let db = builder(cache)
             .create_with_backend(backend.clone())
             .map_err(db_err)?;
@@ -119,7 +119,7 @@ impl Meta {
 
     fn open_as(store: Arc<Store>, cache: Option<usize>) -> Result<Self> {
         let root = store.meta_root()?.ok_or(MetaError::Missing)?;
-        let backend = Backend::new(Pages::load(store.clone(), root)?);
+        let backend = Backend::new(pages_for(Pages::load(store.clone(), root)?, cache));
         let (db, repaired) = open_db(&backend, cache)?;
         let found = db
             .begin_read()
@@ -452,6 +452,15 @@ fn builder(cache: Option<usize>) -> redb::Builder {
         builder.set_cache_size(bytes);
     }
     builder
+}
+
+/// `pages` for a redb that caches at most `cache` bytes, if given.
+fn pages_for(pages: Pages, cache: Option<usize>) -> Pages {
+    if cache.is_some() {
+        pages.keep_recent()
+    } else {
+        pages
+    }
 }
 
 /// Opens redb on `backend`; also returns whether it had to repair the file

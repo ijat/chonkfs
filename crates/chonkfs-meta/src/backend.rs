@@ -45,6 +45,10 @@ pub(crate) struct Pages {
     /// room, copying their stored bytes (see [`mark_relocating`](Self::mark_relocating)).
     moving: BTreeSet<u64>,
     moving_limit: u64,
+    /// With a small page cache above, the block read last: redb's pages are
+    /// smaller than a block, and a walk asks for them one by one.
+    recent: Option<(u64, Vec<u8>)>,
+    keeps_recent: bool,
     /// Current logical length.
     len: u64,
     /// Committed blocks cut off by a shrink, freed at the next flush.
@@ -63,6 +67,8 @@ impl Pages {
             dirty: BTreeMap::new(),
             moving: BTreeSet::new(),
             moving_limit: 0,
+            recent: None,
+            keeps_recent: false,
             len: 0,
             dropped: Vec::new(),
             root: None,
@@ -111,11 +117,19 @@ impl Pages {
             dirty: BTreeMap::new(),
             moving: BTreeSet::new(),
             moving_limit: 0,
+            recent: None,
+            keeps_recent: false,
             len: table.logical_len,
             dropped: Vec::new(),
             root: Some(root),
             poisoned: false,
         })
+    }
+
+    /// Keeps the block read last, for a redb that caches little.
+    pub(crate) fn keep_recent(mut self) -> Self {
+        self.keeps_recent = true;
+        self
     }
 
     /// Location of the page table as of the last flush.
@@ -159,7 +173,7 @@ impl Pages {
         }
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+    fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<()> {
         let mut done = 0;
         while done < out.len() {
             let pos = offset + done as u64;
@@ -168,8 +182,14 @@ impl Pages {
             match self.dirty.get(&idx) {
                 Some(d) => out[done..done + n].copy_from_slice(&d[within..within + n]),
                 None => {
-                    let b = self.block(idx)?;
+                    let b = match self.recent.take() {
+                        Some((at, b)) if at == idx => b,
+                        _ => self.block(idx)?,
+                    };
                     out[done..done + n].copy_from_slice(&b[within..within + n]);
+                    if self.keeps_recent {
+                        self.recent = Some((idx, b));
+                    }
                 }
             }
             done += n;
@@ -178,6 +198,7 @@ impl Pages {
     }
 
     fn write(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        self.recent = None;
         let mut done = 0;
         while done < data.len() {
             let pos = offset + done as u64;
@@ -197,6 +218,7 @@ impl Pages {
     }
 
     fn set_len(&mut self, len: u64) -> Result<()> {
+        self.recent = None;
         if len < self.len {
             let keep = len.div_ceil(BLOCK);
             self.dirty.retain(|&idx, _| idx < keep);
@@ -391,7 +413,7 @@ impl Pages {
 
     /// Redb's whole file, read through the page reader (dirty blocks and
     /// holes included).
-    pub(crate) fn logical_bytes(&self) -> Result<Vec<u8>> {
+    pub(crate) fn logical_bytes(&mut self) -> Result<Vec<u8>> {
         let len = usize::try_from(self.len)
             .map_err(|_| MetaError::PageTable(format!("logical length {}", self.len)))?;
         let mut out = Vec::new();
@@ -727,7 +749,7 @@ mod tests {
         let (s, _) = Store::open(disk, OpenOptions::default()).unwrap();
         let s = Arc::new(s);
         let root = s.meta_root().unwrap().unwrap();
-        let p = Pages::load(s, root).unwrap();
+        let mut p = Pages::load(s, root).unwrap();
         let mut out = vec![0; model.len()];
         p.read(0, &mut out).unwrap();
         prop_assert!(out == model);

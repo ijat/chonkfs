@@ -87,13 +87,20 @@ impl VerifyReport {
 /// are walked, not collected: an image has one for every stored block of file
 /// data, too many to hold on a large volume.
 pub trait ExtraExtents {
+    /// Bytes of all the extents, for the progress.
+    fn bytes(&self) -> u64;
+
     /// Calls `visit` with every extent and its label, the same ones in the
-    /// same order each time. Called up to three times, with no other
-    /// transaction of `meta` open; it must leave none open either.
+    /// same order each time. Called twice if the space doesn't add up, with
+    /// no other transaction of `meta` open; it must leave none open either.
     fn walk(&self, meta: &Meta, visit: &mut dyn FnMut(&'static str, ExtentRef));
 }
 
 impl ExtraExtents for [(&'static str, ExtentRef)] {
+    fn bytes(&self) -> u64 {
+        self.iter().map(|(_, e)| u64::from(e.len)).sum()
+    }
+
     fn walk(&self, _: &Meta, visit: &mut dyn FnMut(&'static str, ExtentRef)) {
         for (what, e) in self {
             visit(what, *e);
@@ -244,27 +251,15 @@ impl Meta {
             })
         };
 
-        // The space first: a pass that holds only the gaps.
-        let alloc = self.store.alloc_state()?;
-        let data_end = self.store.data_end()?;
-        let mut claims = Claims::default();
-        let mut total = 0u64;
-        let mut claim = |e: &ExtentRef| {
-            total = total.saturating_add(e.len.into());
-            claims.claim(e.offset, e.len.into());
-        };
-        copies().for_each(|(_, e, _)| claim(&e));
-        extra.walk(self, &mut |_, e| claim(&e));
-        let free = alloc.free.iter();
-        for r in free.chain(alloc.pending.iter().map(|p| &p.range)) {
-            claims.claim(r.offset, r.len);
-        }
-        let adds_up = claims.fill(data_end);
-        drop(claims);
-
+        let total = copies()
+            .map(|(_, e, _)| u64::from(e.len))
+            .fold(extra.bytes(), u64::saturating_add);
         let mut done = 0u64;
+        // The space each extent takes, by a list that holds only the gaps.
+        let mut claims = Claims::default();
         let mut check = |what: &'static str, e: ExtentRef, source: DamageSource| {
             report.copies_checked += 1;
+            claims.claim(e.offset, e.len.into());
             if let Err(err) = self.store.read_extent(&e) {
                 report.problems.push(format!("{what}: {err}"));
                 report.damage.push(Damaged {
@@ -311,7 +306,13 @@ impl Meta {
             }
         }
 
-        if !adds_up {
+        let alloc = self.store.alloc_state()?;
+        let data_end = self.store.data_end()?;
+        let free = alloc.free.iter();
+        for r in free.chain(alloc.pending.iter().map(|p| &p.range)) {
+            claims.claim(r.offset, r.len);
+        }
+        if !claims.fill(data_end) {
             let mut live: Vec<_> = copies().map(|(what, e, _)| (what, e)).collect();
             extra.walk(self, &mut |what, e| live.push((what, e)));
             report_space(&live, &alloc, data_end, &mut report);

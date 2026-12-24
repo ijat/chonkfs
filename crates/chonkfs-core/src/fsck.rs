@@ -264,6 +264,7 @@ pub fn fsck_with(meta: &mut Meta, progress: Option<&Progress>) -> Result<FsckRep
         mut problems,
         stats,
         extents,
+        extent_bytes,
         extmap_read,
         row_mismatches,
         packs,
@@ -276,6 +277,7 @@ pub fn fsck_with(meta: &mut Meta, progress: Option<&Progress>) -> Result<FsckRep
     let extents = LiveExtents {
         pack_extents: extents,
         extmap: extmap_read,
+        bytes: extent_bytes,
         data_end,
         failed: RefCell::default(),
     };
@@ -333,6 +335,8 @@ struct LiveExtents {
     /// `fs.extmap` was read to its end. If not, the scan reported it, and a
     /// walk that ends at the same row has nothing to add.
     extmap: bool,
+    /// Bytes of all of them, as the scan counted.
+    bytes: u64,
     data_end: u64,
     /// Why a walk of `fs.extmap` ended early although the scan's didn't.
     failed: RefCell<Option<String>>,
@@ -400,6 +404,10 @@ impl LiveExtents {
 }
 
 impl ExtraExtents for LiveExtents {
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
     fn walk(&self, meta: &Meta, visit: &mut dyn FnMut(&'static str, ExtentRef)) {
         self.each(meta, |what, extent, _| visit(what, extent));
     }
@@ -531,6 +539,8 @@ struct Scan {
     /// Pack and parity extents that passed the bounds checks, for the space
     /// accounting, with who owns each. Kind-1 extents: see [`LiveExtents`].
     extents: Vec<(&'static str, ExtentRef, Owner)>,
+    /// Bytes of those and of the kind-1 extents that passed.
+    extent_bytes: u64,
     /// `fs.extmap` was read to its end.
     extmap_read: bool,
     /// Rows whose parity or hashes differ from what their pack makes.
@@ -579,6 +589,7 @@ impl Scan {
             problems: Problems::default(),
             stats: FsStats::default(),
             extents: Vec::new(),
+            extent_bytes: 0,
             extmap_read: false,
             row_mismatches: Vec::new(),
             read_failures: 0,
@@ -1153,7 +1164,9 @@ impl Scan {
             .stats
             .stored_bytes
             .saturating_add(u64::from(m.extent.len));
-        self.extent_in_bounds(what, &m.extent);
+        if self.extent_in_bounds(what, &m.extent) {
+            self.extent_bytes = self.extent_bytes.saturating_add(m.extent.len.into());
+        }
     }
 
     fn check_chunk_mapping(
@@ -1201,6 +1214,7 @@ impl Scan {
     /// remembering its owner for the damage list.
     fn account(&mut self, what: &'static str, extent: ExtentRef, owner: Owner) {
         self.extents.push((what, extent, owner));
+        self.extent_bytes = self.extent_bytes.saturating_add(extent.len.into());
     }
 
     /// Whether `e` can safely be handed to the checksum reader: a garbage
