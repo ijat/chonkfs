@@ -587,7 +587,8 @@ mod tests {
         let (mount, other) = (base.join("mount"), base.join("other"));
         fs::create_dir(&mount).unwrap();
         fs::create_dir(&other).unwrap();
-        let image = base.join("v.chonk");
+        // Spelled as `mount` writes it: without Windows' `\\?\` prefix.
+        let image = registry::normalize(&base.join("v.chonk")).unwrap();
         let entry = |image: &Path, at: &Path, live| {
             let entry = Entry::new(image.to_owned(), at.to_owned(), "0".into(), false, 0).unwrap();
             (entry, live)
