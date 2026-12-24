@@ -25,8 +25,8 @@ pub(crate) fn full_sync(file: &File) -> io::Result<()> {
 const ACCESS_LIST: &str = "system.posix_acl_access";
 
 /// Extended attributes that say who may open a file: one that can't be copied
-/// is a failure.
-pub(crate) const ACCESS_ATTRIBUTES: &[&[u8]] = &[ACCESS_LIST.as_bytes()];
+/// is a failure. The second is an NFS version 4 server's list.
+pub(crate) const ACCESS_ATTRIBUTES: &[&[u8]] = &[ACCESS_LIST.as_bytes(), b"system.nfs4_acl"];
 
 /// Creates the file `path`, which must not exist, readable by its owner alone.
 ///
@@ -44,16 +44,18 @@ pub(crate) fn create_private(path: &Path) -> io::Result<File> {
     match rustix::fs::fremovexattr(&file, ACCESS_LIST) {
         // None there, or a file system without access lists.
         Ok(()) | Err(NO_ATTRIBUTE | Errno::NOTSUP) => Ok(file),
-        Err(e) => {
-            // This call made it.
-            let _ = std::fs::remove_file(path);
-            Err(e.into())
-        }
+        // This call made it.
+        Err(e) => Err(match std::fs::remove_file(path) {
+            Err(left) if left.kind() != io::ErrorKind::NotFound => io::Error::other(format!(
+                "{e}; the empty file can't be removed either ({left}), delete it yourself"
+            )),
+            _ => e.into(),
+        }),
     }
 }
 
 /// Linux keeps an access list as an extended attribute
-/// ([`ACCESS_ATTRIBUTES`]), which is copied with the others.
+/// ([`ACCESS_ATTRIBUTES`]), which is copied as one.
 pub(crate) fn copy_access_rules(_from: &File, _to: &File) -> io::Result<()> {
     Ok(())
 }

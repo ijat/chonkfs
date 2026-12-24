@@ -188,6 +188,9 @@ pub(crate) fn open_itself(path: &Path) -> io::Result<File> {
 /// not be carried over, in words, except for the attribute `must_keep`, without
 /// which a new file would pass for one that never had it, and the access list,
 /// without which it might be open to more people: those fail.
+///
+/// After each call here nobody has a right to `to` that `from` doesn't give
+/// them: it stays its owner's alone up to [`give_access`].
 pub(crate) fn copy_attributes(
     from: &File,
     image: &Path,
@@ -198,16 +201,14 @@ pub(crate) fn copy_attributes(
     let names =
         listed_names(|names| rustix::fs::flistxattr(from, rustix::buffer::spare_capacity(names)))
             .with_context(|| format!("can't read the extended attributes of {}", image.display()))?;
+    let mut lists = Vec::new();
     for name in names {
         if SYSTEM_ATTRIBUTES.contains(&name.as_slice()) || name == must_keep.as_bytes() {
             continue;
         }
-        if let Err(e) = copy_xattr(from, to, &name) {
-            if ACCESS_ATTRIBUTES.contains(&name.as_slice()) {
-                return Err(e).with_context(|| {
-                    format!("can't copy the access rules of {}", image.display())
-                });
-            }
+        if ACCESS_ATTRIBUTES.contains(&name.as_slice()) {
+            lists.push(name);
+        } else if let Err(e) = copy_xattr(from, to, &name) {
             missed.push(format!(
                 "the extended attribute {:?} could not be kept: {e}",
                 String::from_utf8_lossy(&name)
@@ -216,23 +217,66 @@ pub(crate) fn copy_attributes(
     }
     copy_quarantine(from, to, must_keep)
         .with_context(|| format!("can't copy the quarantine of {}", image.display()))?;
-    let meta = from.metadata()?;
-    let mut mode = meta.mode() & 0o7777;
-    if to.metadata()?.gid() != meta.gid()
-        && let Err(e) = std::os::unix::fs::fchown(to, None, Some(meta.gid()))
-    {
-        // The bits were meant for that group, not for the one the file has.
-        mode &= !0o2070;
-        missed.push(format!(
-            "the image's group could not be kept ({e}), so its group has no access any more"
-        ));
+    let gid = from.metadata()?.gid();
+    let group = if to.metadata()?.gid() == gid {
+        Ok(())
+    } else {
+        std::os::unix::fs::fchown(to, None, Some(gid))
+    };
+    missed.extend(give_access(from, image, to, &lists, group)?);
+    Ok(missed)
+}
+
+/// Opens `to`, until now its owner's alone, to whom `from` is open to: its
+/// access list, kept in the attributes `lists` or by the system, then its
+/// permission bits. `group` is whether `to` has the group of `from` already:
+/// an access list and the bits both give rights to whatever group a file has.
+///
+/// The list comes before the bits, for an entry of it can deny what they give.
+/// Without the group its members are others to `to`, and get no more than they
+/// had. Returns what was lost, in words.
+fn give_access(
+    from: &File,
+    image: &Path,
+    to: &File,
+    lists: &[Vec<u8>],
+    group: io::Result<()>,
+) -> Result<Option<String>> {
+    let failed = || format!("can't copy the access rules of {}", image.display());
+    let mut mode = from.metadata()?.mode() & 0o7777;
+    let mut lost = None;
+    match group {
+        Ok(()) => {
+            for name in lists {
+                copy_xattr(from, to, name).with_context(failed)?;
+            }
+        }
+        Err(e) if lists.is_empty() => {
+            let others = mode & (mode >> 3) & 0o007;
+            let and_others = if others == mode & 0o007 {
+                ""
+            } else {
+                ", and others have only what it had too"
+            };
+            mode = mode & !0o2077 | others;
+            lost = Some(format!(
+                "the image's group could not be kept ({e}), so its group has no access any \
+                 more{and_others}"
+            ));
+        }
+        Err(e) => {
+            // The list speaks of that group, and may deny it something.
+            mode &= !0o2077;
+            lost = Some(format!(
+                "the image's group could not be kept ({e}), nor its access list without it, so \
+                 nobody but its owner has access any more"
+            ));
+        }
     }
+    super::copy_access_rules(from, to).with_context(failed)?;
     to.set_permissions(fs::Permissions::from_mode(mode))
         .context("can't set the permissions of the new file")?;
-    // Last: a rule in it may forbid what was done above.
-    super::copy_access_rules(from, to)
-        .with_context(|| format!("can't copy the access rules of {}", image.display()))?;
-    Ok(missed)
+    Ok(lost)
 }
 
 /// Gives `to` the attribute `attribute` of `from`, if it has it, and reads it
@@ -523,11 +567,167 @@ pub(crate) fn xattr_too_large(e: &io::Error) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
     #[test]
     fn the_serving_default_is_the_default_backend() {
         assert_eq!(serving_default().name(), DEFAULT_BACKEND);
+    }
+
+    /// `image` in a new folder, holding a few bytes, with the bits `mode`.
+    fn image(mode: u32) -> (tempfile::TempDir, std::path::PathBuf, File) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image");
+        fs::write(&path, "image").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        let file = File::open(&path).unwrap();
+        (dir, path, file)
+    }
+
+    fn bits(file: &File) -> u32 {
+        file.metadata().unwrap().mode() & 0o7777
+    }
+
+    /// Dresses new files as `from`, one after the other, while another thread
+    /// asks `open_to_strangers` of each all the time.
+    fn watch_dressing(
+        (path, from): (&Path, &File),
+        open_to_strangers: impl Fn(&Path, &File) -> bool + Sync,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut looks = 0_u32;
+        for _ in 0..400 {
+            let new = path.with_extension("new");
+            let to = super::super::create_private(&new).unwrap();
+            let seen_from = to.try_clone().unwrap();
+            let dressed = AtomicBool::new(false);
+            looks += std::thread::scope(|s| {
+                let watcher = s.spawn(|| {
+                    let mut looks = 0;
+                    while !dressed.load(Ordering::Acquire) {
+                        assert!(
+                            !open_to_strangers(&new, &seen_from),
+                            "it was open meanwhile"
+                        );
+                        looks += 1;
+                    }
+                    looks
+                });
+                let missed = copy_attributes(from, path, &to, "com.apple.quarantine").unwrap();
+                dressed.store(true, Ordering::Release);
+                assert!(missed.is_empty(), "{missed:?}");
+                watcher.join().unwrap()
+            });
+            assert_eq!(bits(&to), bits(from));
+            fs::remove_file(&new).unwrap();
+        }
+        assert!(looks > 400, "it was hardly looked at: {looks}");
+    }
+
+    /// `to` never has rights for a group that is not the image's: an access
+    /// list gives them as soon as it is set.
+    // only-on: linux: an access list that sets the group's bits
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_file_is_never_open_to_the_callers_own_group() {
+        let (_dir, path, from) = image(0o640);
+        let own = from.metadata().unwrap().gid();
+        let mut groups = rustix::process::getgroups().unwrap();
+        if rustix::process::geteuid().is_root() {
+            groups.push(rustix::process::Gid::from_raw(1));
+        }
+        let Some(other) = groups.into_iter().map(|g| g.as_raw()).find(|&g| g != own) else {
+            eprintln!("not tested: this user is in one group only");
+            return;
+        };
+        std::os::unix::fs::fchown(&from, None, Some(other)).unwrap();
+        give_list(&from);
+        watch_dressing((&path, &from), |_, new| {
+            let meta = new.metadata().unwrap();
+            meta.mode() & 0o070 != 0 && meta.gid() != other
+        });
+    }
+
+    /// The access list `u::rw-,u:65534:r--,g::r--,m::r--,o::---`.
+    #[cfg(target_os = "linux")]
+    fn give_list(file: &File) {
+        let mut list = 2_u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (0x01_u16, 6_u16, u32::MAX),
+            (0x02, 4, 65534),
+            (0x04, 4, u32::MAX),
+            (0x10, 4, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ] {
+            list.extend(tag.to_le_bytes());
+            list.extend(perm.to_le_bytes());
+            list.extend(id.to_le_bytes());
+        }
+        rustix::fs::fsetxattr(file, LIST, &list, XattrFlags::empty()).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    const LIST: &str = "system.posix_acl_access";
+
+    /// `to` is never open to somebody whom an entry of the image's list denies
+    /// what its bits give. The denied one here is everybody, the test's own user
+    /// too: a file that has the bits must not open.
+    // only-on: macos: access control lists with entries that deny
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_new_file_is_never_open_to_somebody_its_list_denies() {
+        let (_dir, path, from) = image(0o644);
+        let denied = Command::new("/bin/chmod")
+            .args(["+a", "everyone deny read"])
+            .arg(&path)
+            .status();
+        assert!(denied.unwrap().success());
+        assert!(File::open(&path).is_err());
+        watch_dressing((&path, &from), |path, new| {
+            bits(new) & 0o044 != 0 && File::open(path).is_ok()
+        });
+    }
+
+    /// Where the image's group can't be kept its members are others to the new
+    /// file, and must not get more as such than they had.
+    #[test]
+    fn without_its_group_the_new_file_gives_nobody_more() {
+        for (mode, left, says_others) in [
+            (0o640, 0o600, false),
+            (0o644, 0o604, false),
+            (0o604, 0o600, true),
+            (0o647, 0o604, true),
+            (0o2755, 0o705, false),
+        ] {
+            let (_dir, path, from) = image(mode);
+            let to = super::super::create_private(&path.with_extension("new")).unwrap();
+            let refused = Err(io::ErrorKind::PermissionDenied.into());
+            let lost = give_access(&from, &path, &to, &[], refused)
+                .unwrap()
+                .unwrap();
+            assert_eq!(bits(&to), left, "{mode:o}: {lost}");
+            assert_eq!(lost.contains("and others have only"), says_others, "{lost}");
+        }
+    }
+
+    // only-on: linux: an access list kept as an extended attribute
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn without_its_group_an_image_with_a_list_is_its_owners_alone() {
+        let (_dir, path, from) = image(0o644);
+        give_list(&from);
+        let lists = [LIST.as_bytes().to_vec()];
+        let to = super::super::create_private(&path.with_extension("new")).unwrap();
+        let refused = Err(io::ErrorKind::PermissionDenied.into());
+        let lost = give_access(&from, &path, &to, &lists, refused)
+            .unwrap()
+            .unwrap();
+        assert!(lost.contains("nobody but its owner"), "{lost}");
+        assert_eq!(bits(&to), 0o600);
+        let mut none = [0_u8; 0];
+        let list = rustix::fs::fgetxattr(&to, LIST, &mut none);
+        assert_eq!(list, Err(NO_ATTRIBUTE));
     }
 }
