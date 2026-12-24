@@ -108,7 +108,7 @@ pub(super) fn write_pack<'s>(
 }
 
 /// The recovery row binding `pack` to `protection`, stored in `parity`.
-pub(super) fn recovery_row(
+pub(crate) fn recovery_row(
     pack: &ExtentRef,
     parity: ExtentRef,
     protection: &Protection,

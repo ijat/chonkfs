@@ -12,6 +12,7 @@ mod checked;
 mod clock;
 mod commit;
 mod compact;
+mod convert;
 mod data;
 mod dir;
 mod error;
@@ -41,6 +42,7 @@ mod xattr;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use compact::{CompactReport, RelocateReport};
+pub use convert::{ConvertReport, convert, create_target, estimate};
 pub use data::{FILE_BLOCK, MAX_FILE_SIZE, MAX_IO};
 pub use error::{CoreError, Result};
 pub use fsck::{

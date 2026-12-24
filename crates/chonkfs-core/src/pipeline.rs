@@ -187,18 +187,46 @@ impl Pipeline {
         pack: &PackRecord,
         row: impl FnOnce() -> Option<RecoveryRecord>,
     ) -> Result<Decoded> {
-        self.check_pack_ids(pack)?;
-        let (stored, healed) = match store.read_extent_or_blocks(&pack.extent)? {
-            ExtentRead::Verified(stored) => (stored, false),
-            ExtentRead::Damaged { blocks, error } => match rebuild(store, pack, &blocks, row) {
-                Some(stored) => (stored, true),
-                None => return Err(error.into()),
-            },
-        };
+        let (stored, healed) = self.read_pack_healing(store, pack, row)?;
         Ok(Decoded {
             raw: self.decode_stored(pack, &stored)?,
             healed,
         })
+    }
+
+    /// The read of [`decode_pack_healing`](Self::decode_pack_healing): the
+    /// pack's stored bytes, and whether they had to be rebuilt.
+    fn read_pack_healing(
+        &self,
+        store: &Store,
+        pack: &PackRecord,
+        row: impl FnOnce() -> Option<RecoveryRecord>,
+    ) -> Result<(Vec<u8>, bool)> {
+        self.check_pack_ids(pack)?;
+        match store.read_extent_or_blocks(&pack.extent)? {
+            ExtentRead::Verified(stored) => Ok((stored, false)),
+            ExtentRead::Damaged { blocks, error } => match rebuild(store, pack, &blocks, row) {
+                Some(stored) => Ok((stored, true)),
+                None => Err(error.into()),
+            },
+        }
+    }
+
+    /// The codec's output for a pack, for storing it again under another
+    /// transform, and whether the pack had to be rebuilt from `row`. Decodes
+    /// it too, so a pack no reader could use fails here.
+    pub(crate) fn load_codec_bytes(
+        &self,
+        store: &Store,
+        pack: &PackRecord,
+        row: Option<&RecoveryRecord>,
+    ) -> Result<(Vec<u8>, bool)> {
+        let (stored, healed) = self.read_pack_healing(store, pack, || row.cloned())?;
+        let transform = self.transforms.get(pack.transform)?;
+        let bytes = transform.undo(&stored, MAX_PACK_STORED_LEN as usize)?;
+        let codec = self.codecs.get(pack.codec)?;
+        codec.decompress(&bytes, pack.raw_len as usize)?;
+        Ok((bytes, healed))
     }
 
     /// The half of [`decode_pack`](Self::decode_pack) after the read: the

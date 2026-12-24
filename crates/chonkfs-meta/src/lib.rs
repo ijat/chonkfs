@@ -35,7 +35,10 @@ pub use crate::verify::{DamageSource, Damaged, RootMirrors, VerifyReport, root_m
 /// even read-only (FORMAT.md → Metadata).
 pub const SCHEMA_VERSION: u64 = 1;
 
-const SCHEMA: TableDefinition<&str, u64> = TableDefinition::new("chonkfs.schema");
+/// Name of the table [`Meta`] keeps its schema version in: one row, `version`.
+pub const SCHEMA_TABLE: &str = "chonkfs.schema";
+
+const SCHEMA: TableDefinition<&str, u64> = TableDefinition::new(SCHEMA_TABLE);
 
 /// The metadata database of an open image.
 #[derive(Debug)]

@@ -35,6 +35,12 @@ pub(crate) const PACK: TableDefinition<&[u8], &[u8]> = TableDefinition::new(PACK
 /// Exists only on images with the `packed` and `recovery` features.
 pub(crate) const RECOVERY: TableDefinition<&[u8], &[u8]> = TableDefinition::new(RECOVERY_TABLE);
 
+/// The tables whose rows name no extent, so a conversion copies them as they
+/// are. With [`EXTMAP`], [`PACK`], [`RECOVERY`] and [`SUPER`] these are all
+/// tables of the file system; a new one must be added here or be converted.
+pub(crate) const EXTENTLESS: [TableDefinition<&[u8], &[u8]>; 6] =
+    [INODE, DIRENT, XATTR, SYMLINK, ORPHAN, CHUNK];
+
 /// A table with byte keys and byte values (all but `fs.super`).
 pub(crate) trait Rows: ReadableTable<&'static [u8], &'static [u8]> {}
 impl<T: ReadableTable<&'static [u8], &'static [u8]>> Rows for T {}

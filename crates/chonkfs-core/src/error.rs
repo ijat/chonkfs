@@ -10,6 +10,9 @@ use chonkfs_vfs::VfsError;
 use redb::{CommitError, StorageError, TableError, TransactionError};
 use thiserror::Error;
 
+use crate::fsck::AffectedFiles;
+use crate::scrub::ScrubItem;
+
 /// What can go wrong below the [`Filesystem`](chonkfs_vfs::Filesystem) trait.
 ///
 /// File-system conditions a caller can act on travel as [`CoreError::Vfs`]
@@ -61,11 +64,32 @@ pub enum CoreError {
     /// The operation needs the `packed` feature, which the image lacks.
     #[error("the image doesn't have the packed feature; run `chonkfs upgrade` first")]
     NeedsUpgrade,
-    /// A background squeeze pass ended early: a request arrived, or the
-    /// volume is shutting down. What it applied so far stays (each apply is
-    /// whole); the next pass picks up the rest.
-    #[error("the background pass was interrupted")]
+    /// An operation was asked to stop and did. A background squeeze pass (a
+    /// request arrived, or the volume is shutting down) keeps what it applied,
+    /// as each apply is whole, and the next pass picks up the rest; a
+    /// conversion leaves a target to delete.
+    #[error("the operation was interrupted")]
     Interrupted,
+    /// A conversion met something it can't carry over because this build
+    /// doesn't know what it means.
+    #[error("the volume has {0}, which needs a newer chonkfs")]
+    NewerFormat(String),
+    /// A conversion was given a target that isn't a fresh image made for its
+    /// source.
+    #[error("the new image doesn't fit the volume to convert: {0}")]
+    WrongTarget(&'static str),
+    /// A conversion met file data it couldn't read or verify, and nothing in
+    /// the volume could rebuild it. Only the first such piece is reported.
+    #[error("{item} is damaged, so the volume can't be converted; it holds data of {}", name(.files))]
+    DamagedData {
+        /// The damaged piece.
+        item: ScrubItem,
+        /// The files it belongs to.
+        files: AffectedFiles,
+        /// Why it couldn't be read.
+        #[source]
+        source: Box<CoreError>,
+    },
     /// A scrub's writable reopen didn't find the image its read-only pass
     /// planned from (another ring or sequence): nothing was restored.
     #[error("the image changed while it was being scrubbed; nothing was repaired")]
@@ -86,6 +110,21 @@ impl From<CodecError> for CoreError {
             other => Self::Corrupt(format!("pack: {other}")),
         }
     }
+}
+
+/// The affected files in words.
+fn name(files: &AffectedFiles) -> String {
+    let mut parts: Vec<String> = files
+        .listed
+        .iter()
+        .map(|(ino, path)| path.clone().unwrap_or_else(|| format!("inode {ino}")))
+        .collect();
+    match (parts.is_empty(), files.more) {
+        (true, _) => return "no file that could be named".into(),
+        (false, 0) => {}
+        (false, more) => parts.push(format!("{more} more")),
+    }
+    parts.join(", ")
 }
 
 /// Result alias for this crate.
