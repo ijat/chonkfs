@@ -19,6 +19,9 @@
 //! and the right to bring a running copy's window forward. The App itself
 //! stays free of `unsafe` (plan M3 D1).
 //!
+//! What a saved key needs: Credential Manager ([`credential`]) and Windows
+//! Hello as the question asked before it is used ([`consent`]).
+//!
 //! What a conversion needs to replace an image: its owner and access rules
 //! ([`replace`]), and being told of Ctrl-C ([`interrupt`]).
 //!
@@ -30,7 +33,9 @@
 
 #![cfg(windows)]
 
+pub mod consent;
 pub mod console;
+pub mod credential;
 pub mod drives;
 pub mod interrupt;
 pub mod replace;

@@ -12,6 +12,7 @@ default-members = [
     "crates/chonkfs-core",
     "crates/chonkfs-crypt",
     "crates/chonkfs-format",
+    "crates/chonkfs-keystore",
     "crates/chonkfs-meta",
     "crates/chonkfs-mount-dokany",
     "crates/chonkfs-mount-fuse",
@@ -36,6 +37,7 @@ chonkfs-codec = { path = "crates/chonkfs-codec" }
 chonkfs-core = { path = "crates/chonkfs-core" }
 chonkfs-crypt = { path = "crates/chonkfs-crypt" }
 chonkfs-format = { path = "crates/chonkfs-format" }
+chonkfs-keystore = { path = "crates/chonkfs-keystore" }
 chonkfs-store = { path = "crates/chonkfs-store" }
 chonkfs-meta = { path = "crates/chonkfs-meta" }
 chonkfs-mount-dokany = { path = "crates/chonkfs-mount-dokany" }

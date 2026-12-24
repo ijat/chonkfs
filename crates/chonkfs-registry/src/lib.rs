@@ -48,18 +48,26 @@ pub const EXIT_KEY_FILE: u8 = 23;
 pub const EXIT_SAVED_KEY: u8 = 24;
 
 /// The longest `chonkfs unlock-info` can take: the deadline of the child that
-/// reads the header, plus its end-of-life graces. A CLI test pins it to the
-/// CLI's own timers.
-pub const CLI_UNLOCK_INFO_LONGEST: Duration = Duration::from_secs(15);
+/// reads the header, plus its end-of-life graces, plus the question to this
+/// computer's key store. A CLI test pins it to the CLI's own timers.
+pub const CLI_UNLOCK_INFO_LONGEST: Duration = Duration::from_secs(20);
+
+/// The longest one unlock with a saved key waits for its owner: chonkfs's own
+/// prompt and the system's (the Keychain's "allow" dialog) share it. At the
+/// limit the command ends with [`EXIT_KEY_CANCELLED`], before any serving
+/// process was started. An app that lets a command prompt waits this long on
+/// top of its usual bound.
+pub const UNLOCK_PROMPT_LONGEST: Duration = Duration::from_secs(60);
 
 /// The environment variable that overrides the CLI's preflight deadline, in
 /// seconds. An app that wants the CLI's default removes it from its children's
 /// environment.
 pub const PREFLIGHT_TIMEOUT_VAR: &str = "CHONKFS_PREFLIGHT_TIMEOUT";
 
-/// The longest `chonkfs mount` can take with the default preflight deadline:
-/// the header read (its deadline and the child's end-of-life graces, 14 s,
-/// within [`CLI_UNLOCK_INFO_LONGEST`]) + ready wait + preflight deadline + the preflight child's end-of-life graces +
+/// The longest `chonkfs mount` can take with the default preflight deadline,
+/// when nothing prompts (see [`UNLOCK_PROMPT_LONGEST`]): the header read (its
+/// deadline and the child's end-of-life graces, 14 s) + ready wait + preflight
+/// deadline + the preflight child's end-of-life graces +
 /// the wait to reap the serving child. A CLI test pins it to the CLI's own
 /// timers.
 pub const CLI_MOUNT_LONGEST: Duration = Duration::from_secs(118);

@@ -14,6 +14,7 @@ mod platform;
 mod preflight;
 mod profile;
 mod rollback;
+mod saved;
 mod scrub;
 mod squeeze;
 mod status;
@@ -75,6 +76,10 @@ enum Command {
         /// Make no recovery code: the key file is then the only way in.
         #[arg(long, requires = "encrypt")]
         no_recovery_code: bool,
+        /// Also keep a key for this volume on this computer (macOS Keychain,
+        /// Windows Credential Manager); it asks before using it
+        #[arg(long, requires = "encrypt")]
+        save_key: bool,
     },
     /// Verify an image: header copies, every metadata copy, allocator, redb, and
     /// the file system (directory tree, link counts, file data and space).
@@ -302,6 +307,10 @@ enum Command {
         /// Make no recovery code: the key file is then the only way in.
         #[arg(long)]
         no_recovery_code: bool,
+        /// Also keep a key for this volume on this computer (macOS Keychain,
+        /// Windows Credential Manager); it asks before using it
+        #[arg(long)]
+        save_key: bool,
         /// Internal: talk to an app on standard input and output.
         #[arg(long, hide = true)]
         machine: bool,
@@ -381,6 +390,21 @@ enum KeyAction {
         image: PathBuf,
         #[command(flatten)]
         new: key::NewWayArgs,
+        #[command(flatten)]
+        unlock: UnlockArgs,
+    },
+    /// Keep a key for this volume on this computer (macOS Keychain, Windows
+    /// Credential Manager), as one more way in. It asks before it is used
+    Save {
+        /// Image to change.
+        image: PathBuf,
+        #[command(flatten)]
+        unlock: UnlockArgs,
+    },
+    /// Forget the key saved on this computer, and take it out of the volume.
+    Forget {
+        /// Image to change.
+        image: PathBuf,
         #[command(flatten)]
         unlock: UnlockArgs,
     },
@@ -496,11 +520,13 @@ fn run(command: Command, profile: Option<profile::Profile>) -> anyhow::Result<u8
             encrypt: _,
             new_key_file,
             no_recovery_code,
+            save_key,
         } => {
             // `--encrypt` and `--new-key-file` come together (clap).
             let encrypt = new_key_file.map(|new_key_file| create::Encrypt {
                 new_key_file,
                 recovery_code: !no_recovery_code,
+                save_key,
             });
             let settings = chonkfs_format::Settings {
                 level: level.into(),
@@ -637,6 +663,8 @@ fn run(command: Command, profile: Option<profile::Profile>) -> anyhow::Result<u8
         Command::Key { action } => match action {
             KeyAction::List { image, unlock } => key::list(&image, &unlock),
             KeyAction::Add { image, new, unlock } => key::add(&image, &new, &unlock),
+            KeyAction::Save { image, unlock } => key::save(&image, &unlock),
+            KeyAction::Forget { image, unlock } => key::forget(&image, &unlock),
             KeyAction::Remove {
                 image,
                 which,
@@ -647,8 +675,9 @@ fn run(command: Command, profile: Option<profile::Profile>) -> anyhow::Result<u8
             image,
             key,
             no_recovery_code,
+            save_key,
             machine,
-        } => convert::encrypt(&image, &key, !no_recovery_code, machine),
+        } => convert::encrypt(&image, &key, !no_recovery_code, save_key, machine),
         Command::Decrypt {
             image,
             unlock,

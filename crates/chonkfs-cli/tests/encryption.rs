@@ -475,9 +475,13 @@ fn unlock_info_says_what_opening_takes() {
     assert!(got.encrypted);
     assert_eq!(got.ways, [WayKind::KeyFile, WayKind::RecoveryCode]);
     assert!(!got.saved_key);
-    assert!(got.cannot_save.is_some());
+    // The stand-in store of these tests can ask; a release build has the
+    // computer's own, which this test must not reach.
+    #[cfg(debug_assertions)]
+    assert_eq!(got.cannot_save, None);
     let got = info(&v.env.image("plain"));
     assert!(!got.encrypted && got.ways.is_empty());
+    assert!(got.cannot_save.is_some());
 
     let o = v
         .env
@@ -636,4 +640,314 @@ fn a_header_read_that_never_answers_ends_the_command_in_time() {
         }
     }
     assert!(v.env.registry_entries().is_empty());
+}
+
+/// Saved keys, against the folder that stands in for the computer's store
+/// (debug builds only, so nothing here can reach a real one).
+#[cfg(debug_assertions)]
+mod saved_key {
+    use std::time::{Duration, Instant};
+
+    use chonkfs_registry::unlock::{UnlockInfo, WayKind};
+
+    use super::*;
+
+    const SAVED_KEY: i32 = 24;
+
+    impl Volume {
+        fn store(&self) -> PathBuf {
+            self.env.dir().join("keystore")
+        }
+
+        fn behaves(&self, words: &str) {
+            fs::create_dir_all(self.store()).unwrap();
+            fs::write(self.store().join("behaviour"), words).unwrap();
+        }
+
+        /// The stored items.
+        fn items(&self) -> Vec<PathBuf> {
+            let Ok(entries) = fs::read_dir(self.store()) else {
+                return Vec::new();
+            };
+            entries
+                .map(|e| e.unwrap().path())
+                .filter(|p| {
+                    p.file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with("item-"))
+                })
+                .collect()
+        }
+
+        fn calls(&self) -> Vec<String> {
+            fs::read_to_string(self.store().join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.split(' ').next().unwrap().to_owned())
+                .collect()
+        }
+
+        fn forget_calls(&self) {
+            let _ = fs::remove_file(self.store().join("calls"));
+        }
+
+        fn save(&self) {
+            let o = self.keyed(&["key", "save"], &[]);
+            assert_exit(&o, 0, "saved     a key");
+        }
+
+        fn info(&self) -> UnlockInfo {
+            let o = self.env.chonkfs(&[
+                "-q".as_ref(),
+                "unlock-info".as_ref(),
+                self.image.as_os_str(),
+            ]);
+            assert_eq!(o.status.code(), Some(0), "{o:?}");
+            UnlockInfo::decode(&text(&o.stdout)).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_saved_key_is_stored_and_used_when_no_key_is_given() {
+        let v = Volume::new();
+        v.save();
+        assert_eq!(v.items().len(), 1);
+        assert_eq!(v.calls(), ["save"], "saving asks nothing");
+        assert_eq!(v.ids("saved key").len(), 1);
+        let info = v.info();
+        assert_eq!(
+            info.ways,
+            [WayKind::KeyFile, WayKind::RecoveryCode, WayKind::SavedKey]
+        );
+        assert!(info.saved_key, "{info:?}");
+        assert_eq!(info.cannot_save, None);
+        assert_eq!(v.calls(), ["save"], "unlock-info asks nothing");
+
+        v.forget_calls();
+        let secret: String = fs::read(&v.items()[0])
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        for args in [&["check"][..], &["check", "--saved-key"]] {
+            let mut cmd = v.env.command();
+            cmd.env("CHONKFS_LOG", "trace").args(args).arg(&v.image);
+            let o = run_bounded(&mut cmd);
+            assert_eq!(o.status.code(), Some(0), "{o:?}");
+            let said = format!("{}{}", text(&o.stdout), text(&o.stderr));
+            assert!(said.contains("preflight"), "no child logs to search");
+            assert!(!said.contains(&secret), "the saved key was printed");
+        }
+        assert_eq!(v.calls(), ["ask", "load", "ask", "load"], "asked first");
+
+        v.forget_calls();
+        // An explicit option wins, and `info` and `key list` never prompt.
+        assert_eq!(v.keyed(&["check"], &[]).status.code(), Some(0));
+        assert_eq!(v.run(&["info"], &[]).status.code(), Some(0));
+        assert_eq!(v.run(&["key", "list"], &[]).status.code(), Some(0));
+        assert!(v.calls().is_empty(), "{:?}", v.calls());
+
+        let again = v.run(&["key", "save"], &[]);
+        assert_exit(&again, 0, "already");
+        assert_eq!(v.items().len(), 1);
+    }
+
+    #[test]
+    fn a_saved_key_that_cannot_be_used_names_the_key_file_and_removes_nothing() {
+        let v = Volume::new();
+        v.save();
+        let item = v.items()[0].clone();
+        let secret = fs::read(&item).unwrap();
+        let image = fs::read(&v.image).unwrap();
+        let limited = || fs::write(v.store().join("limit-ms"), "1500").unwrap();
+        for (behaviour, code, needle) in [
+            ("cancel", CANCELLED, "cancelled"),
+            ("refuse-load", SAVED_KEY, "refused"),
+            ("cannot-ask", SAVED_KEY, "can't ask"),
+            ("hang-ask", CANCELLED, "in time"),
+            ("hang-load", CANCELLED, "in time"),
+        ] {
+            v.behaves(behaviour);
+            limited();
+            for args in [&["check"][..], &["check", "--saved-key"]] {
+                let started = Instant::now();
+                let o = v.run(args, &[]);
+                assert!(started.elapsed() < Duration::from_secs(15), "{behaviour}");
+                assert_exit(&o, code, needle);
+                assert!(text(&o.stderr).contains("--key-file"), "{o:?}");
+                assert!(!text(&o.stderr).contains("preflight"), "{o:?}");
+            }
+        }
+        v.behaves("");
+        fs::write(&item, [9u8; 32]).unwrap();
+        assert_exit(&v.run(&["check"], &[]), SAVED_KEY, "doesn't open");
+        fs::write(&item, &secret).unwrap();
+        assert_eq!(v.run(&["check"], &[]).status.code(), Some(0));
+        assert!(fs::read(&v.image).unwrap() == image, "the image changed");
+    }
+
+    #[test]
+    fn without_a_saved_key_a_command_still_needs_one() {
+        let v = Volume::new();
+        assert_exit(&v.run(&["check"], &[]), KEY_NEEDED, "--recovery-code");
+        assert_exit(
+            &v.run(&["check", "--saved-key"], &[]),
+            SAVED_KEY,
+            "no key is saved",
+        );
+        v.save();
+        // The item went, the slot stayed: as on another computer.
+        fs::remove_file(&v.items()[0]).unwrap();
+        v.forget_calls();
+        assert_exit(&v.run(&["check"], &[]), KEY_NEEDED, "--recovery-code");
+        assert!(v.calls().is_empty(), "asked for a key that isn't here");
+
+        let o = v.keyed(&["check", "--saved-key"], &[]);
+        assert_exit(&o, 2, "cannot be used with");
+        let plain = v.env.image("plain");
+        let o = v
+            .env
+            .chonkfs(&["check".as_ref(), "--saved-key".as_ref(), plain.as_os_str()]);
+        assert_exit(&o, 2, "not encrypted");
+    }
+
+    #[test]
+    fn forgetting_removing_and_decrypting_delete_the_item() {
+        let v = Volume::new();
+        assert_exit(&v.run(&["key", "forget"], &[]), 0, "no key of");
+
+        v.save();
+        // The slot comes first: without it the item would be lost for nothing.
+        let mut read_only = fs::metadata(&v.image).unwrap().permissions();
+        read_only.set_readonly(true);
+        fs::set_permissions(&v.image, read_only.clone()).unwrap();
+        assert_exit(&v.keyed(&["key", "forget"], &[]), 2, "can't open");
+        assert_eq!(v.items().len(), 1);
+        #[allow(clippy::permissions_set_readonly_false)] // a temp file of this test
+        read_only.set_readonly(false);
+        fs::set_permissions(&v.image, read_only).unwrap();
+
+        // Without a key option, the saved key itself opens the volume for it.
+        v.forget_calls();
+        assert_exit(&v.run(&["key", "forget"], &[]), 0, "forgot");
+        assert_eq!(v.calls(), ["ask", "load", "delete"]);
+        assert!(v.items().is_empty() && v.ids("saved key").is_empty());
+
+        v.save();
+        let id = v.ids("saved key")[0].clone();
+        assert_exit(&v.keyed(&["key", "remove"], &[&id]), 0, "removed");
+        assert!(v.items().is_empty());
+
+        v.save();
+        v.behaves("fail-delete");
+        let o = v.keyed(&["key", "forget"], &[]);
+        assert_exit(&o, 0, "forgot");
+        assert!(text(&o.stderr).contains("couldn't be removed"), "{o:?}");
+        assert!(v.ids("saved key").is_empty());
+        v.behaves("");
+
+        let before = v.items();
+        v.save();
+        assert_eq!(v.items().len(), before.len() + 1);
+        v.forget_calls();
+        assert_exit(&v.keyed(&["decrypt"], &[]), 0, "decrypted ");
+        assert_eq!(v.items(), before, "the volume's item went");
+        assert_eq!(v.calls(), ["delete"], "asked for nothing");
+    }
+
+    #[test]
+    fn saving_is_refused_before_anything_changes_where_asking_is_impossible() {
+        let v = Volume::new();
+        let plain = v.env.image("plain");
+        let before = (fs::read(&v.image).unwrap(), fs::read(&plain).unwrap());
+        v.behaves("cannot-ask");
+        assert_exit(&v.keyed(&["key", "save"], &[]), 2, "can't ask");
+        assert_eq!(
+            v.info()
+                .cannot_save
+                .as_deref()
+                .map(|r| r.contains("can't ask")),
+            Some(true)
+        );
+
+        let new = v.env.dir().join("new.chonk");
+        let key = v.env.dir().join("keys/new.key");
+        let o = v.env.chonkfs(&[
+            "create".as_ref(),
+            "--encrypt".as_ref(),
+            "--save-key".as_ref(),
+            "--new-key-file".as_ref(),
+            key.as_os_str(),
+            new.as_os_str(),
+        ]);
+        assert_exit(&o, 2, "can't ask");
+        assert!(!new.exists() && !key.exists());
+
+        let o = v.env.chonkfs(&[
+            "encrypt".as_ref(),
+            "--save-key".as_ref(),
+            "--new-key-file".as_ref(),
+            key.as_os_str(),
+            plain.as_os_str(),
+        ]);
+        assert_exit(&o, 2, "can't ask");
+        assert!(!key.exists());
+        assert!(v.items().is_empty());
+        assert!((fs::read(&v.image).unwrap(), fs::read(&plain).unwrap()) == before);
+    }
+
+    #[test]
+    fn create_and_encrypt_can_save_a_key_and_exist_without_one() {
+        let v = Volume::new();
+        let new = v.env.dir().join("new.chonk");
+        let key = v.env.dir().join("keys/new.key");
+        let create = [
+            "create".as_ref(),
+            "--encrypt".as_ref(),
+            "--save-key".as_ref(),
+            "--no-recovery-code".as_ref(),
+            "--new-key-file".as_ref(),
+            key.as_os_str(),
+            new.as_os_str(),
+        ];
+        assert_eq!(v.env.chonkfs(&create).status.code(), Some(0));
+        assert_eq!(v.items().len(), 1);
+        let o = v.env.chonkfs(&["check".as_ref(), new.as_os_str()]);
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+
+        let plain = v.env.image("plain");
+        let o = v.env.chonkfs(&[
+            "encrypt".as_ref(),
+            "--save-key".as_ref(),
+            "--no-recovery-code".as_ref(),
+            "--use-key-file".as_ref(),
+            key.as_os_str(),
+            plain.as_os_str(),
+        ]);
+        assert_exit(&o, 0, "encrypted ");
+        assert_eq!(v.items().len(), 2);
+        let o = v.env.chonkfs(&["check".as_ref(), plain.as_os_str()]);
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+
+        v.behaves("fail-save");
+        let other = v.env.image("other");
+        let o = v.env.chonkfs(&[
+            "encrypt".as_ref(),
+            "--save-key".as_ref(),
+            "--no-recovery-code".as_ref(),
+            "--use-key-file".as_ref(),
+            key.as_os_str(),
+            other.as_os_str(),
+        ]);
+        assert_exit(&o, 0, "encrypted ");
+        assert!(text(&o.stderr).contains("no key was saved"), "{o:?}");
+        assert_eq!(v.items().len(), 2);
+        let o = v.env.chonkfs(&[
+            "key".as_ref(),
+            "list".as_ref(),
+            "--key-file".as_ref(),
+            key.as_os_str(),
+            other.as_os_str(),
+        ]);
+        assert!(!text(&o.stdout).contains("saved key"), "{o:?}");
+    }
 }

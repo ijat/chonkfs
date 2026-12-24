@@ -41,7 +41,8 @@ use self::attempt::{Attempt, Canceller};
 use self::stage::{Stage, reached};
 use crate::mount::QUARANTINE;
 use crate::preflight::{self, Headers};
-use crate::unlock::{self as unlocking, Look, UnlockArgs, Wiped, key_needed};
+use crate::saved::{Saved, saved_slots};
+use crate::unlock::{self as unlocking, Look, UnlockArgs, Wiped};
 use crate::{key, platform, ui};
 
 /// What the new file is called until it is the image.
@@ -73,6 +74,7 @@ pub(crate) fn encrypt(
     image: &Path,
     key: &KeyArgs,
     recovery_code: bool,
+    save_key: bool,
     machine: bool,
 ) -> Result<u8> {
     let copies = header_copies(image)?;
@@ -85,33 +87,51 @@ pub(crate) fn encrypt(
             image.display()
         ),
     }
+    // Before anything is created, so that a refusal leaves nothing behind.
+    let saved = save_key
+        .then(|| {
+            let saved = Saved::open(None);
+            key::check_can_save(&saved).map(|()| saved)
+        })
+        .transpose()?;
     let key_file = match (&key.new_key_file, &key.use_key_file) {
         (Some(path), _) => NewKeyFile::Make(path.clone()),
         (None, Some(path)) => NewKeyFile::Has(path.clone(), unlocking::read_key_file(path)?),
         // clap wants one of them.
         (None, None) => bail!("give --new-key-file PATH or --use-key-file PATH"),
     };
+    let key_path = match &key_file {
+        NewKeyFile::Make(path) | NewKeyFile::Has(path, _) => path.clone(),
+    };
     let wanted = Wanted::Encrypted {
         key_file,
         recovery_code,
     };
-    run(Source::open(image, copies, None)?, wanted, machine)
+    let code = run(Source::open(image, copies, None)?, wanted, machine)?;
+    if let Some(saved) = saved {
+        key::save_new_volume(&saved, image, &key_path);
+    }
+    Ok(code)
 }
 
 /// `chonkfs decrypt IMAGE`.
 pub(crate) fn decrypt(image: &Path, args: &UnlockArgs, machine: bool) -> Result<u8> {
     let copies = header_copies(image)?;
-    let way = match unlocking::look_at(args, image, &copies)? {
-        Look::Open { way, .. } => way,
-        Look::Locked(_) => return Err(key_needed(image)),
+    let (way, header) = match unlocking::look_at(args, image, &copies)? {
+        Look::Open { way, header, .. } => (way, header),
+        Look::Locked(header) => (unlocking::from_saved(args, image, &header)?, header),
         Look::Plain => bail!("{} is not encrypted", image.display()),
         Look::Unreadable(why) => bail!(why),
     };
-    run(
+    let volume = header.header().image_uuid;
+    let code = run(
         Source::open(image, copies, Some(&way))?,
         Wanted::Plain,
         machine,
-    )
+    )?;
+    // Nothing opens the volume now, so nothing needs to be kept for it.
+    key::forget_items(args.prompt_window, &volume, &saved_slots(header.slots()));
+    Ok(code)
 }
 
 /// Reads the header of `image` in the supervised child: nothing in this
@@ -280,7 +300,7 @@ fn remove_leftover(path: &Path, uuid: &[u8; 16]) -> Result<()> {
         .map(|(header, backing)| (header.header().image_uuid == *uuid).then_some(backing));
     let why = match ours {
         Ok(Some(_locked)) => {
-            fs::remove_file(path)
+            platform::remove_unfinished(path)
                 .with_context(|| format!("can't remove the unfinished {}", shown.display()))?;
             crate::step!(
                 "removed {}, left by an interrupted conversion",

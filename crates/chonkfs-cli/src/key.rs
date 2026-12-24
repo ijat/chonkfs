@@ -1,5 +1,5 @@
-//! The ways into an encrypted image: `chonkfs key list|add|remove`, what
-//! `unlock-info` answers, and the making of a new key file.
+//! The ways into an encrypted image: `chonkfs key list|add|remove|save|forget`,
+//! what `unlock-info` answers, and the making of a new key file.
 
 use std::fs;
 use std::io::Write;
@@ -8,8 +8,8 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chonkfs_crypt::{
-    Flush, KeyFile, Label, MAX_LABEL_LEN, NewKeys, RecoveryCode, Slot, SlotId, SlotKind, Unlock,
-    unlock,
+    Flush, KeyFile, Label, MAX_LABEL_LEN, NewKeys, RecoveryCode, SavedSecret, Slot, SlotId,
+    SlotKind, Unlock, unlock,
 };
 use chonkfs_registry::entry::{self as registry, Entry, Liveness};
 use chonkfs_registry::unlock::{UnlockInfo, WayKind};
@@ -17,8 +17,9 @@ use chonkfs_store::{FileBacking, MAX_KEY_SLOTS, OpenOptions, Store, StoreError};
 
 use crate::check::plain;
 use crate::platform;
+use crate::saved::{Saved, saved_slots};
 use crate::status::unix;
-use crate::unlock::{self as unlocking, Look, UnlockArgs, Wiped, key_needed, way_name};
+use crate::unlock::{self as unlocking, Look, UnlockArgs, Wiped, way_name};
 
 /// The new way into a volume that `key add` adds.
 #[derive(Debug, Clone, clap::Args)]
@@ -102,7 +103,7 @@ fn key_to_change(image: &Path, args: &UnlockArgs) -> Result<Unlock> {
     match unlocking::look(args, image)? {
         Look::Unreadable(why) => bail!(why),
         Look::Plain => bail!("{} is not encrypted: it has no keys", image.display()),
-        Look::Locked(_) => Err(key_needed(image)),
+        Look::Locked(header) => unlocking::from_saved(args, image, &header),
         Look::Open { way, .. } => Ok(way),
     }
 }
@@ -184,8 +185,12 @@ pub(crate) fn remove(image: &Path, which: &Path, args: &UnlockArgs) -> Result<u8
         Some(_) => None,
         None => Some(Unlock::KeyFile(unlocking::read_key_file(which)?)),
     };
+    let mut volume = [0; 16];
+    // The slots whose key a computer may hold.
+    let mut saved = Vec::new();
     let removed = change_slots(image, &way, |store| {
         let header = store.header()?;
+        volume = header.image_uuid;
         let crypt_id = header
             .encryption_info()?
             .context("the volume has no keys")?
@@ -211,6 +216,8 @@ pub(crate) fn remove(image: &Path, which: &Path, args: &UnlockArgs) -> Result<u8
                 .any(|(_, copy)| copy.as_ref().err() == Some(&outdated))
             {
                 store.edit_slots(|_| {})?;
+                // Its kind is gone with it: a missing item is no failure.
+                saved.extend(slot_id(which));
                 return Ok(targets);
             }
             return Err(anyhow!(
@@ -219,6 +226,8 @@ pub(crate) fn remove(image: &Path, which: &Path, args: &UnlockArgs) -> Result<u8
                 which.display()
             ));
         }
+        saved = saved_slots(&store.slots()?);
+        saved.retain(|id| targets.contains(id));
         store.edit_slots(|slots| slots.retain(|s| !targets.contains(&s.id())))?;
         Ok(targets)
     })?;
@@ -232,28 +241,153 @@ pub(crate) fn remove(image: &Path, which: &Path, args: &UnlockArgs) -> Result<u8
         crate::out!("removed   {id} from {}", image.display());
     }
     crate::out!("{REMOVED_NOTE}");
+    forget_items(args.prompt_window, &volume, &saved);
+    Ok(0)
+}
+
+/// Removes this computer's items of `slots` after the slots are gone; one that
+/// can't be is a warning.
+pub(crate) fn forget_items(window: Option<u64>, volume: &[u8; 16], slots: &[SlotId]) {
+    if slots.is_empty() {
+        return;
+    }
+    for why in Saved::open(window).forget(volume, slots) {
+        crate::ui::ui().warning(format_args!("{why}"));
+    }
+}
+
+/// Refuses a save before anything is changed, where this computer couldn't ask
+/// before using the key.
+pub(crate) fn check_can_save(saved: &Saved) -> Result<()> {
+    saved
+        .can_save()
+        .map_err(|e| anyhow!("can't save a key on this computer: {e}"))
+}
+
+/// Gives the volume of `image`, opened with `way`, a new way in whose secret
+/// this computer keeps: the item is stored first, then the slot is written, and
+/// a failure of that removes the item again.
+pub(crate) fn keep_on_this_computer(saved: &Saved, image: &Path, way: &Unlock) -> Result<()> {
+    change_slots(image, way, |store| {
+        if store.slots()?.len() >= MAX_KEY_SLOTS {
+            bail!("a volume has at most {MAX_KEY_SLOTS} ways in: remove one first");
+        }
+        let keys = store.keys().context("the volume has no keys")?;
+        let volume = store.header()?.image_uuid;
+        let secret = SavedSecret::generate()?;
+        let kept = SavedSecret::from_bytes(secret.expose_secret())?;
+        let label = Label::new(
+            format!("saved on this computer ({})", std::env::consts::OS),
+            unix(SystemTime::now()),
+        )?;
+        let slot = keys.new_slot(&volume, &Unlock::Saved(secret), &label)?;
+        saved.store_then_write(&volume, slot.id(), kept, || -> Result<()> {
+            Ok(store.edit_slots(|slots| slots.push(slot))?)
+        })
+    })
+}
+
+/// `--save-key` of a volume that was just encrypted: opened with its key file
+/// like any other. The volume exists whatever becomes of this, so a failure is
+/// a warning.
+pub(crate) fn save_new_volume(saved: &Saved, image: &Path, key_file: &Path) {
+    let done = unlocking::read_key_file(key_file)
+        .and_then(|key| keep_on_this_computer(saved, image, &Unlock::KeyFile(key)));
+    match done {
+        Ok(()) => crate::step!("saved a key for {} on this computer", image.display()),
+        Err(e) => crate::ui::ui().warning(format_args!(
+            "{} is encrypted, but no key was saved on this computer ({e:#}); \
+             `chonkfs key save` tries again",
+            image.display()
+        )),
+    }
+}
+
+/// `chonkfs key save IMAGE`.
+pub(crate) fn save(image: &Path, args: &UnlockArgs) -> Result<u8> {
+    let (header, way) = match unlocking::look(args, image)? {
+        Look::Unreadable(why) => bail!(why),
+        Look::Plain => bail!("{} is not encrypted: it has no keys", image.display()),
+        Look::Locked(header) => (header, None),
+        Look::Open { header, way, .. } => (header, Some(way)),
+    };
+    let saved = Saved::open(args.prompt_window);
+    let volume = header.header().image_uuid;
+    if !saved
+        .here(&volume, &saved_slots(header.slots()))?
+        .is_empty()
+    {
+        crate::out!(
+            "a key of {} is saved on this computer already (`chonkfs key forget` removes it)",
+            image.display()
+        );
+        return Ok(0);
+    }
+    check_can_save(&saved)?;
+    let way = match way {
+        Some(way) => way,
+        None => return Err(unlocking::key_needed(image)),
+    };
+    keep_on_this_computer(&saved, image, &way)?;
+    crate::out!(
+        "saved     a key for {} on this computer; the key file and recovery code still open it",
+        image.display()
+    );
+    Ok(0)
+}
+
+/// `chonkfs key forget IMAGE`: takes this computer's saved key out of the
+/// volume, then out of the computer's store.
+pub(crate) fn forget(image: &Path, args: &UnlockArgs) -> Result<u8> {
+    let (header, way) = match unlocking::look(args, image)? {
+        Look::Unreadable(why) => bail!(why),
+        Look::Plain => bail!("{} is not encrypted: it has no keys", image.display()),
+        Look::Locked(header) => (header, None),
+        Look::Open { header, way, .. } => (header, Some(way)),
+    };
+    let volume = header.header().image_uuid;
+    let here = Saved::open(args.prompt_window).here(&volume, &saved_slots(header.slots()))?;
+    if here.is_empty() {
+        crate::out!("no key of {} is saved on this computer", image.display());
+        return Ok(0);
+    }
+    let way = match way {
+        Some(way) => way,
+        None => unlocking::from_saved(args, image, &header)?,
+    };
+    change_slots(image, &way, |store| {
+        Ok(store.edit_slots(|slots| slots.retain(|s| !here.contains(&s.id())))?)
+    })?;
+    forget_items(args.prompt_window, &volume, &here);
+    crate::out!(
+        "forgot    the key of {} saved on this computer; its key files and recovery code still \
+         open it",
+        image.display()
+    );
     Ok(0)
 }
 
 /// The hidden `chonkfs unlock-info IMAGE`: what opening it takes, from the
-/// header alone.
+/// header alone, and what this computer holds for it. Shows no dialog.
 pub(crate) fn unlock_info(image: &Path) -> Result<u8> {
-    // Saved keys are not in this version: nothing is saved and nothing can be.
-    let cannot_save = |why: &str| Some(why.to_owned());
     let info = match unlocking::look(&UnlockArgs::default(), image)? {
         Look::Unreadable(why) => bail!(why),
         Look::Plain => UnlockInfo {
             encrypted: false,
             ways: Vec::new(),
             saved_key: false,
-            cannot_save: cannot_save("the volume is not encrypted"),
+            cannot_save: Some("the volume is not encrypted".to_owned()),
         },
-        Look::Locked(header) | Look::Open { header, .. } => UnlockInfo {
-            encrypted: true,
-            ways: header.slots().iter().map(|s| way_kind(s.kind())).collect(),
-            saved_key: false,
-            cannot_save: cannot_save("this version of chonkfs can't save keys"),
-        },
+        Look::Locked(header) | Look::Open { header, .. } => {
+            let (saved_key, cannot_save) = Saved::open(None)
+                .describe(&header.header().image_uuid, &saved_slots(header.slots()));
+            UnlockInfo {
+                encrypted: true,
+                ways: header.slots().iter().map(|s| way_kind(s.kind())).collect(),
+                saved_key,
+                cannot_save,
+            }
+        }
     };
     // The answer itself, whatever `-q` says: an app reads it.
     std::io::stdout()

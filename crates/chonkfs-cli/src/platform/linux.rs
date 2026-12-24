@@ -20,6 +20,18 @@ pub(crate) fn full_sync(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Linux keeps an access list as an extended attribute, which is copied with
+/// the others.
+pub(crate) fn copy_access_rules(_from: &Path, _to: &File) -> io::Result<()> {
+    Ok(())
+}
+
+/// Removes a file of chonkfs's own that an interrupted or failed conversion
+/// left.
+pub(crate) fn remove_unfinished(path: &Path) -> io::Result<()> {
+    std::fs::remove_file(path)
+}
+
 /// Every backend, in the order `--help` lists them.
 pub(crate) const BACKENDS: &[MountBackend] = &[MountBackend::Serving(&FuseBackend)];
 

@@ -181,8 +181,8 @@ pub(crate) fn folder_writable(folder: &Path) -> io::Result<()> {
     )?)
 }
 
-/// Gives the new file `to`, open as `file`, the extended attributes, group and
-/// permission bits of the image `from`, which `meta` describes. Returns what
+/// Gives the new file `to`, open as `file`, the extended attributes, group,
+/// permission bits and access list of the image `from`, which `meta` describes. Returns what
 /// could not be carried over, in words, except for the attribute `must_keep`:
 /// a new file without it would pass for one that never had it, so that fails.
 pub(crate) fn copy_attributes(
@@ -225,6 +225,9 @@ pub(crate) fn copy_attributes(
     }
     file.set_permissions(fs::Permissions::from_mode(mode))
         .context("can't set the permissions of the new file")?;
+    // Last: a rule in it may forbid what was done above.
+    super::copy_access_rules(from, file)
+        .with_context(|| format!("can't copy the access rules of {}", from.display()))?;
     Ok(missed)
 }
 

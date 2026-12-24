@@ -401,6 +401,12 @@ pub(crate) fn full_sync(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Removes a file of chonkfs's own that an interrupted or failed conversion
+/// left.
+pub(crate) fn remove_unfinished(path: &Path) -> io::Result<()> {
+    std::fs::remove_file(path)
+}
+
 /// Puts the file `from` in the place of `to`, in one step: whatever happens,
 /// `to` names the one or the other. An error means that nothing changed.
 pub(crate) fn replace(from: &Path, to: &Path) -> io::Result<()> {

@@ -775,6 +775,47 @@ fn the_image_keeps_its_permissions_and_attributes() {
     assert_kept();
 }
 
+// only-on: macos: access control lists set with `chmod +a`
+#[cfg(target_os = "macos")]
+#[test]
+fn the_image_keeps_its_access_control_list() {
+    let f = Fixture::new();
+    let chmod = |args: &[&str], path: &Path| {
+        let o = run_bounded(Command::new("/bin/chmod").args(args).arg(path));
+        assert!(o.status.success(), "{o:?}");
+    };
+    // The entries `ls -le` lists under the file's line.
+    let rules = |path: &Path| -> Vec<String> {
+        let o = run_bounded(Command::new("/bin/ls").arg("-le").arg(path));
+        assert!(o.status.success(), "{o:?}");
+        text(&o.stdout).lines().skip(1).map(str::to_owned).collect()
+    };
+    chmod(&["+a", "group:everyone deny execute"], &f.image);
+    chmod(&["+a", "group:staff allow read"], &f.image);
+    let before = rules(&f.image);
+    assert_eq!(before.len(), 2, "{before:?}");
+
+    let marker = f.env.dir().join("paused");
+    let mut running = Running::paused(f.encrypt(), "dressed", &marker);
+    assert_eq!(rules(&f.temporary()), before, "before the swap");
+    fs::remove_file(&marker).unwrap();
+    assert_eq!(running.code(), Some(0));
+    assert_eq!(rules(&f.image), before);
+    assert_exit(&run_bounded(&mut f.decrypt()), 0, "decrypted ");
+    assert_eq!(rules(&f.image), before);
+
+    // A rule that forbids replacing the image: it stays as it was, and the new
+    // file, which took the rule over, is still removed.
+    chmod(&["+a", "group:everyone deny delete"], &f.image);
+    let bytes = fs::read(&f.image).unwrap();
+    let o = run_bounded(&mut f.encrypt());
+    let after = (fs::read(&f.image).unwrap(), f.temporary().exists());
+    chmod(&["-N"], &f.image);
+    assert_exit(&o, 2, "is unchanged");
+    assert!(after.0 == bytes, "the image changed");
+    assert!(!after.1, "a .converting file is left");
+}
+
 // only-on: windows: the Mark-of-the-Web stream and access lists
 #[cfg(windows)]
 #[test]

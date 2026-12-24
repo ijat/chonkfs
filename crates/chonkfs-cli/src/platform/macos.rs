@@ -29,6 +29,32 @@ pub(crate) fn full_sync(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Gives the new file `to` the access control list of the image `from`: a deny
+/// rule that vanished would open the volume to more people than before.
+#[cfg(target_os = "macos")]
+pub(crate) fn copy_access_rules(from: &Path, to: &File) -> io::Result<()> {
+    chonkfs_keystore::platform::macos::copy_access_rules(&File::open(from)?, to)
+}
+
+/// Other systems built from this file have no lists of their own to copy.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn copy_access_rules(_from: &Path, _to: &File) -> io::Result<()> {
+    Ok(())
+}
+
+/// Removes a file of chonkfs's own that an interrupted or failed conversion
+/// left, whatever access list it took over from the image.
+pub(crate) fn remove_unfinished(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        #[cfg(target_os = "macos")]
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            chonkfs_keystore::platform::macos::clear_access_rules(path)?;
+            std::fs::remove_file(path)
+        }
+        other => other,
+    }
+}
+
 /// Every backend, in the order `--help` lists them.
 pub(crate) const BACKENDS: &[MountBackend] = &[
     MountBackend::Serving(&FuseBackend),

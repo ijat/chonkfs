@@ -20,11 +20,14 @@ use std::process::Command;
 use anyhow::{Context, Result, anyhow, bail};
 use chonkfs_crypt::{CryptError, KeyFile, RecoveryCode, SlotKind, Unlock, Unlocked};
 use chonkfs_format::HeaderSlot;
-use chonkfs_registry::{EXIT_KEY_CANCELLED, EXIT_KEY_FILE, EXIT_KEY_NEEDED, EXIT_WRONG_KEY};
+use chonkfs_registry::{
+    EXIT_KEY_CANCELLED, EXIT_KEY_FILE, EXIT_KEY_NEEDED, EXIT_SAVED_KEY, EXIT_WRONG_KEY,
+};
 use chonkfs_store::{PublicHeader, StoreError};
 
 use crate::platform;
 use crate::preflight::{self, Headers};
+use crate::saved::{Saved, SavedError};
 
 /// The flag that tells a child its key is on standard input.
 const STDIN_FLAG: &str = "--unlock-stdin";
@@ -47,14 +50,22 @@ pub(crate) struct UnlockArgs {
     /// prompt (or read as one line of standard input when that is no terminal)
     #[arg(long)]
     pub recovery_code: bool,
+    /// Open an encrypted image with the key saved on this computer, which asks
+    /// you first. Without any key option it is used too, when there is one
+    #[arg(long, conflicts_with_all = ["key_file", "recovery_code"])]
+    pub saved_key: bool,
     /// The key is on standard input, from the chonkfs that started this one
-    #[arg(long, hide = true, conflicts_with_all = ["key_file", "recovery_code"])]
+    #[arg(long, hide = true, conflicts_with_all = ["key_file", "recovery_code", "saved_key"])]
     pub unlock_stdin: bool,
+    /// Internal: the handle of the application window a prompt for a saved key
+    /// belongs to (Windows)
+    #[arg(long, hide = true, value_name = "HANDLE")]
+    pub prompt_window: Option<u64>,
 }
 
 impl UnlockArgs {
     fn gave_a_key(&self) -> bool {
-        self.key_file.is_some() || self.recovery_code || self.unlock_stdin
+        self.key_file.is_some() || self.recovery_code || self.saved_key || self.unlock_stdin
     }
 }
 
@@ -68,6 +79,18 @@ pub(crate) struct UnlockError {
 
 fn failure(code: u8, message: String) -> anyhow::Error {
     UnlockError { code, message }.into()
+}
+
+/// The key saved on this computer couldn't be used.
+fn saved_failed(image: &Path, error: &SavedError) -> anyhow::Error {
+    failure(
+        error.code(),
+        format!(
+            "can't use the key saved on this computer for {}: {error}. Open it with \
+             --key-file PATH or --recovery-code",
+            image.display()
+        ),
+    )
 }
 
 /// A command needs a key for `image` and was given none.
@@ -139,6 +162,26 @@ pub(crate) fn look_at(
     if !args.gave_a_key() {
         return Ok(Look::Locked(header));
     }
+    if args.saved_key {
+        let (way, unlocked) = Saved::open(args.prompt_window)
+            .unlock(image, &header, true)
+            .map_err(|e| saved_failed(image, &e))?
+            .ok_or_else(|| {
+                failure(
+                    EXIT_SAVED_KEY,
+                    format!(
+                        "no key is saved on this computer for {}: give --key-file PATH or \
+                         --recovery-code",
+                        image.display()
+                    ),
+                )
+            })?;
+        return Ok(Look::Open {
+            way,
+            header,
+            unlocked,
+        });
+    }
     let way = obtain(args)?;
     let unlocked = header.try_unlock(&way).map_err(|e| match e {
         StoreError::Crypt(CryptError::CannotUnlock) => failure(
@@ -158,12 +201,22 @@ pub(crate) fn look_at(
     })
 }
 
+/// The key a command that was given none opens `image` with: the one saved on
+/// this computer, after its owner allowed it. Without one, the command needs a
+/// key.
+pub(crate) fn from_saved(args: &UnlockArgs, image: &Path, header: &PublicHeader) -> Result<Unlock> {
+    let found = Saved::open(args.prompt_window)
+        .unlock(image, header, false)
+        .map_err(|e| saved_failed(image, &e))?;
+    found.map(|(way, _)| way).ok_or_else(|| key_needed(image))
+}
+
 /// The key a command opens `image` with: `None` for an image that is not
 /// encrypted (or whose header can't be read, which the command reports).
 pub(crate) fn require(args: &UnlockArgs, image: &Path) -> Result<Option<Unlock>> {
     match look(args, image)? {
         Look::Unreadable(_) | Look::Plain => Ok(None),
-        Look::Locked(_) => Err(key_needed(image)),
+        Look::Locked(header) => from_saved(args, image, &header).map(Some),
         Look::Open { way, .. } => Ok(Some(way)),
     }
 }

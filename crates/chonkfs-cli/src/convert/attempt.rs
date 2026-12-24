@@ -6,7 +6,7 @@
 //! full check has no way to stop early); once the conversion has it
 //! ([`Attempt::decide`]), cancels do nothing.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -32,7 +32,7 @@ impl State {
     /// Removes the new file, if this process made one.
     fn discard(&mut self) {
         if let Some(path) = self.new_file.take()
-            && let Err(e) = fs::remove_file(&path)
+            && let Err(e) = platform::remove_unfinished(&path)
         {
             crate::ui::ui().warning(format_args!(
                 "can't remove the unfinished {}: {e}; delete it yourself",
@@ -133,6 +133,8 @@ impl Canceller {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn files() -> (tempfile::TempDir, PathBuf, PathBuf) {

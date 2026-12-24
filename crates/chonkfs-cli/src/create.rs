@@ -12,6 +12,7 @@ use chonkfs_meta::Meta;
 use chonkfs_store::{CreateOptions, FileBacking, Store};
 
 use crate::key;
+use crate::saved::Saved;
 use crate::unlock::Wiped;
 
 /// `create --encrypt`.
@@ -20,6 +21,8 @@ pub(crate) struct Encrypt {
     pub(crate) new_key_file: PathBuf,
     /// Whether the volume gets a recovery code too.
     pub(crate) recovery_code: bool,
+    /// Whether this computer keeps a key of its own for it.
+    pub(crate) save_key: bool,
 }
 
 /// The keys of a volume about to be made, and what its owner is to be told.
@@ -31,6 +34,14 @@ struct Keys {
 }
 
 pub(crate) fn run(path: &Path, settings: Settings, encrypt: Option<&Encrypt>) -> Result<()> {
+    // Before anything is created, so that a refusal leaves nothing behind.
+    let saved = encrypt
+        .filter(|e| e.save_key)
+        .map(|_| {
+            let saved = Saved::open(None);
+            key::check_can_save(&saved).map(|()| saved)
+        })
+        .transpose()?;
     // The key file is durable before the image exists: an image whose key was
     // lost on the way could never be opened.
     let keys = encrypt.map(|e| new_keys(path, e)).transpose()?;
@@ -80,6 +91,9 @@ pub(crate) fn run(path: &Path, settings: Settings, encrypt: Option<&Encrypt>) ->
             None => "the key file",
         };
         crate::out!("note      without {without}, nothing in this volume can ever be read");
+        if let Some(saved) = &saved {
+            key::save_new_volume(saved, path, &key_file);
+        }
     }
     crate::step!(
         "writes are stored as they come; data is compressed later, in the background of a \

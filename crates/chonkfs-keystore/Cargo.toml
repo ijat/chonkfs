@@ -1,0 +1,44 @@
+[package]
+name = "chonkfs-keystore"
+description = "The computer's own store for a saved chonkfs volume key (macOS Keychain, Windows Credential Manager) and the question asked before it is used"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+chonkfs-crypt.workspace = true
+thiserror.workspace = true
+
+# The login keychain (generic passwords), Touch ID or the login password, and
+# the one other piece of macOS FFI: copying a file's access control list.
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7.0"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSString"] }
+objc2-local-authentication = { version = "=0.3.2", default-features = false, features = ["std", "LAContext", "block2"] }
+block2 = "0.6.2"
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+chonkfs-win32.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# The test on the real keychain turns dialogs off first.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+security-framework = "3.7.0"
+
+# Unsafe is allowed in the macOS arm alone (`platform/macos.rs`); the Windows
+# calls are in `chonkfs-win32`.
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+undocumented_unsafe_blocks = "deny"

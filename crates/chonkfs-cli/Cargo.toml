@@ -16,6 +16,7 @@ anyhow.workspace = true
 chonkfs-core.workspace = true
 chonkfs-crypt.workspace = true
 chonkfs-format.workspace = true
+chonkfs-keystore.workspace = true
 chonkfs-meta.workspace = true
 chonkfs-registry.workspace = true
 chonkfs-store.workspace = true

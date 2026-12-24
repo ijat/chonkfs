@@ -136,9 +136,28 @@ chonkfs key add work.chonk --key-file ~/keys/work.key --new-key-file /Volumes/US
 chonkfs key remove work.chonk 3455c8fa9544ef6f --key-file ~/keys/work.key   # a slot id, or the key file to take out
 ```
 
-Every command that opens an image takes `--key-file PATH` or `--recovery-code`; a volume opens with any one of its ways in (there is no password). **Without a key file or the recovery code the data is gone for good.** A key file is one line of random text that chonkfs made; keep it apart from the image (chonkfs warns when it is in the same folder, or on a drive such as a FAT or exFAT stick that keeps no file permissions). Without a key, `chonkfs info` shows only the header: the image's id, features, versions and that it is encrypted; `key list` shows how many ways in there are and of what kind.
+Every command that opens an image takes `--key-file PATH`, `--recovery-code` or `--saved-key`; a volume opens with any one of its ways in (there is no password). **Without a key file or the recovery code the data is gone for good.** A key file is one line of random text that chonkfs made; keep it apart from the image (chonkfs warns when it is in the same folder, or on a drive such as a FAT or exFAT stick that keeps no file permissions). Without a key, `chonkfs info` shows only the header: the image's id, features, versions and that it is encrypted; `key list` shows how many ways in there are and of what kind.
 
 `key add` and `key remove` change only the header and need the image unmounted; a key file or recovery code must always remain. Removing a way in does not lock it out of a copy of the image made before, or of an older state of the file.
+
+#### A key saved on this computer
+
+On macOS and Windows a computer can keep a key of its own for a volume, as one more way in next to the key file and recovery code (never instead of them: losing the computer must not lose the volume). It is off unless you ask for it:
+
+```sh
+chonkfs key save work.chonk --key-file ~/keys/work.key    # or create --encrypt --save-key, encrypt --save-key
+chonkfs mount work.chonk                                  # asks, then opens with the saved key (--saved-key says so explicitly)
+chonkfs key forget work.chonk                             # takes it out of the volume and off this computer
+```
+
+Before chonkfs uses a saved key it asks you: Touch ID or your login password on macOS, Windows Hello on Windows (saving is refused where nothing can be asked, for example when Windows Hello has no PIN). A command given no key option uses the saved key if this computer has one; `info` and `key list` never ask. **That question is chonkfs's own.** Neither the macOS Keychain nor Windows Credential Manager asks for a password before it hands the key to the program that saved it, so anything running as you can get at it: the Keychain lets another program read it after its own "allow" dialog, and on Windows any program of your account can read it silently. What is stored is a random secret with its own way in, never the volume's master key or a key file; `key remove` and `decrypt` delete it too.
+
+- **After a chonkfs update macOS asks again**, in a Keychain dialog, because each build is a different program to it (builds are ad-hoc signed). Press "Always Allow" to be asked once per build. The key file always works.
+- On Windows the prompt belongs to the console window the command runs in, so a command with no window can't ask (exit 24). If you leave it unanswered, the command gives up after 60 s but Windows keeps the prompt on screen; answering it later unlocks nothing, so press Cancel.
+- On Linux, saved keys are not available.
+- A copy of the volume file opens with the same saved key on the same computer. A deleted volume leaves a harmless item behind.
+
+#### Switching an existing volume over
 
 An existing volume is switched over while it is unmounted:
 
@@ -147,11 +166,11 @@ chonkfs encrypt work.chonk --new-key-file ~/keys/work.key   # or --use-key-file 
 chonkfs decrypt work.chonk --key-file ~/keys/work.key       # or --recovery-code
 ```
 
-Both write a complete new volume to `work.chonk.converting` beside the old one, check it in full and only then put it in the old one's place under the same name, so they need free space for a whole second copy (they say how much, as an upper bound, and refuse without it). Until that last step the image is not touched: Ctrl-C removes the new file, and a crash or power cut leaves the old volume, with a `.converting` file that the next run removes. If that file can't be told to belong to this volume, the command names it and stops. The volume keeps its id, settings, permissions, extended attributes and quarantine (on Windows its access rules and Mark-of-the-Web; macOS access control lists set with `chmod +a` are not kept); the older commits kept for `rollback` are dropped. A volume with damaged file data is not converted: the message names the files, and `chonkfs scrub` repairs what can be repaired. An image with other hard links, or one that belongs to another user, is refused; for a symlink, the file it points to is converted.
+Both write a complete new volume to `work.chonk.converting` beside the old one, check it in full and only then put it in the old one's place under the same name, so they need free space for a whole second copy (they say how much, as an upper bound, and refuse without it). Until that last step the image is not touched: Ctrl-C removes the new file, and a crash or power cut leaves the old volume, with a `.converting` file that the next run removes. If that file can't be told to belong to this volume, the command names it and stops. The volume keeps its id, settings, permissions, extended attributes, quarantine and access control list (on Windows its access rules and Mark-of-the-Web); if one of the marks or lists can't be copied the conversion stops and the image stays as it was; the older commits kept for `rollback` are dropped. A volume with damaged file data is not converted: the message names the files, and `chonkfs scrub` repairs what can be repaired. An image with other hard links, or one that belongs to another user, is refused; for a symlink, the file it points to is converted.
 
 **Encrypting covers only that file.** Backups, snapshots, other copies and freed disk blocks still hold the old, readable data, so for sensitive data encrypt a volume before you store it there. Every `encrypt` makes a new master key: to lock out for good a key file you removed, decrypt the volume and encrypt it again.
 
-These exit codes mean the key, for every command: 20 the image is encrypted and no key was given; 21 it doesn't open the image (a mistyped recovery code too); 22 nothing was entered at the prompt; 23 the key file is missing, unreadable or not a chonkfs key file. A key given for an image that is not encrypted is refused (exit 2), since the file may not be the one you think. A key reaches the processes chonkfs starts on their standard input, never in arguments or environment.
+These exit codes mean the key, for every command: 20 the image is encrypted and no key was given; 21 it doesn't open the image (a mistyped recovery code too); 22 nothing was entered at the prompt, or the question about a saved key was cancelled or not answered within 60 s; 23 the key file is missing, unreadable or not a chonkfs key file; 24 the key saved on this computer can't be used (the message says why and points to the key file; nothing is ever removed). A key given for an image that is not encrypted is refused (exit 2), since the file may not be the one you think. A key reaches the processes chonkfs starts on their standard input, never in arguments or environment.
 
 ### When your data reaches the disk
 

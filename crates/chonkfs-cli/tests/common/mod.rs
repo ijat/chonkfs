@@ -291,12 +291,14 @@ impl Env {
     }
 
     /// The binary with this env's `HOME` and `LOCALAPPDATA` (Windows keeps its
-    /// registry under the latter).
+    /// registry under the latter). Its saved keys go to a folder of this env,
+    /// never to the computer's store (debug builds).
     pub fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_chonkfs"));
         // `XDG_STATE_HOME` would move the registry out of the temp HOME on Linux.
         cmd.env("HOME", &self.home)
             .env("LOCALAPPDATA", &self.home)
+            .env("CHONKFS_TEST_KEYSTORE", self.dir().join("keystore"))
             .env_remove("CHONKFS_LOG")
             .env_remove("XDG_STATE_HOME");
         cmd
