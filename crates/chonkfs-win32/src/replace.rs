@@ -22,9 +22,10 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, DACL_SECURITY_INFORMATION,
-    EqualSid, GetFileSecurityW, GetLengthSid, GetSecurityDescriptorOwner, GetTokenInformation,
-    InitializeAcl, InitializeSecurityDescriptor, IsWellKnownSid, OBJECT_SECURITY_INFORMATION,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+    EqualSid, GetFileSecurityW, GetLengthSid, GetSecurityDescriptorControl,
+    GetSecurityDescriptorOwner, GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
+    IsWellKnownSid, OBJECT_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    PSID, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
     SECURITY_DESCRIPTOR, SetKernelObjectSecurity, SetSecurityDescriptorControl,
     SetSecurityDescriptorDacl, TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
     TokenOwner, TokenUser, WinBuiltinAdministratorsSid,
@@ -246,8 +247,8 @@ pub fn create_private(path: &Path) -> io::Result<File> {
             GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             &raw const attributes,
+            // Fails on a name that is taken, a link's too.
             CREATE_NEW,
-            // A link at the path is not followed.
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
             std::ptr::null_mut(),
         )
@@ -272,6 +273,20 @@ pub fn copy_access(from: &Path, to: &File) -> io::Result<()> {
     }
     let what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let mut descriptor = descriptor(&wide(from)?, what)?;
+    // "Follows its folder" is kept only when it is asked for.
+    const FOLLOWS: u16 = SE_DACL_AUTO_INHERITED;
+    const KEEP: u16 = SE_DACL_AUTO_INHERIT_REQ;
+    let (mut control, mut revision) = (0, 0);
+    // SAFETY: `descriptor` holds a complete, writable descriptor, and only its
+    // control bits change.
+    let ready = unsafe {
+        GetSecurityDescriptorControl(descriptor.as_mut_ptr(), &mut control, &mut revision) != 0
+            && (control & FOLLOWS == 0
+                || SetSecurityDescriptorControl(descriptor.as_mut_ptr(), KEEP, KEEP) != 0)
+    };
+    if !ready {
+        return Err(io::Error::last_os_error());
+    }
     // The same file with the rights this takes, whatever its name is now.
     // SAFETY: `to` is open across the call.
     let to = unsafe {

@@ -842,9 +842,9 @@ fn a_file_planted_under_the_new_ones_name_is_not_filled_used_or_removed() {
 mod access {
     use super::*;
 
-    fn tool(program: &str, args: &[&str], path: &Path) -> String {
-        let o = run_bounded(Command::new(program).args(args).arg(path));
-        assert!(o.status.success(), "{program}: {o:?}");
+    fn tool(command: &mut Command) -> String {
+        let o = run_bounded(command);
+        assert!(o.status.success(), "{command:?}: {o:?}");
         text(&o.stdout)
     }
 
@@ -852,13 +852,13 @@ mod access {
     #[cfg(target_os = "macos")]
     pub fn open_folder(folder: &Path) {
         let rule = "everyone allow read,execute,file_inherit,directory_inherit";
-        tool("/bin/chmod", &["+a", rule], folder);
+        tool(Command::new("/bin/chmod").args(["+a", rule]).arg(folder));
     }
 
     /// Everything that says who may open `path`.
     #[cfg(target_os = "macos")]
     pub fn rules(path: &Path) -> String {
-        let said = tool("/bin/ls", &["-le"], path);
+        let said = tool(Command::new("/bin/ls").arg("-le").arg(path));
         let (line, entries) = said.split_once('\n').unwrap();
         format!("{}\n{entries}", &line[..10])
     }
@@ -871,12 +871,20 @@ mod access {
     // `acl` is the package of both tools.
     #[cfg(target_os = "linux")]
     pub fn open_folder(folder: &Path) {
-        tool("setfacl", &["-d", "-m", "u:65534:rx,g::r"], folder);
+        tool(
+            Command::new("setfacl")
+                .args(["-d", "-m", "u:65534:rx,g::r"])
+                .arg(folder),
+        );
     }
 
     #[cfg(target_os = "linux")]
     pub fn rules(path: &Path) -> String {
-        tool("getfacl", &["-c", "-n", "-E", "-p"], path)
+        tool(
+            Command::new("getfacl")
+                .args(["-c", "-n", "-E", "-p"])
+                .arg(path),
+        )
     }
 
     #[cfg(target_os = "linux")]
@@ -886,10 +894,12 @@ mod access {
 
     #[cfg(windows)]
     pub fn open_folder(folder: &Path) {
-        let mut icacls = Command::new("icacls");
-        icacls.arg(folder).args(["/grant", "*S-1-1-0:(OI)(CI)R"]);
-        let o = run_bounded(&mut icacls);
-        assert!(o.status.success(), "{o:?}");
+        let everyone = "*S-1-1-0:(OI)(CI)R";
+        tool(
+            Command::new("icacls")
+                .arg(folder)
+                .args(["/grant", everyone]),
+        );
     }
 
     #[cfg(windows)]
@@ -902,10 +912,8 @@ mod access {
              $a.GetSecurityDescriptorSddlForm('Access')",
         ])
         .env("OF", path);
-        let o = run_bounded(&mut acl);
-        assert!(o.status.success(), "{o:?}");
-        let said = text(&o.stdout);
-        assert!(said.contains("D:"), "{o:?}");
+        let said = tool(&mut acl);
+        assert!(said.contains("D:"), "{said}");
         said
     }
 
