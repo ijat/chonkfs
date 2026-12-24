@@ -441,13 +441,14 @@ impl Sheet {
             }
             Page::Failed { after, .. } => {
                 // The App's own look at the volume ends after the conversion.
-                if let RowState::ConvertFailed {
-                    kind, after: now, ..
-                } = row
-                    && *kind == self.kind
-                    && *after == After::Looking
-                {
-                    *after = *now;
+                if *after == After::Looking {
+                    *after = match row {
+                        RowState::ConvertFailed {
+                            kind, after: now, ..
+                        } if *kind == self.kind => *now,
+                        // The row moved on before the look was seen to end.
+                        _ => After::NotKnown,
+                    };
                 }
                 return false;
             }
@@ -1338,6 +1339,7 @@ fn failed_words(
     };
     let reason = reason.filter(|_| !(stopped && after == After::AsItWas));
     let message = match reason {
+        Some(reason) if found.is_empty() => sentence(reason),
         Some(reason) => format!("{} {found}", sentence(reason)),
         None if found.is_empty() => NOT_BEGUN.to_owned(),
         None => found.to_owned(),
@@ -1871,6 +1873,41 @@ mod tests {
         assert!(!said.contains(LOOKING), "{said}");
         r.click("Done");
         assert!(r.state.modal.is_none());
+
+        // A row that moves on before the look was seen to end leaves the
+        // page saying that it can't tell, not that it is still looking.
+        let mut r = half_way(ConvertKind::Encrypt, false);
+        row_says(&mut r, row(After::Looking));
+        r.settle();
+        row_says(&mut r, RowState::Mounting);
+        let said = all_said(&mut r);
+        assert!(
+            said.contains(NOT_KNOWN) && !said.contains(LOOKING),
+            "{said}"
+        );
+    }
+
+    /// A child that broke after it showed the code and before it was told to
+    /// go: it didn't begin, and the page still claims no more than that.
+    #[test]
+    fn an_end_before_go_with_the_code_shown_claims_nothing() {
+        let mut r = Rig::new(SealFixture::CodeCopiedTicked, &MACOS);
+        r.settle();
+        let ended = ended_as(ConvertKind::Encrypt, "killed-copied", After::NotBegun);
+        row_says(&mut r, ended);
+        let said = all_said(&mut r);
+        for part in [
+            "wasn't encrypted",
+            "Stopped unexpectedly.",
+            "Trying again uses it.",
+            CODE_KEEP,
+        ] {
+            assert!(said.contains(part), "no {part:?} in {said}");
+        }
+        assert!(!said.contains("Stopped unexpectedly. "), "{said}");
+        for wrong in ON_PROOF_ONLY {
+            assert!(!said.contains(wrong), "{wrong}: {said}");
+        }
     }
 
     /// A decryption that was killed: a volume found readable by anyone is
