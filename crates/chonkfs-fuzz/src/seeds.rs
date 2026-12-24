@@ -8,19 +8,22 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use chonkfs_format::{
     CHUNK_TABLE, CREATE_FEATURES, DIRENT_TABLE, DirentRecord, EXTMAP_TABLE, ExtentRef, HEADER_SIZE,
     INODE_TABLE, Mapping, ORPHAN_TABLE, PACK_TABLE, PackRecord, RECOVERY_SHARD_LEN, RECOVERY_TABLE,
     RO_COMPAT_RECOVERY, RecoveryRecord, SYMLINK_TABLE, XATTR_TABLE,
 };
-use chonkfs_meta::{coded_blocks, logical_bytes, root_mirrors};
+use chonkfs_meta::{Meta, coded_blocks, logical_bytes, root_mirrors};
+use chonkfs_store::testing::SimDisk;
+use chonkfs_store::{OpenOptions, PublicHeader, Store, read_header_copies};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
 use crate::targets::sim::{open_meta, open_store};
 use crate::targets::{
-    CHECKSUM_OF_BLOCKS, HASHES_OF_BLOCKS, REPAIR_WHOLE_IMAGE, seal_volume_image, sel, volume,
+    CHECKSUM_OF_BLOCKS, HASHES_OF_BLOCKS, REPAIR_WHOLE_IMAGE, key_way, seal_volume_image, sel,
+    volume,
 };
 
 /// Most rows taken from any one table of an image.
@@ -68,6 +71,21 @@ fn load_goldens() -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// The golden images that open without a key, which is what every target but
+/// `header`, `key_file` and `sealed` can use.
+pub fn plain_images() -> impl Iterator<Item = &'static (String, Vec<u8>)> {
+    golden_images().iter().filter(|(_, i)| !is_encrypted(i))
+}
+
+fn public_header(image: &[u8]) -> Option<PublicHeader> {
+    let copies = read_header_copies(&*SimDisk::from_image(image.to_vec())).ok()?;
+    PublicHeader::from_copies(&copies).ok()
+}
+
+fn is_encrypted(image: &[u8]) -> bool {
+    public_header(image).is_some_and(|h| h.is_encrypted())
+}
+
 /// The seeds of `target` (one of [`crate::TARGETS`]'s names), without
 /// duplicates; empty for an unknown name.
 pub fn seeds(target: &str) -> Vec<Vec<u8>> {
@@ -81,6 +99,8 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
         "volume" => volume_seeds(),
         "image" => image(),
         "repair" => repair(),
+        "key_file" => key_file(),
+        "sealed" => sealed(),
         _ => Vec::new(),
     };
     let mut seen = HashSet::new();
@@ -350,10 +370,71 @@ fn volume_seeds() -> Vec<Vec<u8>> {
 
 /// Each whole image, opened read-only at its newest root.
 fn image() -> Vec<Vec<u8>> {
-    golden_images()
-        .iter()
+    plain_images()
         .map(|(_, image)| tagged(&[0], image))
         .collect()
+}
+
+/// The key file and the recovery code of each golden that has them: the key
+/// file's content, and the first line of the code's file.
+fn key_file() -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for version in sorted_entries(&fixtures()) {
+        if let Ok(key) = std::fs::read(version.join("test.key")) {
+            out.push(key);
+        }
+        if let Ok(text) = std::fs::read(version.join("recovery-code.txt")) {
+            out.extend(text.split(|&b| b == b'\n').next().map(<[u8]>::to_vec));
+        }
+    }
+    out
+}
+
+/// From each encrypted golden: its key slot records, the sealed allocator
+/// state and page table of every root, its sealed packs and an even spread of
+/// its sealed metadata blocks, each under the selector of `targets::sealed`.
+fn sealed() -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for (_, image) in golden_images() {
+        let Some(public) = public_header(image) else {
+            continue;
+        };
+        out.extend(public.slots().iter().map(|s| tagged(&[0], s.as_bytes())));
+        let disk = SimDisk::from_image(image.clone());
+        let Ok((store, _)) = Store::open_with(disk, OpenOptions::default(), &key_way()) else {
+            continue;
+        };
+        for root in &public.header().roots {
+            let mirrors = std::iter::once(&root.alloc).chain(&root.meta);
+            out.extend(
+                mirrors
+                    .filter_map(|m| store.read_mirrored(m).ok())
+                    .map(|r| tagged(&[1], &r)),
+            );
+        }
+        let Ok(meta) = Meta::open(Arc::new(store)) else {
+            continue;
+        };
+        if let Ok(db) = meta.db() {
+            for (_, value) in table_rows(db, PACK_TABLE) {
+                if let Ok(rec) = PackRecord::decode(&value)
+                    && let Ok(stored) = meta.store().read_extent(&rec.extent)
+                {
+                    out.push(tagged(&[2], &stored));
+                }
+            }
+        }
+        if let Ok(blocks) = coded_blocks(&meta) {
+            let step = blocks.len().div_ceil(BLOCKS_PER_IMAGE).max(1);
+            out.extend(
+                blocks
+                    .into_iter()
+                    .step_by(step)
+                    .map(|(_, _, stored)| tagged(&[3], &stored)),
+            );
+        }
+    }
+    out
 }
 
 /// Packs per image that get their own damage seeds.

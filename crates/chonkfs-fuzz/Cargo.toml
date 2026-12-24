@@ -13,6 +13,7 @@ publish = false
 [dependencies]
 chonkfs-codec.workspace = true
 chonkfs-core = { workspace = true, features = ["testing"] }
+chonkfs-crypt = { workspace = true, features = ["testing"] }
 chonkfs-format.workspace = true
 chonkfs-meta = { workspace = true, features = ["testing"] }
 chonkfs-store = { workspace = true, features = ["testing"] }

@@ -10,11 +10,13 @@ use std::sync::Arc;
 
 use chonkfs_core::testing::START;
 use chonkfs_core::{ManualClock, Volume, VolumeOptions, scan_recovery_rows};
+use chonkfs_crypt::{KeyFile, RecoveryCode};
 use chonkfs_format::{AllocState, HEADER_SIZE, Header, MetaPageTable, PackRecord};
 use chonkfs_fuzz::TARGETS;
-use chonkfs_fuzz::seeds::{golden_images, seeds};
+use chonkfs_fuzz::seeds::{golden_images, plain_images, seeds};
 use chonkfs_fuzz::targets::{
     RepairOutcome, recovery_op, repair_op, reseal_image_headers, rows_op, seal_volume_image,
+    sealed_op,
 };
 use chonkfs_meta::{Meta, decode_coded_block};
 use chonkfs_store::testing::SimDisk;
@@ -66,9 +68,12 @@ fn the_golden_images_are_found() {
             "0.1.0/fs-basic.chonk",
             "0.2.0/fs-packed.chonk",
             "0.3.0/fs-meta.chonk",
-            "0.4.0/fs-recovery.chonk"
+            "0.4.0/fs-recovery.chonk",
+            "0.6.0/fs-encrypted.chonk"
         ]
     );
+    let plain: Vec<_> = plain_images().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(plain, names[..names.len() - 1]);
 }
 
 #[test]
@@ -116,6 +121,42 @@ fn header_seeds_decode() {
         assert_eq!(s.len(), HEADER_SIZE);
         Header::decode(s).unwrap();
     }
+    let encrypted = |s: &&Vec<u8>| Header::decode(s).unwrap().features.is_encrypted();
+    assert!(seeds.iter().filter(encrypted).count() >= 2);
+}
+
+#[test]
+fn key_file_seeds_are_a_key_and_a_code() {
+    let seeds = seeds("key_file");
+    assert_eq!(
+        seeds.iter().filter(|s| KeyFile::parse(s).is_ok()).count(),
+        1
+    );
+    assert_eq!(
+        seeds
+            .iter()
+            .filter(|s| RecoveryCode::parse(s).is_ok())
+            .count(),
+        1
+    );
+}
+
+/// The seeds come from the encrypted golden; they open only while the target's
+/// fixed keys are that image's.
+#[test]
+fn sealed_seeds_open_with_the_fixed_keys() {
+    let mut opened = [0; 4];
+    let mut kept = 0;
+    for s in &seeds("sealed") {
+        if sealed_op(s[0], &s[1..]) {
+            opened[usize::from(s[0])] += 1;
+        } else {
+            kept += 1;
+        }
+    }
+    // Two slots open; the one of an unknown kind is the only seed that doesn't.
+    assert_eq!((opened[0], kept), (2, 1), "{opened:?}");
+    assert!(opened[1..].iter().all(|&n| n >= 2), "{opened:?}");
 }
 
 #[test]
@@ -178,7 +219,7 @@ fn meta_block_seeds_decode_to_pages() {
 #[test]
 fn each_golden_sealed_into_a_fresh_image_opens_read_only() {
     let seeds = seeds("volume");
-    assert_eq!(seeds.len(), 2 * golden_images().len());
+    assert_eq!(seeds.len(), 2 * plain_images().count());
     let mut opened = 0;
     for s in &seeds {
         let image = seal_volume_image(s[0], s[1], &s[2..]).unwrap();
@@ -252,7 +293,7 @@ fn image_seeds_open_after_the_reseal() {
 #[test]
 fn repair_seeds_reach_every_kind_of_repair_and_every_heal() {
     let seeds = seeds("repair");
-    assert!(seeds.len() >= 2 * golden_images().len(), "{}", seeds.len());
+    assert!(seeds.len() >= 2 * plain_images().count(), "{}", seeds.len());
     let mut total = RepairOutcome::default();
     for (i, s) in seeds.iter().enumerate() {
         eprintln!("repair: seed {i} ({} bytes)", s.len());

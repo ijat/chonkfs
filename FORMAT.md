@@ -343,7 +343,7 @@ Reference image: `tests/fixtures/images/0.4.0/fs-recovery.chonk` (an image made 
 ## Feature `encrypted` (chonkfs 0.6.0)
 Incompat bit 2. Requires `packed` and `compressed-meta`. An image is created encrypted or not at all: no upgrade sets the bit, and `Store::enable_features` refuses it. Everything needed to open it is in the header; there is no header field, key or record outside this section.
 
-The cryptography is lunecrypto 1.0.0: XChaCha20-Poly1305 boxes, HKDF-SHA-256, HMAC-SHA-256. `chonkfs-crypt` is the reference for keys, slots and boxes. A **box** is `01 00 01` (box version 1 and algorithm), a random 24-byte nonce, the ciphertext and a 16-byte tag: 43 bytes more than its plaintext.
+The cryptography is lunecrypto 1.0.0: XChaCha20-Poly1305 boxes, HKDF-SHA-256, HMAC-SHA-256. `chonkfs-crypt` is the reference for keys, slots and boxes. A **box** (lunecrypto AEAD box v1) is the three bytes `01 00 01` (version 1; suite 1 as a big-endian `u16`), a random 24-byte nonce, the XChaCha20-Poly1305 ciphertext and its 16-byte tag: 43 bytes more than its plaintext. **The AEAD's associated data is always those three header bytes followed by the associated data named below**, so a box with "empty" associated data is still authenticated with `01 00 01`. A reader refuses any other header. HKDF is RFC 5869 (extract with the salt, then expand with `info`).
 
 ### Keys
 A volume has one random 32-byte **master key** and one random 32-byte `crypt_id` (record 4). Each key below is HKDF-SHA-256 with the master key as input, `crypt_id` as salt, this ASCII `info`, and 32 bytes of output:
@@ -362,6 +362,8 @@ A volume has one random 32-byte **master key** and one random 32-byte `crypt_id`
 - An image with the bit has exactly one record 4 and exactly one record 6. An image without the bit has none of 4, 5 and 6. Record 6 is exactly 32 bytes; record 4 is at least 36 and later bytes are ignored.
 - There is one record 5 per slot. No two slots have the same `id`. Neither the number nor the length of slots is a reason to refuse an image: the record area is the only bound.
 - A header that breaks one of these rules (or the required features) while its BLAKE3 is right is still the copy its sequence number makes it. If it is the newest, the image is refused as corrupt; an older copy isn't used instead.
+
+**Refused, in this order** ([Opening](#opening)): an unknown `incompat` bit; then, as corrupt, the bit without `packed` and `compressed-meta`, a missing or second record 4 or 6, a record of the wrong size, a scheme other than 1, records 4 to 6 without the bit, a slot shorter than 12 bytes, a slot of kind 1, 2 or 4 shorter than 226 bytes, two slots with one `id`; then a missing key; then a key that opens no slot of its kind (one answer, whatever the reason); then a header check that doesn't match. A box that doesn't open, or isn't in the padded form, is damage of what holds it, never a reason to try another key.
 
 **Writers.** Slots, like unknown records, are written back byte for byte whether or not the writer knows their kind. chonkfs adds no ninth slot, and none that would leave fewer than 64 bytes of the record area free (a later version text may be longer). It never writes a set of slots without a key file or a recovery code.
 

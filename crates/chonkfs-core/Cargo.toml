@@ -24,6 +24,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 chonkfs-core = { path = ".", features = ["testing"] }
+# `NewKeys::seeded`: the encrypted golden image is reproducible.
+chonkfs-crypt = { workspace = true, features = ["testing"] }
 liblzma.workspace = true
 proptest.workspace = true
 tempfile.workspace = true

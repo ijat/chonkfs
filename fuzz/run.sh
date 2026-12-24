@@ -16,7 +16,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT" || exit 1
 
-TARGETS="header records rows pack recovery meta_block volume image repair"
+TARGETS="header records rows pack recovery meta_block volume image repair key_file sealed"
 HOST=$(rustc -vV | sed -n 's/^host: //p')
 BIN_DIR="fuzz/target/$HOST/release"
 
@@ -85,6 +85,10 @@ largest_file() {
 max_len() {
     case $1 in
         header | records | rows) echo 4096 ;;
+        # One byte over the longest key file that is read at all.
+        key_file) echo 4097 ;;
+        # A selector and the longest sealed pack.
+        sealed) echo 1052673 ;;
         meta_block) echo 20488 ;;
         pack) echo 1052740 ;;
         # 32 blocks and the headers. A pack's 257 shards cost ~20 ms an
