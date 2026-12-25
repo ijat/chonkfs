@@ -1556,13 +1556,14 @@ mod access {
         said
     }
 
-    /// Protected, and one entry: a user's own.
+    /// Protected, and one entry: a user's own (`LA` is the built-in
+    /// administrator, who runs the tests on GitHub's machines).
     #[cfg(windows)]
     pub fn is_private(rules: &str) -> bool {
         let list = &rules[rules.find("D:").unwrap()..];
         list.starts_with("D:P")
             && list.matches('(').count() == 1
-            && list.contains("(A;;FA;;;S-1-5-21-")
+            && (list.contains("(A;;FA;;;S-1-5-21-") || list.contains("(A;;FA;;;LA)"))
     }
 }
 

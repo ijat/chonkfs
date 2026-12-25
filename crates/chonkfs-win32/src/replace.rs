@@ -397,7 +397,9 @@ mod tests {
         let list = &rules[rules.find("D:").unwrap()..];
         assert!(list.starts_with("D:P"), "{list}");
         assert_eq!(list.matches('(').count(), 1, "{list}");
-        assert!(list.contains("(A;;FA;;;S-1-5-21-"), "{list}");
+        // `LA`: the built-in administrator, who runs this on GitHub's machines.
+        let own = ["(A;;FA;;;S-1-5-21-", "(A;;FA;;;LA)"];
+        assert!(own.iter().any(|entry| list.contains(entry)), "{list}");
         file.write_all(b"secret").unwrap();
         file.rewind().unwrap();
         let mut back = String::new();
