@@ -130,8 +130,8 @@ repository with no activity for 60 days. By hand: Actions > publish-updates > Ru
 
 ### First release: 0.5.0
 
-The workspace is at version `0.5.0` (`[workspace.package] version`, which every crate and the App's
-`Info.plist` read). v0.4.0 was released before the updater existed, so the first release made through this
+The workspace is at version `0.6.0` (encryption; `[workspace.package] version`, which every crate and the App's
+`Info.plist` read), so once this version is merged a `v0.5.0` tag can only go on a commit from before it. v0.4.0 was released before the updater existed, so the first release made through this
 pipeline is **v0.5.0**: rehearse it with `v0.5.0-rc.1` (listed in `beta` only), then tag `v0.5.0`.
 `release.yml` and `release-pack.py` refuse a tag whose version differs from the workspace's, so a later
 release bumps the version first.

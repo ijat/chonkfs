@@ -68,6 +68,7 @@ mod scan;
 mod service;
 mod worker;
 
+pub(crate) use self::apply::recovery_row;
 pub(crate) use self::claimed::check_rows;
 pub(crate) use self::memo::Memo;
 pub(crate) use self::service::{Activity, Squeezer};

@@ -26,7 +26,9 @@ use crate::error::db_err;
 pub use crate::error::{MetaError, Result};
 #[cfg(feature = "testing")]
 pub use crate::testing::{coded_blocks, decode_coded_block, logical_bytes, seal_logical};
-pub use crate::verify::{DamageSource, Damaged, RootMirrors, VerifyReport, root_mirrors};
+pub use crate::verify::{
+    DamageSource, Damaged, ExtraExtents, RootMirrors, VerifyReport, root_mirrors,
+};
 
 /// Version of the table layout inside redb. Bumped (with a feature bit and a
 /// migration) only when a table every image has changes its encoding. A new
@@ -35,7 +37,15 @@ pub use crate::verify::{DamageSource, Damaged, RootMirrors, VerifyReport, root_m
 /// even read-only (FORMAT.md → Metadata).
 pub const SCHEMA_VERSION: u64 = 1;
 
-const SCHEMA: TableDefinition<&str, u64> = TableDefinition::new("chonkfs.schema");
+/// Name of the table [`Meta`] keeps its schema version in: one row, `version`.
+pub const SCHEMA_TABLE: &str = "chonkfs.schema";
+
+const SCHEMA: TableDefinition<&str, u64> = TableDefinition::new(SCHEMA_TABLE);
+
+/// Bytes of pages redb caches for a [`Meta`] opened to walk an image once from
+/// end to end (a conversion and its check): plenty for that, and the same
+/// whatever the image's size. redb's own default, 1 GiB, stays for volumes.
+pub const WALK_CACHE_BYTES: usize = 4 << 20;
 
 /// The metadata database of an open image.
 #[derive(Debug)]
@@ -46,6 +56,8 @@ pub struct Meta {
     db: Option<Database>,
     backend: Backend,
     store: Arc<Store>,
+    /// Bytes redb may cache; `None` is redb's default.
+    cache: Option<usize>,
     repaired: bool,
     /// Write transactions begun on this handle (aborted ones included),
     /// counted under redb's writer slot. Only `publish` reads it.
@@ -64,14 +76,23 @@ impl Meta {
     /// Creates an empty metadata store in an image that has none, and
     /// commits it.
     pub fn create(store: Arc<Store>) -> Result<Self> {
+        Self::create_as(store, None)
+    }
+
+    /// [`create`](Self::create), with redb's page cache held to `cache` bytes.
+    pub fn create_with_cache(store: Arc<Store>, cache: usize) -> Result<Self> {
+        Self::create_as(store, Some(cache))
+    }
+
+    fn create_as(store: Arc<Store>, cache: Option<usize>) -> Result<Self> {
         if store.meta_root()?.is_some() {
             return Err(MetaError::AlreadyExists);
         }
-        let backend = Backend::new(Pages::empty(store.clone()));
-        let db = redb::Builder::new()
+        let backend = Backend::new(pages_for(Pages::empty(store.clone()), cache));
+        let db = builder(cache)
             .create_with_backend(backend.clone())
             .map_err(db_err)?;
-        let meta = Self::assemble(db, backend, store, false);
+        let meta = Self::assemble(db, backend, store, cache, false);
         let txn = meta.begin_write()?;
         txn.open_table(SCHEMA)
             .map_err(db_err)?
@@ -87,9 +108,19 @@ impl Meta {
     /// On a read-only store, redb may still write (e.g. repair after a
     /// crash); those writes stay in memory and never reach the image.
     pub fn open(store: Arc<Store>) -> Result<Self> {
+        Self::open_as(store, None)
+    }
+
+    /// [`open`](Self::open), with redb's page cache held to `cache` bytes
+    /// (see [`WALK_CACHE_BYTES`]).
+    pub fn open_with_cache(store: Arc<Store>, cache: usize) -> Result<Self> {
+        Self::open_as(store, Some(cache))
+    }
+
+    fn open_as(store: Arc<Store>, cache: Option<usize>) -> Result<Self> {
         let root = store.meta_root()?.ok_or(MetaError::Missing)?;
-        let backend = Backend::new(Pages::load(store.clone(), root)?);
-        let (db, repaired) = open_db(&backend)?;
+        let backend = Backend::new(pages_for(Pages::load(store.clone(), root)?, cache));
+        let (db, repaired) = open_db(&backend, cache)?;
         let found = db
             .begin_read()
             .map_err(db_err)?
@@ -104,14 +135,21 @@ impl Meta {
                 supported: SCHEMA_VERSION,
             });
         }
-        Ok(Self::assemble(db, backend, store, repaired))
+        Ok(Self::assemble(db, backend, store, cache, repaired))
     }
 
-    fn assemble(db: Database, backend: Backend, store: Arc<Store>, repaired: bool) -> Self {
+    fn assemble(
+        db: Database,
+        backend: Backend,
+        store: Arc<Store>,
+        cache: Option<usize>,
+        repaired: bool,
+    ) -> Self {
         Self {
             db: Some(db),
             backend,
             store,
+            cache,
             repaired,
             begun: AtomicU64::new(0),
             published: AtomicU64::new(if repaired { u64::MAX } else { 0 }),
@@ -360,7 +398,7 @@ impl Meta {
         self.published.store(u64::MAX, Ordering::Relaxed);
         tracing::trace_span!("meta.reopen").in_scope(|| {
             drop(self.db.take());
-            let (db, repaired) = open_db(&self.backend)?;
+            let (db, repaired) = open_db(&self.backend, self.cache)?;
             self.db = Some(db);
             if repaired {
                 tracing::warn!("redb's close after compaction didn't record its state");
@@ -407,12 +445,30 @@ impl Meta {
     }
 }
 
+/// A redb builder with its page cache held to `cache` bytes, if given.
+fn builder(cache: Option<usize>) -> redb::Builder {
+    let mut builder = redb::Builder::new();
+    if let Some(bytes) = cache {
+        builder.set_cache_size(bytes);
+    }
+    builder
+}
+
+/// `pages` for a redb that caches at most `cache` bytes, if given.
+fn pages_for(pages: Pages, cache: Option<usize>) -> Pages {
+    if cache.is_some() {
+        pages.keep_recent()
+    } else {
+        pages
+    }
+}
+
 /// Opens redb on `backend`; also returns whether it had to repair the file
 /// (its last commit recorded no allocator state).
-fn open_db(backend: &Backend) -> Result<(Database, bool)> {
+fn open_db(backend: &Backend, cache: Option<usize>) -> Result<(Database, bool)> {
     let repaired = Arc::new(AtomicBool::new(false));
     let flag = repaired.clone();
-    let db = redb::Builder::new()
+    let db = builder(cache)
         .set_repair_callback(move |_| flag.store(true, Ordering::Relaxed))
         .create_with_backend(backend.clone())
         .map_err(db_err)?;

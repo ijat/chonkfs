@@ -7,16 +7,52 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use chonkfs_crypt::{Label, NewKeys, SlotKind, Unlock};
 use chonkfs_format::{
     CREATE_FEATURES, Checksum, DATA_START, ExtentRef, FeatureSet, MirrorRef, ROOT_RING_LEN,
 };
 use chonkfs_store::testing::SimDisk;
-use chonkfs_store::{CreateOptions, OpenOptions, Result, Store, StoreError};
+use chonkfs_store::{CreateOptions, OpenOptions, OpenReport, Result, Store, StoreError};
 
 const ROUNDS: u32 = 12;
 /// Extent numbers from here on are big ones, to make the file long.
 const BIG: u32 = 100;
 const BIG_LEN: usize = 60_000;
+
+/// Which kind of image a workload runs on. Both must survive the same cuts.
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Plain,
+    Encrypted,
+}
+
+impl Kind {
+    fn key() -> Unlock {
+        Unlock::from_secret(SlotKind::KEY_FILE, &[0x5a; 32]).unwrap()
+    }
+
+    fn create(self, disk: Arc<SimDisk>) -> Result<Store> {
+        match self {
+            Self::Plain => Store::create(disk, CreateOptions::default()),
+            Self::Encrypted => {
+                let opts = CreateOptions {
+                    features: CREATE_FEATURES,
+                    ..CreateOptions::default()
+                };
+                let mut keys = NewKeys::seeded([3; 32]).unwrap();
+                keys.add(Self::key(), Label::new("key", 0).unwrap());
+                Store::create_encrypted(disk, opts, keys)
+            }
+        }
+    }
+
+    fn open(self, disk: Arc<SimDisk>, opts: OpenOptions) -> Result<(Store, OpenReport)> {
+        match self {
+            Self::Plain => Store::open(disk, opts),
+            Self::Encrypted => Store::open_with(disk, opts, &Self::key()),
+        }
+    }
+}
 
 /// Deterministic payload for extent `j` of round `round`, of varied sizes.
 fn payload(round: u32, j: u32) -> Vec<u8> {
@@ -94,8 +130,8 @@ fn round_with(
 
 /// Runs the workload until it finishes or the disk loses power. Returns the
 /// last round whose commit returned Ok (0 = only create), if any.
-fn workload(disk: &Arc<SimDisk>) -> Option<u32> {
-    let store = Store::create(disk.clone(), CreateOptions::default()).ok()?;
+fn workload(kind: Kind, disk: &Arc<SimDisk>) -> Option<u32> {
+    let store = kind.create(disk.clone()).ok()?;
     let mut committed = 0;
     let mut live = Vec::new();
     for r in 1..=ROUNDS {
@@ -134,8 +170,8 @@ fn verify(store: &Store) -> u32 {
 
 /// Every root retained in the header ring opens and verifies, however the file
 /// was shrunk, extended or cut short by a power loss on the way here.
-fn check_image(img: Vec<u8>, committed: Option<u32>) {
-    let opened = Store::open(SimDisk::from_image(img.clone()), OpenOptions::default());
+fn check_image(kind: Kind, img: Vec<u8>, committed: Option<u32>) {
+    let opened = kind.open(SimDisk::from_image(img.clone()), OpenOptions::default());
     let (store, _) = match (opened, committed) {
         (Ok(s), _) => s,
         // Power cut during create, before its first commit was durable.
@@ -152,7 +188,7 @@ fn check_image(img: Vec<u8>, committed: Option<u32>) {
     let ring = store.header().unwrap().roots.len();
     assert!(ring <= ROOT_RING_LEN);
     for k in 1..ring {
-        let old = Store::open(
+        let old = kind.open(
             SimDisk::from_image(img.clone()),
             OpenOptions {
                 writable: false,
@@ -167,14 +203,15 @@ fn check_image(img: Vec<u8>, committed: Option<u32>) {
 
     // The image must also accept new work and survive a clean close.
     let disk = SimDisk::from_image(img);
-    let (store, _) = Store::open(
-        disk.clone(),
-        OpenOptions {
-            writable: true,
-            rollback: 0,
-        },
-    )
-    .unwrap();
+    let (store, _) = kind
+        .open(
+            disk.clone(),
+            OpenOptions {
+                writable: true,
+                rollback: 0,
+            },
+        )
+        .unwrap();
     let mut live = store
         .meta_root()
         .unwrap()
@@ -182,16 +219,28 @@ fn check_image(img: Vec<u8>, committed: Option<u32>) {
         .unwrap_or_default();
     round(&store, got + 1, &mut live).unwrap();
     store.close().unwrap();
-    let (store, report) =
-        Store::open(SimDisk::from_image(disk.image()), OpenOptions::default()).unwrap();
+    let (store, report) = kind
+        .open(SimDisk::from_image(disk.image()), OpenOptions::default())
+        .unwrap();
     assert!(report.was_clean);
     assert_eq!(verify(&store), got + 1);
 }
 
 #[test]
 fn survives_power_cut_at_every_write() {
+    survives_power_cuts(Kind::Plain);
+}
+
+/// Create and every commit, as above, with keyed header checks and sealed
+/// allocator states: each root of the ring still opens.
+#[test]
+fn an_encrypted_image_survives_power_cut_at_every_write() {
+    survives_power_cuts(Kind::Encrypted);
+}
+
+fn survives_power_cuts(kind: Kind) {
     let clean = SimDisk::new();
-    assert_eq!(workload(&clean), Some(ROUNDS));
+    assert_eq!(workload(kind, &clean), Some(ROUNDS));
     let total = clean.ops();
     assert!(
         total > 100,
@@ -202,10 +251,10 @@ fn survives_power_cut_at_every_write() {
     for n in 0..total {
         let disk = SimDisk::new();
         disk.crash_at(n);
-        let committed = workload(&disk);
+        let committed = workload(kind, &disk);
         assert!(disk.crashed());
         for img in disk.crash_images() {
-            check_image(img, committed);
+            check_image(kind, img, committed);
             images += 1;
         }
     }
@@ -249,7 +298,7 @@ fn header_op_workload(disk: &Arc<SimDisk>, op: HeaderOp) -> Result<()> {
 #[test]
 fn header_only_operations_survive_power_cut_at_every_write() {
     let base = SimDisk::new();
-    assert_eq!(workload(&base), Some(ROUNDS));
+    assert_eq!(workload(Kind::Plain, &base), Some(ROUNDS));
     let base = base.image();
     for op in [HeaderOp::EnableFeatures, HeaderOp::DropHistory] {
         let clean = SimDisk::from_image(base.clone());
@@ -291,7 +340,7 @@ fn header_only_operations_survive_power_cut_at_every_write() {
                     }
                 }
                 drop(store);
-                check_image(img, Some(ROUNDS));
+                check_image(Kind::Plain, img, Some(ROUNDS));
                 images += 1;
             }
         }
@@ -322,7 +371,7 @@ fn steady_workload_stops_growing() {
 #[test]
 fn torn_header_falls_back_to_other_slot() {
     let disk = SimDisk::new();
-    workload(&disk);
+    workload(Kind::Plain, &disk);
     let mut img = disk.image();
     let (store, _) = Store::open(SimDisk::from_image(img.clone()), OpenOptions::default()).unwrap();
     let seq = store.header().unwrap().sequence;
@@ -337,7 +386,7 @@ fn torn_header_falls_back_to_other_slot() {
 #[test]
 fn tail_copy_rescues_overwritten_start() {
     let disk = SimDisk::new();
-    workload(&disk);
+    workload(Kind::Plain, &disk);
     let mut img = disk.image();
     img[..DATA_START as usize].fill(0);
     let (store, report) = Store::open(SimDisk::from_image(img), OpenOptions::default()).unwrap();
@@ -348,7 +397,7 @@ fn tail_copy_rescues_overwritten_start() {
 #[test]
 fn rotten_mirror_copy_is_survivable() {
     let disk = SimDisk::new();
-    workload(&disk);
+    workload(Kind::Plain, &disk);
     let mut img = disk.image();
     let (store, _) = Store::open(SimDisk::from_image(img.clone()), OpenOptions::default()).unwrap();
     let meta: MirrorRef = store.meta_root().unwrap().unwrap();
@@ -361,7 +410,7 @@ fn rotten_mirror_copy_is_survivable() {
 #[test]
 fn read_only_store_refuses_writes() {
     let disk = SimDisk::new();
-    workload(&disk);
+    workload(Kind::Plain, &disk);
     let (store, _) = Store::open(disk, OpenOptions::default()).unwrap();
     assert!(matches!(
         store.write_extent(b"x"),
@@ -421,11 +470,11 @@ fn every_retained_root_survives_power_cut_while_the_file_shrinks() {
         let committed = shrinking_workload(&disk);
         assert!(disk.crashed());
         for img in disk.crash_images() {
-            check_image(img, committed);
+            check_image(Kind::Plain, img, committed);
             images += 1;
         }
     }
     eprintln!("checked {images} crash images over {total} crash points");
     // And the finished image, rolled back through the whole ring.
-    check_image(clean.image(), Some(SHRINK_ROUNDS));
+    check_image(Kind::Plain, clean.image(), Some(SHRINK_ROUNDS));
 }

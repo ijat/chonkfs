@@ -14,7 +14,9 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 chonkfs-core.workspace = true
+chonkfs-crypt.workspace = true
 chonkfs-format.workspace = true
+chonkfs-keystore.workspace = true
 chonkfs-meta.workspace = true
 chonkfs-registry.workspace = true
 chonkfs-store.workspace = true
@@ -29,7 +31,8 @@ tracing-subscriber.workspace = true
 # Windows file uses the Dokany adapter and the Win32 crate.
 [target.'cfg(unix)'.dependencies]
 chonkfs-mount-fuse.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["termios"] }
+signal-hook.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 chonkfs-mount-dokany.workspace = true

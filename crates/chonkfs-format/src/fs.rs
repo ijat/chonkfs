@@ -311,6 +311,8 @@ pub struct TransformId(pub u16);
 impl TransformId {
     /// No transform.
     pub const NONE: Self = Self(0);
+    /// A sealed, padded AEAD box (feature `encrypted`).
+    pub const SEALED: Self = Self(1);
 }
 
 /// Kind 1 of an `fs.extmap` row: where file bytes `[offset, offset +

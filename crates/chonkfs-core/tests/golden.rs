@@ -18,6 +18,11 @@
 //! has a parity extent and an `fs.recovery` row but that one, which the next
 //! squeeze backfills. `tests/recovery.rs` damages it and rebuilds every pack.
 //!
+//! The 0.6.0 image (`fs-encrypted.chonk`) is the 0.2.0 recipe on an encrypted
+//! image with `recovery`, made with a public seed so that it is reproducible.
+//! It has a key file (`test.key`), a recovery code (`recovery-code.txt`) and a
+//! slot of a kind no build knows. All of them are test-only.
+//!
 //! Regenerate the current version's fixture (only when FORMAT.md changes in
 //! the same commit): `CHONKFS_REGEN_FIXTURES=1 cargo test -p chonkfs-core --test golden`.
 //! Each fixture regenerates only at the version that made it.
@@ -32,14 +37,17 @@ use std::sync::Arc;
 use chonkfs_core::testing::{
     Fixture, fixture, fixture_featured, pack_rows, recovery_rows, ref_problems, reopen,
 };
-use chonkfs_core::{ManualClock, SqueezeOptions, Volume, fsck};
+use chonkfs_core::{
+    ManualClock, ScrubOptions, SqueezeOptions, Volume, VolumeOptions, fsck, scrub_with,
+};
+use chonkfs_crypt::{KeyFile, Label, NewKeys, RecoveryCode, Slot, SlotKind, Unlock};
 use chonkfs_format::{
     CREATE_FEATURES, CodecId, FeatureSet, INCOMPAT_COMPRESSED_META, INCOMPAT_PACKED, Level,
-    Mapping, MetaPageTable, create_features,
+    Mapping, MetaPageTable, Settings, TransformId, create_features,
 };
 use chonkfs_meta::Meta;
 use chonkfs_store::testing::SimDisk;
-use chonkfs_store::{OpenOptions, Store};
+use chonkfs_store::{CreateOptions, OpenOptions, Store, StoreError};
 use chonkfs_vfs::{FileKind, Filesystem, Ino, SetAttr};
 use common::*;
 use redb::{ReadableDatabase, TableHandle};
@@ -977,4 +985,211 @@ fn squeezing_the_0_4_0_image_backfills_its_one_pack() {
     assert!(r.is_ok(), "{:#?}", r.problems);
     assert_eq!(r.stats.packs_unprotected, 0);
     assert_eq!(r.stats.recovery_rows, r.stats.packs);
+}
+
+// ---- 0.6.0: fs-encrypted ----
+
+/// The seed of the encrypted fixture: the master key, `crypt_id`, slot ids,
+/// salts and nonces all follow from it. `chonkfs-fuzz` (`targets/sealed.rs`)
+/// repeats it, and the three values below.
+const ENCRYPTION_SEED: [u8; 32] = *b"chonkfs 0.6.0 test seed, public.";
+/// The secrets of the fixture's two ways in. Public, and they say so.
+const KEY_SECRET: [u8; 32] = *b"chonkfs TEST ONLY key - public!!";
+const CODE_SECRET: [u8; 18] = *b"TEST-ONLY: public!";
+/// A slot kind no build knows.
+const UNKNOWN_KIND: u16 = 0x7e57;
+
+fn encrypted_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/images/0.6.0")
+}
+
+fn key_way() -> Unlock {
+    Unlock::from_secret(SlotKind::KEY_FILE, &KEY_SECRET).unwrap()
+}
+
+fn code_way() -> Unlock {
+    Unlock::from_secret(SlotKind::RECOVERY_CODE, &CODE_SECRET).unwrap()
+}
+
+/// A slot of [`UNKNOWN_KIND`], longer than the 226 bytes of the known kinds.
+fn unknown_slot() -> Vec<u8> {
+    let mut slot = vec![0x5a; 8];
+    slot.extend(UNKNOWN_KIND.to_le_bytes());
+    slot.extend([0, 0]);
+    slot.extend(pattern(9, 288));
+    slot
+}
+
+/// The encrypted fixture: the packed recipe, squeezed, on a new image with
+/// `recovery` and three key slots.
+fn build_encrypted() -> Vec<u8> {
+    let disk = SimDisk::new();
+    let clock = Arc::new(ManualClock::new(chonkfs_core::testing::START));
+    let mut keys = NewKeys::seeded(ENCRYPTION_SEED).unwrap();
+    let made = chonkfs_core::testing::START.secs as u64;
+    keys.add(key_way(), Label::new("test key file", made).unwrap());
+    keys.add(code_way(), Label::new("test recovery code", made).unwrap());
+    let settings = Settings::default();
+    let options = CreateOptions {
+        settings,
+        features: create_features(settings.recovery_percent),
+        image_uuid: Some(UUID),
+    };
+    let store = Store::create_encrypted(disk.clone(), options, keys).unwrap();
+    let unknown = Slot::decode(&unknown_slot()).unwrap();
+    store.edit_slots(|slots| slots.push(unknown)).unwrap();
+    let meta = Meta::create(Arc::new(store)).unwrap();
+    Volume::format(&meta, chonkfs_core::testing::OWNER, clock.as_ref()).unwrap();
+    let opts = VolumeOptions {
+        clock: clock.clone(),
+        ..VolumeOptions::default()
+    };
+    let vol = Volume::open(meta, opts).unwrap();
+    packed_tree_on(Fixture { disk, clock, vol }, true, true)
+}
+
+#[test]
+fn the_encrypted_image_is_deterministic() {
+    assert!(build_encrypted() == build_encrypted());
+}
+
+/// Writes the fixture, its key file and its recovery code.
+fn write_encrypted_fixture() {
+    let dir = encrypted_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("fs-encrypted.chonk"), build_encrypted()).unwrap();
+    let key_path = dir.join("test.key");
+    if key_path.exists() {
+        std::fs::remove_file(&key_path).unwrap();
+    }
+    let Unlock::KeyFile(key) = key_way() else {
+        unreachable!("a key file secret");
+    };
+    key.create(&key_path, |path| std::fs::File::create_new(path))
+        .unwrap();
+    let Unlock::RecoveryCode(code) = code_way() else {
+        unreachable!("a recovery code secret");
+    };
+    let mut text = String::from_utf8(code.to_text().expose_secret().to_vec()).unwrap();
+    text.push_str(
+        "\nTEST ONLY: opens tests/fixtures/images/0.6.0/fs-encrypted.chonk, nothing else.\n",
+    );
+    std::fs::write(dir.join("recovery-code.txt"), text).unwrap();
+}
+
+fn open_encrypted(image: Vec<u8>, writable: bool, way: &Unlock) -> (Arc<SimDisk>, Store, bool) {
+    let disk = SimDisk::from_image(image);
+    let opts = OpenOptions {
+        writable,
+        rollback: 0,
+    };
+    let (store, report) = Store::open_with(disk.clone(), opts, way).unwrap();
+    (disk, store, report.was_clean)
+}
+
+#[test]
+fn reads_0_6_0_fs_encrypted() {
+    if std::env::var_os("CHONKFS_REGEN_FIXTURES").is_some() && env!("CARGO_PKG_VERSION") == "0.6.0"
+    {
+        write_encrypted_fixture();
+    }
+    let dir = encrypted_dir();
+    let path = dir.join("fs-encrypted.chonk");
+    let img = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+
+    // The two files as a user would give them.
+    let key = Unlock::KeyFile(KeyFile::read(&dir.join("test.key")).unwrap());
+    let code_file = std::fs::read_to_string(dir.join("recovery-code.txt")).unwrap();
+    let first_line = code_file.lines().next().unwrap();
+    let code = Unlock::RecoveryCode(RecoveryCode::parse(first_line.as_bytes()).unwrap());
+
+    // Refused without a key, and nothing of the tree is readable.
+    let keyless = Store::open(SimDisk::from_image(img.clone()), OpenOptions::default());
+    assert!(matches!(keyless.map(|_| ()), Err(StoreError::KeyNeeded)));
+    for clear in [&b"A compressing volume."[..], b"three-mib", b"user.note"] {
+        assert!(!img.windows(clear.len()).any(|w| w == clear), "{clear:?}");
+    }
+
+    let expected = snapshot(&open_read_only(build_packed(false)));
+    for way in [&key, &code] {
+        // Header: written by 0.6.0, closed cleanly, three slots of which one
+        // is of a kind this build doesn't know.
+        let (_, store, was_clean) = open_encrypted(img.clone(), false, way);
+        assert!(was_clean);
+        let h = store.header().unwrap();
+        assert_eq!(h.image_uuid, UUID);
+        assert_eq!(h.creator_version, "0.6.0");
+        assert_eq!(
+            store.features().unwrap().describe(),
+            "packed, compressed-meta, encrypted, recovery"
+        );
+        let slots = store.slots().unwrap();
+        let kinds: Vec<u16> = slots.iter().map(|s| s.kind().0).collect();
+        assert_eq!(kinds, [1, 2, UNKNOWN_KIND]);
+        assert_eq!(slots[2].as_bytes(), unknown_slot());
+        let keys = store.keys().unwrap();
+        for (slot, text) in slots.iter().zip(["test key file", "test recovery code"]) {
+            assert_eq!(keys.slot_label(&UUID, slot).unwrap().text(), text);
+        }
+
+        // Check: clean, with the 0.2.0 recipe's counts and a row per pack.
+        let mut meta = Meta::open(Arc::new(store)).unwrap();
+        assert!(!meta.repaired_on_open());
+        let r = fsck(&mut meta).unwrap();
+        assert!(r.is_ok(), "{:#?}", r.problems);
+        let s = &r.stats;
+        assert_eq!(
+            (s.files, s.dirs, s.symlinks, s.specials),
+            PACKED_FILES_DIRS_LINKS_SPECIALS
+        );
+        assert_eq!(
+            (s.extents, s.chunk_mappings, s.chunks, s.chunk_refs),
+            PACKED_MAPPINGS_CHUNKS
+        );
+        assert_eq!(s.file_bytes, PACKED_FILE_BYTES);
+        assert_eq!(s.packs, PACKED_PACKS);
+        assert_eq!((s.recovery_rows, s.packs_unprotected), (PACKED_PACKS, 0));
+
+        // Read: the same tree as the recipe on a plain image, from sealed
+        // pieces.
+        let v = Volume::open(meta, VolumeOptions::default()).unwrap();
+        assert!(snapshot(&v) == expected);
+        assert!(ref_problems(&v).is_empty());
+        for (id, pack) in pack_rows(&v) {
+            assert_eq!(pack.transform, TransformId::SEALED, "pack {id}");
+        }
+        drop(v);
+
+        // Scrub: nothing to repair.
+        let disk = SimDisk::from_image(img.clone());
+        let report = scrub_with(
+            Box::new(disk.clone()),
+            ScrubOptions { dry_run: false },
+            way,
+            None,
+        )
+        .unwrap();
+        assert!(report.repairs.is_empty(), "{report:?}");
+        assert!(report.unrepairable.is_empty(), "{report:?}");
+    }
+
+    // Writable with one way: the other still opens it, with the new file and
+    // the unknown slot as it was.
+    let clock = Arc::new(ManualClock::new(chonkfs_core::testing::START));
+    let (disk, store, _) = open_encrypted(img, true, &key);
+    let opts = VolumeOptions {
+        clock,
+        ..VolumeOptions::default()
+    };
+    let v = Volume::open(Meta::open(Arc::new(store)).unwrap(), opts).unwrap();
+    let data = lookup(&v, ROOT, "data");
+    file_with(&v, data.ino, "added", &pattern(8, 70_000));
+    v.close().unwrap();
+    let (_, store, was_clean) = open_encrypted(disk.image(), false, &code);
+    assert!(was_clean);
+    assert_eq!(store.slots().unwrap()[2].as_bytes(), unknown_slot());
+    let mut meta = Meta::open(Arc::new(store)).unwrap();
+    let r = fsck(&mut meta).unwrap();
+    assert!(r.is_ok(), "{:#?}", r.problems);
+    assert_eq!(r.stats.files, PACKED_FILES_DIRS_LINKS_SPECIALS.0 + 1);
 }

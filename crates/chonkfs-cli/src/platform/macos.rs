@@ -2,7 +2,8 @@
 //! Also compiled on other non-Linux Unix targets, which only build the stub
 //! adapter. The rest of the Unix side is in `unix.rs`.
 
-use std::fs::Metadata;
+use std::fs::{File, Metadata};
+use std::io;
 use std::path::Path;
 
 use chonkfs_mount_fuse::FuseBackend;
@@ -10,6 +11,80 @@ use chonkfs_vfs::{MountBackend, MountError, MountOptions, SystemBackend};
 
 /// "No such attribute": `ENOATTR` on the BSDs.
 pub(crate) const NO_ATTRIBUTE: rustix::io::Errno = rustix::io::Errno::NOATTR;
+
+/// Extended attributes the system keeps for itself: it gives each file its own
+/// and lets nobody set them.
+pub(crate) const SYSTEM_ATTRIBUTES: &[&[u8]] = &[b"com.apple.provenance", b"com.apple.macl"];
+
+/// Flushes `file` (or a folder opened as one) to stable storage. A plain
+/// `fsync` stops at the drive's cache here.
+#[cfg(target_vendor = "apple")]
+pub(crate) fn full_sync(file: &File) -> io::Result<()> {
+    Ok(rustix::fs::fcntl_fullfsync(file)?)
+}
+
+/// As the macOS one: elsewhere `fsync` is the full flush.
+#[cfg(not(target_vendor = "apple"))]
+pub(crate) fn full_sync(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
+/// Extended attributes that say who may open a file: none, an access control
+/// list is not one of them here ([`copy_access_rules`]).
+pub(crate) const ACCESS_ATTRIBUTES: &[&[u8]] = &[];
+
+/// Whether the file system `path` is on keeps access lists that only Linux's
+/// NFS client shows: not a question here.
+#[allow(clippy::unnecessary_wraps)] // the Linux side can fail
+pub(crate) fn keeps_nfs4_lists(_path: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// Creates the file `path`, which must not exist, readable by its owner alone:
+/// without the entries its folder's access control list hands down.
+#[cfg(target_os = "macos")]
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
+    chonkfs_keystore::platform::macos::create_private(path)
+}
+
+/// Other systems built from this file: the mode alone.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// Makes the access control list of the new file `to` that of the image
+/// `from`: a deny rule that vanished, or an entry the folder added, would open
+/// the volume to more people than before.
+#[cfg(target_os = "macos")]
+pub(crate) fn copy_access_rules(from: &File, to: &File) -> io::Result<()> {
+    chonkfs_keystore::platform::macos::copy_access_rules(from, to)
+}
+
+/// Other systems built from this file have no lists of their own to copy.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn copy_access_rules(_from: &File, _to: &File) -> io::Result<()> {
+    Ok(())
+}
+
+/// Takes from `file`, one of chonkfs's own that is to be removed, whatever
+/// access list it took over from the image: an entry can forbid the removal.
+#[cfg(target_os = "macos")]
+pub(crate) fn allow_removal(file: &File) -> io::Result<()> {
+    chonkfs_keystore::platform::macos::clear_access_rules(file)
+}
+
+/// Other systems built from this file have no lists of their own.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn allow_removal(_file: &File) -> io::Result<()> {
+    Ok(())
+}
 
 /// Every backend, in the order `--help` lists them.
 pub(crate) const BACKENDS: &[MountBackend] = &[

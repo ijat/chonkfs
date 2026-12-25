@@ -30,9 +30,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use chonkfs_codec::recovery;
+use chonkfs_crypt::Unlock;
 use chonkfs_format::{BLOCK_SIZE, Checksum, ExtentRef, HeaderSlot, MirrorRef, RecoveryRecord};
 use chonkfs_meta::{Meta, root_mirrors};
-use chonkfs_store::{Backing, ExtentRead, OpenOptions, Store, StoreError};
+use chonkfs_store::{Backing, ExtentRead, OpenOptions, OpenReport, Store, StoreError};
 use tracing::{debug, warn};
 
 use crate::error::{CoreError, Result};
@@ -405,19 +406,52 @@ impl Planned {
 /// `Err` means the scrub couldn't run (the image doesn't open, its metadata
 /// doesn't load, it changed between the phases, a write failed); the report
 /// otherwise says what is left, see [`ScrubReport::exit_code`].
+///
+/// An encrypted image needs [`scrub_with`].
 pub fn scrub(
     backing: Box<dyn Backing>,
     opts: ScrubOptions,
     progress: Option<&Progress>,
 ) -> Result<ScrubReport> {
+    scrub_opened(backing, opts, None, progress)
+}
+
+/// [`scrub`] of an encrypted image, opened with `way`. The repairs are the
+/// same: they copy and rebuild stored bytes, never re-encrypting one, and
+/// header copies that don't pass their keyed check or hold other key slots
+/// are rewritten. A key is refused for an image that isn't encrypted.
+pub fn scrub_with(
+    backing: Box<dyn Backing>,
+    opts: ScrubOptions,
+    way: &Unlock,
+    progress: Option<&Progress>,
+) -> Result<ScrubReport> {
+    scrub_opened(backing, opts, Some(way), progress)
+}
+
+fn open_store(
+    backing: Box<dyn Backing>,
+    writable: bool,
+    way: Option<&Unlock>,
+) -> Result<(Store, OpenReport)> {
+    let opts = OpenOptions {
+        writable,
+        rollback: 0,
+    };
+    Ok(match way {
+        Some(way) => Store::open_with(backing, opts, way)?,
+        None => Store::open(backing, opts)?,
+    })
+}
+
+fn scrub_opened(
+    backing: Box<dyn Backing>,
+    opts: ScrubOptions,
+    way: Option<&Unlock>,
+    progress: Option<&Progress>,
+) -> Result<ScrubReport> {
     // ---- phase 1: read-only, the same walk as `check` ----
-    let (store, open) = Store::open(
-        backing,
-        OpenOptions {
-            writable: false,
-            rollback: 0,
-        },
-    )?;
+    let (store, open) = open_store(backing, false, way)?;
     let header = store.header()?;
     let mut report = ScrubReport {
         dry_run: opts.dry_run,
@@ -461,13 +495,7 @@ pub fn scrub(
     }
 
     // ---- phase 2: writable, store only, on the same backing ----
-    let (store, _) = Store::open(
-        store.into_backing(),
-        OpenOptions {
-            writable: true,
-            rollback: 0,
-        },
-    )?;
+    let (store, _) = open_store(store.into_backing(), true, way)?;
     let now = store.header()?;
     if now.roots != header.roots || now.sequence != header.sequence + 1 {
         // Nothing restored; the open's own header commit is all that changed.

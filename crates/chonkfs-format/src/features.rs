@@ -27,6 +27,13 @@ pub const INCOMPAT_PACKED: u64 = 1 << 0;
 /// the stored bytes to redb as pages, so it must refuse.
 pub const INCOMPAT_COMPRESSED_META: u64 = 1 << 1;
 
+/// `incompat` bit 2, `encrypted` (chonkfs 0.6.0): the header carries records 4
+/// to 6 (encryption, key slots, keyed check) and everything the image stores
+/// is sealed. An older build would take sealed bytes for damage, so it must
+/// refuse. Requires `packed` and `compressed-meta`. Set only while an image is
+/// created; no upgrade adds it.
+pub const INCOMPAT_ENCRYPTED: u64 = 1 << 2;
+
 /// `ro_compat` bit 0, `recovery` (chonkfs 0.4.0): packs may have an
 /// `fs.recovery` row and a parity extent. An older build can read everything
 /// else in the image, but would free and move packs without their rows, so it
@@ -37,7 +44,7 @@ pub const RO_COMPAT_RECOVERY: u64 = 1 << 0;
 pub const KNOWN: FeatureSet = FeatureSet {
     compat: 0,
     ro_compat: RO_COMPAT_RECOVERY,
-    incompat: INCOMPAT_PACKED | INCOMPAT_COMPRESSED_META,
+    incompat: INCOMPAT_PACKED | INCOMPAT_COMPRESSED_META | INCOMPAT_ENCRYPTED,
 };
 
 /// The bits a new image gets at any nonzero recovery percentage: `packed |
@@ -125,6 +132,11 @@ impl FeatureSet {
         self.incompat & INCOMPAT_COMPRESSED_META != 0
     }
 
+    /// Whether the `encrypted` feature is set: the image opens only with a key.
+    pub fn is_encrypted(&self) -> bool {
+        self.incompat & INCOMPAT_ENCRYPTED != 0
+    }
+
     /// Whether the `recovery` feature is set: `fs.recovery` and parity extents
     /// may exist.
     pub fn has_recovery(&self) -> bool {
@@ -140,6 +152,9 @@ impl FeatureSet {
         }
         if self.has_compressed_meta() {
             parts.push("compressed-meta".to_owned());
+        }
+        if self.is_encrypted() {
+            parts.push("encrypted".to_owned());
         }
         if self.has_recovery() {
             parts.push("recovery".to_owned());
@@ -184,9 +199,14 @@ mod tests {
         assert_eq!(INCOMPAT_PACKED, 1);
         assert_eq!(INCOMPAT_COMPRESSED_META, 2);
         assert_eq!(RO_COMPAT_RECOVERY, 1);
-        assert_eq!(KNOWN.incompat, 3);
+        assert_eq!(INCOMPAT_ENCRYPTED, 4);
+        assert_eq!(KNOWN.incompat, 7);
         assert_eq!((KNOWN.compat, KNOWN.ro_compat), (0, 1));
-        assert_eq!(CREATE_FEATURES.incompat, KNOWN.incompat);
+        // A plain create never makes an encrypted image.
+        assert_eq!(
+            CREATE_FEATURES.incompat,
+            KNOWN.incompat & !INCOMPAT_ENCRYPTED
+        );
         assert_eq!(
             (CREATE_FEATURES.compat, CREATE_FEATURES.ro_compat),
             (0, RO_COMPAT_RECOVERY)
@@ -216,6 +236,7 @@ mod tests {
             INCOMPAT_PACKED,
             INCOMPAT_COMPRESSED_META,
             INCOMPAT_PACKED | INCOMPAT_COMPRESSED_META,
+            KNOWN.incompat,
         ] {
             let image = FeatureSet {
                 incompat,
@@ -223,8 +244,8 @@ mod tests {
             };
             assert_eq!(image.access(&KNOWN), Access::ReadWrite);
         }
-        // Every incompat bit but 0 and 1 is unknown to this build.
-        for bit in 2..64 {
+        // Every incompat bit but 0 to 2 is unknown to this build.
+        for bit in 3..64 {
             let image = FeatureSet {
                 incompat: INCOMPAT_PACKED | (1 << bit),
                 ..FeatureSet::default()
@@ -272,17 +293,22 @@ mod tests {
         let odd = FeatureSet {
             compat: 1,
             ro_compat: 2,
-            incompat: INCOMPAT_PACKED | 4,
+            incompat: INCOMPAT_PACKED | 16,
         };
         assert_eq!(
             odd.describe(),
-            "packed, compat 0x1, ro_compat 0x2, incompat 0x4"
+            "packed, compat 0x1, ro_compat 0x2, incompat 0x10"
         );
         let both = FeatureSet {
             incompat: INCOMPAT_PACKED | INCOMPAT_COMPRESSED_META | 8,
             ..FeatureSet::default()
         };
         assert_eq!(both.describe(), "packed, compressed-meta, incompat 0x8");
+        assert_eq!(
+            KNOWN.describe(),
+            "packed, compressed-meta, encrypted, recovery"
+        );
+        assert!(KNOWN.is_encrypted() && !both.is_encrypted());
         assert!(both.has_compressed_meta() && !odd.has_compressed_meta());
         let recovery = FeatureSet {
             ro_compat: RO_COMPAT_RECOVERY | 4,

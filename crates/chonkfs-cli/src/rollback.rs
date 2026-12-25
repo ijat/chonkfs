@@ -10,14 +10,20 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use chonkfs_crypt::Unlock;
 use chonkfs_format::RootSet;
 use chonkfs_store::{FileBacking, OpenOptions, Store};
 
 use crate::preflight;
 
 /// `chonkfs rollback IMAGE [N] [--dry-run]`; returns the exit status.
-pub(crate) fn run(image: &Path, n: Option<usize>, dry_run: bool) -> Result<u8> {
-    let ring = read_ring(image)?;
+pub(crate) fn run(
+    image: &Path,
+    n: Option<usize>,
+    dry_run: bool,
+    way: Option<&Unlock>,
+) -> Result<u8> {
+    let ring = read_ring(image, way)?;
     match n {
         None => {
             list(image, &ring);
@@ -37,26 +43,27 @@ pub(crate) fn run(image: &Path, n: Option<usize>, dry_run: bool) -> Result<u8> {
             if ring.len() == 1 { "" } else { "s" },
             ring.len() - 1
         ),
-        Some(n) => roll_back(image, &ring, n, dry_run),
+        Some(n) => roll_back(image, &ring, n, dry_run, way),
     }
 }
 
 /// The image's root ring, newest first, read through a read-only store (the
 /// shared lock, gone when this returns). A ring is never empty on an image
 /// that has committed; one that has not is refused.
-fn read_ring(image: &Path) -> Result<Vec<RootSet>> {
+fn read_ring(image: &Path, way: Option<&Unlock>) -> Result<Vec<RootSet>> {
     let backing = FileBacking::open(image, false)
         .with_context(|| format!("can't open {}", image.display()))?;
-    ring_of(&open_newest(backing, false)?)
+    ring_of(&open_newest(backing, false, way)?)
 }
 
-fn open_newest(backing: FileBacking, writable: bool) -> Result<Store> {
-    let (store, _) = Store::open(
+fn open_newest(backing: FileBacking, writable: bool, way: Option<&Unlock>) -> Result<Store> {
+    let (store, _) = preflight::open_store(
         backing,
         OpenOptions {
             writable,
             rollback: 0,
         },
+        way,
     )
     .context("can't open the image")?;
     Ok(store)
@@ -98,11 +105,17 @@ fn dropped_text(ring: &[RootSet], n: usize) -> String {
 /// then takes the exclusive lock and checks the ring is still the one the
 /// user was told about, so a change between the two can't make this drop
 /// something else.
-fn roll_back(image: &Path, ring: &[RootSet], n: usize, dry_run: bool) -> Result<u8> {
+fn roll_back(
+    image: &Path,
+    ring: &[RootSet],
+    n: usize,
+    dry_run: bool,
+    way: Option<&Unlock>,
+) -> Result<u8> {
     let target = ring[n];
     // Before this process opens anything for writing: a root whose metadata
     // would crash redb, or fail its integrity check, is not made the newest.
-    preflight::screen_root(image, n, true)?;
+    preflight::screen_root(image, n, true, way)?;
     let dropped = dropped_text(ring, n);
     let plural = if n == 1 { "" } else { "s" };
     crate::out!("image     {}", image.display());
@@ -117,17 +130,18 @@ fn roll_back(image: &Path, ring: &[RootSet], n: usize, dry_run: bool) -> Result<
 
     let backing = FileBacking::open(image, true)
         .with_context(|| format!("can't open {} for writing", image.display()))?;
-    let store = open_newest(backing, false)?;
+    let store = open_newest(backing, false, way)?;
     let seqs = |ring: &[RootSet]| ring.iter().map(|r| r.seq).collect::<Vec<_>>();
     if seqs(&ring_of(&store)?) != seqs(ring) {
         bail!("the image changed while it was being read; nothing was rolled back");
     }
-    let (store, _) = Store::open(
+    let (store, _) = preflight::open_store(
         store.into_backing(),
         OpenOptions {
             writable: true,
             rollback: n,
         },
+        way,
     )
     .with_context(|| format!("can't open {} at root {n}", image.display()))?;
     // The open has already made root `n` the newest; what is left is the tail

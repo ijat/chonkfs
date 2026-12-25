@@ -1,0 +1,2 @@
+AH2N-6N1D-9X74-RP9T-41R7-ARKC-D5HJ-2EW7
+TEST ONLY: opens tests/fixtures/images/0.6.0/fs-encrypted.chonk, nothing else.

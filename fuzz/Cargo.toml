@@ -81,6 +81,18 @@ path = "fuzz_targets/repair.rs"
 test = false
 doc = false
 
+[[bin]]
+name = "key_file"
+path = "fuzz_targets/key_file.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "sealed"
+path = "fuzz_targets/sealed.rs"
+test = false
+doc = false
+
 # Checks the harness itself: `run.sh canary` feeds it inputs that panic,
 # hang and exhaust memory, and fails unless libFuzzer reports each.
 [[bin]]

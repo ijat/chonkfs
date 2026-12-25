@@ -3,12 +3,22 @@
 //!
 //! Pure functions of the model; nothing here draws.
 
+use std::path::PathBuf;
+
+use chonkfs_registry::convert::{
+    CODE_LEFT, CODE_VOID, COMPLETE, KEY_FILE_HINT, MOVED, NEW_ELSEWHERE, NEW_STAYS, NEW_SUFFIX,
+    NEW_UNSEEN, UNCHANGED, UNCLEAR,
+};
 use chonkfs_registry::figures;
 use chonkfs_registry::names;
 use chonkfs_registry::status::Squeeze;
 use lune_ui::widgets::tone::Tone;
 
-use crate::model::{Attention, EjectNote, Menu, RowState, Snapshot, SqueezeView};
+use crate::model::{
+    After, Attention, ConvertKind, ConvertStep, Converting, EjectNote, Lock, Locked, Menu, Row,
+    RowState, Snapshot, SqueezeView, WayKind,
+};
+use crate::platform::profile::Words;
 use crate::state::images::Totals;
 
 /// A ratio under this is "no saving": the image is no smaller than its contents.
@@ -134,6 +144,7 @@ fn mounted_line(state: &RowState, length: Length) -> Option<Line> {
             EjectNote::Busy(_) => Line::toned("still in use, not ejected", Tone::Warn),
             EjectNote::Failed(line) => Line::toned(line.clone(), Tone::Err),
             EjectNote::NoAnswer => Line::toned("eject didn't answer", Tone::Err),
+            EjectNote::KeyNotSaved(_) => Line::toned("no key was saved", Tone::Warn),
         });
     }
     if *stale {
@@ -303,7 +314,7 @@ fn countdown(ms: u64, first: bool) -> String {
 ///
 /// A line in a tone is drawn whole in it; the words carry the meaning.
 #[must_use]
-pub fn row_state(state: &RowState) -> Line {
+pub fn row_state(state: &RowState, words: &Words) -> Line {
     match state {
         RowState::Mounted { eject, .. } => {
             if let Some(note) = eject {
@@ -316,6 +327,10 @@ pub fn row_state(state: &RowState) -> Line {
                         Line::toned(format!("Didn't eject: {line}"), Tone::Err)
                     }
                     EjectNote::NoAnswer => Line::toned("Eject didn't respond", Tone::Warn),
+                    EjectNote::KeyNotSaved(line) => Line::toned(
+                        with_reason("Mounted, but no key was saved", plain_reason(line)),
+                        Tone::Warn,
+                    ),
                 };
             }
             match mounted_line(state, Length::Full) {
@@ -326,7 +341,7 @@ pub fn row_state(state: &RowState) -> Line {
                 None => Line::plain("Mounted"),
             }
         }
-        RowState::NotMounted { last_figures } => {
+        RowState::NotMounted { last_figures } | RowState::ConvertStopped { last_figures, .. } => {
             let known = last_figures
                 .filter(|t| t.logical_bytes == 0 || t.image_bytes > 0)
                 .map(|t| format!(" \u{b7} {} when last mounted", ratio(&t)));
@@ -335,6 +350,46 @@ pub fn row_state(state: &RowState) -> Line {
         RowState::Waiting => Line::plain("Waiting to mount"),
         RowState::Mounting => Line::plain("Mounting\u{2026}"),
         RowState::Ejecting => Line::plain("Ejecting\u{2026}"),
+        RowState::Locked(locked) => locked_line(locked, words),
+        RowState::Converting(converting) => converting_line(converting),
+        RowState::Converted { kind, .. } => Line::plain(match kind {
+            ConvertKind::Encrypt => "Encrypted",
+            ConvertKind::Decrypt => "Decrypted",
+        }),
+        RowState::ConvertFailed {
+            kind, line, after, ..
+        } => {
+            if *after == After::AlreadyEncrypted {
+                // The CLI's line is about its commands.
+                return Line::toned(
+                    "Already encrypted, keep its key file and recovery code",
+                    Tone::Warn,
+                );
+            }
+            // "Didn't" is said only where that is known (`After`).
+            let encrypt = *kind == ConvertKind::Encrypt;
+            let (what, tone) = if after.converted(*kind) {
+                let what = if encrypt {
+                    "Encrypted, but not as planned"
+                } else {
+                    "Decrypted, but not as planned"
+                };
+                (what, Tone::Warn)
+            } else if after.unknown() {
+                // Not known: what may open the volume is not to be lost.
+                let what = if encrypt {
+                    "Encryption not confirmed, keep the key file and recovery code"
+                } else {
+                    "Decryption not confirmed, keep the key file and recovery code"
+                };
+                (what, Tone::Warn)
+            } else if encrypt {
+                ("Didn't encrypt", Tone::Err)
+            } else {
+                ("Didn't decrypt", Tone::Err)
+            };
+            Line::toned(with_reason(what, plain_reason(line)), tone)
+        }
         RowState::Failed { line, at_start } => Line::toned(
             format!(
                 "Didn't mount{}: {line}",
@@ -357,6 +412,257 @@ pub fn row_state(state: &RowState) -> Line {
             Tone::Warn,
         ),
     }
+}
+
+/// Why a locked volume isn't mounted, in the App's own words: the CLI's line
+/// names command-line options, so it goes to the log only.
+fn locked_line(locked: &Locked, words: &Words) -> Line {
+    let warn = |text: &str| Line::toned(text, Tone::Warn);
+    match locked.why {
+        Lock::NeedsKey | Lock::Cancelled => Line::plain("Locked"),
+        Lock::WrongKey => warn(match locked.tried {
+            Some(WayKind::KeyFile) => "Locked: that key file doesn't open it",
+            Some(WayKind::RecoveryCode) => "Locked: that recovery code doesn't open it",
+            _ => "Locked: that didn't open it",
+        }),
+        Lock::KeyFile => warn("Locked: its key file can't be read"),
+        Lock::SavedKey => Line::toned(
+            format!("Locked: the key saved on {} can't be used", words.computer),
+            Tone::Warn,
+        ),
+        Lock::Downgraded => warn("Not mounted: it was encrypted before and isn't now"),
+    }
+}
+
+/// What a CLI line says once the parts meant for a terminal are cut.
+///
+/// - A line that says which file is which ([`UNCLEAR`], [`COMPLETE`]) is shown
+///   whole but for the option and for what a code opens: one of the files in it
+///   may be the only whole volume, and half of what it says can point at the
+///   wrong one.
+/// - Of others the image's own "is unchanged" is cut, and the key file and code
+///   that were left behind, which the App names itself. What may be left of an
+///   unfinished new volume stays: nothing else says it.
+///
+/// `None` when what is left still reads like a command line; the names of
+/// files and folders in it don't count, they are the user's own.
+///
+/// For showing only: whether the volume is as it was is never read from a
+/// line ([`After`]).
+#[must_use]
+pub fn plain_reason(line: &str) -> Option<String> {
+    if line.contains(UNCLEAR) || line.contains(COMPLETE) {
+        // "Opens nothing" is the App's to say, on proof.
+        let whole = line
+            .replace(&format!(" {KEY_FILE_HINT}"), "")
+            .replace(&format!("; {CODE_VOID}"), "");
+        return Some(without_os_error(&whole));
+    }
+    let Some((_, rest)) = line
+        .split_once(UNCHANGED)
+        .or_else(|| line.split_once(MOVED))
+    else {
+        return cause_of(line);
+    };
+    let (left, mut rest) = split_left(rest);
+    for kept in [CODE_VOID, CODE_LEFT, KEY_FILE_HINT] {
+        if let Some((_, cause)) = rest.split_once(kept) {
+            rest = cause;
+            break;
+        }
+    }
+    // Otherwise more of what was left behind, and no cause: the line was cut.
+    let cause = rest.strip_prefix(':').and_then(cause_of);
+    match (left, cause) {
+        (Some(left), Some(cause)) => Some(format!("{left}: {cause}")),
+        (Some(left), None) => Some(left.to_owned()),
+        (None, cause) => cause,
+    }
+}
+
+/// What a line says after "is unchanged": the sentence that something may be
+/// left of the new volume, if it comes first there, and the rest. The name in
+/// [`NEW_STAYS`] can be any text: it ends with [`NEW_SUFFIX`].
+fn split_left(rest: &str) -> (Option<&str>, &str) {
+    let Some(said) = rest.strip_prefix("; ") else {
+        return (None, rest);
+    };
+    let fixed = [NEW_ELSEWHERE, NEW_UNSEEN]
+        .into_iter()
+        .find(|words| said.starts_with(words))
+        .map(str::len);
+    let end = fixed.or_else(|| {
+        said.strip_prefix(NEW_STAYS)?;
+        said.match_indices(NEW_SUFFIX)
+            .map(|(at, suffix)| at + suffix.len())
+            .find(|&end| {
+                let after = &said[end..];
+                after.is_empty() || after.starts_with([';', ':'])
+            })
+            // The line was cut within the name.
+            .or(Some(said.len()))
+    });
+    match end {
+        Some(end) => (Some(&said[..end]), &said[end..]),
+        None => (None, rest),
+    }
+}
+
+/// `line` for a person, if it is for one.
+fn cause_of(line: &str) -> Option<String> {
+    let rest = without_os_error(line.trim());
+    let jargon = ["slot", "master key", "header", "cipher", "unlock-info"];
+    let words = without_paths(&rest);
+    let technical = rest.contains('`')
+        || rest.split_whitespace().any(is_option)
+        || jargon.iter().any(|word| words.contains(word));
+    (!rest.is_empty() && !technical).then_some(rest)
+}
+
+/// Whether `word` names a command-line option (`--key-file`, or in brackets or
+/// before a comma). A part of a file name can start with dashes too, but then
+/// more of the path follows it, or it isn't made of lower-case words.
+fn is_option(word: &str) -> bool {
+    let bare = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+    bare.strip_prefix("--").is_some_and(|name| {
+        name.starts_with(|c: char| c.is_ascii_lowercase())
+            && name
+                .split('=')
+                .next()
+                .is_some_and(|name| name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'))
+    })
+}
+
+/// `line` without the absolute paths in it. A path may hold spaces, so one ends
+/// where the CLI's sentence goes on: at one of the few things that follow a
+/// path in its messages.
+fn without_paths(line: &str) -> String {
+    const AFTER: [&str; 14] = [
+        ": ",
+        "; ",
+        ", ",
+        " (",
+        "\" ",
+        " is ",
+        " has ",
+        " was ",
+        " can't ",
+        " doesn't ",
+        " belongs ",
+        " changed ",
+        " keeps ",
+        " and ",
+    ];
+    let starts = |rest: &str| {
+        let b = rest.as_bytes();
+        matches!(b, [b'/', ..] | [b'\\', b'\\', ..])
+            || matches!(b, [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic())
+    };
+    let mut out = String::new();
+    let mut rest = line;
+    let mut at_word = true;
+    while let Some(c) = rest.chars().next() {
+        if at_word && starts(rest) {
+            let end = AFTER.iter().filter_map(|a| rest.find(a)).min();
+            rest = &rest[end.unwrap_or(rest.len())..];
+            at_word = false;
+            continue;
+        }
+        at_word = !c.is_alphanumeric();
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// `line` without the OS's error numbers, " (os error 28)", which say nothing
+/// to the person reading.
+fn without_os_error(line: &str) -> String {
+    const OPEN: &str = " (os error ";
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some((head, tail)) = rest.split_once(OPEN) {
+        out.push_str(head);
+        match tail.split_once(')') {
+            Some((number, after))
+                if !number.is_empty()
+                    && number.bytes().all(|b| b.is_ascii_digit() || b == b'-') =>
+            {
+                rest = after;
+            }
+            _ => {
+                out.push_str(OPEN);
+                rest = tail;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `reason` as a sentence of its own: it starts with a capital and ends with a
+/// stop.
+#[must_use]
+pub fn sentence(reason: &str) -> String {
+    let mut chars = reason.chars();
+    let mut out: String = chars
+        .next()
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_default();
+    out.extend(chars);
+    if !out.ends_with(['.', '!', '?']) {
+        out.push('.');
+    }
+    out
+}
+
+fn with_reason(what: &str, reason: Option<String>) -> String {
+    reason.map_or_else(|| what.to_owned(), |reason| format!("{what}: {reason}"))
+}
+
+/// The line of the menu bar surface for the volumes a Mount at start left
+/// locked, and which they are: nothing is wrong, so it isn't an attention
+/// item.
+#[must_use]
+pub fn locked_at_start(snapshot: &Snapshot) -> Option<(String, Vec<PathBuf>)> {
+    let locked: Vec<&Row> = snapshot
+        .rows
+        .iter()
+        .filter(|row| {
+            matches!(&row.state, RowState::Locked(l) if l.at_start && l.why != Lock::Downgraded)
+        })
+        .collect();
+    let line = match locked.as_slice() {
+        [] => return None,
+        [one] => format!("\u{201c}{}\u{201d} is locked", one.name),
+        many => format!("{} volumes are locked", many.len()),
+    };
+    Some((line, locked.iter().map(|row| row.image.clone()).collect()))
+}
+
+fn converting_line(converting: &Converting) -> Line {
+    if converting.cancelling {
+        return Line::plain("Stopping\u{2026}");
+    }
+    let verb = match converting.kind {
+        ConvertKind::Encrypt => "Encrypting",
+        ConvertKind::Decrypt => "Decrypting",
+    };
+    match converting.step {
+        ConvertStep::Preparing => Line::plain(format!("{verb}\u{2026}")),
+        ConvertStep::SaveCode(_) => Line::plain("Waiting for you to save the recovery code"),
+        ConvertStep::Working { total: 0, .. } => Line::plain(format!("{verb}\u{2026}")),
+        ConvertStep::Working { done, total } => {
+            let percent = percent(done, total);
+            Line::plain(format!("{verb}\u{2026} {percent} %"))
+        }
+    }
+}
+
+/// `done` of `total` in whole percent; `total` isn't 0.
+#[must_use]
+pub fn percent(done: u64, total: u64) -> u128 {
+    u128::from(done.min(total)) * 100 / u128::from(total.max(1))
 }
 
 /// The one line of the menu bar surface that opens the window: the sentence of
@@ -386,6 +692,13 @@ pub fn attention_line(snapshot: &Snapshot) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{ConvertKind, ConvertStep, Converting, Lock, Locked, WayKind};
+    use crate::platform::profile::MACOS;
+
+    /// A row state in the Mac's words.
+    fn said(state: &RowState) -> Line {
+        row_state(state, &MACOS.words)
+    }
 
     #[test]
     fn sizes_use_decimal_units_with_one_decimal_under_ten() {
@@ -460,56 +773,56 @@ mod tests {
             eject,
         };
         assert_eq!(
-            row_state(&mounted(None, false)).text,
+            said(&mounted(None, false)).text,
             "Mounted \u{b7} 3.2\u{d7} smaller"
         );
         assert_eq!(
-            row_state(&mounted(None, true)),
+            said(&mounted(None, true)),
             Line::toned("Mounted \u{b7} status not updating", Tone::Warn)
         );
         assert_eq!(
-            row_state(&mounted(Some(EjectNote::Busy("x".into())), false)),
+            said(&mounted(Some(EjectNote::Busy("x".into())), false)),
             Line::toned(
                 "Still in use: close its files, then eject again",
                 Tone::Warn
             )
         );
         assert_eq!(
-            row_state(&mounted(Some(EjectNote::Failed("busy".into())), false)),
+            said(&mounted(Some(EjectNote::Failed("busy".into())), false)),
             Line::toned("Didn't eject: busy", Tone::Err)
         );
         assert_eq!(
-            row_state(&mounted(Some(EjectNote::NoAnswer), false)),
+            said(&mounted(Some(EjectNote::NoAnswer), false)),
             Line::toned("Eject didn't respond", Tone::Warn)
         );
         let last = |l, i| RowState::NotMounted {
             last_figures: Some(t(l, i)),
         };
         assert_eq!(
-            row_state(&last(3_100, 1_000)).text,
+            said(&last(3_100, 1_000)).text,
             "Not mounted \u{b7} 3.1\u{d7} smaller when last mounted"
         );
-        assert_eq!(row_state(&last(5, 0)).text, "Not mounted");
+        assert_eq!(said(&last(5, 0)).text, "Not mounted");
         assert_eq!(
-            row_state(&RowState::NotMounted { last_figures: None }).text,
+            said(&RowState::NotMounted { last_figures: None }).text,
             "Not mounted"
         );
-        assert_eq!(row_state(&RowState::Waiting).text, "Waiting to mount");
+        assert_eq!(said(&RowState::Waiting).text, "Waiting to mount");
         assert_eq!(
-            row_state(&RowState::Failed {
+            said(&RowState::Failed {
                 line: "no".into(),
                 at_start: true
             }),
             Line::toned("Didn't mount at start: no", Tone::Err)
         );
         assert_eq!(
-            row_state(&RowState::Unconfirmed {
+            said(&RowState::Unconfirmed {
                 line: "?".into(),
                 at_start: false
             }),
             Line::toned("Mount not confirmed: ?", Tone::Warn)
         );
-        let gone = row_state(&RowState::NoAnswer { at_start: true });
+        let gone = said(&RowState::NoAnswer { at_start: true });
         assert!(
             gone.text
                 .starts_with("Didn't respond at start, so chonkfs won't try again now.")
@@ -589,7 +902,7 @@ mod tests {
             eject: None,
         };
         let short = mounted_detail(&state).expect("mounted").text;
-        let full = row_state(&state).text;
+        let full = said(&state).text;
         let full = full
             .strip_prefix("Mounted \u{b7} ")
             .expect("prefix")
@@ -846,7 +1159,7 @@ mod tests {
             Some(Line::toned("status not updating", Tone::Warn))
         );
         assert_eq!(
-            row_state(&state(true, None)),
+            said(&state(true, None)),
             Line::toned("Mounted \u{b7} status not updating", Tone::Warn)
         );
         assert_eq!(
@@ -854,8 +1167,318 @@ mod tests {
             Some(Line::toned("still in use, not ejected", Tone::Warn))
         );
         assert_eq!(
-            row_state(&state(true, Some(EjectNote::NoAnswer))),
+            said(&state(true, Some(EjectNote::NoAnswer))),
             Line::toned("Eject didn't respond", Tone::Warn)
         );
+    }
+
+    fn locked(why: Lock, tried: Option<WayKind>) -> RowState {
+        RowState::Locked(Locked {
+            why,
+            line: Some("chonkfs: give --key-file".into()),
+            info: None,
+            open_after: false,
+            at_start: false,
+            serial: 1,
+            tried,
+        })
+    }
+
+    #[test]
+    fn a_locked_row_is_said_in_the_apps_words() {
+        let warn = |text: &str| Line::toned(text, Tone::Warn);
+        for (why, tried, want) in [
+            (Lock::NeedsKey, None, Line::plain("Locked")),
+            (Lock::Cancelled, None, Line::plain("Locked")),
+            (
+                Lock::WrongKey,
+                Some(WayKind::KeyFile),
+                warn("Locked: that key file doesn't open it"),
+            ),
+            (
+                Lock::WrongKey,
+                Some(WayKind::RecoveryCode),
+                warn("Locked: that recovery code doesn't open it"),
+            ),
+            (Lock::WrongKey, None, warn("Locked: that didn't open it")),
+            (
+                Lock::KeyFile,
+                None,
+                warn("Locked: its key file can't be read"),
+            ),
+            (
+                Lock::SavedKey,
+                None,
+                warn("Locked: the key saved on this Mac can't be used"),
+            ),
+            (
+                Lock::Downgraded,
+                None,
+                warn("Not mounted: it was encrypted before and isn't now"),
+            ),
+        ] {
+            assert_eq!(said(&locked(why, tried)), want, "{why:?} {tried:?}");
+        }
+    }
+
+    #[test]
+    fn a_reason_keeps_what_a_person_can_read() {
+        let kept = "/a.chonk is unchanged; the key file /k was made and is kept \
+                    (--use-key-file takes it next time)";
+        assert_eq!(
+            plain_reason(&format!("{kept}: No space left on device")).as_deref(),
+            Some("No space left on device")
+        );
+        assert_eq!(
+            plain_reason(&format!(
+                "{kept}; the recovery code just shown opens nothing: disk gone"
+            ))
+            .as_deref(),
+            Some("disk gone")
+        );
+        assert_eq!(
+            plain_reason("/a.chonk is unchanged: not enough free space").as_deref(),
+            Some("not enough free space")
+        );
+        for line in [
+            "already encrypted; `chonkfs key` changes it",
+            "pass --recovery",
+            "no free key slot",
+            "",
+        ] {
+            assert_eq!(plain_reason(line), None, "{line:?}");
+        }
+        assert_eq!(
+            plain_reason("No space left on device (os error 28)").as_deref(),
+            Some("No space left on device")
+        );
+        assert_eq!(
+            plain_reason("a (os error 5): b (os error 112) (os error x)").as_deref(),
+            Some("a: b (os error x)")
+        );
+        assert_eq!(sentence("disk gone"), "Disk gone.");
+        assert_eq!(sentence("Disk gone."), "Disk gone.");
+    }
+
+    /// The CLI's own refusals (its `tests/convert.rs` says each of them), from
+    /// folders whose names look like the words that are kept from people.
+    #[test]
+    fn the_clis_refusals_are_shown_or_not_whatever_the_folder_is_called() {
+        let listed = include_str!("../../../../crates/chonkfs-cli/tests/refusals.txt");
+        let mut seen = [0, 0];
+        for line in listed.lines().filter(|l| !l.starts_with('#')) {
+            let (what, line) = line.split_once('|').expect("shown or hidden");
+            let shown = what == "shown";
+            assert!(shown || what == "hidden", "{what}");
+            seen[usize::from(shown)] += 1;
+            for dir in [
+                "/Users/me",
+                "/Users/me/photos--2024",
+                "/Users/me/slots",
+                "/Users/me/My header --files/old slot",
+                "C:\\Users\\me\\master key slots",
+                "\\\\server\\header files\\cipher",
+            ] {
+                let line = line.replace("{dir}", dir);
+                let reason = plain_reason(&line);
+                assert_eq!(reason.is_some(), shown, "{line}");
+                // The reason alone, or all of a line that is one.
+                assert!(reason.is_none_or(|r| line.ends_with(&r)), "{line}");
+            }
+        }
+        assert!(seen.iter().all(|&n| n >= 2), "{seen:?}");
+        for hidden in [
+            "can't open /a/b.chonk: no valid chonkfs header found",
+            "/a/b.chonk was left (pass --recovery, or --size=5)",
+            "the key file /a/slots/k was made and is kept, but no slot is free",
+        ] {
+            assert_eq!(plain_reason(hidden), None, "{hidden}");
+        }
+    }
+
+    /// What is shown of the real CLI's last lines (its tests/outcomes.txt):
+    /// the cause alone where the rest is said by the App, and all of a line
+    /// that says which file is which.
+    #[test]
+    fn the_clis_last_lines_are_shown_as_a_cause_or_whole() {
+        use crate::model::said;
+        let shown = |name| {
+            let said = said::outcome(name, "/Users/me");
+            (plain_reason(&said.err), said.err)
+        };
+        let cause = Some("a test made it fail at checked".to_owned());
+        assert_eq!(shown("failed").0, cause);
+        assert_eq!(shown("decrypt-failed").0, cause);
+        assert_eq!(shown("stopped").0, None);
+        assert_eq!(shown("stopped-early").0, None);
+        assert_eq!(shown("stopped-left").0.as_deref(), Some(NEW_ELSEWHERE));
+        // With a cause, any name, a line that was cut, and a line that is shown
+        // whole.
+        let left = |name: &str| format!("{NEW_STAYS}{name}.converting");
+        let kept = format!("the key file /k was made and is kept {KEY_FILE_HINT}; {CODE_LEFT}");
+        for name in [
+            "v.chonk",
+            "a `--b` header; the key file: c",
+            "x.converting.chonk",
+        ] {
+            let left = left(name);
+            for (line, want) in [
+                (
+                    format!("/v{UNCHANGED}; {left}; {kept}: no room"),
+                    format!("{left}: no room"),
+                ),
+                (
+                    format!("/v{UNCHANGED}; {left}: no room"),
+                    format!("{left}: no room"),
+                ),
+                (
+                    format!("/v{MOVED}; {left}; {kept}: bad header"),
+                    left.clone(),
+                ),
+                (format!("/v{UNCHANGED}; {left}; the key fi"), left.clone()),
+                (format!("/v{UNCHANGED}; {left}"), left.clone()),
+            ] {
+                assert_eq!(plain_reason(&line), Some(want), "{line}");
+            }
+        }
+        for left in [NEW_ELSEWHERE, NEW_UNSEEN] {
+            let line = format!("/v{UNCHANGED}; {left}; {kept}: no room");
+            assert_eq!(plain_reason(&line), Some(format!("{left}: no room")));
+        }
+        let cut = format!("/v{UNCHANGED}; {NEW_STAYS}v.cho");
+        assert_eq!(plain_reason(&cut), Some(format!("{NEW_STAYS}v.cho")));
+        for whole in ["half-way", "taken-over"] {
+            let (reason, line) = shown(whole);
+            assert_eq!(reason, Some(line), "{whole}");
+        }
+        // With paths that look like the words kept from people, too.
+        let moved = format!(
+            "/a/slots/v.chonk{MOVED}; the key file /k was made and is kept {KEY_FILE_HINT}; \
+             {CODE_LEFT}: it was changed or replaced meanwhile by something else"
+        );
+        assert_eq!(
+            plain_reason(&moved).as_deref(),
+            Some("it was changed or replaced meanwhile by something else")
+        );
+    }
+
+    /// A line that says which file is which loses nothing but the option and
+    /// what the code opens: here the volume as it was has the name the new one
+    /// was made with, and no half of the line may call that one unfinished.
+    #[test]
+    fn a_line_that_says_which_file_is_which_is_shown_whole() {
+        use crate::model::said;
+        for name in ["image-moved", "both-moved"] {
+            let line = said::outcome(name, "/Users/me").err;
+            assert!(line.contains(KEY_FILE_HINT), "{line}");
+            let shown = plain_reason(&line).expect("shown");
+            let start = "/Users/me/v.chonk was not converted as planned: the volume as it was is \
+                         called /Users/me/v.chonk.converting now; ";
+            assert!(shown.starts_with(start), "{shown}");
+            for part in [
+                "the key file /Users/me/keys/v.key was made and is kept",
+                "was replaced meanwhile by something else, which is left as it is",
+            ] {
+                assert!(shown.contains(part), "no {part:?} in {shown}");
+            }
+            for wrong in ["--use-key-file", "opens nothing", NEW_STAYS] {
+                assert!(!shown.contains(wrong), "{wrong}: {shown}");
+            }
+            assert_eq!(shown.contains(NEW_ELSEWHERE), name == "both-moved");
+        }
+        // Whatever the cause, and whatever the names are.
+        for line in [
+            format!("/a `b` --c{UNCLEAR}: the volume as it was is called /d now: bad header"),
+            format!("keep /a header{COMPLETE}nothing has the volume's own name: `x`"),
+            format!("/a{UNCLEAR}: something else put it there; keep the key file /k{UNCHANGED}"),
+        ] {
+            assert_eq!(plain_reason(&line), Some(line));
+        }
+    }
+
+    /// A row says "Didn't" only where that is known.
+    #[test]
+    fn a_failed_conversions_row_says_only_what_is_known() {
+        let row = |kind, after| {
+            said(&RowState::ConvertFailed {
+                kind,
+                line: crate::model::NO_WORD.into(),
+                why: None,
+                after,
+                made_key: None,
+            })
+            .text
+        };
+        let found = |encrypted| After::Found { encrypted };
+        for (after, encrypt, decrypt) in [
+            (After::AsItWas, "Didn't encrypt", "Didn't decrypt"),
+            (After::NotBegun, "Didn't encrypt", "Didn't decrypt"),
+            (
+                After::Looking,
+                "Encryption not confirmed, keep the key file and recovery code",
+                "Decryption not confirmed, keep the key file and recovery code",
+            ),
+            (
+                After::NotKnown,
+                "Encryption not confirmed, keep the key file and recovery code",
+                "Decryption not confirmed, keep the key file and recovery code",
+            ),
+            (
+                After::Unresolved,
+                "Encryption not confirmed, keep the key file and recovery code",
+                "Decryption not confirmed, keep the key file and recovery code",
+            ),
+            (
+                found(true),
+                "Encrypted, but not as planned",
+                "Didn't decrypt",
+            ),
+            (
+                found(false),
+                "Didn't encrypt",
+                "Decrypted, but not as planned",
+            ),
+        ] {
+            for (kind, what) in [
+                (ConvertKind::Encrypt, encrypt),
+                (ConvertKind::Decrypt, decrypt),
+            ] {
+                assert_eq!(
+                    row(kind, after),
+                    format!("{what}: stopped unexpectedly"),
+                    "{after:?}"
+                );
+            }
+        }
+        assert_eq!(
+            row(ConvertKind::Encrypt, After::AlreadyEncrypted),
+            "Already encrypted, keep its key file and recovery code"
+        );
+        // A stop the CLI proved harmless leaves the row as it was before.
+        let stopped = RowState::ConvertStopped {
+            kind: ConvertKind::Encrypt,
+            made_key: None,
+            last_figures: None,
+        };
+        assert_eq!(said(&stopped).text, "Not mounted");
+    }
+
+    #[test]
+    fn a_conversion_says_its_percentage_and_that_it_stops() {
+        let row = |step, cancelling| {
+            said(&RowState::Converting(Converting {
+                kind: ConvertKind::Encrypt,
+                step,
+                cancelling,
+            }))
+            .text
+        };
+        let working = ConvertStep::Working {
+            done: 42,
+            total: 100,
+        };
+        assert_eq!(row(working.clone(), false), "Encrypting\u{2026} 42 %");
+        assert_eq!(row(working, true), "Stopping\u{2026}");
+        assert_eq!(row(ConvertStep::Preparing, false), "Encrypting\u{2026}");
     }
 }

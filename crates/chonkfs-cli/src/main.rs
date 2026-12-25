@@ -1,21 +1,25 @@
 //! `chonkfs`: create, check, scrub, roll back, upgrade, import into, squeeze,
-//! mount and eject chonkfs images.
+//! encrypt, decrypt, mount and eject chonkfs images.
 
 mod backend;
 mod check;
+mod convert;
 mod create;
 mod eject;
 mod import;
 mod info;
+mod key;
 mod mount;
 mod platform;
 mod preflight;
 mod profile;
 mod rollback;
+mod saved;
 mod scrub;
 mod squeeze;
 mod status;
 mod ui;
+mod unlock;
 mod upgrade;
 
 use std::path::PathBuf;
@@ -27,6 +31,7 @@ use tracing_subscriber::Layer;
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+use unlock::UnlockArgs;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -59,6 +64,22 @@ enum Command {
         /// Reed-Solomon recovery data per pack, in percent (0 disables).
         #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u8).range(0..=50))]
         recovery: u8,
+        /// Encrypt the volume: it then opens only with a key file or its
+        /// recovery code.
+        #[arg(long, requires = "new_key_file")]
+        encrypt: bool,
+        /// Make the volume's key file here (the path must not exist). Keep it
+        /// apart from the image: without it and the recovery code the data is
+        /// lost.
+        #[arg(long, value_name = "PATH", requires = "encrypt")]
+        new_key_file: Option<PathBuf>,
+        /// Make no recovery code: the key file is then the only way in.
+        #[arg(long, requires = "encrypt")]
+        no_recovery_code: bool,
+        /// Also keep a key for this volume on this computer (macOS Keychain,
+        /// Windows Credential Manager); it asks before using it
+        #[arg(long, requires = "encrypt")]
+        save_key: bool,
     },
     /// Verify an image: header copies, every metadata copy, allocator, redb, and
     /// the file system (directory tree, link counts, file data and space).
@@ -68,6 +89,8 @@ enum Command {
         /// Check the root this many commits back instead of the latest.
         #[arg(long, default_value_t = 0)]
         rollback: usize,
+        #[command(flatten)]
+        unlock: UnlockArgs,
         /// Internal: the check itself, in the child `check` supervises.
         #[arg(long, hide = true)]
         supervised_child: bool,
@@ -96,6 +119,8 @@ enum Command {
         /// Say what would be repaired and what is left; write nothing.
         #[arg(long)]
         dry_run: bool,
+        #[command(flatten)]
+        unlock: UnlockArgs,
         /// Internal: the scrub itself, in the child `scrub` supervises.
         #[arg(long, hide = true)]
         supervised_child: bool,
@@ -121,6 +146,8 @@ enum Command {
         /// Say which commits would be dropped; write nothing.
         #[arg(long, requires = "n")]
         dry_run: bool,
+        #[command(flatten)]
+        unlock: UnlockArgs,
     },
     /// Enable the features of this chonkfs version on an existing image (only
     /// `create` and this command ever set feature bits; mounting never does).
@@ -134,6 +161,8 @@ enum Command {
         /// Say what would change; write nothing.
         #[arg(long)]
         dry_run: bool,
+        #[command(flatten)]
+        unlock: UnlockArgs,
     },
     /// Copy a file or folder into an image, much faster than copying it
     /// into the mounted volume. The image must not be mounted.
@@ -152,6 +181,8 @@ enum Command {
         /// Existing folder in the image, from its root.
         #[arg(default_value = "/")]
         dest: String,
+        #[command(flatten)]
+        unlock: UnlockArgs,
     },
     /// Compress, pack and deduplicate the file data of an image, now. The
     /// image must not be mounted. Nothing visible changes: names, sizes,
@@ -166,6 +197,8 @@ enum Command {
         /// rollback history: only the newest commit is kept.
         #[arg(long)]
         compact: bool,
+        #[command(flatten)]
+        unlock: UnlockArgs,
     },
     /// Mount an image as a folder. Runs in the background unless
     /// `--foreground` is given.
@@ -224,6 +257,8 @@ enum Command {
         /// Internal: the serving child of a background mount.
         #[arg(long, hide = true, requires = "foreground")]
         detached_child: bool,
+        #[command(flatten)]
+        unlock: UnlockArgs,
     },
     /// Show what an image is: its identity, features and versions, and how
     /// much it holds against how big it is.
@@ -238,9 +273,69 @@ enum Command {
     Info {
         /// Image to describe.
         image: PathBuf,
+        #[command(flatten)]
+        unlock: UnlockArgs,
         /// Internal: the read-only open itself, in the child `info` supervises.
         #[arg(long, hide = true)]
         supervised_child: bool,
+    },
+    /// The ways into an encrypted image: list them, add one, remove one.
+    ///
+    /// Adding or removing changes only the header: the data is not rewritten.
+    /// The image must not be mounted.
+    Key {
+        #[command(subcommand)]
+        action: KeyAction,
+    },
+    /// Encrypt a volume that isn't: afterwards it opens only with its key file
+    /// or its recovery code.
+    ///
+    /// Makes a complete encrypted copy beside the image, checks it in full and
+    /// then puts it in the image's place. Until that last step the image is
+    /// not touched, and Ctrl-C leaves it as it was; interrupted at any point,
+    /// it is still there and opens. It needs free space for the whole copy.
+    /// Older commits (`chonkfs rollback`) are not kept.
+    ///
+    /// Only this file is encrypted: backups, snapshots, other copies and freed
+    /// disk blocks still hold the old, readable data. The image must not be
+    /// mounted.
+    Encrypt {
+        /// Image to encrypt.
+        image: PathBuf,
+        #[command(flatten)]
+        key: convert::KeyArgs,
+        /// Make no recovery code: the key file is then the only way in.
+        #[arg(long)]
+        no_recovery_code: bool,
+        /// Also keep a key for this volume on this computer (macOS Keychain,
+        /// Windows Credential Manager); it asks before using it
+        #[arg(long)]
+        save_key: bool,
+        /// Internal: talk to an app on standard input and output.
+        #[arg(long, hide = true)]
+        machine: bool,
+    },
+    /// Turn an encrypted volume into one that opens without a key.
+    ///
+    /// Works like `encrypt`: a complete copy is made beside the image, checked
+    /// and put in its place, so the image is never half converted and free
+    /// space for the whole copy is needed. All ways in are dropped. The image
+    /// must not be mounted.
+    Decrypt {
+        /// Image to decrypt.
+        image: PathBuf,
+        #[command(flatten)]
+        unlock: UnlockArgs,
+        /// Internal: talk to an app on standard input and output.
+        #[arg(long, hide = true)]
+        machine: bool,
+    },
+    /// Internal: what opening an image takes, as `key=value` lines, read from
+    /// its header alone.
+    #[command(hide = true)]
+    UnlockInfo {
+        /// Image to describe.
+        image: PathBuf,
     },
     /// Show the mounted chonkfs volumes: where, since when, how big, and
     /// what background squeeze is doing.
@@ -271,6 +366,57 @@ enum Command {
         /// Screen the root this many commits back instead of the newest.
         #[arg(long, default_value_t = 0)]
         rollback: usize,
+        /// Only write the header copies to standard output.
+        #[arg(long, conflicts_with_all = ["rehearse", "rollback", "unlock_stdin"])]
+        headers: bool,
+        /// The key is on standard input.
+        #[arg(long)]
+        unlock_stdin: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum KeyAction {
+    /// Show the ways in: their kinds; with a key, their ids, dates and labels.
+    List {
+        /// Image to look at.
+        image: PathBuf,
+        #[command(flatten)]
+        unlock: UnlockArgs,
+    },
+    /// Add a key file or a recovery code.
+    Add {
+        /// Image to change.
+        image: PathBuf,
+        #[command(flatten)]
+        new: key::NewWayArgs,
+        #[command(flatten)]
+        unlock: UnlockArgs,
+    },
+    /// Keep a key for this volume on this computer (macOS Keychain, Windows
+    /// Credential Manager), as one more way in. It asks before it is used
+    Save {
+        /// Image to change.
+        image: PathBuf,
+        #[command(flatten)]
+        unlock: UnlockArgs,
+    },
+    /// Forget the key saved on this computer, and take it out of the volume.
+    Forget {
+        /// Image to change.
+        image: PathBuf,
+        #[command(flatten)]
+        unlock: UnlockArgs,
+    },
+    /// Remove a way in. A key file or recovery code must remain.
+    Remove {
+        /// Image to change.
+        image: PathBuf,
+        /// A slot id from `key list`, or the key file to remove (write
+        /// `./NAME` for a file named like an id).
+        which: PathBuf,
+        #[command(flatten)]
+        unlock: UnlockArgs,
     },
 }
 
@@ -351,54 +497,116 @@ fn main() -> ExitCode {
     });
     tracing_subscriber::registry().with(log).with(timing).init();
 
-    let res = match cli.command {
+    let res = run(cli.command, profile);
+    match res {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("chonkfs: {e:#}");
+            ExitCode::from(failure_code(&e))
+        }
+    }
+}
+
+/// Runs one command and returns its exit status. A command that opens an
+/// image gets its key first ([`unlock::require`]); a supervised child gets the
+/// one its parent hands it.
+fn run(command: Command, profile: Option<profile::Profile>) -> anyhow::Result<u8> {
+    match command {
         Command::Create {
             path,
             level,
             case_sensitive,
             recovery,
-        } => create::run(
-            &path,
-            chonkfs_format::Settings {
+            encrypt: _,
+            new_key_file,
+            no_recovery_code,
+            save_key,
+        } => {
+            // `--encrypt` and `--new-key-file` come together (clap).
+            let encrypt = new_key_file.map(|new_key_file| create::Encrypt {
+                new_key_file,
+                recovery_code: !no_recovery_code,
+                save_key,
+            });
+            let settings = chonkfs_format::Settings {
                 level: level.into(),
                 case_sensitive,
                 recovery_percent: recovery,
                 max_size: None,
-            },
-        )
-        .map(|()| 0),
+            };
+            create::run(&path, settings, encrypt.as_ref()).map(|()| 0)
+        }
         Command::Check {
             path,
             rollback,
+            unlock,
             supervised_child: true,
-        } => check::run(&path, rollback).map(|ok| u8::from(!ok)),
+        } => {
+            let way = unlock::from_stdin(&unlock)?;
+            check::run(&path, rollback, way.as_ref()).map(|ok| u8::from(!ok))
+        }
         Command::Check {
             path,
             rollback,
+            unlock,
             supervised_child: false,
-        } => check::supervise(&path, rollback),
+        } => {
+            let way = unlock::require(&unlock, &path)?;
+            check::supervise(&path, rollback, way.as_ref())
+        }
         Command::Scrub {
             path,
             dry_run,
+            unlock,
             supervised_child: true,
-        } => scrub::run(&path, dry_run),
+        } => {
+            let way = unlock::from_stdin(&unlock)?;
+            scrub::run(&path, dry_run, way.as_ref())
+        }
         Command::Scrub {
             path,
             dry_run,
+            unlock,
             supervised_child: false,
-        } => scrub::supervise(&path, dry_run),
-        Command::Rollback { image, n, dry_run } => rollback::run(&image, n, dry_run),
-        Command::Upgrade { path, dry_run } => upgrade::run(&path, dry_run),
+        } => {
+            let way = unlock::require(&unlock, &path)?;
+            scrub::supervise(&path, dry_run, way.as_ref())
+        }
+        Command::Rollback {
+            image,
+            n,
+            dry_run,
+            unlock,
+        } => {
+            let way = unlock::require(&unlock, &image)?;
+            rollback::run(&image, n, dry_run, way.as_ref())
+        }
+        Command::Upgrade {
+            path,
+            dry_run,
+            unlock,
+        } => {
+            let way = unlock::require(&unlock, &path)?;
+            upgrade::run(&path, dry_run, way.as_ref())
+        }
         Command::Import {
             image,
             source,
             dest,
-        } => import::run(&image, &source, &dest),
+            unlock,
+        } => {
+            let way = unlock::require(&unlock, &image)?;
+            import::run(&image, &source, &dest, way.as_ref())
+        }
         Command::Squeeze {
             path,
             threads,
             compact,
-        } => squeeze::run(&path, threads.map(usize::from), compact),
+            unlock,
+        } => {
+            let way = unlock::require(&unlock, &path)?;
+            squeeze::run(&path, threads.map(usize::from), compact, way.as_ref())
+        }
         Command::Mount {
             image,
             mountpoint,
@@ -416,6 +624,7 @@ fn main() -> ExitCode {
             profile: profile_path,
             backend,
             detached_child,
+            unlock,
         } => mount::run(&mount::Args {
             image,
             mountpoint,
@@ -436,15 +645,45 @@ fn main() -> ExitCode {
             profile,
             detached_child,
             backend,
+            unlock,
         }),
         Command::Info {
             image,
+            unlock,
             supervised_child: true,
-        } => info::run_child(&image),
+        } => {
+            let way = unlock::from_stdin(&unlock)?;
+            info::run_child(&image, way.as_ref())
+        }
         Command::Info {
             image,
+            unlock,
             supervised_child: false,
-        } => info::run(&image),
+        } => info::run(&image, &unlock),
+        Command::Key { action } => match action {
+            KeyAction::List { image, unlock } => key::list(&image, &unlock),
+            KeyAction::Add { image, new, unlock } => key::add(&image, &new, &unlock),
+            KeyAction::Save { image, unlock } => key::save(&image, &unlock),
+            KeyAction::Forget { image, unlock } => key::forget(&image, &unlock),
+            KeyAction::Remove {
+                image,
+                which,
+                unlock,
+            } => key::remove(&image, &which, &unlock),
+        },
+        Command::Encrypt {
+            image,
+            key,
+            no_recovery_code,
+            save_key,
+            machine,
+        } => convert::encrypt(&image, &key, !no_recovery_code, save_key, machine),
+        Command::Decrypt {
+            image,
+            unlock,
+            machine,
+        } => convert::decrypt(&image, &unlock, machine),
+        Command::UnlockInfo { image } => key::unlock_info(&image),
         Command::Status { target } => status::run(target.as_deref()),
         Command::Eject {
             target,
@@ -453,23 +692,37 @@ fn main() -> ExitCode {
         } => eject::run(&target, force, Duration::from_secs(timeout)),
         Command::Preflight {
             image,
+            headers: true,
+            ..
+        } => Ok(preflight::child::headers(&image)),
+        Command::Preflight {
+            image,
             rehearse,
             rollback,
-        } => Ok(preflight::child::run(&image, rehearse, rollback)),
-    };
-    match res {
-        Ok(code) => ExitCode::from(code),
-        Err(e) => {
-            eprintln!("chonkfs: {e:#}");
-            ExitCode::from(failure_code(&e))
+            headers: false,
+            unlock_stdin,
+        } => {
+            let way = unlock::from_stdin(&UnlockArgs {
+                unlock_stdin,
+                ..UnlockArgs::default()
+            })?;
+            Ok(preflight::child::run(
+                &image,
+                rehearse,
+                rollback,
+                way.as_ref(),
+            ))
         }
     }
 }
 
-/// The exit status of a command that failed: 2, or 3 for a background mount
-/// whose outcome couldn't be confirmed ([`mount::Unconfirmed`]).
+/// The exit status of a command that failed: 2, 3 for a background mount
+/// whose outcome couldn't be confirmed ([`mount::Unconfirmed`]), or the code of
+/// what kept it from a key ([`unlock::UnlockError`]).
 fn failure_code(e: &anyhow::Error) -> u8 {
-    if e.downcast_ref::<mount::Unconfirmed>().is_some() {
+    if let Some(unlock) = e.downcast_ref::<unlock::UnlockError>() {
+        unlock.code
+    } else if e.downcast_ref::<mount::Unconfirmed>().is_some() {
         chonkfs_registry::MOUNT_EXIT_UNCONFIRMED
     } else {
         2

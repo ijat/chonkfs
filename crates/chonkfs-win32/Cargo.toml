@@ -9,10 +9,15 @@ repository.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
@@ -20,6 +25,19 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# Windows Hello (`consent`): a WinRT class and its desktop interface, which
+# `windows-sys` does not have. `windows-future` names the operation it returns.
+# The folder dialog (`folder_dialog`): a COM interface, which `windows-sys` does
+# not have either.
+windows = { version = "0.62.2", default-features = false, features = [
+    "std",
+    "Security_Credentials_UI",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_WinRT",
+    "Win32_UI_Shell",
+] }
+windows-future = { version = "0.3.2", default-features = false, features = ["std"] }
 
 [lints.rust]
 missing_docs = "warn"

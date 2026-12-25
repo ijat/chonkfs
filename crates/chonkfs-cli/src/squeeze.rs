@@ -8,23 +8,29 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use chonkfs_core::{CompactReport, Progress, SqueezeOptions, SqueezeReport, VolumeOptions};
+use chonkfs_crypt::Unlock;
 use chonkfs_format::ROOT_RING_LEN;
 
 use crate::{preflight, ui};
 
-pub(crate) fn run(path: &Path, threads: Option<usize>, compact: bool) -> Result<u8> {
-    preflight::screen(path, true)?;
+pub(crate) fn run(
+    path: &Path,
+    threads: Option<usize>,
+    compact: bool,
+    way: Option<&Unlock>,
+) -> Result<u8> {
+    preflight::screen(path, true, way)?;
     // Refuse before any writable open: a writable store marks the image open,
     // and closing it again marks it clean, so even a refusal would rewrite the
     // header of an image it then leaves changed.
-    if !preflight::probe(path)?.is_packed() {
+    if !preflight::probe(path, way)?.is_packed() {
         bail!(
             "{} was made by chonkfs older than 0.2.0 and can't hold squeezed data; \
              run `chonkfs upgrade` on it first",
             path.display()
         );
     }
-    let volume = preflight::open_writable(path, VolumeOptions::default())?;
+    let volume = preflight::open_writable(path, VolumeOptions::default(), way)?;
 
     let mut opts = SqueezeOptions::default();
     if let Some(n) = threads {

@@ -13,7 +13,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -86,8 +86,10 @@ impl DetachedChild {
 
 /// Starts `program args…` with `creation_flags` (on top of the extended
 /// startup info this needs) and gives it three handles and no others: standard
-/// input from `NUL`, standard output into a new pipe whose read end is
-/// [`DetachedChild::stdout`], and standard error into (a duplicate of) `log`.
+/// input from `NUL`, or with `input` from a pipe that holds those bytes and is
+/// then closed (our end of it is never inherited), standard output into a new
+/// pipe whose read end is [`DetachedChild::stdout`], and standard error into (a
+/// duplicate of) `log`.
 /// The environment and working directory are the caller's. Every handle the
 /// caller holds, inheritable or not, stays with the caller.
 ///
@@ -101,11 +103,19 @@ pub fn spawn_with_own_handles(
     args: &[OsString],
     log: &File,
     creation_flags: u32,
+    input: Option<&[u8]>,
 ) -> io::Result<DetachedChild> {
     let mut command_line = command_line(program.as_os_str(), args)?;
     let application = wide_nul(program.as_os_str())?;
 
-    let stdin = open_nul()?;
+    // Our write end of the input pipe stays non-inheritable.
+    let (stdin, feed) = match input {
+        None => (open_nul()?, None),
+        Some(bytes) => {
+            let (read, write) = pipe()?;
+            (duplicate_inheritable(&read)?, Some((write, bytes)))
+        }
+    };
     let (stdout_read, stdout_write) = pipe()?;
     let stdout_write = duplicate_inheritable(&stdout_write)?;
     let stderr = duplicate_inheritable(log)?;
@@ -156,6 +166,12 @@ pub fn spawn_with_own_handles(
             OwnedHandle::from_raw_handle(info.hThread),
         )
     };
+    if let Some((write, bytes)) = feed {
+        // Far smaller than the pipe's buffer, so this never waits for the
+        // child. A child that is gone already leaves nothing to do: it
+        // reports for itself.
+        let _ = File::from(write).write_all(bytes);
+    }
     // The child's copies of stdin, stdout and stderr are closed here as
     // `stdin`, `stdout_write` and `stderr` drop; the child keeps its own.
     Ok(DetachedChild {

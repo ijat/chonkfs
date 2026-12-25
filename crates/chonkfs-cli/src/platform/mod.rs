@@ -34,6 +34,10 @@ pub(crate) struct Identity {
     pub(crate) links: u64,
 }
 
+/// Why a file of another user isn't replaced; follows its name in a message.
+const ANOTHER_USERS: &str =
+    "belongs to another user, who would lose it to you: run this as its owner";
+
 /// A system time as a volume timestamp, nanoseconds always in `0..1e9`
 /// (before the epoch, seconds round down).
 pub(crate) fn system_ts(t: SystemTime) -> Option<Timestamp> {

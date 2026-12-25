@@ -2,8 +2,11 @@
 //!
 //! One record per image in the `images` file, in the registry's `key=value`
 //! format. What the App stores is only what the user decided (a location,
-//! Mount at start) plus bookkeeping (`last_used`, the last-known figures); what
-//! is mounted right now always comes from the registry, never from here.
+//! Mount at start, where the key file is, whether to use the saved key) plus
+//! bookkeeping (`last_used`, the last-known figures, that the volume was
+//! encrypted); what is mounted right now always comes from the registry, never
+//! from here. A recovery code or key bytes are never stored: there is no field
+//! for them (D16, D17).
 
 use std::path::{Path, PathBuf};
 
@@ -23,6 +26,9 @@ const IMAGE: &str = "image";
 const LOCATION: &str = "location";
 const MOUNT_AT_START: &str = "mount_at_start";
 const LAST_USED: &str = "last_used";
+const ENCRYPTED: &str = "encrypted";
+const KEY_FILE: &str = "key_file";
+const USE_SAVED_KEY: &str = "use_saved_key";
 
 /// The whole-volume figures of an image: bytes of regular files, bytes of the
 /// image file, and when they were counted.
@@ -65,6 +71,14 @@ pub struct ImageRecord {
     pub last_used: u64,
     /// The figures from the last time it was seen mounted (D30).
     pub totals: Option<Totals>,
+    /// The volume was encrypted when the App last looked: one that turns up
+    /// plain isn't mounted until the user confirms (D4).
+    pub encrypted: bool,
+    /// Where its key file is, only when the user asked the App to remember it
+    /// (D17): the path, never the key.
+    pub key_file: Option<PathBuf>,
+    /// Mount it with the key saved on this computer, which asks first.
+    pub use_saved_key: bool,
 }
 
 impl ImageRecord {
@@ -77,19 +91,24 @@ impl ImageRecord {
             mount_at_start: false,
             last_used,
             totals: None,
+            encrypted: false,
+            key_file: None,
+            use_saved_key: false,
         }
     }
 
     /// Whether the list rule keeps this record whatever its age: the user made
-    /// a choice for it (D22).
+    /// a choice for it (D22), or the App must go on knowing it was encrypted
+    /// (D4).
     #[must_use]
     pub fn is_pinned(&self) -> bool {
-        self.mount_at_start || self.location.is_some()
+        self.mount_at_start || self.location.is_some() || self.encrypted
     }
 
     fn from_fields(fields: &Fields) -> Result<Self, String> {
         let image = absolute_path(fields, IMAGE)?.ok_or("it has no image")?;
         let location = absolute_path(fields, LOCATION)?;
+        let key_file = absolute_path(fields, KEY_FILE)?;
         let totals = match (fields.u64(LOGICAL_BYTES), fields.u64(IMAGE_BYTES)) {
             (Some(logical_bytes), Some(image_bytes)) => Some(Totals {
                 logical_bytes,
@@ -104,6 +123,9 @@ impl ImageRecord {
             mount_at_start: fields.get(MOUNT_AT_START) == Some("1"),
             last_used: fields.u64(LAST_USED).unwrap_or(0),
             totals,
+            encrypted: fields.get(ENCRYPTED) == Some("1"),
+            key_file,
+            use_saved_key: fields.get(USE_SAVED_KEY) == Some("1"),
         })
     }
 
@@ -126,6 +148,16 @@ impl ImageRecord {
             if self.mount_at_start { "1" } else { "0" }.to_owned(),
         ));
         pairs.push((LAST_USED, self.last_used.to_string()));
+        // Written only when set, so a plain volume's record reads as before.
+        if self.encrypted {
+            pairs.push((ENCRYPTED, "1".to_owned()));
+        }
+        if let Some(key_file) = &self.key_file {
+            pairs.push((KEY_FILE, path_text(key_file)?.to_owned()));
+        }
+        if self.use_saved_key {
+            pairs.push((USE_SAVED_KEY, "1".to_owned()));
+        }
         if let Some(totals) = &self.totals {
             pairs.push((LOGICAL_BYTES, totals.logical_bytes.to_string()));
             pairs.push((IMAGE_BYTES, totals.image_bytes.to_string()));
@@ -384,9 +416,14 @@ mod tests {
                 any::<u64>(),
                 proptest::option::of(any::<u64>()),
             )),
+            (
+                any::<bool>(),
+                proptest::option::of(path_strategy()),
+                any::<bool>(),
+            ),
         )
             .prop_map(
-                |(image, location, mount_at_start, last_used, totals)| ImageRecord {
+                |(image, location, mount_at_start, last_used, totals, unlock)| ImageRecord {
                     image,
                     location,
                     mount_at_start,
@@ -396,6 +433,9 @@ mod tests {
                         image_bytes,
                         at,
                     }),
+                    encrypted: unlock.0,
+                    key_file: unlock.1,
+                    use_saved_key: unlock.2,
                 },
             )
     }
@@ -486,6 +526,28 @@ mod tests {
         let kept: Vec<_> = decoded.images.iter().map(|r| r.image.clone()).collect();
         assert_eq!(kept, [PathBuf::from("/fine.chonk")]);
         assert_eq!(decoded.skipped.len(), 2);
+    }
+
+    #[test]
+    fn a_record_from_before_encryption_loads_and_saves_unchanged() {
+        let text = "image=/a.chonk\nmount_at_start=0\nlast_used=5\n";
+        let decoded = Images::decode(text);
+        let r = decoded.images.get(Path::new("/a.chonk")).expect("record");
+        assert!(!r.encrypted && r.key_file.is_none() && !r.use_saved_key);
+        assert_eq!(decoded.images.encode().expect("encode"), text);
+    }
+
+    #[test]
+    fn what_is_stored_about_keys_is_two_flags_and_a_path() {
+        let mut r = rec("/a.chonk", 5);
+        r.encrypted = true;
+        r.key_file = Some(PathBuf::from("/keys/a.key"));
+        r.use_saved_key = true;
+        let text = images_of(vec![r]).encode().expect("encode");
+        assert_eq!(
+            text,
+            "image=/a.chonk\nmount_at_start=0\nlast_used=5\nencrypted=1\nkey_file=/keys/a.key\nuse_saved_key=1\n"
+        );
     }
 
     #[test]

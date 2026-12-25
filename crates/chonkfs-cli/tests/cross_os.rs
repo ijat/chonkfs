@@ -3,12 +3,16 @@
 //!
 //! Gated: `#[ignore]`, `CHONKFS_MOUNT_TESTS=1` and `CHONKFS_CROSS_DIR=<dir>`.
 //! On each OS run `cross_os_write`, which leaves `cross-<os>-import.chonk`
-//! (made by `chonkfs import`) and `cross-<os>-mount.chonk` (the same tree
-//! written through a mount) in the directory; copy the images across, then
-//! run `cross_os_verify` on the other OS, which checks every
+//! (made by `chonkfs import`), `cross-<os>-mount.chonk` (the same tree
+//! written through a mount) and `cross-<os>-encrypted.chonk` (the same, on an
+//! encrypted volume, with its `.key` file and its recovery code in `.code`;
+//! both are for this test only) in the directory; copy those files across,
+//! then run `cross_os_verify` on the other OS, which checks every
 //! `cross-<other os>-*.chonk` in its directory against the tree this file
-//! generates. It fails if it finds no image from the other OS (a verifier
-//! that checks nothing would pass). Safety rules are in `common/mod.rs`.
+//! generates, an encrypted one once with its key file and once with its
+//! code. It fails if it finds no image of each kind from the other OS (a
+//! verifier that checks nothing would pass). Safety rules are in
+//! `common/mod.rs`.
 //!
 //! ```text
 //! CHONKFS_MOUNT_TESTS=1 CHONKFS_CROSS_DIR=<dir> cargo test -p chonkfs-cli \
@@ -34,7 +38,7 @@ use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{Env, enabled, guarded};
+use common::{Env, enabled, guarded, run_input, text};
 #[cfg(unix)]
 use rustix::fs::XattrFlags;
 
@@ -351,6 +355,106 @@ fn cross_os_write() {
         target.display(),
         fs::metadata(&target).unwrap().len()
     );
+
+    write_encrypted(&env, &out);
+}
+
+/// The tree through a mount of a new encrypted volume, left in `out` with the
+/// key file and the recovery code that open it.
+fn write_encrypted(env: &Env, out: &Path) {
+    let target = out.join(format!("cross-{THIS_OS}-encrypted.chonk"));
+    let key = target.with_extension("key");
+    // Its own file from an earlier run: a new key file replaces nothing.
+    if let Err(e) = fs::remove_file(&key) {
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
+    }
+    let img = env.dir().join("encrypted.chonk");
+    let o = env.chonkfs(&[
+        "create".as_ref(),
+        "--encrypt".as_ref(),
+        "--new-key-file".as_ref(),
+        key.as_os_str(),
+        img.as_os_str(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "create: {o:?}");
+    let code = text(&o.stdout)
+        .lines()
+        .skip_while(|l| !l.starts_with("recovery code, shown only now"))
+        .nth(1)
+        .expect("create prints the recovery code")
+        .trim()
+        .to_owned();
+    fs::write(target.with_extension("code"), &code).unwrap();
+
+    let mp = env.mountpoint();
+    env.mount_bg(&img, &mp, &["--key-file", key.to_str().unwrap()]);
+    let root = mp.join(TREE);
+    guarded("write the tree through the mount", TREE_BOUND, move || {
+        build_tree(&root)
+    });
+    let o = env.eject(&mp);
+    assert_eq!(o.status.code(), Some(0), "eject: {o:?}");
+    assert_check_clean_with_key(env, &img, &key);
+    fs::copy(&img, &target).unwrap();
+    eprintln!(
+        "wrote {} ({} bytes)",
+        target.display(),
+        fs::metadata(&target).unwrap().len()
+    );
+}
+
+/// [`Env::assert_check_clean`] for an encrypted volume and its key file.
+fn assert_check_clean_with_key(env: &Env, image: &Path, key: &Path) {
+    let o = env.chonkfs(&[
+        "check".as_ref(),
+        "--key-file".as_ref(),
+        key.as_os_str(),
+        image.as_os_str(),
+    ]);
+    let out = text(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "check: {out}{}", text(&o.stderr));
+    assert!(out.contains("state     closed cleanly"), "{out}");
+    assert!(out.ends_with("OK\n"), "{out}");
+}
+
+/// One way in to an encrypted volume.
+enum Way<'a> {
+    KeyFile(&'a Path),
+    Code(&'a str),
+}
+
+/// Checks and reads the encrypted `image` another OS wrote, by one way in.
+fn verify_encrypted(env: &Env, image: &Path, way: &Way, writer: &str) {
+    let mount_point = env.mountpoint();
+    let with_way = |args: &[&str], after: &[&Path]| {
+        let mut cmd = env.command();
+        cmd.args(args);
+        match way {
+            Way::KeyFile(key) => cmd.arg("--key-file").arg(key),
+            Way::Code(_) => cmd.arg("--recovery-code"),
+        };
+        cmd.arg(image).args(after);
+        let typed = match way {
+            Way::KeyFile(_) => "",
+            Way::Code(code) => code,
+        };
+        run_input(&mut cmd, typed.as_bytes())
+    };
+
+    let o = with_way(&["check"], &[]);
+    let out = text(&o.stdout);
+    assert_eq!(o.status.code(), Some(0), "check: {out}{}", text(&o.stderr));
+    assert!(out.ends_with("OK\n"), "{out}");
+
+    let o = with_way(&["mount", "--readonly"], &[&mount_point]);
+    assert_eq!(o.status.code(), Some(0), "mount: {o:?}");
+    let root = mount_point.join(TREE);
+    let writer = writer.to_owned();
+    guarded("read the tree through the mount", TREE_BOUND, move || {
+        assert_tree(root, &writer)
+    });
+    let o = env.eject(&mount_point);
+    assert_eq!(o.status.code(), Some(0), "eject: {o:?}");
 }
 
 /// The OS that wrote `image` (`cross-<os>-<kind>.chonk`).
@@ -388,7 +492,7 @@ fn cross_os_verify() {
     }
     let dir = cross_dir();
     let images = other_os_images(&dir);
-    for kind in ["import", "mount"] {
+    for kind in ["import", "mount", "encrypted"] {
         assert!(
             images
                 .iter()
@@ -403,11 +507,25 @@ fn cross_os_verify() {
         // Work on a copy: the transported file stays as it came.
         let copy = env.dir().join(image.file_name().unwrap());
         fs::copy(&image, &copy).unwrap();
+        let writer = writer_of(&image);
+        if image.to_string_lossy().ends_with("-encrypted.chonk") {
+            // Without a way in it stays closed: exit 20, "a key is needed".
+            assert_eq!(env.check(&copy).status.code(), Some(20));
+            let key = image.with_extension("key");
+            let code = fs::read_to_string(image.with_extension("code")).unwrap();
+            for way in [Way::KeyFile(&key), Way::Code(&code)] {
+                verify_encrypted(&env, &copy, &way, &writer);
+            }
+            eprintln!(
+                "verified {} with its key file and its code",
+                image.display()
+            );
+            continue;
+        }
         env.assert_check_clean(&copy);
         let mp = env.mountpoint();
         env.mount_bg(&copy, &mp, &["--readonly"]);
         let root = mp.join(TREE);
-        let writer = writer_of(&image);
         guarded("read the tree through the mount", TREE_BOUND, move || {
             assert_tree(root, &writer)
         });

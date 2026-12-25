@@ -7,7 +7,7 @@
 //! read, a copy is at most [`MAX_META_STORED_LEN`] bytes, and decoding
 //! produces exactly one page or an error, never more.
 
-use chonkfs_codec::{Codec, CodecRegistry, TransformRegistry, Zstd};
+use chonkfs_codec::{Codec, CodecError, CodecRegistry, TransformRegistry, Zstd};
 use chonkfs_format::{
     BLOCK_SIZE as EXTENT_BLOCK, CodecId, MAX_META_STORED_LEN, MetaBlock, TransformId,
 };
@@ -27,11 +27,22 @@ pub(crate) struct Coding {
 }
 
 impl Coding {
-    /// What this build ships: codecs raw, zstd, xz; the identity transform.
+    /// The codings of `store`'s image: codecs raw, zstd and xz, and the one
+    /// transform it may use (sealing if it is encrypted, else none).
+    pub(crate) fn for_store(store: &Store) -> Self {
+        Self::new(TransformRegistry::for_meta_blocks(store.keys()))
+    }
+
+    /// The codings of an image that isn't encrypted.
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn builtin() -> Self {
+        Self::new(TransformRegistry::builtin())
+    }
+
+    fn new(transforms: TransformRegistry) -> Self {
         Self {
             codecs: CodecRegistry::builtin(),
-            transforms: TransformRegistry::builtin(),
+            transforms,
         }
     }
 
@@ -44,7 +55,8 @@ impl Coding {
     ///   at most [`MAX_META_STORED_LEN`] if transformed;
     /// - both copies have the same length;
     /// - the codec and transform are ones this build has ("needs a newer
-    ///   chonkfs" otherwise).
+    ///   chonkfs" otherwise), the transform is the one this image may use and
+    ///   the length is one it can produce (whole 4 KiB blocks when sealed).
     pub(crate) fn check(&self, b: &MetaBlock) -> std::result::Result<(), String> {
         let max = if b.transform != TransformId::NONE {
             MAX_META_STORED_LEN
@@ -69,9 +81,16 @@ impl Coding {
         self.codecs
             .get(b.codec)
             .map_err(|e| format!("{e}; needs a newer chonkfs"))?;
-        self.transforms
-            .get(b.transform)
-            .map_err(|e| format!("{e}; needs a newer chonkfs"))?;
+        let transform = self.transforms.get(b.transform).map_err(|e| match e {
+            CodecError::UnknownTransform(_) => format!("{e}; needs a newer chonkfs"),
+            e => e.to_string(),
+        })?;
+        if !transform.accepts_len(a.len as usize) {
+            return Err(format!(
+                "a page extent of {} bytes (transform {} stores whole 4 KiB blocks)",
+                a.len, b.transform.0
+            ));
+        }
         Ok(())
     }
 
@@ -126,9 +145,10 @@ impl Coding {
     }
 
     /// Encodes a page for storing: zstd at the fast level if `compress` and
-    /// that saves at least one extent block (4 KiB), else raw; then the
-    /// identity transform. Deterministic, so image bytes depend only on the
-    /// operations (I-DET).
+    /// that saves at least one extent block (4 KiB) after the transform, else
+    /// raw; then the image's transform. The codec choice is deterministic.
+    /// The bytes are too, so an image's depend only on the operations (I-DET),
+    /// unless it is encrypted: sealing draws a random nonce (tests seed it).
     ///
     /// The compressed bytes are decoded and compared before use; if they
     /// don't round-trip (a codec bug) the page is stored raw, so it can only
@@ -138,10 +158,15 @@ impl Coding {
         page: &[u8],
         compress: bool,
     ) -> Result<(CodecId, TransformId, Vec<u8>)> {
+        let transform = self
+            .transforms
+            .writer()
+            .map_err(|e| MetaError::PageTable(e.to_string()))?;
         let mut out = (CodecId::RAW, page.to_vec());
         if compress {
+            let raw_blocks = round_up(transform.stored_len(PAGE));
             match Zstd.compress_fast(page) {
-                Ok(z) if round_up(z.len()) < PAGE as u64 => {
+                Ok(z) if round_up(transform.stored_len(z.len())) < raw_blocks => {
                     if Zstd
                         .decompress(&z, page.len())
                         .is_ok_and(|back| back == page)
@@ -158,14 +183,10 @@ impl Coding {
             }
         }
         let (codec, bytes) = out;
-        let transform = self
-            .transforms
-            .get(TransformId::NONE)
-            .map_err(|e| MetaError::PageTable(e.to_string()))?;
         let stored = transform
             .apply(bytes)
             .map_err(|e| MetaError::PageTable(e.to_string()))?;
-        Ok((codec, TransformId::NONE, stored))
+        Ok((codec, transform.id(), stored))
     }
 }
 
@@ -291,5 +312,49 @@ mod tests {
             ),
             Err(MetaError::BadBlock { index: 3, .. })
         ));
+    }
+
+    #[test]
+    fn a_sealed_image_seals_every_block_and_keeps_compression_only_if_it_saves_one() {
+        let new = chonkfs_crypt::NewKeys::generate().unwrap();
+        let c = Coding::new(TransformRegistry::for_meta_blocks(Some(new.keys())));
+        let noise: Vec<u8> = (0..PAGE as u64 / 32)
+            .flat_map(|i| Checksum::of(&i.to_le_bytes()).0)
+            .collect();
+        // Compresses to about 14,000 bytes: no block saved in the clear (raw
+        // is 4 blocks), one saved once sealed (raw is 5).
+        let mut tight = noise[..14_000].to_vec();
+        tight.resize(PAGE, 0);
+        let text: Vec<u8> = (0..PAGE).map(|i| (i % 7) as u8).collect();
+        for (page, codec, len) in [
+            (&noise, CodecId::RAW, 20_480),
+            (&text, CodecId::ZSTD, 4096),
+            (&tight, CodecId::ZSTD, 16_384),
+        ] {
+            let (got, transform, stored) = c.encode(page, true).unwrap();
+            assert_eq!((got, transform), (codec, TransformId::SEALED));
+            assert_eq!(stored.len(), len);
+            let entry = block(codec.0, 1, len as u32);
+            assert_eq!(c.check(&entry), Ok(()));
+            assert_eq!(&c.decode(0, &entry, &stored).unwrap(), page);
+        }
+        assert_eq!(
+            Coding::builtin().encode(&tight, true).unwrap().0,
+            CodecId::RAW
+        );
+        assert_eq!(
+            c.encode(&noise, false).unwrap().2.len(),
+            MAX_META_STORED_LEN as usize
+        );
+        // Not whole blocks, over the limit, or in the clear.
+        for bad in [
+            block(0, 1, 4095),
+            block(0, 1, MAX_META_STORED_LEN + 4096),
+            block(0, 0, BLOCK_SIZE),
+        ] {
+            assert!(c.check(&bad).is_err(), "{bad:?}");
+        }
+        let plain = Coding::builtin();
+        assert!(plain.check(&block(0, 1, 4096)).is_err());
     }
 }

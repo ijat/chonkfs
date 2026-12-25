@@ -42,7 +42,11 @@ input, put it in a directory and run the driver binary on the directory.
 
 ## Targets
 
-`header` (the A/B headers), `records` (allocator state and metadata page
+`header` (the A/B headers), `key_file` (the content of a key file and a typed
+recovery code; it aborts if an accepted code doesn't read back as shown),
+`sealed` (key slot records, sealed structural records and sealed pieces, under
+the fixed keys of the encrypted golden image; it aborts if a slot isn't kept as
+read or sealed data doesn't open to itself), `records` (allocator state and metadata page
 table), `rows` (every row decoder of the file system tables, the recovery
 row included), `pack` (the decoded bytes of a pack), `recovery` (Reed-Solomon
 reconstruction: a round trip with seeded damage, and crafted blocks, parity

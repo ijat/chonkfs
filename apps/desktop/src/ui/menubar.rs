@@ -13,6 +13,7 @@
 use std::path::PathBuf;
 
 use lune_ui::access::{Node, Role};
+use lune_ui::icon;
 use lune_ui::input::NamedKey;
 use lune_ui::paint::{Painter, Rect};
 use lune_ui::text::{Spec, Style};
@@ -70,6 +71,8 @@ pub struct ImageRow {
     pub line: Line,
     /// Mounting or ejecting: the buttons are drawn disabled.
     pub busy: bool,
+    /// The volume is encrypted: the lock mark.
+    pub encrypted: bool,
 }
 
 /// Everything the surface says for one snapshot.
@@ -81,6 +84,9 @@ pub struct View {
     pub rows: Vec<ImageRow>,
     /// The attention line, when something needs a look.
     pub attention: Option<String>,
+    /// The line for the volumes a Mount at start left locked, and which they
+    /// are.
+    pub locked: Option<(String, Vec<PathBuf>)>,
     /// Something is mounted, so Quit says the mounts stay.
     pub quit_note: bool,
     /// The line that stands where the image rows would be when there are none.
@@ -96,6 +102,9 @@ pub enum Action {
     Eject(PathBuf),
     /// Show the main window (the attention line and "Open chonkfs…").
     OpenWindow,
+    /// Show the main window, with the unlock sheet of this volume (the line
+    /// of the one locked volume).
+    Unlock(PathBuf),
     /// Quit the App; mounted images stay mounted (C5).
     Quit,
 }
@@ -111,7 +120,7 @@ impl Action {
             Action::Eject(mountpoint) => Some(Command::Eject {
                 mountpoint: mountpoint.clone(),
             }),
-            Action::OpenWindow | Action::Quit => None,
+            Action::OpenWindow | Action::Unlock(_) | Action::Quit => None,
         }
     }
 }
@@ -140,6 +149,7 @@ pub fn view(snapshot: &Snapshot, profile: &OsProfile) -> View {
                 at,
                 line,
                 busy,
+                encrypted: row.encrypted,
             })
         })
         .collect();
@@ -147,6 +157,7 @@ pub fn view(snapshot: &Snapshot, profile: &OsProfile) -> View {
         status: words::header_status(&snapshot.menu),
         rows,
         attention: words::attention_line(snapshot),
+        locked: words::locked_at_start(snapshot),
         quit_note: snapshot.menu.mounted > 0,
         hint: format!(
             "Double-click a .chonk file in {} to mount it.",
@@ -191,17 +202,23 @@ fn region(rows: usize) -> f32 {
     }
 }
 
-/// The window's height for `rows` image rows, with or without the attention line.
+/// The window's height for `rows` image rows and `notes` of the lines above
+/// "Open chonkfs…" (the attention line, the locked line).
 #[must_use]
-pub fn height(rows: usize, attention: bool) -> f32 {
-    let attention = if attention { LINE + SEPARATOR } else { 0.0 };
-    INSET + HEADER + SEPARATOR + region(rows) + SEPARATOR + attention + 2.0 * LINE + INSET
+pub fn height(rows: usize, notes: usize) -> f32 {
+    let notes = if notes > 0 {
+        notes as f32 * LINE + SEPARATOR
+    } else {
+        0.0
+    };
+    INSET + HEADER + SEPARATOR + region(rows) + SEPARATOR + notes + 2.0 * LINE + INSET
 }
 
 /// The window's size for a view.
 #[must_use]
 pub fn size(view: &View) -> (f32, f32) {
-    (WIDTH, height(view.rows.len(), view.attention.is_some()))
+    let notes = usize::from(view.attention.is_some()) + usize::from(view.locked.is_some());
+    (WIDTH, height(view.rows.len(), notes))
 }
 
 /// What one frame of the surface reports.
@@ -254,6 +271,37 @@ pub(super) fn text(
         Rect::new(at.0, at.1, w, h),
     ));
     w
+}
+
+/// The lock mark's glyph (Codicons `lock`), size and distance from the name.
+const LOCK: &str = "\u{ea75}";
+const LOCK_SIZE: f32 = 14.0;
+const LOCK_GAP: f32 = 6.0;
+
+/// A volume's name, followed by the lock mark when it is `encrypted`: the name
+/// is cut before the mark, the mark never.
+pub(super) fn name_with_mark(
+    ui: &mut Ui<'_>,
+    at: (f32, f32),
+    max_w: f32,
+    name: &str,
+    st: Style,
+    encrypted: bool,
+) {
+    if !encrypted {
+        text(ui, "name", at, max_w, name, st);
+        return;
+    }
+    let t = *ui.theme();
+    let glyph = icon::glyph(LOCK, LOCK_SIZE, t.fg_tertiary);
+    let mark_w = ui.painter().measure(&glyph).0;
+    let name_w = text(ui, "name", at, max_w - LOCK_GAP - mark_w, name, st);
+    let r = Rect::new(at.0 + name_w + LOCK_GAP, at.1, mark_w, st.line);
+    ui.painter().text_centered(&glyph, r);
+    let id = ui.id("lock");
+    ui.node(Node::new(id, Role::Image, "Encrypted", r));
+    let resp = ui.interact(id, r, Sense::HOVER);
+    ui.tooltip(&resp, "Encrypted");
 }
 
 /// The style of a line of text: `size` on a `line` px line.
@@ -354,6 +402,26 @@ fn content(ui: &mut Ui<'_>, rect: Rect, view: &View) -> Option<Action> {
             action = action.or(Some(Action::OpenWindow));
         }
         y += LINE;
+    }
+    // Nothing is wrong with a locked volume: the plain text colour.
+    if let Some((line, images)) = &view.locked {
+        if menu_row(
+            ui,
+            "locked",
+            Rect::new(x, y, w, LINE),
+            line,
+            t.fg_primary,
+            None,
+        ) {
+            let one = match images.as_slice() {
+                [one] => Action::Unlock(one.clone()),
+                _ => Action::OpenWindow,
+            };
+            action = action.or(Some(one));
+        }
+        y += LINE;
+    }
+    if view.attention.is_some() || view.locked.is_some() {
         separator(ui, x, y, w);
         y += SEPARATOR;
     }
@@ -439,7 +507,7 @@ fn image_row(ui: &mut Ui<'_>, at: Rect, r: &ImageRow) -> Option<Action> {
     let ty = at.y + (IMAGE_ROW - (NAME_LINE + LINE_GAP + DETAIL_LINE)) / 2.0;
     let room = text_room(ui.painter(), at.w);
     let name_style = style(t.font_base, NAME_LINE, t.fg_primary);
-    text(ui, "name", (tx, ty), room, &r.name, name_style);
+    name_with_mark(ui, (tx, ty), room, &r.name, name_style, r.encrypted);
     if let Some(path) = &r.at {
         let hit = ui.id("name-hit");
         let resp = ui.interact(
@@ -604,7 +672,7 @@ mod tests {
             v.attention.as_deref(),
             Some("2 images didn't mount at start")
         );
-        assert_eq!(size(&v).1, height(1, true));
+        assert_eq!(size(&v).1, height(1, 1));
         assert_eq!(Action::OpenWindow.command(), None);
     }
 
@@ -634,8 +702,8 @@ mod tests {
     fn eight_mounted_are_all_listed_and_the_window_stops_growing_at_six() {
         let v = view_of(Fixture::Eight);
         assert_eq!(v.rows.len(), 8);
-        assert_eq!(size(&v).1, height(7, false));
-        assert_eq!(height(8, false), 434.0);
+        assert_eq!(size(&v).1, height(7, 0));
+        assert_eq!(height(8, 0), 434.0);
     }
 
     #[test]
@@ -682,15 +750,15 @@ mod tests {
     fn the_height_follows_the_rows_up_to_six() {
         // 6 inset + 32 header + 11 + region + 11 + 2 x 28 lines + 6 inset.
         let fixed = 6.0 + 32.0 + 11.0 + 11.0 + 56.0 + 6.0;
-        assert_eq!(height(0, false), fixed + 28.0);
+        assert_eq!(height(0, 0), fixed + 28.0);
         for rows in 1..=6 {
-            assert_eq!(height(rows, false), fixed + rows as f32 * 48.0, "{rows}");
+            assert_eq!(height(rows, 0), fixed + rows as f32 * 48.0, "{rows}");
         }
         // From seven rows the region holds six and a half.
         for rows in 7..=8 {
-            assert_eq!(height(rows, false), fixed + 312.0, "{rows}");
+            assert_eq!(height(rows, 0), fixed + 312.0, "{rows}");
         }
-        assert_eq!(height(2, true), height(2, false) + 28.0 + 11.0);
+        assert_eq!(height(2, 1), height(2, 0) + 28.0 + 11.0);
     }
 
     #[test]
@@ -908,6 +976,29 @@ mod tests {
         let mut frame = Frame::default();
         h.frame(|ui| frame = draw(ui, area, view));
         frame
+    }
+
+    #[test]
+    fn a_volume_left_locked_has_its_own_line_that_opens_its_sheet() {
+        let v = view_of(Fixture::OneLocked);
+        let (line, images) = v.locked.clone().expect("a locked line");
+        assert_eq!(line, "\u{201c}Work files\u{201d} is locked");
+        assert_eq!(v.attention, None, "nothing is wrong");
+        assert_eq!(
+            click(&v, Role::Button, &line, 0).action,
+            Some(Action::Unlock(images[0].clone()))
+        );
+        assert!(v.rows[0].encrypted);
+
+        let v = view_of(Fixture::TwoLocked);
+        let (line, _) = v.locked.clone().expect("a locked line");
+        assert_eq!(line, "2 volumes are locked");
+        assert!(v.attention.is_some(), "both lines show");
+        assert_eq!(
+            click(&v, Role::Button, &line, 0).action,
+            Some(Action::OpenWindow)
+        );
+        assert_eq!(size(&v).1, height(v.rows.len(), 2));
     }
 
     #[test]

@@ -190,11 +190,18 @@ pub fn event_loop<T: 'static>() -> Result<EventLoop<T>, EventLoopError> {
 /// brings it to the front itself.
 pub fn set_regular(_on: bool) {}
 
-/// There is no folder to choose on Windows (plan M3 D2): every mount target is a
-/// drive letter. `done` gets `None` at once, and the call is logged.
-pub fn choose_folder(done: impl FnOnce(Option<PathBuf>) + 'static) {
-    tracing::warn!("a folder panel was asked for; Windows mounts at drive letters only");
-    done(None);
+/// Shows the folder dialog owned by the window `owner` and returns at once;
+/// `done` gets the folder, or `None` when the dialog was cancelled or couldn't
+/// be shown. Mount targets are drive letters; the one folder asked for is the
+/// new key file's. The host lets one panel be open at a time (its
+/// `panel_open`), across this and the file panels.
+pub fn choose_folder(owner: Option<u64>, done: impl FnOnce(Option<PathBuf>) + Send + 'static) {
+    chonkfs_win32::folder_dialog::choose_folder(owner, |picked| {
+        done(picked.unwrap_or_else(|why| {
+            tracing::warn!(%why, "no folder was picked");
+            None
+        }));
+    });
 }
 
 /// The program Start at login registers: the installer's launcher stub at the

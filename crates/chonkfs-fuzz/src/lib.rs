@@ -11,7 +11,9 @@
 //! A deliberate `abort` is a finding too: `rows` aborts when a decoded record
 //! doesn't survive encode and decode again, `recovery` when the erasure
 //! code returns bytes that aren't the pack or loses a pack it should rebuild,
-//! and `repair` when a healed read or a scrub breaks its promise.
+//! `repair` when a healed read or a scrub breaks its promise, `key_file` when
+//! a recovery code doesn't read back as it is shown, and `sealed` when a key
+//! slot isn't kept as read or sealed data doesn't open to itself.
 
 pub mod seeds;
 pub mod targets;
@@ -31,4 +33,6 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("volume", targets::volume),
     ("image", targets::image),
     ("repair", targets::repair),
+    ("key_file", targets::key_file),
+    ("sealed", targets::sealed),
 ];

@@ -57,6 +57,14 @@ impl IconPx {
 /// built around it, so the Mac wording survives with only the nouns swapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Words {
+    /// This machine, as a sentence names it: "this Mac", "this PC".
+    pub computer: &'static str,
+    /// What the check before a saved key is used asks for: "Touch ID or your
+    /// login password", "Windows Hello".
+    pub asks_with: &'static str,
+    /// Why no key can be saved here, in the App's words; `None` where the
+    /// CLI's own reason says what to do.
+    pub cannot_save: Option<&'static str>,
     /// What opens a folder or a drive: "Finder", "File Explorer".
     pub file_manager: &'static str,
     /// Where the status item sits: "the menu bar", "the notification area".
@@ -107,6 +115,11 @@ pub struct OsProfile {
     pub target: TargetKind,
     /// Which program may own the Start at login item (M4 D3).
     pub login_rule: Rule,
+    /// A prompt for a saved key shows only over a window of the App that is in
+    /// front: Windows Hello opens a prompt of a background or hidden parent
+    /// behind everything, with no sign of it. Where false the prompt is the
+    /// system's own and also comes at start.
+    pub prompt_needs_window: bool,
     /// The words.
     pub words: Words,
     /// The pages the App opens.
@@ -126,7 +139,11 @@ pub const MACOS: OsProfile = OsProfile {
     shortcut: ShortcutModifier::Super,
     target: TargetKind::Folders,
     login_rule: Rule::MacBundle,
+    prompt_needs_window: false,
     words: Words {
+        computer: "this Mac",
+        asks_with: "Touch ID or your login password",
+        cannot_save: Some("This Mac can't ask for Touch ID or your login password now."),
         file_manager: "Finder",
         item_place: "the menu bar",
         sign_in: "log in",
@@ -159,7 +176,11 @@ pub const WINDOWS: OsProfile = OsProfile {
     shortcut: ShortcutModifier::Control,
     target: TargetKind::DriveLetters,
     login_rule: Rule::WindowsProgram,
+    prompt_needs_window: true,
     words: Words {
+        computer: "this PC",
+        asks_with: "Windows Hello",
+        cannot_save: None,
         file_manager: "File Explorer",
         item_place: "the notification area",
         sign_in: "sign in",
@@ -185,6 +206,8 @@ mod tests {
 
     fn words(w: &Words) -> Vec<&'static str> {
         let mut all = vec![
+            w.computer,
+            w.asks_with,
             w.file_manager,
             w.item_place,
             w.sign_in,
@@ -197,6 +220,7 @@ mod tests {
             w.open_settings,
         ];
         all.extend(w.login_unavailable);
+        all.extend(w.cannot_save);
         all
     }
 

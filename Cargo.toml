@@ -10,7 +10,9 @@ default-members = [
     "crates/chonkfs-cli",
     "crates/chonkfs-codec",
     "crates/chonkfs-core",
+    "crates/chonkfs-crypt",
     "crates/chonkfs-format",
+    "crates/chonkfs-keystore",
     "crates/chonkfs-meta",
     "crates/chonkfs-mount-dokany",
     "crates/chonkfs-mount-fuse",
@@ -24,7 +26,7 @@ default-members = [
 exclude = ["spikes", "fuzz"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
@@ -33,7 +35,9 @@ repository = "https://github.com/ijat/chonkfs"
 [workspace.dependencies]
 chonkfs-codec = { path = "crates/chonkfs-codec" }
 chonkfs-core = { path = "crates/chonkfs-core" }
+chonkfs-crypt = { path = "crates/chonkfs-crypt" }
 chonkfs-format = { path = "crates/chonkfs-format" }
+chonkfs-keystore = { path = "crates/chonkfs-keystore" }
 chonkfs-store = { path = "crates/chonkfs-store" }
 chonkfs-meta = { path = "crates/chonkfs-meta" }
 chonkfs-mount-dokany = { path = "crates/chonkfs-mount-dokany" }
@@ -46,10 +50,17 @@ chonkfs-win32 = { path = "crates/chonkfs-win32" }
 # `confirm_healthy`) and where its launcher lives. One pinned rev, the one
 # Luneterm and Whipspot build against; M4 calls no network function of it.
 lunepack = { git = "https://github.com/lune-rs/lunepack", rev = "9019a99f4011cf8d5489519b241181648e4e273d" }
+# The only cryptography library, named by chonkfs-crypt alone. Keep the version
+# requirement: the repository also holds an empty fixture crate called
+# lunecrypto 0.0.0, which Cargo picks without it.
+lunecrypto = { version = "=1.0.0", git = "https://github.com/lune-rs/lunecrypto", rev = "3bf654bad76bc2e7996bf38cd908645919f4fb7b" }
 anyhow = "1.0.104"
 blake3 = "1.8.7"
 # Compiles the libfuse C shim in chonkfs-mount-fuse/build.rs.
 cc = "1.8.0"
+# Tests only: an allocator that counts the heap in use, so that a test can hold
+# a conversion to it (chonkfs-core forbids the `unsafe` that writing one takes).
+cap = "0.1.2"
 # Finds libfuse3 on Linux in chonkfs-mount-fuse/build.rs.
 pkg-config = "0.3.34"
 clap = { version = "4.6.7", features = ["derive"] }
@@ -70,6 +81,8 @@ reed-solomon-simd = "=3.1.0"
 # (FORMAT.md → Metadata). Changing it needs a feature bit and a migration.
 redb = "=4.3.0"
 rustix = { version = "1.1.5", features = ["fs", "process"] }
+# Ctrl-C during a conversion: a safe signal handler (chonkfs-cli, Unix).
+signal-hook = { version = "0.3.18", default-features = false, features = ["iterator"] }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 # Win32 calls of chonkfs-win32 (the named stop event). Features are set there.

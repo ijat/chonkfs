@@ -12,6 +12,7 @@ repository.workspace = true
 testing = []
 
 [dependencies]
+chonkfs-crypt.workspace = true
 chonkfs-format.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -24,6 +25,7 @@ rustix.workspace = true
 chonkfs-win32.workspace = true
 
 [dev-dependencies]
+chonkfs-crypt = { workspace = true, features = ["testing"] }
 proptest.workspace = true
 chonkfs-store = { path = ".", features = ["testing"] }
 tempfile.workspace = true

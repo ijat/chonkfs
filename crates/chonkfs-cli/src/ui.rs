@@ -138,6 +138,14 @@ impl Ui {
         self.write_err(&format!("warning: {line}\n"));
     }
 
+    /// Prints `line` to stderr, `-q` or not, and takes the bars away for good:
+    /// for a thread about to end the process while another draws.
+    pub fn last_words(&self, line: std::fmt::Arguments<'_>) {
+        let _ = self.bars.clear();
+        self.bars.set_draw_target(ProgressDrawTarget::hidden());
+        let _ = writeln!(io::stderr().lock(), "{line}");
+    }
+
     fn write_err(&self, text: &str) {
         self.bars.suspend(|| {
             let _ = io::stderr().lock().write_all(text.as_bytes());
@@ -217,6 +225,32 @@ impl Ui {
             std::thread::sleep(REDRAW);
         }
     }
+}
+
+/// Runs `op`, handing `show` the state of `progress` every `every` while it
+/// runs: for output other than a bar or a line for people.
+pub(crate) fn watch<T>(
+    progress: &Progress,
+    every: Duration,
+    show: impl Fn(&ProgressState) + Sync,
+    op: impl FnOnce() -> T,
+) -> T {
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut next = Instant::now();
+            while !done.load(Ordering::Acquire) {
+                if Instant::now() >= next {
+                    show(&progress.snapshot());
+                    next = Instant::now() + every;
+                }
+                // Short, so that a quick `op` isn't kept waiting.
+                std::thread::sleep(every.min(Duration::from_millis(20)));
+            }
+        });
+        let _stop = StopOnDrop(&done);
+        op()
+    })
 }
 
 /// Sets the flag when dropped, so a panic in the tracked operation also

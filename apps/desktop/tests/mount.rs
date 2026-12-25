@@ -32,9 +32,13 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chonkfs_app::controller::{Command, Config, Controller, LettersSource, Limits, Urls};
+use chonkfs_app::controller::{
+    Command, Config, Controller, LettersSource, Limits, PromptWindow, Urls,
+};
 use chonkfs_app::login;
-use chonkfs_app::model::{RowState, Setup, Snapshot};
+use chonkfs_app::model::{
+    ConvertStep, Converting, EncryptKey, Lock, Locked, RowState, Secret, Setup, Snapshot, Way,
+};
 use chonkfs_app::mountpoint::TargetKind;
 use chonkfs_app::platform;
 use chonkfs_app::state::{self, images::ImageRecord, images::Images};
@@ -267,6 +271,8 @@ impl World {
             urls: Urls::default(),
             target,
             letters,
+            prompt_needs_window: platform::PROFILE.prompt_needs_window,
+            prompt_window: PromptWindow::default(),
         };
         self.ctl = Some(Controller::start(
             cfg,
@@ -548,10 +554,10 @@ fn mount_at_start_retries_a_refused_image_once_at_login_then_setup_and_eject() {
     }
     assert!(w.registry().is_empty(), "{:?}", w.registry());
 
-    // One mount child at a time (D34), the trial's included: A, B twice, the
-    // trial.
+    // One mount child at a time (D34), the trial's included: A and the trial.
+    // B, which isn't there, ends both times at `unlock-info`, before a mount.
     let (started, most) = mount_children(&w.mount_log);
-    assert_eq!(started, 4, "mount children started");
+    assert_eq!(started, 2, "mount children started");
     assert!(most <= 1, "{most} mount children ran at once");
 }
 
@@ -739,4 +745,185 @@ fn mount_children_counts_starts_and_the_most_at_once() {
         fs::write(&log, text).expect("log");
         assert_eq!(mount_children(&log), want, "{text:?}");
     }
+}
+
+/// Ejects `image`, which `s` shows mounted, and waits until its row and the
+/// registry are empty of it.
+fn eject(w: &World, s: &Snapshot, image: &Path) {
+    let Some(RowState::Mounted { at, .. }) = row(s, image) else {
+        unreachable!("mounted: {:?}", row(s, image));
+    };
+    w.ctl().send(Command::Eject {
+        mountpoint: at.clone(),
+    });
+    w.wait(
+        "ejected",
+        |_| {},
+        |s| matches!(row(s, image), Some(RowState::NotMounted { .. })),
+    );
+    let deadline = Instant::now() + BOUND;
+    while !w.registry().is_empty() && Instant::now() < deadline {
+        thread::sleep(POLL);
+    }
+    assert!(w.registry().is_empty(), "{:?}", w.registry());
+}
+
+fn mounted(w: &World, image: &Path) -> Arc<Snapshot> {
+    w.wait(
+        "mounted",
+        |_| {},
+        |s| matches!(row(s, image), Some(RowState::Mounted { .. })),
+    )
+}
+
+/// An encrypted volume against the real CLI and no prompt (only key files and
+/// a recovery code; a saved key would show a dialog): listed as locked at
+/// start, mounted with its key file and then with the remembered one, locked
+/// when that is gone, decrypted and encrypted again by the App, and opened
+/// with the recovery code the App was shown.
+#[test]
+#[ignore = "mounts a real volume; needs CHONKFS_MOUNT_TESTS=1"]
+fn an_encrypted_volume_is_locked_at_start_unlocked_converted_and_opened_with_its_code() {
+    if !enabled() {
+        return;
+    }
+    let mut w = World::new();
+    let dir = entry::normalize(w.dir.path()).expect("normalize");
+    let image = dir.join("E.chonk");
+    let key = dir.join("first.key");
+    let created = run(
+        &w.cli,
+        &w.home,
+        &[
+            "create".as_ref(),
+            "--encrypt".as_ref(),
+            "--new-key-file".as_ref(),
+            key.as_ref(),
+            "--no-recovery-code".as_ref(),
+            "--".as_ref(),
+            image.as_ref(),
+        ],
+    )
+    .expect("create finished");
+    assert!(created.0.success(), "create: {}", created.1);
+    let trial_root = w.outside("trial");
+
+    let mut record = ImageRecord::new(image.clone(), 100);
+    record.mount_at_start = true;
+    // only-on: windows: the App picks a free letter there
+    #[cfg(target_os = "macos")]
+    {
+        record.location = Some(w.outside("enc"));
+    }
+    let mut images = Images::new();
+    images.put(record).expect("record");
+    fs::create_dir_all(state::state_dir(&w.home)).expect("state dir");
+    images.save(&state::images_path(&w.home)).expect("save");
+    w.start(trial_root);
+    w.wait("the first one", |_| {}, |_| true);
+    w.ctl().send(Command::MountAtStart);
+    let locked = |s: &Snapshot, why: Lock| match row(s, &image) {
+        Some(RowState::Locked(Locked { why: w, .. })) => *w == why,
+        _ => false,
+    };
+    w.wait("locked at start", |_| {}, |s| locked(s, Lock::NeedsKey));
+    assert!(w.registry().is_empty(), "{:?}", w.registry());
+
+    let unlock = |way: Way, keep_key_file: bool| Command::Unlock {
+        image: image.clone(),
+        open_after: false,
+        remember: None,
+        way,
+        keep_key_file,
+        save_key: false,
+    };
+    w.ctl().send(unlock(Way::KeyFile(key.clone()), true));
+    let s = mounted(&w, &image);
+    eject(&w, &s, &image);
+
+    // The remembered key file, gone: locked, and the row says which.
+    let away = dir.join("first.key.away");
+    fs::rename(&key, &away).expect("move the key");
+    let click = || Command::Mount {
+        image: image.clone(),
+        open_after: false,
+        remember: None,
+    };
+    w.ctl().send(click());
+    let s = w.wait("no key file", |_| {}, |s| locked(s, Lock::KeyFile));
+    let Some(RowState::Locked(shown)) = row(&s, &image) else {
+        unreachable!("locked");
+    };
+    assert!(
+        shown
+            .line
+            .as_deref()
+            .is_some_and(|l| l.contains("first.key")),
+        "{shown:?}"
+    );
+    fs::rename(&away, &key).expect("the key back");
+    w.ctl().send(click());
+    let s = mounted(&w, &image);
+    eject(&w, &s, &image);
+
+    // Decrypt, then encrypt with a new key file and a recovery code.
+    w.ctl().send(Command::Decrypt {
+        image: image.clone(),
+        way: Way::KeyFile(key.clone()),
+    });
+    w.wait(
+        "decrypted",
+        |_| {},
+        |s| matches!(row(s, &image), Some(RowState::Converted { .. })),
+    );
+    let second = dir.join("second.key");
+    w.ctl().send(Command::Encrypt {
+        image: image.clone(),
+        key: EncryptKey::New(second),
+        recovery_code: true,
+        keep_key_file: false,
+        save_key: false,
+    });
+    let s = w.wait(
+        "the recovery code",
+        |_| {},
+        |s| {
+            matches!(
+                row(s, &image),
+                Some(RowState::Converting(Converting {
+                    step: ConvertStep::SaveCode(_),
+                    ..
+                }))
+            )
+        },
+    );
+    let Some(RowState::Converting(Converting {
+        step: ConvertStep::SaveCode(code),
+        ..
+    })) = row(&s, &image)
+    else {
+        unreachable!("the code");
+    };
+    let code = Secret::new(code.expose());
+    w.ctl().send(Command::ConfirmCodeSaved {
+        image: image.clone(),
+    });
+    w.wait(
+        "encrypted",
+        |_| {},
+        |s| {
+            matches!(
+                row(s, &image),
+                Some(RowState::Converted { .. } | RowState::ConvertFailed { .. })
+            )
+        },
+    );
+    w.ctl().send(click());
+    w.wait("no way remembered", |_| {}, |s| locked(s, Lock::NeedsKey));
+
+    w.ctl().send(unlock(Way::RecoveryCode(code.clone()), false));
+    let s = mounted(&w, &image);
+    eject(&w, &s, &image);
+    let stored = fs::read_to_string(state::images_path(&w.home)).expect("images");
+    assert!(!stored.contains(code.expose()), "the code is never stored");
 }

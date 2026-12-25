@@ -13,8 +13,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Crates whose sources are scanned.
-const CRATES: [&str; 4] = [
+const CRATES: [&str; 5] = [
     "chonkfs-cli",
+    "chonkfs-keystore",
     "chonkfs-registry",
     "chonkfs-store",
     "chonkfs-core",
@@ -361,7 +362,12 @@ fn only_platform_modules_know_the_operating_system() {
 
 #[test]
 fn the_crates_with_os_specifics_have_a_platform_module_with_a_windows_arm() {
-    for name in ["chonkfs-cli", "chonkfs-registry", "chonkfs-store"] {
+    for name in [
+        "chonkfs-cli",
+        "chonkfs-keystore",
+        "chonkfs-registry",
+        "chonkfs-store",
+    ] {
         let src = workspace_crates().join(name).join("src");
         let platform: Vec<_> = rust_files(&src)
             .into_iter()

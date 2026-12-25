@@ -1,5 +1,7 @@
 //! The child side of the preflight: `chonkfs __preflight IMAGE [--rehearse |
-//! --rollback N]`.
+//! --rollback N | --headers]`. `--headers` only reads the header copies
+//! ([`headers`]); the others open the image, with a key from standard input if
+//! it is encrypted.
 //!
 //! Runs the redb code paths a command is about to run on the image, so that
 //! if crafted or damaged metadata makes redb panic or abort, this
@@ -13,13 +15,16 @@
 //! [`REFUSED`] = the image can't be opened for an ordinary reason. Both print
 //! one line on stdout first.
 
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chonkfs_core::{Volume, VolumeOptions, bounded_walk, scan_recovery_rows};
+use chonkfs_crypt::Unlock;
+use chonkfs_format::{HEADER_SIZE, HeaderSlot};
 use chonkfs_meta::Meta;
-use chonkfs_store::{FileBacking, OpenOptions, OverlayBacking, Store};
+use chonkfs_store::{FileBacking, OpenOptions, OverlayBacking, read_header_copies};
 use chonkfs_vfs::{Ctx, Filesystem, Ino, OpenFlags};
 
 /// The hidden subcommand that runs this.
@@ -38,11 +43,51 @@ const DAMAGED_LINE: &str = "metadata damaged: redb integrity check failed; \
 /// ever exists in the rehearsal's memory.
 const PROBE_NAME: &[u8] = b".chonkfs-preflight-probe";
 
+/// The slots as the first byte of each record [`headers`] prints.
+const SLOTS: [HeaderSlot; 3] = [HeaderSlot::A, HeaderSlot::B, HeaderSlot::Tail];
+
+/// Writes the header copies of `image` to standard output, each one byte
+/// naming its slot and then its 4096 bytes, and returns the exit status.
+pub(crate) fn headers(image: &Path) -> u8 {
+    let read = FileBacking::open(image, false)
+        .and_then(|backing| read_header_copies(&backing))
+        .with_context(|| format!("can't open {}", image.display()));
+    match read {
+        Ok(copies) => {
+            let mut out = std::io::stdout().lock();
+            for (slot, copy) in copies {
+                let tag = SLOTS.iter().position(|&s| s == slot).unwrap_or(SLOTS.len());
+                // Three slots: the position fits a byte.
+                let written = out
+                    .write_all(&[tag as u8])
+                    .and_then(|()| out.write_all(&copy));
+                if written.is_err() {
+                    return REFUSED;
+                }
+            }
+            u8::from(out.flush().is_err())
+        }
+        Err(e) => {
+            println!("{e:#}");
+            REFUSED
+        }
+    }
+}
+
+/// Reads what [`headers`] wrote; a record that is cut short or names no slot
+/// is left out.
+pub(crate) fn decode_copies(bytes: &[u8]) -> Vec<(HeaderSlot, Vec<u8>)> {
+    bytes
+        .chunks_exact(1 + HEADER_SIZE)
+        .filter_map(|record| Some((*SLOTS.get(usize::from(record[0]))?, record[1..].to_vec())))
+        .collect()
+}
+
 /// Runs the preflight on the root of `image` that is `rollback` commits back
 /// (0 = the newest) and returns the exit status. A rehearsal only exists for
 /// the newest root, the only one a command writes.
-pub(crate) fn run(image: &Path, rehearse: bool, rollback: usize) -> u8 {
-    match stages(image, rehearse, rollback) {
+pub(crate) fn run(image: &Path, rehearse: bool, rollback: usize, way: Option<&Unlock>) -> u8 {
+    match stages(image, rehearse, rollback, way) {
         Ok(true) => 0,
         Ok(false) => {
             println!("{DAMAGED_LINE}");
@@ -56,10 +101,11 @@ pub(crate) fn run(image: &Path, rehearse: bool, rollback: usize) -> u8 {
 }
 
 /// The stages of plan R1-D2; `Ok(false)` if redb's integrity check failed.
-fn stages(image: &Path, rehearse: bool, rollback: usize) -> Result<bool> {
+fn stages(image: &Path, rehearse: bool, rollback: usize, way: Option<&Unlock>) -> Result<bool> {
     // 1. Read-only open (shared lock) of the root the command will open, and
     // redb's integrity check.
-    let mut meta = Meta::open(Arc::new(super::open_store_read_only(image, rollback)?))?;
+    let store = super::open_store_read_only(image, rollback, way)?;
+    let mut meta = Meta::open(Arc::new(store))?;
     let sound = match meta.check_integrity() {
         Ok(sound) => sound,
         Err(e) => {
@@ -83,7 +129,7 @@ fn stages(image: &Path, rehearse: bool, rollback: usize) -> Result<bool> {
     // 3. A writable command refuses a damaged image anyway; rehearse only a
     // sound one.
     if sound && rehearse {
-        rehearse_writes(image)?;
+        rehearse_writes(image, way)?;
     }
     Ok(sound)
 }
@@ -93,17 +139,18 @@ fn stages(image: &Path, rehearse: bool, rollback: usize) -> Result<bool> {
 /// the file so nothing reaches it. Errors that a writable open gives are
 /// refusals, with the message the command's own open would give; errors
 /// after it are left to the command (this only looks for crashes).
-fn rehearse_writes(image: &Path) -> Result<()> {
+fn rehearse_writes(image: &Path, way: Option<&Unlock>) -> Result<()> {
     let backing = FileBacking::open(image, false)
         .with_context(|| format!("can't open {}", image.display()))?;
     let overlay = OverlayBacking::new(Box::new(backing))
         .with_context(|| format!("can't open {}", image.display()))?;
-    let (store, _) = Store::open(
+    let (store, _) = super::open_store(
         overlay,
         OpenOptions {
             writable: true,
             rollback: 0,
         },
+        way,
     )
     .with_context(|| format!("can't open {}", image.display()))?;
     let meta = Meta::open(Arc::new(store))?;

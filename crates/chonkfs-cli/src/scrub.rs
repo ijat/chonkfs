@@ -16,19 +16,22 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow};
 use chonkfs_core::{
     AffectedFiles, Progress, Refused, Repair, ScrubOptions, ScrubReport, Unrepairable, scrub,
+    scrub_with,
 };
+use chonkfs_crypt::Unlock;
 use chonkfs_store::FileBacking;
 
 use crate::preflight::{self, Ended, Verdict};
 use crate::ui::Verbosity;
+use crate::unlock;
 
 /// `chonkfs scrub` as the user runs it: screens `path` in the preflight
 /// child, then scrubs it in a second child whose output goes straight to this
 /// process's stdout and stderr. Returns the exit status. The second child has
 /// no deadline (it reads every extent, so its time grows with the image);
 /// Ctrl-C reaches it, as it shares this process group.
-pub(crate) fn supervise(path: &Path, dry_run: bool) -> Result<u8> {
-    match preflight::preflight(path, false)? {
+pub(crate) fn supervise(path: &Path, dry_run: bool, way: Option<&Unlock>) -> Result<u8> {
+    match preflight::preflight(path, false, way)? {
         Verdict::Crashed(kind) => return Ok(crashed(&kind)),
         Verdict::TimedOut(deadline) => {
             return Ok(crashed(&format!(
@@ -57,15 +60,18 @@ pub(crate) fn supervise(path: &Path, dry_run: bool) -> Result<u8> {
     if dry_run {
         cmd.arg("--dry-run");
     }
+    let input = unlock::pass(&mut cmd, way);
     cmd.arg("--").arg(path);
-    Ok(match preflight::run_supervised(cmd, None, false)? {
-        Ended::Exited { status, .. } => match status.code().map(u8::try_from) {
-            Some(Ok(code @ 0..=2)) => code,
-            _ => stopped(&preflight::describe(status), dry_run),
+    Ok(
+        match preflight::run_supervised(cmd, None, false, input.as_deref())? {
+            Ended::Exited { status, .. } => match status.code().map(u8::try_from) {
+                Some(Ok(code @ 0..=2)) => code,
+                _ => stopped(&preflight::describe(status), dry_run),
+            },
+            // Unreachable without a deadline; a crash all the same.
+            Ended::TimedOut => stopped("timed out", dry_run),
         },
-        // Unreachable without a deadline; a crash all the same.
-        Ended::TimedOut => stopped("timed out", dry_run),
-    })
+    )
 }
 
 /// Prints the problem line for a preflight child that crashed (or timed out)
@@ -105,7 +111,7 @@ fn stopped(kind: &str, dry_run: bool) -> u8 {
 
 /// The scrub itself, in the child [`supervise`] starts; returns the exit
 /// status.
-pub(crate) fn run(path: &Path, dry_run: bool) -> Result<u8> {
+pub(crate) fn run(path: &Path, dry_run: bool, way: Option<&Unlock>) -> Result<u8> {
     // The lock is taken here and held by the backing through both phases:
     // exclusive for a repair, shared for a dry run (D3).
     let backing = FileBacking::open(path, !dry_run).with_context(|| {
@@ -126,8 +132,10 @@ pub(crate) fn run(path: &Path, dry_run: bool) -> Result<u8> {
     );
     let progress = Progress::new();
     crate::step!("verifying every table and checksum-reading every extent");
-    let report = crate::ui::ui().track("scrub", &progress, || {
-        scrub(Box::new(backing), ScrubOptions { dry_run }, Some(&progress))
+    let opts = ScrubOptions { dry_run };
+    let report = crate::ui::ui().track("scrub", &progress, || match way {
+        Some(way) => scrub_with(Box::new(backing), opts, way, Some(&progress)),
+        None => scrub(Box::new(backing), opts, Some(&progress)),
     })?;
     print_report(&report);
     u8::try_from(report.exit_code()).context("scrub gave an exit code out of range")

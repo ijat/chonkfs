@@ -12,6 +12,12 @@
 //! touched it. The child is spawned before this process opens the image, so
 //! it never finds the image locked by its own parent.
 //!
+//! **Header read.** Before all of that, a command that opens an image has the
+//! same child read the header copies alone ([`read_headers`]), under a shorter
+//! deadline: it is how the parent learns whether a key is needed, and checks
+//! one, without opening the image itself (a read on a dead mount can hang for
+//! good). Keys reach the later children on standard input (`crate::unlock`).
+//!
 //! **Read-only probe.** A writable `Store::open` commits (it marks the image
 //! open), and closing it again marks it clean: an image a command then
 //! refuses would come out changed, and a crashed one would lose its "not
@@ -30,10 +36,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chonkfs_core::{Volume, VolumeOptions};
-use chonkfs_format::FeatureSet;
+use chonkfs_crypt::Unlock;
+use chonkfs_format::{FeatureSet, HeaderSlot};
 use chonkfs_meta::Meta;
 use chonkfs_registry::PREFLIGHT_TIMEOUT_VAR;
-use chonkfs_store::{FileBacking, OpenOptions, Store};
+use chonkfs_store::{Backing, FileBacking, OpenOptions, Store};
+
+use crate::unlock;
 
 /// Opens `path` read-only through store, metadata and volume, then closes it
 /// again, and returns its feature bits. Takes the shared lock, so an image in
@@ -42,14 +51,27 @@ use chonkfs_store::{FileBacking, OpenOptions, Store};
 /// What only a writable open can hit (unknown read-only-compatible features,
 /// writing orphan purges) still fails in the writable open, which refuses
 /// those before it writes.
-pub(crate) fn probe(path: &Path) -> Result<FeatureSet> {
-    open_read_only(path).map(|(_, features)| features)
+pub(crate) fn probe(path: &Path, way: Option<&Unlock>) -> Result<FeatureSet> {
+    open_read_only(path, way).map(|(_, features)| features)
+}
+
+/// Opens a store on `backing`, with `way` if the image is encrypted: an image
+/// that is encrypted is refused without one, and one that isn't with one.
+pub(crate) fn open_store(
+    backing: impl Backing + 'static,
+    opts: OpenOptions,
+    way: Option<&Unlock>,
+) -> chonkfs_store::Result<(Store, chonkfs_store::OpenReport)> {
+    match way {
+        Some(way) => Store::open_with(backing, opts, way),
+        None => Store::open(backing, opts),
+    }
 }
 
 /// Like [`probe`], but hands over the volume, for refusals that depend on
 /// its contents. It holds the shared lock until dropped.
-pub(crate) fn open_read_only(path: &Path) -> Result<(Volume, FeatureSet)> {
-    let store = open_store_read_only(path, 0)?;
+pub(crate) fn open_read_only(path: &Path, way: Option<&Unlock>) -> Result<(Volume, FeatureSet)> {
+    let store = open_store_read_only(path, 0, way)?;
     let features = store.features()?;
     let meta = Meta::open(Arc::new(store))?;
     Ok((Volume::open(meta, VolumeOptions::default())?, features))
@@ -58,15 +80,20 @@ pub(crate) fn open_read_only(path: &Path) -> Result<(Volume, FeatureSet)> {
 /// The read-only store of `path` at the root `rollback` commits back (0 = the
 /// newest), with the shared lock; its errors read as every command's "can't
 /// open".
-pub(crate) fn open_store_read_only(path: &Path, rollback: usize) -> Result<Store> {
+pub(crate) fn open_store_read_only(
+    path: &Path,
+    rollback: usize,
+    way: Option<&Unlock>,
+) -> Result<Store> {
     let backing =
         FileBacking::open(path, false).with_context(|| format!("can't open {}", path.display()))?;
-    let (store, _) = Store::open(
+    let (store, _) = open_store(
         backing,
         OpenOptions {
             writable: false,
             rollback,
         },
+        way,
     )
     .with_context(|| format!("can't open {}", path.display()))?;
     Ok(store)
@@ -77,15 +104,20 @@ pub(crate) fn open_store_read_only(path: &Path, rollback: usize) -> Result<Store
 /// [`open_read_only`] first. Takes the exclusive lock, so a mounted image is
 /// refused. A failure after the store opened closes it again, so the refusal
 /// doesn't leave the image looking crashed.
-pub(crate) fn open_writable(path: &Path, opts: VolumeOptions) -> Result<Volume> {
+pub(crate) fn open_writable(
+    path: &Path,
+    opts: VolumeOptions,
+    way: Option<&Unlock>,
+) -> Result<Volume> {
     let backing = FileBacking::open(path, true)
         .with_context(|| format!("can't open {} for writing", path.display()))?;
-    let (store, _) = Store::open(
+    let (store, _) = open_store(
         backing,
         OpenOptions {
             writable: true,
             rollback: 0,
         },
+        way,
     )
     .with_context(|| format!("can't open {}", path.display()))?;
     let store = Arc::new(store);
@@ -108,6 +140,47 @@ pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Largest deadline [`PREFLIGHT_TIMEOUT_VAR`] may ask for, in seconds.
 const MAX_TIMEOUT_SECS: u64 = 3600;
+
+/// Longest the header read may take; less if [`PREFLIGHT_TIMEOUT_VAR`] asks
+/// for less.
+pub(crate) const HEADER_DEADLINE: Duration = Duration::from_secs(10);
+
+/// What the header read found.
+pub(crate) enum Headers {
+    /// The header copies as they are in the file.
+    Copies(Vec<(HeaderSlot, Vec<u8>)>),
+    /// The child couldn't read the image; its line.
+    Refused(String),
+}
+
+/// Has the preflight child read the header copies of `image`. Nothing secret
+/// goes to it, and the answer proves nothing: the parent checks a key on the
+/// bytes, and every later open checks again.
+pub(crate) fn read_headers(image: &Path) -> Result<Headers> {
+    // A value the variable doesn't allow is for the commands that screen to
+    // report; here it only must not stretch the deadline.
+    let deadline = timeout().map_or(HEADER_DEADLINE, |t| t.min(HEADER_DEADLINE));
+    let mut cmd = own_command()?;
+    cmd.arg("-q")
+        .arg(child::SUBCOMMAND)
+        .arg("--headers")
+        .arg("--")
+        .arg(image);
+    let verdict = match supervise::run(cmd, Some(deadline), true, None)? {
+        Ended::TimedOut => Verdict::TimedOut(deadline),
+        Ended::Exited { status, stdout } => match status.code().map(u8::try_from) {
+            Some(Ok(0)) => return Ok(Headers::Copies(child::decode_copies(&stdout))),
+            Some(Ok(child::REFUSED)) => {
+                return Ok(Headers::Refused(
+                    String::from_utf8_lossy(&stdout).trim().to_owned(),
+                ));
+            }
+            _ => Verdict::Crashed(describe(status)),
+        },
+    };
+    judge(verdict, false)?;
+    bail!("the header read of {} gave no answer", image.display())
+}
 
 /// How long the parent may wait for its preflight child at most: the
 /// deadline, plus what [`supervise`] spends ending a child that overran it
@@ -163,9 +236,9 @@ pub(crate) use supervise::{Ended, describe, run as run_supervised, supervise};
 
 /// Runs the preflight child on the newest root of `image` (with `rehearse`:
 /// also the writable rehearsal) under the deadline of [`timeout`].
-pub(crate) fn preflight(image: &Path, rehearse: bool) -> Result<Verdict> {
+pub(crate) fn preflight(image: &Path, rehearse: bool, way: Option<&Unlock>) -> Result<Verdict> {
     let flag = rehearse.then(|| "--rehearse".to_owned());
-    run_child(image, flag)
+    run_child(image, flag, way)
 }
 
 /// Runs the preflight child on the root of `image` that is `rollback` commits
@@ -174,19 +247,24 @@ pub(crate) fn preflight(image: &Path, rehearse: bool) -> Result<Verdict> {
 /// writes: `chonkfs rollback` opens the older root for writing, but through
 /// the store alone (no redb, no volume), and `Store::open` is what refuses
 /// there.
-pub(crate) fn preflight_root(image: &Path, rollback: usize) -> Result<Verdict> {
-    run_child(image, Some(format!("--rollback={rollback}")))
+pub(crate) fn preflight_root(
+    image: &Path,
+    rollback: usize,
+    way: Option<&Unlock>,
+) -> Result<Verdict> {
+    run_child(image, Some(format!("--rollback={rollback}")), way)
 }
 
-fn run_child(image: &Path, flag: Option<String>) -> Result<Verdict> {
+fn run_child(image: &Path, flag: Option<String>, way: Option<&Unlock>) -> Result<Verdict> {
     let deadline = timeout()?;
     let mut cmd = own_command()?;
     // Errors only: the child must not draw progress or log at the parent's
     // verbosity (its stderr is kept for the debug log alone).
     cmd.arg("-q").arg(child::SUBCOMMAND);
     cmd.args(flag);
+    let input = unlock::pass(&mut cmd, way);
     cmd.arg("--").arg(image);
-    supervise(cmd, deadline, true)
+    supervise(cmd, deadline, true, input.as_deref())
 }
 
 /// A command running this executable, as the background mount's child does.
@@ -206,8 +284,8 @@ pub(crate) fn own_command() -> Result<Command> {
 /// image. That is the `Ok(Some(warning))` case: the warning is logged here,
 /// and the caller must also get it to the user, which the log alone doesn't
 /// do for a background mount.
-pub(crate) fn screen(image: &Path, rehearse: bool) -> Result<Option<String>> {
-    let outcome = judge(preflight(image, rehearse)?, rehearse)?;
+pub(crate) fn screen(image: &Path, rehearse: bool, way: Option<&Unlock>) -> Result<Option<String>> {
+    let outcome = judge(preflight(image, rehearse, way)?, rehearse)?;
     if let Some(warning) = &outcome {
         tracing::warn!(image = %image.display(), "{warning}");
     }
@@ -223,8 +301,9 @@ pub(crate) fn screen_root(
     image: &Path,
     rollback: usize,
     refuse_damaged: bool,
+    way: Option<&Unlock>,
 ) -> Result<Option<String>> {
-    let outcome = judge(preflight_root(image, rollback)?, refuse_damaged)?;
+    let outcome = judge(preflight_root(image, rollback, way)?, refuse_damaged)?;
     if let Some(warning) = &outcome {
         tracing::warn!(image = %image.display(), rollback, "{warning}");
     }

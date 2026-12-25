@@ -8,18 +8,20 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use chonkfs_core::Owner;
 use chonkfs_mount_dokany::DokanyBackend;
 use chonkfs_registry::entry::{self as registry, Entry};
 use chonkfs_vfs::{FileKind, MountBackend, ServingBackend, Timestamp, UnmountOutcome};
 use chonkfs_win32::{
-    DetachedChild, StopRequest, drive_letter_in_use, request_stop, spawn_with_own_handles,
+    DetachedChild, FileOwner, StopRequest, create_stream, drive_letter_in_use,
+    file_supports_named_streams, open_stream, request_stop, spawn_with_own_handles,
     supports_named_streams,
 };
 use winapi_util::{Handle, file::information};
@@ -186,7 +188,8 @@ pub(crate) type Detached = DetachedChild;
 /// spawn, and only that) gets a second spawn without the flag, and the
 /// returned warning says the mount then ends with the session.
 ///
-/// The child gets exactly three handles: stdin from `NUL`, stdout into a pipe
+/// The child gets exactly three handles: stdin from `NUL` (or a pipe holding
+/// `input`), stdout into a pipe
 /// the starter reads (`READY` or `ERROR: ...`), stderr into `log`. It does not
 /// inherit anything else the starter holds. Handle inheritance of a plain
 /// spawn would hand it every inheritable handle, and a caller that captured
@@ -197,11 +200,12 @@ pub(crate) type Detached = DetachedChild;
 pub(crate) fn spawn_detached(
     cmd: &mut Command,
     log: File,
+    input: Option<&[u8]>,
 ) -> io::Result<(Detached, Option<String>)> {
     let program = Path::new(cmd.get_program());
     let args: Vec<OsString> = cmd.get_args().map(OsStr::to_owned).collect();
     let (child, breakaway) =
-        spawn_with_fallback(|flags| spawn_with_own_handles(program, &args, &log, flags))?;
+        spawn_with_fallback(|flags| spawn_with_own_handles(program, &args, &log, flags, input))?;
     Ok((child, (!breakaway).then(|| NO_BREAKAWAY.to_owned())))
 }
 
@@ -216,6 +220,20 @@ fn spawn_with_fallback<T>(mut spawn: impl FnMut(u32) -> io::Result<T>) -> io::Re
         }
         Err(e) => Err(e),
     }
+}
+
+/// Keeps what is typed off the console until dropped.
+pub(crate) type HiddenInput = chonkfs_win32::EchoOff;
+
+/// Turns off the echo of the console standard input is.
+pub(crate) fn hide_input() -> io::Result<HiddenInput> {
+    chonkfs_win32::echo_off()
+}
+
+/// Whether the volume the new key file at `path` is on keeps access lists: FAT
+/// and exFAT (a USB stick) don't, so anyone who can reach the file can read it.
+pub(crate) fn keeps_permissions(path: &Path) -> io::Result<bool> {
+    chonkfs_win32::keeps_permissions(path)
 }
 
 /// Detaches the serving child from inside the child: nothing to do, the
@@ -254,9 +272,7 @@ pub(crate) fn volume_owner() -> Owner {
 /// which can't hold one ([`unreadable_mark`]). Only `mount` and
 /// `import` call this; `check`, `info` and the rest don't.
 pub(crate) fn quarantine_of(image: &Path, _attribute: &str) -> Result<Option<Vec<u8>>> {
-    let mut stream = image.as_os_str().to_owned();
-    stream.push(":Zone.Identifier");
-    let file = match File::open(&stream) {
+    let file = match File::open(mark_stream(image)) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return unreadable_mark(image, &e, supports_named_streams),
@@ -300,6 +316,168 @@ fn unreadable_mark(
     )
 }
 
+/// The most a `Zone.Identifier` stream is copied of: far more than a mount
+/// would accept.
+const MAX_COPIED_MARK: u64 = 1024 * 1024;
+
+/// The stream that holds the Mark-of-the-Web.
+const MARK: &str = "Zone.Identifier";
+
+/// The `Zone.Identifier` stream of the open `file`, whatever it says; `None` if
+/// it has none or its volume can't hold one.
+fn mark_of(file: &File) -> io::Result<Option<Vec<u8>>> {
+    let stream = match open_stream(file, MARK) {
+        Ok(stream) => stream,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) if matches!(file_supports_named_streams(file), Ok(false)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    stream.take(MAX_COPIED_MARK + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_COPIED_MARK {
+        return Err(io::Error::other("it is longer than 1 MiB"));
+    }
+    Ok(Some(bytes))
+}
+
+fn mark_stream(path: &Path) -> OsString {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":");
+    stream.push(MARK);
+    stream
+}
+
+/// Whether the file system `path` is on keeps access lists that only Linux's
+/// NFS client shows: not a question here.
+#[allow(clippy::unnecessary_wraps)] // the Linux side can fail
+pub(crate) fn keeps_nfs4_lists(_path: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// Creates the file `path`, which must not exist, open to this user alone:
+/// nothing its folder's access rules hand down applies to it.
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
+    chonkfs_win32::create_private(path)
+}
+
+/// Why the caller may not replace `file`, open from `path`: it isn't its own,
+/// as every file it creates is. Follows the file's name in a message.
+pub(crate) fn not_the_callers(path: &Path, file: &File) -> io::Result<Option<String>> {
+    Ok(match chonkfs_win32::owner_of(file)? {
+        FileOwner::Caller => None,
+        FileOwner::Administrators => {
+            let path = registry::normalize(path).unwrap_or_else(|_| path.to_owned());
+            let user = std::env::var("USERNAME").unwrap_or_else(|_| "YOUR-NAME".into());
+            Some(administrators_own(&path, &user))
+        }
+        FileOwner::Other => Some(super::ANOTHER_USERS.to_owned()),
+    })
+}
+
+/// What is said of a file the administrators own as a group: there is no such
+/// user to log in as, and which of them made it can't be told.
+fn administrators_own(path: &Path, user: &str) -> String {
+    format!(
+        "belongs to this PC's administrators as a group, as everything made in an elevated \
+         prompt does: run this in an elevated prompt (Run as administrator), or make the file \
+         yours there first with: icacls \"{}\" /setowner \"{user}\"",
+        path.display()
+    )
+}
+
+/// Fails if the caller can't create files in `folder`: opens it with exactly
+/// that right, and makes nothing.
+pub(crate) fn folder_writable(folder: &Path) -> io::Result<()> {
+    const FILE_ADD_FILE: u32 = 0x2;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    File::options()
+        .access_mode(FILE_ADD_FILE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(folder)
+        .map(drop)
+}
+
+/// `FILE_FLAG_OPEN_REPARSE_POINT`.
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Opens the file at `path` for reading: `path` itself if it is a link.
+pub(crate) fn open_itself(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+/// Gives the new file `to` the Mark-of-the-Web, the owner and the access rules
+/// of the open image `from`, which messages call `image`, or fails: without the
+/// mark the file would pass for a local one, and with other rules it might be
+/// open to more people. Both are open files, since their names may lead
+/// elsewhere by now.
+pub(crate) fn copy_attributes(
+    from: &File,
+    image: &Path,
+    to: &File,
+    _must_keep: &str,
+) -> Result<Vec<String>> {
+    let failed = || format!("can't copy the Mark-of-the-Web of {}", image.display());
+    if let Some(mark) = mark_of(from).with_context(failed)? {
+        create_stream(to, MARK)
+            .and_then(|mut stream| stream.write_all(&mark))
+            .with_context(failed)?;
+        if mark_of(to).with_context(failed)?.as_ref() != Some(&mark) {
+            bail!(failed());
+        }
+    }
+    // Last: they may forbid what was done above.
+    chonkfs_win32::copy_access(from, to)
+        .with_context(|| format!("can't copy the access rules of {}", image.display()))?;
+    Ok(Vec::new())
+}
+
+/// Flushes `file` to stable storage.
+pub(crate) fn full_sync(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
+/// Whoever may delete in the folder may delete the file here, whatever rules it
+/// took over.
+#[allow(clippy::unnecessary_wraps)] // the macOS side can fail
+pub(crate) fn allow_removal(_file: &File) -> io::Result<()> {
+    Ok(())
+}
+
+/// Puts the file `from` in the place of `to`, in one step: whatever happens,
+/// `to` names the one or the other. An error doesn't say which: a server can do
+/// it and lose the answer.
+pub(crate) fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+/// `ERROR_SHARING_VIOLATION`.
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+/// Whether `e` from [`replace`] can come from the replaced file being open:
+/// NTFS replaces an open file, FAT and exFAT don't.
+pub(crate) fn replaces_only_closed(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+    )
+}
+
+/// Makes a [`replace`] of `path` durable. Windows has no folder flush; the
+/// file's own flush writes the file system's log up to its last change, the
+/// new name.
+pub(crate) fn sync_replaced(path: &Path) -> io::Result<()> {
+    File::options().write(true).open(path)?.sync_all()
+}
+
+/// Runs `cancel`, on another thread, each time the user interrupts this
+/// process (Ctrl-C, Ctrl-Break), which then no longer ends it.
+pub(crate) fn on_interrupt(cancel: impl Fn() + Send + Sync + 'static) -> io::Result<()> {
+    chonkfs_win32::on_interrupt(cancel)
+}
+
 /// How to clear a Mark-of-the-Web, once the image is trusted.
 const UNBLOCK: &str = "If you trust the image, run `Unblock-File <image>` in PowerShell (or untick Unblock in its Properties) and try again";
 
@@ -324,6 +502,15 @@ pub(crate) fn identity(path: &Path, meta: &Metadata) -> io::Result<Identity> {
         return Err(io::Error::other(LINK_SKIPPED));
     }
     let info = information(&Handle::from_path_any(path)?)?;
+    Ok(Identity {
+        id: (info.volume_serial_number(), info.file_index()),
+        links: info.number_of_links(),
+    })
+}
+
+/// Identity and link count of an open file, whatever names it has now.
+pub(crate) fn identity_of(file: &File) -> io::Result<Identity> {
+    let info = information(file)?;
     Ok(Identity {
         id: (info.volume_serial_number(), info.file_index()),
         links: info.number_of_links(),
@@ -613,6 +800,19 @@ mod tests {
         assert_eq!(mode_of(false, true), 0o444);
         assert_eq!(mode_of(true, false), 0o755);
         assert_eq!(mode_of(true, true), 0o755);
+    }
+
+    #[test]
+    fn a_file_of_the_administrators_names_both_ways_out() {
+        let said = administrators_own(Path::new("C:\\v\\a b.chonk"), "me");
+        for needle in [
+            "administrators as a group",
+            "in an elevated prompt",
+            "icacls \"C:\\v\\a b.chonk\" /setowner \"me\"",
+        ] {
+            assert!(said.contains(needle), "{said}");
+        }
+        assert!(!said.contains("another user"), "{said}");
     }
 
     #[test]

@@ -118,12 +118,30 @@ pub fn run_bounded(cmd: &mut Command) -> Output {
 /// panics and leaves the process alone (it may be stuck in the kernel on a
 /// wedged mount, where a kill can't help and must not be attempted blindly).
 pub fn run_for(cmd: &mut Command, limit: Duration) -> Output {
+    run_with(cmd, None, limit)
+}
+
+/// [`run_bounded`] with `input` as the command's standard input.
+pub fn run_input(cmd: &mut Command, input: &[u8]) -> Output {
+    run_with(cmd, Some(input), BOUND)
+}
+
+fn run_with(cmd: &mut Command, input: Option<&[u8]>, limit: Duration) -> Output {
+    let stdin = if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
+        // A command that ends without reading it is for the test to see.
+        let _ = std::io::Write::write_all(&mut pipe, input);
+    }
     let out = drain(child.stdout.take().unwrap());
     let err = drain(child.stderr.take().unwrap());
     let Some(status) = wait_child_for(&mut child, limit) else {
@@ -273,12 +291,14 @@ impl Env {
     }
 
     /// The binary with this env's `HOME` and `LOCALAPPDATA` (Windows keeps its
-    /// registry under the latter).
+    /// registry under the latter). Its saved keys go to a folder of this env,
+    /// never to the computer's store (debug builds).
     pub fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_chonkfs"));
         // `XDG_STATE_HOME` would move the registry out of the temp HOME on Linux.
         cmd.env("HOME", &self.home)
             .env("LOCALAPPDATA", &self.home)
+            .env("CHONKFS_TEST_KEYSTORE", self.dir().join("keystore"))
             .env_remove("CHONKFS_LOG")
             .env_remove("XDG_STATE_HOME");
         cmd

@@ -21,6 +21,9 @@ pub enum RecordKind {
     /// [`MetaPageTable`] with a codec and transform per block (feature
     /// `compressed-meta`).
     CodedMetaPageTable,
+    /// Another record, encrypted (feature `encrypted`); see
+    /// [`encode_sealed_record`].
+    Sealed,
 }
 
 impl RecordKind {
@@ -29,6 +32,7 @@ impl RecordKind {
             Self::AllocState => 1,
             Self::MetaPageTable => 2,
             Self::CodedMetaPageTable => 3,
+            Self::Sealed => 4,
         }
     }
 
@@ -37,6 +41,7 @@ impl RecordKind {
             Self::AllocState => "allocator state",
             Self::MetaPageTable => "metadata page table",
             Self::CodedMetaPageTable => "coded metadata page table",
+            Self::Sealed => "sealed",
         }
     }
 }
@@ -85,6 +90,32 @@ fn encode_record(kind: RecordKind, payload: Writer) -> Vec<u8> {
     w.u32(u32::try_from(payload.len()).unwrap_or(u32::MAX));
     w.bytes(&payload);
     w.into_inner()
+}
+
+/// The clear bytes in front of the box of a sealed record: its envelope.
+pub const SEALED_RECORD_OUTER: usize = ENVELOPE_LEN;
+
+/// Wraps `boxed`, an encrypted record (its own envelope included), in a
+/// kind-4 envelope. This crate knows no keys, so sealing and opening the box
+/// are the caller's.
+pub fn encode_sealed_record(boxed: &[u8]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.bytes(boxed);
+    encode_record(RecordKind::Sealed, w)
+}
+
+/// The box inside a sealed record. Unlike other records it may not be
+/// followed by anything: the box is padded inside, so trailing bytes are not
+/// something a writer left.
+pub fn decode_sealed_record(buf: &[u8]) -> Result<&[u8]> {
+    let boxed = open(RecordKind::Sealed, buf)?.remaining();
+    if ENVELOPE_LEN + boxed != buf.len() {
+        return Err(FormatError::Invalid {
+            what: RecordKind::Sealed.name(),
+            detail: format!("{} bytes after the box", buf.len() - ENVELOPE_LEN - boxed),
+        });
+    }
+    Ok(&buf[ENVELOPE_LEN..])
 }
 
 /// A byte range inside one slice.
@@ -432,6 +463,33 @@ mod tests {
     }
 
     #[test]
+    fn a_sealed_record_is_its_envelope_and_box_and_nothing_more() {
+        let bytes = encode_sealed_record(b"a box");
+        assert_eq!(bytes, *b"\x04\0\0\0\x05\0\0\0a box");
+        assert_eq!(decode_sealed_record(&bytes).unwrap(), b"a box");
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert!(matches!(
+            decode_sealed_record(&longer),
+            Err(FormatError::Invalid { .. })
+        ));
+        assert!(decode_sealed_record(&bytes[..bytes.len() - 1]).is_err());
+        // Neither kind passes for the other.
+        assert!(matches!(
+            decode_sealed_record(&AllocState::default().encode()),
+            Err(FormatError::WrongRecordKind { found: 1, .. })
+        ));
+        assert!(matches!(
+            AllocState::decode(&bytes),
+            Err(FormatError::WrongRecordKind { found: 4, .. })
+        ));
+        assert!(matches!(
+            MetaPageTable::decode(&bytes),
+            Err(FormatError::WrongRecordKind { found: 4, .. })
+        ));
+    }
+
+    #[test]
     fn kinds_are_not_interchangeable() {
         let bytes = AllocState::default().encode();
         assert!(matches!(
@@ -445,6 +503,7 @@ mod tests {
         fn decoders_never_panic(buf in proptest::collection::vec(any::<u8>(), 0..512)) {
             let _ = AllocState::decode(&buf);
             let _ = MetaPageTable::decode(&buf);
+            let _ = decode_sealed_record(&buf);
         }
 
         /// Kind 3 with a valid envelope around arbitrary payload.

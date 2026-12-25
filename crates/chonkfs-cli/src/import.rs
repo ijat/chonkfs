@@ -30,6 +30,8 @@ use chonkfs_vfs::{
     Ctx, FileKind, Filesystem, Ino, OpenFlags, SetAttr, TimeSet, VfsError, XattrMode,
 };
 
+use chonkfs_crypt::Unlock;
+
 use crate::platform::{FileId, system_ts};
 use crate::{mount, platform, preflight, ui};
 
@@ -37,7 +39,7 @@ use crate::{mount, platform, preflight, ui};
 /// skipped with a warning.
 const MAX_XATTR_VALUE: usize = 64 * 1024;
 
-pub(crate) fn run(image: &Path, source: &Path, dest: &str) -> Result<u8> {
+pub(crate) fn run(image: &Path, source: &Path, dest: &str, way: Option<&Unlock>) -> Result<u8> {
     let name = entry_name(source)?;
     let top = std::fs::symlink_metadata(source)
         .with_context(|| format!("can't read {}", source.display()))?;
@@ -51,14 +53,15 @@ pub(crate) fn run(image: &Path, source: &Path, dest: &str) -> Result<u8> {
         bail!("{} is the image itself", source.display());
     }
 
-    preflight::screen(image, true)?;
+    preflight::screen(image, true, way)?;
     // Refuse before any writable open (see `preflight`), including a name
     // that is taken.
-    let (probe, _) = preflight::open_read_only(image)?;
+    let (probe, _) = preflight::open_read_only(image, way)?;
     target(&probe, dest, &name)?;
     drop(probe);
     let inherited = mount::inherited_xattrs(image)?;
-    let volume = Arc::new(preflight::open_writable(image, VolumeOptions::default())?);
+    let opts = VolumeOptions::default();
+    let volume = Arc::new(preflight::open_writable(image, opts, way)?);
     let fs = InheritedXattrs::new(volume.clone(), inherited, false);
     let parent = match target(&fs, dest, &name) {
         Ok(p) => p,

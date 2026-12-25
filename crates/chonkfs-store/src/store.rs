@@ -13,19 +13,26 @@
 //! The one exception to step 1 is repair: [`Store::restore_extents`] writes
 //! an extent's exact checksummed bytes back over itself, which every root
 //! referencing those blocks agrees on.
+//!
+//! On an encrypted image every header copy carries a keyed check (see
+//! [`crate::header`]) and the allocator state is sealed. The checksums do the
+//! rest: a checked header names every extent by its hash.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use chonkfs_crypt::{NewKeys, Purpose, Slot, Unlock, VolumeKeys, sealed_len};
 use chonkfs_format::{
-    Access, AllocState, BLOCK_SIZE, Checksum, DATA_START, ExtentRef, FeatureSet, HEADER_SIZE,
-    Header, HeaderSlot, KNOWN_FEATURES, MirrorRef, PendingFree, ROOT_RING_LEN, Range, RootSet,
-    Settings, VolumeState,
+    Access, AllocState, BLOCK_SIZE, Checksum, DATA_START, Encryption, EncryptionInfo, ExtentRef,
+    FeatureSet, HEADER_SIZE, Header, HeaderSlot, INCOMPAT_ENCRYPTED, KNOWN_FEATURES, MirrorRef,
+    PendingFree, ROOT_RING_LEN, Range, RootSet, SEALED_RECORD_OUTER, Settings, VolumeState,
+    decode_sealed_record, encode_sealed_record,
 };
 use tracing::{debug, warn};
 
 use crate::alloc::{Allocator, SLICE_ID, blocks_for};
 use crate::backing::{Backing, HostSpace};
 use crate::error::{Result, StoreError};
+use crate::header::{PublicHeader, decode_slots, encode_copy, read_copy, verify_copy, with_slots};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -35,7 +42,9 @@ pub struct CreateOptions {
     /// Volume settings recorded in the header.
     pub settings: Settings,
     /// Feature bits to set on the new image; must be ones this build knows
-    /// (`KNOWN_FEATURES`). Empty makes a format-v1 image without any.
+    /// (`KNOWN_FEATURES`), without `encrypted`, which
+    /// [`Store::create_encrypted`] sets. Empty makes a format-v1 image
+    /// without any.
     pub features: FeatureSet,
     /// Fixed image UUID (tests, fixtures); random when `None`.
     pub image_uuid: Option<[u8; 16]>,
@@ -86,6 +95,8 @@ pub enum ExtentRead {
 pub struct Store {
     backing: Box<dyn Backing>,
     writable: bool,
+    /// The keys of an encrypted image; `None` for one that isn't.
+    keys: Option<VolumeKeys>,
     /// The state the image had when this store opened it, for
     /// [`close_keeping_state`](Self::close_keeping_state).
     opened_state: VolumeState,
@@ -145,6 +156,22 @@ struct Inner {
     poisoned: bool,
     /// Mirrored reads that had to fall back to the second copy.
     degraded_reads: u64,
+    /// Ranges (offset, length) of failed writes since the last commit, kept on
+    /// an encrypted image only: they may still show an old tail header copy.
+    unwritten: Vec<(u64, u64)>,
+}
+
+impl Inner {
+    /// `header` with an empty allocator, which an open then fills.
+    fn new(header: Header) -> Self {
+        Self {
+            header,
+            alloc: Allocator::empty(),
+            poisoned: false,
+            degraded_reads: 0,
+            unwritten: Vec::new(),
+        }
+    }
 }
 
 fn corrupt_extent(r: &ExtentRef, problem: &'static str) -> StoreError {
@@ -169,92 +196,129 @@ impl Store {
     /// Initialises an empty backing as a new image and returns it open for
     /// writing.
     pub fn create(backing: impl Backing + 'static, opts: CreateOptions) -> Result<Self> {
-        check_known(&opts.features)?;
+        Self::create_new(backing, new_header(opts), None)
+    }
+
+    /// Like [`create`](Self::create), but encrypted: sets the `encrypted`
+    /// feature, which needs `packed` and `compressed-meta` among
+    /// `opts.features`. `keys` must hold a key file or recovery code.
+    pub fn create_encrypted(
+        backing: impl Backing + 'static,
+        opts: CreateOptions,
+        keys: NewKeys,
+    ) -> Result<Self> {
+        Self::create_new(backing, new_header(opts), Some(keys))
+    }
+
+    /// Creates an image that takes the place of the one `source` is the header
+    /// of: same volume id, settings and creator version, no history. Encrypted
+    /// if `keys` are given, whatever `source` was; `features` are as in
+    /// [`create_encrypted`](Self::create_encrypted) then, as in
+    /// [`create`](Self::create) otherwise.
+    ///
+    /// Refuses a `source` with feature bits or header records this build
+    /// doesn't know: the new image would lose what they mean. Key slots of
+    /// unknown kinds don't count, as no slot is taken over.
+    pub fn create_from(
+        backing: impl Backing + 'static,
+        source: &Header,
+        features: FeatureSet,
+        keys: Option<NewKeys>,
+    ) -> Result<Self> {
+        check_known(&source.features)?;
+        source.encryption_info()?;
+        if !source.unknown_records.is_empty() {
+            return Err(StoreError::UnknownHeaderRecords);
+        }
+        let header = Header {
+            creator_version: source.creator_version.clone(),
+            ..new_header(CreateOptions {
+                settings: source.settings,
+                features,
+                image_uuid: Some(source.image_uuid),
+            })
+        };
+        Self::create_new(backing, header, keys)
+    }
+
+    fn create_new(
+        backing: impl Backing + 'static,
+        mut header: Header,
+        new_keys: Option<NewKeys>,
+    ) -> Result<Self> {
+        check_known(&header.features)?;
+        let keys = match new_keys {
+            None if header.features.is_encrypted() => return Err(StoreError::EncryptionNeedsKeys),
+            None => None,
+            Some(new) => {
+                header.features.incompat |= INCOMPAT_ENCRYPTED;
+                let info = EncryptionInfo {
+                    crypt_id: *new.keys().crypt_id(),
+                    slots: Vec::new(),
+                };
+                let slots = new.slots(&header.image_uuid)?;
+                header = with_slots(&header, info, &slots)?;
+                Some(new.keys().clone())
+            }
+        };
         if !backing.is_empty()? {
             return Err(StoreError::NotEmpty);
         }
         // Slots A and B start zeroed (invalid) until commits fill them.
         backing.set_len(DATA_START)?;
-        let image_uuid = opts
-            .image_uuid
-            .unwrap_or_else(|| *uuid::Uuid::new_v4().as_bytes());
-        let header = Header {
-            slot: HeaderSlot::A,
-            state: VolumeState::Open,
-            features: opts.features,
-            image_uuid,
-            sequence: 0,
-            roots: Vec::new(),
-            settings: opts.settings,
-            creator_version: VERSION.to_owned(),
-            writer_version: VERSION.to_owned(),
-            unknown_records: Vec::new(),
-        };
         let store = Self {
             backing: Box::new(backing),
             writable: true,
+            keys,
             opened_state: VolumeState::Open,
-            inner: Arc::new(Mutex::new(Inner {
-                header,
-                alloc: Allocator::empty(),
-                poisoned: false,
-                degraded_reads: 0,
-            })),
+            inner: Arc::new(Mutex::new(Inner::new(header))),
         };
         store.commit(None)?;
         Ok(store)
     }
 
     /// Opens an image at its newest valid header (or an older root with
-    /// `opts.rollback`).
+    /// `opts.rollback`). An encrypted one is refused with
+    /// [`StoreError::KeyNeeded`].
     pub fn open(backing: impl Backing + 'static, opts: OpenOptions) -> Result<(Self, OpenReport)> {
-        let len = backing.len()?;
-        let mut bad_slots = Vec::new();
-        let mut found: Option<Header> = None;
-        let mut candidates = vec![(HeaderSlot::A, 0), (HeaderSlot::B, HEADER_SIZE as u64)];
-        // The tail copy is the last resort, only tried when A and B are both bad.
-        let tail_at = len.checked_sub(HEADER_SIZE as u64);
-        for pass in 0..2 {
-            if pass == 1 {
-                match (found.is_some(), tail_at) {
-                    (false, Some(at)) if at >= DATA_START => {
-                        candidates = vec![(HeaderSlot::Tail, at)]
-                    }
-                    _ => break,
-                }
-            }
-            for &(slot, at) in &candidates {
-                match read_header(&backing, at, len) {
-                    Ok(h) if found.as_ref().is_none_or(|f| h.sequence > f.sequence) => {
-                        found = Some(h)
-                    }
-                    Ok(_) => {}
-                    Err(e) => bad_slots.push((slot, e.to_string())),
-                }
-            }
-        }
-        let header = found.ok_or(StoreError::NoValidHeader)?;
-        for (slot, why) in &bad_slots {
-            debug!(?slot, why, "header copy unusable");
-        }
+        Self::open_as(backing, opts, None)
+    }
 
-        match header.features.access(&KNOWN_FEATURES) {
-            Access::ReadWrite => {}
-            Access::ReadOnly { unknown_ro_compat } if opts.writable => {
-                return Err(StoreError::ReadOnlyFeatures {
-                    unknown: unknown_ro_compat,
-                });
-            }
-            Access::ReadOnly { .. } => {}
-            Access::Refuse { unknown_incompat } => {
-                return Err(StoreError::UnsupportedFeatures {
-                    unknown: unknown_incompat,
-                });
-            }
+    /// Opens an encrypted image with a key. One that isn't encrypted is
+    /// refused with [`StoreError::NotEncrypted`]: whoever has a key expects
+    /// the volume to be protected, and someone may have swapped the file.
+    pub fn open_with(
+        backing: impl Backing + 'static,
+        opts: OpenOptions,
+        way: &Unlock,
+    ) -> Result<(Self, OpenReport)> {
+        Self::open_as(backing, opts, Some(way))
+    }
+
+    fn open_as(
+        backing: impl Backing + 'static,
+        opts: OpenOptions,
+        way: Option<&Unlock>,
+    ) -> Result<(Self, OpenReport)> {
+        let len = backing.len()?;
+        let public = PublicHeader::read(&backing, len)?;
+        if let Access::ReadOnly { unknown_ro_compat } =
+            public.header().features.access(&KNOWN_FEATURES)
+            && opts.writable
+        {
+            return Err(StoreError::ReadOnlyFeatures {
+                unknown: unknown_ro_compat,
+            });
         }
+        // Before anything the header points at is followed.
+        let keys = match way {
+            Some(way) => Some(public.try_unlock(way)?.keys),
+            None if public.is_encrypted() => return Err(StoreError::KeyNeeded),
+            None => None,
+        };
+        let (mut header, bad_slots) = public.into_parts();
 
         let available = header.roots.len();
-        let mut header = header;
         if opts.rollback >= available {
             return Err(StoreError::NoSuchRoot {
                 requested: opts.rollback,
@@ -310,15 +374,11 @@ impl Store {
         let store = Self {
             backing: Box::new(backing),
             writable: opts.writable,
+            keys,
             opened_state,
-            inner: Arc::new(Mutex::new(Inner {
-                header,
-                alloc: Allocator::empty(),
-                poisoned: false,
-                degraded_reads: 0,
-            })),
+            inner: Arc::new(Mutex::new(Inner::new(header))),
         };
-        let mut state = AllocState::decode(&store.read_mirrored(&root.alloc)?)?;
+        let mut state = AllocState::decode(&store.read_record(&root.alloc)?)?;
         if clamped {
             state = clamp_state(state, root.data_end);
         }
@@ -401,6 +461,56 @@ impl Store {
         Ok(self.lock()?.header.clone())
     }
 
+    /// The keys of an encrypted image, for the layers that seal what they
+    /// store; `None` if it isn't encrypted.
+    pub fn keys(&self) -> Option<&VolumeKeys> {
+        self.keys.as_ref()
+    }
+
+    /// The key slots of an encrypted image, unknown kinds included; none if it
+    /// isn't encrypted.
+    pub fn slots(&self) -> Result<Vec<Slot>> {
+        match self.lock()?.header.encryption_info()? {
+            Some(info) => decode_slots(info),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Changes the key slots of an encrypted image. Returns once slot A, slot
+    /// B and the tail copy all hold the new set durably, so a removed slot is
+    /// nowhere in the file any more.
+    ///
+    /// Refused, with nothing written, if no key file or recovery code would
+    /// remain, if a slot is added beyond [`MAX_KEY_SLOTS`] or the room in the
+    /// header, or while uncommitted extents exist
+    /// ([`StoreError::RestoreRefused`]: commit first).
+    ///
+    /// Each copy is durable before the next is touched, so a power cut leaves
+    /// an image that opens with every slot in both the old and the new set. It
+    /// may leave an old copy behind ([`header_copies`](Self::header_copies)
+    /// reports it); running the same edit again finishes the change, also when
+    /// `edit` finds nothing left to do.
+    pub fn edit_slots(&self, edit: impl FnOnce(&mut Vec<Slot>)) -> Result<()> {
+        let mut g = self.lock_writable()?;
+        let Some(info) = g.header.encryption_info()?.cloned() else {
+            return Err(StoreError::NotEncrypted);
+        };
+        tail_position(&g)?;
+        let mut slots = decode_slots(&info)?;
+        edit(&mut slots);
+        let writer = Header {
+            writer_version: VERSION.to_owned(),
+            ..g.header.clone()
+        };
+        let next = with_slots(&writer, info, &slots)?.encryption;
+        // Two header-only commits: consecutive sequence numbers, so A and B.
+        for _ in 0..2 {
+            let encryption = next.clone();
+            self.write_header_with(&mut g, VolumeState::Open, |h| h.encryption = encryption)?;
+        }
+        self.rewrite_tail_locked(&mut g)
+    }
+
     /// The metadata root of the newest commit.
     pub fn meta_root(&self) -> Result<Option<MirrorRef>> {
         Ok(self.lock()?.header.current_root().and_then(|r| r.meta))
@@ -461,12 +571,18 @@ impl Store {
     /// Decodes all three header copies for `check`: slots A and B, and the
     /// tail copy belonging to the newest root (also when opened with
     /// rollback). Each entry is the copy's sequence number or why it is
-    /// unusable.
+    /// unusable. On an encrypted image every copy must also pass its keyed
+    /// check and hold the current key slots; opening looks at one copy only.
     pub fn header_copies(&self) -> Result<Vec<(HeaderSlot, std::result::Result<u64, String>)>> {
         let len = self.backing.len()?;
+        let current = match self.keys {
+            Some(_) => self.lock()?.header.encryption_info()?.cloned(),
+            None => None,
+        };
+        let read = |at| self.read_trusted(at, len, current.as_ref());
         let start: Vec<_> = [HeaderSlot::A, HeaderSlot::B]
             .into_iter()
-            .map(|slot| (slot, read_header(&*self.backing, slot_offset(slot), len)))
+            .map(|slot| (slot, read(slot_offset(slot))))
             .collect();
         let newest_end = start
             .iter()
@@ -474,7 +590,7 @@ impl Store {
             .max_by_key(|h| h.sequence)
             .and_then(|h| h.current_root().map(|r| r.data_end));
         let tail = match newest_end {
-            Some(at) => read_header(&*self.backing, at, len),
+            Some(at) => read(at),
             None => Err(StoreError::NoValidHeader),
         };
         Ok(start
@@ -482,6 +598,25 @@ impl Store {
             .chain([(HeaderSlot::Tail, tail)])
             .map(|(slot, h)| (slot, h.map(|h| h.sequence).map_err(|e| e.to_string())))
             .collect())
+    }
+
+    /// Reads and decodes the header copy at `at`, holding it to this image's
+    /// keys and, if it is encrypted, to its `current` slots.
+    fn read_trusted(&self, at: u64, len: u64, current: Option<&EncryptionInfo>) -> Result<Header> {
+        let copy = read_copy(&*self.backing, at, len)?;
+        let header = Header::decode(&copy)?;
+        match (&self.keys, header.encryption_info()?) {
+            (None, None) => {}
+            (Some(keys), Some(info)) => {
+                verify_copy(&copy, keys)?;
+                if Some(info) != current {
+                    return Err(StoreError::OutdatedSlots);
+                }
+            }
+            (Some(_), None) => return Err(StoreError::HeaderTampered),
+            (None, Some(_)) => return Err(StoreError::KeyNeeded),
+        }
+        Ok(header)
     }
 
     /// Checks that `r` names a block-aligned range inside this image's data
@@ -607,6 +742,27 @@ impl Store {
         }
     }
 
+    /// Writes an enveloped structural record as a mirrored extent, sealed if
+    /// the image is encrypted. Both copies hold the same bytes.
+    pub fn write_record(&self, record: &[u8]) -> Result<MirrorRef> {
+        match &self.keys {
+            None => self.write_mirrored(record),
+            Some(keys) => self.write_mirrored(&seal_record(keys, record)?),
+        }
+    }
+
+    /// Reads what [`write_record`](Self::write_record) wrote. On an encrypted
+    /// image a record that isn't sealed is refused.
+    pub fn read_record(&self, m: &MirrorRef) -> Result<Vec<u8>> {
+        let stored = self.read_mirrored(m)?;
+        let Some(keys) = &self.keys else {
+            return Ok(stored);
+        };
+        let boxed = decode_sealed_record(&stored)?;
+        // The box's own length bounds what comes out of it.
+        Ok(keys.open(Purpose::Records, SEALED_RECORD_OUTER, boxed, boxed.len())?)
+    }
+
     /// Writes `data` to a new extent in a free gap that ends at or below
     /// `limit`, or returns `None` and changes nothing if there is no such gap
     /// (it never appends). Used to move data toward the front of the image.
@@ -685,6 +841,9 @@ impl Store {
                 if let Err(e) = g.alloc.unalloc(offset, len) {
                     warn!(error = %e, offset, len, "couldn't return the range of a failed write");
                 }
+                if self.keys.is_some() {
+                    g.unwritten.push((offset, blocks_for(len)));
+                }
             }
             Err(e) => debug!(error = %e, "store poisoned, not returning a failed write's range"),
         }
@@ -736,6 +895,9 @@ impl Store {
         let mut g = self.lock_writable()?;
         if g.header.features.contains(&add) {
             return Ok(());
+        }
+        if add.is_encrypted() && !g.header.features.is_encrypted() {
+            return Err(StoreError::EncryptionNeedsKeys);
         }
         let features = g.header.features.union(&add);
         self.write_header_with(&mut g, VolumeState::Open, |h| h.features = features)
@@ -860,28 +1022,26 @@ impl Store {
     /// uncommitted extents lie past the root's `data_end`: the tail would
     /// overwrite them.
     pub fn rewrite_tail(&self) -> Result<()> {
-        let mut g = self.lock_writable()?;
-        let Some(root) = g.header.current_root().copied() else {
+        self.rewrite_tail_locked(&mut *self.lock_writable()?)
+    }
+
+    fn rewrite_tail_locked(&self, g: &mut Inner) -> Result<()> {
+        let Some(at) = tail_position(g)? else {
             return Ok(());
         };
-        if g.alloc.data_end() != root.data_end {
-            return Err(StoreError::RestoreRefused {
-                offset: root.data_end,
-                len: HEADER_SIZE as u32,
-                reason: "uncommitted extents past the newest root",
-            });
-        }
         let mut header = g.header.clone();
         header.slot = HeaderSlot::Tail;
-        let bytes = header.encode()?;
-        let file_end = root.data_end + HEADER_SIZE as u64;
+        let bytes = encode_copy(&header, self.keys.as_ref())?;
+        let file_end = at + HEADER_SIZE as u64;
         let res = (|| -> std::io::Result<()> {
-            self.backing.write_at(root.data_end, &bytes)?;
+            self.backing.write_at(at, &bytes)?;
             self.backing.sync()?;
             // Only now: until the new tail is durable, the old one is the
-            // last resort.
+            // last resort. Durable too: what is cut off may hold a copy with
+            // a removed key slot.
             if self.backing.len()? > file_end {
                 self.backing.set_len(file_end)?;
+                self.backing.sync()?;
             }
             Ok(())
         })();
@@ -918,17 +1078,35 @@ impl Store {
         // carved out before it is serialised. Carving a gap never lengthens
         // the free list, so the size measured beforehand is an upper bound;
         // the record is zero-padded up to it (the envelope gives its length).
-        let reserved = blocks_for(extent_len(&g.alloc.to_state().encode())?);
-        let a = g.alloc.alloc(reserved);
-        let b = g.alloc.alloc(reserved);
+        // So what is stored fills its reservation exactly, and freeing the
+        // extent gives every reserved block back.
+        let bound = g.alloc.to_state().encode().len();
+        let (reserved, padded) = match &self.keys {
+            None => {
+                let whole = usize::try_from(blocks_for(bound as u64))
+                    .map_err(|_| StoreError::ExtentTooLarge(bound))?;
+                (whole, whole)
+            }
+            Some(_) => {
+                let sealed = sealed_len(SEALED_RECORD_OUTER, bound)
+                    .ok_or(StoreError::ExtentTooLarge(bound))?;
+                (SEALED_RECORD_OUTER + sealed, bound)
+            }
+        };
+        let a = g.alloc.alloc(reserved as u64);
+        let b = g.alloc.alloc(reserved as u64);
         let mut state = g.alloc.to_state().encode();
-        if state.len() as u64 > reserved {
+        if state.len() > padded {
             return Err(StoreError::AllocatorCorrupt(format!(
-                "allocator state grew from {reserved} to {} bytes while placing it",
+                "allocator state grew from {padded} to {} bytes while placing it",
                 state.len()
             )));
         }
-        state.resize(reserved as usize, 0);
+        state.resize(padded, 0);
+        if let Some(keys) = &self.keys {
+            state = seal_record(keys, &state)?;
+        }
+        debug_assert_eq!(state.len(), reserved);
         let alloc = MirrorRef {
             copies: [
                 self.write_at_padded(a, &state)?,
@@ -937,6 +1115,7 @@ impl Store {
         };
 
         let data_end = g.alloc.data_end();
+        self.blank_unwritten(g)?;
         let mut roots = Vec::with_capacity(ROOT_RING_LEN);
         roots.push(RootSet {
             seq,
@@ -954,11 +1133,14 @@ impl Store {
         };
 
         header.slot = HeaderSlot::Tail;
-        self.backing.write_at(data_end, &header.encode()?)?;
+        self.backing
+            .write_at(data_end, &encode_copy(&header, self.keys.as_ref())?)?;
         self.backing.sync()?;
         header.slot = HeaderSlot::for_sequence(seq);
-        self.backing
-            .write_at(slot_offset(header.slot), &header.encode()?)?;
+        self.backing.write_at(
+            slot_offset(header.slot),
+            &encode_copy(&header, self.keys.as_ref())?,
+        )?;
         self.backing.sync()?;
         debug!(seq, data_end, "committed");
         // Only now does a durable root reference what was fresh.
@@ -974,6 +1156,22 @@ impl Store {
         let oldest = g.header.roots.last().map_or(seq, |r| r.seq);
         g.alloc.release(oldest)?;
         Ok(seq)
+    }
+
+    /// Zeroes the blocks that failed writes left in free gaps. The extent area
+    /// grows over the old tail copy, and normally whatever is allocated there
+    /// overwrites it; a write that failed there leaves the copy, key slots
+    /// included, in a gap where [`edit_slots`](Self::edit_slots) would not
+    /// find it. With this, no committed gap ever holds a header copy.
+    fn blank_unwritten(&self, g: &mut Inner) -> Result<()> {
+        for (offset, len) in std::mem::take(&mut g.unwritten) {
+            for at in (offset..offset + len).step_by(BLOCK_SIZE as usize) {
+                if g.alloc.overlaps_free(at, at + BLOCK_SIZE) {
+                    self.backing.write_at(at, &[0; BLOCK_SIZE as usize])?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Records a state change (open/clean, rollback) without a new root.
@@ -1001,9 +1199,10 @@ impl Store {
             ..g.header.clone()
         };
         edit(&mut header);
+        let copy = encode_copy(&header, self.keys.as_ref())?;
         let res = self
             .backing
-            .write_at(slot_offset(header.slot), &header.encode()?)
+            .write_at(slot_offset(header.slot), &copy)
             .and_then(|()| self.backing.sync());
         if let Err(e) = res {
             g.poisoned = true;
@@ -1099,16 +1298,46 @@ fn clamp_state(state: AllocState, end: u64) -> AllocState {
     }
 }
 
-fn read_header(backing: &(impl Backing + ?Sized), at: u64, len: u64) -> Result<Header> {
-    if at + HEADER_SIZE as u64 > len {
-        return Err(StoreError::Truncated {
-            expected: at + HEADER_SIZE as u64,
-            actual: len,
+/// The header a new image starts from, before its first commit.
+fn new_header(opts: CreateOptions) -> Header {
+    Header {
+        slot: HeaderSlot::A,
+        state: VolumeState::Open,
+        features: opts.features,
+        image_uuid: opts
+            .image_uuid
+            .unwrap_or_else(|| *uuid::Uuid::new_v4().as_bytes()),
+        sequence: 0,
+        roots: Vec::new(),
+        settings: opts.settings,
+        creator_version: VERSION.to_owned(),
+        writer_version: VERSION.to_owned(),
+        encryption: Encryption::Off,
+        unknown_records: Vec::new(),
+    }
+}
+
+/// Where the tail copy of the newest root goes, `None` without a root. Refused
+/// while uncommitted extents lie there.
+fn tail_position(g: &Inner) -> Result<Option<u64>> {
+    let Some(root) = g.header.current_root() else {
+        return Ok(None);
+    };
+    if g.alloc.data_end() != root.data_end {
+        return Err(StoreError::RestoreRefused {
+            offset: root.data_end,
+            len: HEADER_SIZE as u32,
+            reason: "uncommitted extents past the newest root",
         });
     }
-    let mut buf = vec![0; HEADER_SIZE];
-    backing.read_at(at, &mut buf)?;
-    Ok(Header::decode(&buf)?)
+    Ok(Some(root.data_end))
+}
+
+/// An enveloped record sealed in a kind-4 envelope; a multiple of the block
+/// size long.
+fn seal_record(keys: &VolumeKeys, record: &[u8]) -> Result<Vec<u8>> {
+    let boxed = keys.seal(Purpose::Records, SEALED_RECORD_OUTER, record)?;
+    Ok(encode_sealed_record(&boxed))
 }
 
 #[cfg(test)]
@@ -1343,6 +1572,141 @@ mod tests {
         };
         assert_eq!(opened(false), opened(true));
         assert_eq!(opened(false).0, free);
+    }
+
+    fn encrypted_store() -> (Arc<SimDisk>, Store) {
+        let mut keys = NewKeys::seeded([4; 32]).unwrap();
+        let label = chonkfs_crypt::Label::new("key", 0).unwrap();
+        keys.add(a_key(), label);
+        let opts = CreateOptions {
+            features: chonkfs_format::CREATE_FEATURES,
+            ..CreateOptions::default()
+        };
+        let disk = SimDisk::new();
+        let store = Store::create_encrypted(disk.clone(), opts, keys).unwrap();
+        (disk, store)
+    }
+
+    fn a_key() -> Unlock {
+        Unlock::from_secret(chonkfs_crypt::SlotKind::KEY_FILE, &[1; 32]).unwrap()
+    }
+
+    /// Every block of the extent area is live, free or pending, and no two of
+    /// those share one.
+    fn assert_no_block_leaks(store: &Store, live: &[ExtentRef]) {
+        let state = store.alloc_state().unwrap();
+        let root = store.header().unwrap().roots[0];
+        let mut spans: Vec<(u64, u64)> = live
+            .iter()
+            .chain(&root.alloc.copies)
+            .map(|e| (e.offset, blocks_for(e.len.into())))
+            .chain(state.free.iter().map(|r| (r.offset, r.len)))
+            .chain(state.pending.iter().map(|p| (p.range.offset, p.range.len)))
+            .collect();
+        spans.sort_unstable();
+        let mut at = DATA_START;
+        for (offset, len) in spans {
+            assert_eq!(offset, at, "blocks {at}..{offset} are leaked or shared");
+            at = offset + len;
+        }
+        assert_eq!(at, store.data_end().unwrap());
+    }
+
+    /// The allocator state is measured, then placed, which can shorten it
+    /// (a gap used up is an entry less) to a length that needs a block less.
+    /// Stored at its shorter length, the extent would name fewer blocks than
+    /// were taken, and the difference would leak at the next commit.
+    #[test]
+    fn sealed_allocator_state_fills_its_reservation() {
+        // The longest record a one-block box holds.
+        const ONE_BLOCK: usize = 4096 - 8 - 43 - 4;
+        let mut crossed = 0;
+        for gaps in 100..200 {
+            let (disk, store) = encrypted_store();
+            // One-block gaps no two-block state fits in, and two-block gaps
+            // that placing the state's copies uses up whole.
+            let mut live = Vec::new();
+            let mut holes = Vec::new();
+            for i in 0..gaps {
+                let len = if i < 24 { 8192 } else { 4096 };
+                holes.push(store.write_extent(&vec![1; len]).unwrap());
+                live.push(store.write_extent(&[2; 4096]).unwrap());
+            }
+            store.commit(None).unwrap();
+            for h in &holes {
+                store.free(h).unwrap();
+            }
+            for _ in 0..ROOT_RING_LEN {
+                store.commit(None).unwrap();
+            }
+            for _ in 0..4 {
+                // What the next commit will measure and then store.
+                let (bound, placed) = {
+                    let g = store.lock().unwrap();
+                    let mut a = g.alloc.clone();
+                    let seq = g.header.sequence + 1;
+                    for c in &g.header.roots[0].alloc.copies {
+                        a.free(c.offset, c.len.into(), seq).unwrap();
+                    }
+                    a.trim_tail();
+                    let bound = a.to_state().encode().len();
+                    let reserved = blocks_for((bound + 8 + 43 + 4) as u64);
+                    a.alloc(reserved);
+                    a.alloc(reserved);
+                    (bound, a.to_state().encode().len())
+                };
+                crossed += usize::from(bound > ONE_BLOCK && placed <= ONE_BLOCK);
+                store.commit(None).unwrap();
+                let reserved = blocks_for((bound + 8 + 43 + 4) as u64);
+                for c in &store.header().unwrap().roots[0].alloc.copies {
+                    assert_eq!(u64::from(c.len), reserved, "{gaps} gaps");
+                }
+                assert_no_block_leaks(&store, &live);
+            }
+            for _ in 0..=ROOT_RING_LEN {
+                store.commit(None).unwrap();
+                assert_no_block_leaks(&store, &live);
+            }
+            // The record reads back.
+            let state = store.alloc_state().unwrap();
+            store.close().unwrap();
+            let opts = OpenOptions::default();
+            let disk = SimDisk::from_image(disk.image());
+            let (store, _) = Store::open_with(disk, opts, &a_key()).unwrap();
+            assert_eq!(store.alloc_state().unwrap(), state);
+        }
+        assert!(crossed > 0, "no record shrank across the block edge");
+    }
+
+    /// The extent area grew over the tail copy, but the write that would have
+    /// replaced it failed, and a later one keeps the space from going back to
+    /// the end of the file. The copy must not stay in the gap: it holds the
+    /// key slots of that time.
+    #[test]
+    fn a_failed_write_over_the_tail_copy_leaves_no_header_in_the_gap() {
+        let headers = |image: &[u8]| -> Vec<usize> {
+            (0..image.len())
+                .step_by(BLOCK_SIZE as usize)
+                .filter(|&at| image[at..].starts_with(&chonkfs_format::MAGIC))
+                .collect()
+        };
+        const LEN: u64 = 65_536;
+        let (disk, store) = encrypted_store();
+        // A lower gap takes the next allocator state, which would otherwise
+        // land on the old copy.
+        make_gap(&store);
+        let old_tail = store.data_end().unwrap();
+        // As two threads would: the first allocates, the second allocates and
+        // writes, then the first one's write fails.
+        let failed = store.lock().unwrap().alloc.alloc(LEN);
+        assert_eq!(failed, old_tail);
+        store.write_extent(&[7; LEN as usize]).unwrap();
+        store.give_back(failed, LEN);
+        assert!(headers(&disk.image()).contains(&(old_tail as usize)));
+        store.commit(None).unwrap();
+        let image = disk.image();
+        let tail = image.len() - HEADER_SIZE;
+        assert_eq!(headers(&image), [0, HEADER_SIZE, tail]);
     }
 
     fn packed() -> FeatureSet {

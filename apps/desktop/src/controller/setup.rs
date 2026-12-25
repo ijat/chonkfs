@@ -146,6 +146,10 @@ impl Trial {
             MountOutcome::Refused(line)
             | MountOutcome::Failed(line)
             | MountOutcome::Unconfirmed(line) => return left(line),
+            // The trial's own volume is never encrypted.
+            MountOutcome::Locked(_, line) => {
+                return left(line.unwrap_or_else(|| "stopped unexpectedly".into()));
+            }
         }
         match eject_outcome(&self.child(&["eject"], &[&mnt], self.eject, abandon)) {
             EjectOutcome::Closed => {}
@@ -196,8 +200,11 @@ fn failure_line(exit: &Exit) -> String {
         other => match mount_outcome(other) {
             MountOutcome::Refused(line)
             | MountOutcome::Failed(line)
-            | MountOutcome::Unconfirmed(line) => line,
-            MountOutcome::Mounted | MountOutcome::NoAnswer => "stopped unexpectedly".into(),
+            | MountOutcome::Unconfirmed(line)
+            | MountOutcome::Locked(_, Some(line)) => line,
+            MountOutcome::Mounted | MountOutcome::NoAnswer | MountOutcome::Locked(_, None) => {
+                "stopped unexpectedly".into()
+            }
         },
     }
 }

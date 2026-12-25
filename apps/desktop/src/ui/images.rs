@@ -24,11 +24,11 @@ use lune_ui::widgets::popover::{PlaceAlign, Side};
 use lune_ui::widgets::row;
 use lune_ui::widgets::tone::Tone;
 
-use super::menubar::{style, text};
+use super::menubar::{name_with_mark, style, text};
 use super::sheet::Progress;
 use super::window::{Action, State};
 use super::words::{self, Line};
-use crate::model::{RowState, Snapshot};
+use crate::model::{ConvertKind, Lock, RowState, Snapshot};
 use crate::mountpoint::{self, LettersInUse, TargetKind};
 use crate::platform::profile::OsProfile;
 
@@ -67,6 +67,13 @@ pub enum Btn {
     Eject,
     /// Go to Settings, where the setup is checked.
     CheckSetup,
+    /// Open the sheet that asks what opens a locked volume.
+    Unlock,
+    /// Open the sheet that asks whether a volume that isn't encrypted any
+    /// more is to be mounted.
+    MountAsk,
+    /// Show the sheet of a running conversion again.
+    Show,
 }
 
 impl Btn {
@@ -76,6 +83,9 @@ impl Btn {
             Btn::Open => "Open",
             Btn::Eject => "Eject",
             Btn::CheckSetup => "Check setup\u{2026}",
+            Btn::Unlock => "Unlock\u{2026}",
+            Btn::MountAsk => "Mount\u{2026}",
+            Btn::Show => "Show\u{2026}",
         }
     }
 }
@@ -94,6 +104,10 @@ pub struct Button {
 pub enum MenuAction {
     /// Pick another folder to mount in.
     ChangeLocation,
+    /// Encrypt a volume that isn't.
+    Encrypt,
+    /// Decrypt an encrypted volume.
+    Decrypt,
     /// Drop the App's record of the image; the file is untouched.
     Forget,
 }
@@ -102,6 +116,8 @@ impl MenuAction {
     fn label(self) -> &'static str {
         match self {
             MenuAction::ChangeLocation => "Change location\u{2026}",
+            MenuAction::Encrypt => "Encrypt\u{2026}",
+            MenuAction::Decrypt => "Decrypt\u{2026}",
             MenuAction::Forget => "Forget (keeps the file)",
         }
     }
@@ -135,6 +151,15 @@ pub struct Item {
     pub stored_location: Option<PathBuf>,
     /// What the image is doing, for a sheet that follows its mount.
     pub progress: Progress,
+    /// The lock mark: the volume is encrypted.
+    pub encrypted: bool,
+    /// What the image is doing, for the sheets that follow an unlock or a
+    /// conversion.
+    pub row: RowState,
+    /// The key file the App remembers.
+    pub key_file: Option<PathBuf>,
+    /// The App knows a key for it is saved on this computer.
+    pub saved_key: bool,
 }
 
 /// The location line: words around a path, so the path can be cut in the
@@ -178,6 +203,8 @@ pub struct View {
     /// The drive letters in use now (the snapshot's); 0 where mount points
     /// are folders.
     pub letters_in_use: LettersInUse,
+    /// Whether this computer can save a key, once known.
+    pub can_save: Option<bool>,
     /// What the empty list says under its title (the OS's file manager is in
     /// it).
     pub empty_subtitle: String,
@@ -196,6 +223,7 @@ impl View {
             default_folder: None,
             target: TargetKind::Folders,
             letters_in_use: 0,
+            can_save: None,
             empty_subtitle: String::new(),
         }
     }
@@ -230,13 +258,31 @@ fn notice(setup: &crate::model::Setup, profile: &OsProfile) -> Option<String> {
     }
 }
 
-/// The buttons and menu a row in `state` has (D49: an image that didn't
-/// respond gets no new try this session). Forget needs a record (`known`).
+/// Whether a row's volume is encrypted: the App's record says so, unless the
+/// file was just found not to be, or is being converted (it is what it was
+/// until the conversion replaces it).
 #[must_use]
-pub fn actions(state: &RowState, known: bool) -> (Vec<Button>, Vec<MenuAction>) {
+pub fn is_encrypted(state: &RowState, encrypted: bool) -> bool {
+    match state {
+        RowState::Locked(locked) => encrypted && locked.why != Lock::Downgraded,
+        RowState::Converting(converting) => converting.kind == ConvertKind::Decrypt,
+        _ => encrypted,
+    }
+}
+
+/// The buttons and menu a row in `state` has (D49: an image that didn't
+/// respond gets no new try this session). Forget needs a record (`known`);
+/// `encrypted` says which way a conversion goes.
+#[must_use]
+pub fn actions(state: &RowState, known: bool, encrypted: bool) -> (Vec<Button>, Vec<MenuAction>) {
     let b = |which, enabled| Button { which, enabled };
-    let more = |known| {
-        let mut menu = vec![MenuAction::ChangeLocation];
+    let more = || {
+        let convert = if is_encrypted(state, encrypted) {
+            MenuAction::Decrypt
+        } else {
+            MenuAction::Encrypt
+        };
+        let mut menu = vec![MenuAction::ChangeLocation, convert];
         if known {
             menu.push(MenuAction::Forget);
         }
@@ -244,13 +290,20 @@ pub fn actions(state: &RowState, known: bool) -> (Vec<Button>, Vec<MenuAction>) 
     };
     match state {
         RowState::Mounted { .. } => (vec![b(Btn::Open, true), b(Btn::Eject, true)], Vec::new()),
-        RowState::NotMounted { .. } => (vec![b(Btn::Mount, true)], more(known)),
+        RowState::NotMounted { .. }
+        | RowState::Converted { .. }
+        | RowState::ConvertStopped { .. }
+        | RowState::ConvertFailed { .. } => (vec![b(Btn::Mount, true)], more()),
+        RowState::Locked(locked) if locked.why == Lock::Downgraded => {
+            (vec![b(Btn::MountAsk, true)], more())
+        }
+        RowState::Locked(_) => (vec![b(Btn::Unlock, true)], more()),
+        RowState::Converting(_) => (vec![b(Btn::Show, true)], Vec::new()),
         RowState::Waiting | RowState::Mounting => (vec![b(Btn::Mount, false)], Vec::new()),
         RowState::Ejecting => (vec![b(Btn::Open, false), b(Btn::Eject, false)], Vec::new()),
-        RowState::Failed { .. } | RowState::Unconfirmed { .. } => (
-            vec![b(Btn::Mount, true), b(Btn::CheckSetup, true)],
-            more(known),
-        ),
+        RowState::Failed { .. } | RowState::Unconfirmed { .. } => {
+            (vec![b(Btn::Mount, true), b(Btn::CheckSetup, true)], more())
+        }
         RowState::NoAnswer { .. } => (vec![b(Btn::Mount, false)], Vec::new()),
     }
 }
@@ -287,9 +340,16 @@ fn location_words(
 fn progress_of(state: &RowState) -> Progress {
     match state {
         RowState::Mounted { .. } => Progress::Mounted,
-        RowState::NotMounted { .. } => Progress::Idle,
-        RowState::Waiting | RowState::Mounting | RowState::Ejecting => Progress::Busy,
-        RowState::Failed { line, .. } => Progress::Failed(line.clone()),
+        RowState::NotMounted { .. }
+        | RowState::Converted { .. }
+        | RowState::ConvertStopped { .. } => Progress::Idle,
+        RowState::Waiting | RowState::Mounting | RowState::Ejecting | RowState::Converting(_) => {
+            Progress::Busy
+        }
+        RowState::Failed { line, .. } | RowState::ConvertFailed { line, .. } => {
+            Progress::Failed(line.clone())
+        }
+        RowState::Locked(locked) => Progress::Locked(locked.serial),
         RowState::Unconfirmed { .. } | RowState::NoAnswer { .. } => Progress::Ended,
     }
 }
@@ -302,12 +362,12 @@ pub fn view(snapshot: &Snapshot, home: &Path, profile: &OsProfile) -> View {
         .rows
         .iter()
         .map(|row| {
-            let (buttons, menu) = actions(&row.state, row.remembered);
+            let (buttons, menu) = actions(&row.state, row.remembered, row.encrypted);
             Item {
                 image: row.image.clone(),
                 name: row.name.clone(),
                 path: row.image.display().to_string(),
-                state: words::row_state(&row.state),
+                state: words::row_state(&row.state, &profile.words),
                 location: location_words(row, &|p| tilde(p, home), profile),
                 location_full: location_words(row, &|p| p.display().to_string(), profile).words(),
                 mount_at_start: row.mount_at_start,
@@ -319,6 +379,10 @@ pub fn view(snapshot: &Snapshot, home: &Path, profile: &OsProfile) -> View {
                 },
                 stored_location: row.location.clone(),
                 progress: progress_of(&row.state),
+                encrypted: is_encrypted(&row.state, row.encrypted),
+                row: row.state.clone(),
+                key_file: row.key_file.clone(),
+                saved_key: row.saved_key,
             }
         })
         .collect();
@@ -331,6 +395,7 @@ pub fn view(snapshot: &Snapshot, home: &Path, profile: &OsProfile) -> View {
         default_folder: snapshot.default_folder.clone(),
         target: profile.target,
         letters_in_use: snapshot.letters_in_use,
+        can_save: snapshot.can_save,
         empty_subtitle: format!(
             "Double-click a .chonk file in {} to mount it, or choose one here.",
             profile.words.file_manager
@@ -383,9 +448,13 @@ fn column_buttons(item: &Item) -> Vec<Btn> {
         .collect()
 }
 
-/// The room for the buttons: the wider of Open and Eject, or Mount.
+/// The room for the buttons: the widest of Open and Eject, or a single one.
 fn buttons_zone<H: Copy + PartialEq>(p: &mut Painter<'_, H>) -> f32 {
-    set_width(p, &[Btn::Open, Btn::Eject]).max(set_width(p, &[Btn::Mount]))
+    let mut widest = set_width(p, &[Btn::Open, Btn::Eject]);
+    for b in [Btn::Mount, Btn::Unlock, Btn::MountAsk, Btn::Show] {
+        widest = widest.max(set_width(p, &[b]));
+    }
+    widest
 }
 
 /// The actions column's width: the buttons' room, a gap, and the slot of the
@@ -718,23 +787,28 @@ fn item_row(
         ui.painter().fill(at, row::RADIUS, fill);
     }
     let mut node = Node::new(ui.id("row"), Role::Group, &item.name, at);
-    node.description = Some(item.state.text.clone());
+    node.description = Some(if item.encrypted {
+        format!("Encrypted. {}", item.state.text)
+    } else {
+        item.state.text.clone()
+    });
     ui.node_container(node, |ui| {
         let tx = at.x + c.text_x;
         let name_y = at.y + PAD;
-        text(
-            ui,
-            "name",
-            (tx, name_y),
-            c.text_w,
-            &item.name,
-            style(t.font_base, NAME_LINE, t.fg_primary),
-        );
+        // Before the name, so that the lock mark's own tooltip is on top.
         tip(
             ui,
             "name-tip",
             Rect::new(tx, name_y, c.text_w, NAME_LINE),
             &item.path,
+        );
+        name_with_mark(
+            ui,
+            (tx, name_y),
+            c.text_w,
+            &item.name,
+            style(t.font_base, NAME_LINE, t.fg_primary),
+            item.encrypted,
         );
 
         let state_y = name_y + NAME_LINE + LINE_GAP;
@@ -853,6 +927,8 @@ fn buttons(
                 Btn::Open => out.extend(mount_point.map(Action::Open)),
                 Btn::Eject => out.extend(mount_point.map(Action::Eject)),
                 Btn::CheckSetup => out.push(Action::ShowSetup),
+                Btn::Unlock | Btn::MountAsk => out.push(Action::OpenUnlock(item.image.clone())),
+                Btn::Show => out.push(Action::ShowProgress(item.image.clone())),
             }
         }
     }
@@ -914,6 +990,8 @@ fn menu(
     if let Some(i) = answer.picked {
         out.push(match item.menu[i] {
             MenuAction::ChangeLocation => Action::ChangeLocation(item.image.clone()),
+            MenuAction::Encrypt => Action::Encrypt(item.image.clone()),
+            MenuAction::Decrypt => Action::Decrypt(item.image.clone()),
             MenuAction::Forget => Action::Forget(item.image.clone()),
         });
         state.menu = None;
@@ -928,7 +1006,7 @@ mod tests {
     use crate::platform::profile::{MACOS, WINDOWS};
     use chonkfs_registry::status::Squeeze;
 
-    use crate::model::{EjectNote, Setup};
+    use crate::model::{ConvertStep, Converting, EjectNote, Locked, Setup};
     use crate::ui::fixtures::WindowFixture;
     use crate::ui::theme::THEME;
 
@@ -952,9 +1030,52 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_or_converting_row_has_its_own_button() {
+        let locked = |why| {
+            RowState::Locked(Locked {
+                why,
+                line: None,
+                info: None,
+                open_after: false,
+                at_start: false,
+                serial: 1,
+                tried: None,
+            })
+        };
+        let table = |s: &RowState, encrypted| {
+            let (b, m) = actions(s, true, encrypted);
+            (labels(&b), m)
+        };
+        let menu = |convert| vec![MenuAction::ChangeLocation, convert, MenuAction::Forget];
+        assert_eq!(
+            table(&locked(Lock::NeedsKey), true),
+            (vec![("Unlock\u{2026}", true)], menu(MenuAction::Decrypt))
+        );
+        // The file was found not to be encrypted: the record's word is old.
+        assert_eq!(
+            table(&locked(Lock::Downgraded), true),
+            (vec![("Mount\u{2026}", true)], menu(MenuAction::Encrypt))
+        );
+        let converting = RowState::Converting(Converting {
+            kind: ConvertKind::Encrypt,
+            step: ConvertStep::Preparing,
+            cancelling: false,
+        });
+        assert_eq!(
+            table(&converting, false),
+            (vec![("Show\u{2026}", true)], vec![])
+        );
+        let idle = RowState::NotMounted { last_figures: None };
+        assert_eq!(
+            table(&idle, true),
+            (vec![("Mount", true)], menu(MenuAction::Decrypt))
+        );
+    }
+
+    #[test]
     fn the_action_table_per_state() {
         let t = |s: &RowState, known| {
-            let (b, m) = actions(s, known);
+            let (b, m) = actions(s, known, false);
             (labels(&b), m)
         };
         let mounted = state_of(WindowFixture::Three, "Photos 2024");
@@ -967,13 +1088,20 @@ mod tests {
             t(&idle, true),
             (
                 vec![("Mount", true)],
-                vec![MenuAction::ChangeLocation, MenuAction::Forget]
+                vec![
+                    MenuAction::ChangeLocation,
+                    MenuAction::Encrypt,
+                    MenuAction::Forget,
+                ]
             )
         );
         // Forget needs a record.
         assert_eq!(
             t(&idle, false),
-            (vec![("Mount", true)], vec![MenuAction::ChangeLocation])
+            (
+                vec![("Mount", true)],
+                vec![MenuAction::ChangeLocation, MenuAction::Encrypt]
+            )
         );
         for s in [RowState::Waiting, RowState::Mounting] {
             assert_eq!(t(&s, true), (vec![("Mount", false)], vec![]));
@@ -996,7 +1124,11 @@ mod tests {
                 t(&s, true),
                 (
                     vec![("Mount", true), ("Check setup\u{2026}", true)],
-                    vec![MenuAction::ChangeLocation, MenuAction::Forget]
+                    vec![
+                        MenuAction::ChangeLocation,
+                        MenuAction::Encrypt,
+                        MenuAction::Forget,
+                    ]
                 )
             );
         }
@@ -1387,5 +1519,54 @@ mod tests {
             view(&WindowFixture::Three.snapshot(), Path::new(HOME), &MACOS).empty_subtitle,
             "Double-click a .chonk file in Finder to mount it, or choose one here."
         );
+    }
+
+    #[test]
+    fn a_converting_row_is_marked_as_what_the_file_still_is() {
+        for (kind, marked) in [(ConvertKind::Encrypt, false), (ConvertKind::Decrypt, true)] {
+            let state = RowState::Converting(Converting {
+                kind,
+                step: ConvertStep::Preparing,
+                cancelling: false,
+            });
+            for record in [false, true] {
+                assert_eq!(is_encrypted(&state, record), marked, "{kind:?} {record}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_encrypted_row_is_marked_and_says_so() {
+        let view = view_of(WindowFixture::Encrypted);
+        let marked: Vec<(&str, bool)> = view
+            .items
+            .iter()
+            .map(|i| (i.name.as_str(), i.encrypted))
+            .collect();
+        assert!(marked.contains(&("Work files", true)));
+        // Being encrypted: not encrypted yet.
+        assert!(marked.contains(&("Datasets", false)));
+        // Found not to be encrypted any more: no mark.
+        assert!(marked.contains(&("Old laptop backup", false)));
+        let mut h = lune_ui::testing::UiHarness::new((900.0, 700.0));
+        h.theme = THEME;
+        let mut state = crate::ui::window::State::default();
+        let mut actions = Vec::new();
+        let mut nodes = Vec::new();
+        for ms in [0, 100] {
+            h.at_ms(ms);
+            let (_, out) = h.frame(|ui| {
+                let area = ui.painter().window;
+                draw(ui, area, &view, &mut state, &mut actions);
+            });
+            nodes = out.tree.nodes.clone();
+        }
+        let marks = nodes.iter().filter(|n| n.name == "Encrypted").count();
+        assert_eq!(marks, view.items.iter().filter(|i| i.encrypted).count());
+        let row = nodes
+            .iter()
+            .find(|n| n.role == Role::Group && n.name == "Work files")
+            .expect("the row");
+        assert_eq!(row.description.as_deref(), Some("Encrypted. Locked"));
     }
 }

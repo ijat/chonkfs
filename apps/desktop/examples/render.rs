@@ -16,7 +16,9 @@
 mod pictures {
     use chonkfs_app::glyph::{self, GlyphForm, Ink};
     use chonkfs_app::platform::profile::OsProfile;
-    use chonkfs_app::ui::fixtures::{Fixture, SettingsFixture, SheetFixture, WindowFixture};
+    use chonkfs_app::ui::fixtures::{
+        Fixture, SealFixture, SettingsFixture, SheetFixture, WindowFixture,
+    };
     use chonkfs_app::ui::menubar;
     use chonkfs_app::ui::render::{self, Located, encode_png};
     use chonkfs_app::ui::window::{self, Section};
@@ -127,7 +129,8 @@ mod pictures {
     }
 
     /// The fixtures whose rows get a crop each, at 2x.
-    const ROW_CROPS: [WindowFixture; 4] = [
+    const ROW_CROPS: [WindowFixture; 5] = [
+        WindowFixture::Encrypted,
         WindowFixture::Three,
         WindowFixture::StartFailed,
         WindowFixture::LongPaths,
@@ -184,13 +187,15 @@ mod pictures {
                 // The row menu: point at a row's More button, press, release.
                 let mut at = None;
                 let script = |n: u32, nodes: &[Located]| -> Vec<Event> {
-                    if fixture != WindowFixture::RowMenu {
-                        return Vec::new();
-                    }
+                    let more = match fixture {
+                        WindowFixture::RowMenu => "More for Old laptop backup",
+                        WindowFixture::LockedMenu => "More for Work files",
+                        _ => return Vec::new(),
+                    };
                     let pos = |at: &Option<(f32, f32)>| at.unwrap_or((0.0, 0.0));
                     match n {
                         2 => {
-                            at = centre_of(nodes, Role::Button, "More for Old laptop backup");
+                            at = centre_of(nodes, Role::Button, more);
                             vec![Event::PointerMoved { pos: pos(&at) }]
                         }
                         4 | 5 => vec![Event::PointerButton {
@@ -317,6 +322,109 @@ mod pictures {
         Ok(())
     }
 
+    /// Where the pointer goes to press `name` in the "code copied" picture,
+    /// and on which frame.
+    const PRESSES: [(u32, Role, &str); 2] = [
+        (4, Role::Button, "Copy"),
+        (10, Role::Checkbox, "I saved the recovery code"),
+    ];
+
+    /// The unlock sheet's pictures, or the conversion sheet's: a card crop at
+    /// 2x of each state, and of each page the tallest card in a whole window
+    /// of the least size at 1x.
+    pub fn seal(dir: &std::path::Path, look: Look, unlock: bool) -> Result<()> {
+        let set = if unlock { "unlock" } else { "convert" };
+        let mut tallest: Vec<(&str, f32, SealFixture)> = Vec::new();
+        for fixture in SealFixture::ALL {
+            if fixture.is_unlock() != unlock {
+                continue;
+            }
+            let (view, mut state) = fixture.scene(look.profile);
+            let mut at = (0.0, 0.0);
+            let script = |n: u32, nodes: &[Located]| -> Vec<Event> {
+                if fixture != SealFixture::CodeCopiedTicked {
+                    return Vec::new();
+                }
+                for (frame, role, name) in PRESSES {
+                    let pressed = n == frame + 2;
+                    if n == frame {
+                        at = centre_of(nodes, role, name).unwrap_or_default();
+                        return vec![Event::PointerMoved { pos: at }];
+                    }
+                    if pressed || n == frame + 3 {
+                        return vec![Event::PointerButton {
+                            pos: at,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::default(),
+                        }];
+                    }
+                }
+                Vec::new()
+            };
+            let cap = render::capture(
+                (900.0, 580.0),
+                2.0,
+                |ui| {
+                    let area = ui.painter().window;
+                    ui.painter().on(LayerId::Base);
+                    ui.painter().fill(area, 0.0, BACKDROP);
+                    window::draw(ui, area, &view, &mut state);
+                },
+                20,
+                script,
+            )?;
+            let stem = format!("{}{set}-{}", look.prefix, fixture.name());
+            if fixture == SealFixture::CodeCopiedTicked
+                && centre_of(&cap.nodes, Role::Button, "Copied").is_none()
+            {
+                return Err(format!("{stem}: Copy wasn't pressed").into());
+            }
+            let Some(card) = cap
+                .nodes
+                .iter()
+                .find(|(r, _, _)| *r == Role::Dialog)
+                .map(|(_, _, b)| *b)
+            else {
+                return Err(format!("{stem}: no dialog").into());
+            };
+            let file = format!("{stem}-card@2x.png");
+            std::fs::write(dir.join(&file), crop(&cap.png, card, 2.0)?)?;
+            eprintln!("wrote {file} ({} x {})", card.w, card.h);
+            let page = if unlock {
+                "unlock"
+            } else {
+                fixture.name().split('-').next().unwrap_or_default()
+            };
+            if matches!(page, "unlock" | "e1" | "e2" | "e4") {
+                match tallest.iter_mut().find(|(p, _, _)| *p == page) {
+                    Some(entry) if entry.1 < card.h => *entry = (page, card.h, fixture),
+                    Some(_) => {}
+                    None => tallest.push((page, card.h, fixture)),
+                }
+            }
+        }
+        for (_, _, fixture) in tallest {
+            let (view, mut state) = fixture.scene(look.profile);
+            let cap = render::capture(
+                (760.0, 460.0),
+                1.0,
+                |ui| {
+                    let area = ui.painter().window;
+                    ui.painter().on(LayerId::Base);
+                    ui.painter().fill(area, 0.0, BACKDROP);
+                    window::draw(ui, area, &view, &mut state);
+                },
+                20,
+                |_, _| Vec::new(),
+            )?;
+            let file = format!("{}{set}-{}-window@1x.png", look.prefix, fixture.name());
+            std::fs::write(dir.join(&file), &cap.png)?;
+            eprintln!("wrote {file}");
+        }
+        Ok(())
+    }
+
     pub fn settings(dir: &std::path::Path, look: Look) -> Result<()> {
         for fixture in SettingsFixture::ALL {
             let view = window::view(
@@ -354,7 +462,9 @@ fn main() -> std::process::ExitCode {
 
     let mut args = std::env::args_os().skip(1);
     let Some(dir) = args.next() else {
-        eprintln!("usage: render <dir> [--profile windows] [menubar|window|sheet|settings]...");
+        eprintln!(
+            "usage: render <dir> [--profile windows] [menubar|window|sheet|settings|unlock|convert]..."
+        );
         return std::process::ExitCode::from(2);
     };
     let dir = std::path::PathBuf::from(dir);
@@ -379,11 +489,15 @@ fn main() -> std::process::ExitCode {
             }
         }
     }
-    if let Some(bad) = sets
-        .iter()
-        .find(|s| !matches!(s.as_str(), "menubar" | "window" | "sheet" | "settings"))
-    {
-        eprintln!("render: unknown picture set {bad:?} (menubar, window, sheet, settings)");
+    if let Some(bad) = sets.iter().find(|s| {
+        !matches!(
+            s.as_str(),
+            "menubar" | "window" | "sheet" | "settings" | "unlock" | "convert"
+        )
+    }) {
+        eprintln!(
+            "render: unknown picture set {bad:?} (menubar, window, sheet, settings, unlock, convert)"
+        );
         return std::process::ExitCode::from(2);
     }
     let run = || -> Result<(), Box<dyn std::error::Error>> {
@@ -394,6 +508,8 @@ fn main() -> std::process::ExitCode {
                 "menubar" => pictures::menubar(&dir, look)?,
                 "window" => pictures::window(&dir, look)?,
                 "sheet" => pictures::sheet(&dir, look)?,
+                "unlock" => pictures::seal(&dir, look, true)?,
+                "convert" => pictures::seal(&dir, look, false)?,
                 _ => pictures::settings(&dir, look)?,
             }
         }

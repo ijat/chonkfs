@@ -11,7 +11,8 @@
 //! On an image with the `compressed-meta` feature a block may be stored
 //! compressed (see [`crate::coding`]) and the page table is record kind 3;
 //! without it, blocks are raw and the table is kind 2, exactly as chonkfs
-//! 0.2.0 writes them.
+//! 0.2.0 writes them. On an encrypted image every block is sealed and the
+//! store seals the table.
 //!
 //! `sync_data` is a no-op: durability comes from the store commit. A flush
 //! is therefore only meaningful between redb transactions (see
@@ -44,6 +45,10 @@ pub(crate) struct Pages {
     /// room, copying their stored bytes (see [`mark_relocating`](Self::mark_relocating)).
     moving: BTreeSet<u64>,
     moving_limit: u64,
+    /// With a small page cache above, the block read last: redb's pages are
+    /// smaller than a block, and a walk asks for them one by one.
+    recent: Option<(u64, Vec<u8>)>,
+    keeps_recent: bool,
     /// Current logical length.
     len: u64,
     /// Committed blocks cut off by a shrink, freed at the next flush.
@@ -56,12 +61,14 @@ pub(crate) struct Pages {
 impl Pages {
     pub(crate) fn empty(store: Arc<Store>) -> Self {
         Self {
+            coding: Coding::for_store(&store),
             store,
-            coding: Coding::builtin(),
             blocks: Vec::new(),
             dirty: BTreeMap::new(),
             moving: BTreeSet::new(),
             moving_limit: 0,
+            recent: None,
+            keeps_recent: false,
             len: 0,
             dropped: Vec::new(),
             root: None,
@@ -73,7 +80,7 @@ impl Pages {
     /// before any block is read through it (I-META-BOUND); `check` reaches
     /// metadata only through here, so both refuse the same tables.
     pub(crate) fn load(store: Arc<Store>, root: MirrorRef) -> Result<Self> {
-        let table = MetaPageTable::decode(&store.read_mirrored(&root)?)?;
+        let table = MetaPageTable::decode(&store.read_record(&root)?)?;
         if table.coded && !store.features()?.has_compressed_meta() {
             return Err(MetaError::PageTable(
                 "a kind-3 page table on an image without the compressed-meta feature".into(),
@@ -95,7 +102,7 @@ impl Pages {
         // A longer extent pointer than a stored block can need is corrupt,
         // and refusing it here keeps a crafted page table from making each
         // page read load and hash far more than a block.
-        let coding = Coding::builtin();
+        let coding = Coding::for_store(&store);
         for (idx, b) in table.blocks.iter().enumerate() {
             if let Some(b) = b {
                 coding
@@ -110,11 +117,19 @@ impl Pages {
             dirty: BTreeMap::new(),
             moving: BTreeSet::new(),
             moving_limit: 0,
+            recent: None,
+            keeps_recent: false,
             len: table.logical_len,
             dropped: Vec::new(),
             root: Some(root),
             poisoned: false,
         })
+    }
+
+    /// Keeps the block read last, for a redb that caches little.
+    pub(crate) fn keep_recent(mut self) -> Self {
+        self.keeps_recent = true;
+        self
     }
 
     /// Location of the page table as of the last flush.
@@ -158,7 +173,7 @@ impl Pages {
         }
     }
 
-    fn read(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+    fn read(&mut self, offset: u64, out: &mut [u8]) -> Result<()> {
         let mut done = 0;
         while done < out.len() {
             let pos = offset + done as u64;
@@ -167,8 +182,14 @@ impl Pages {
             match self.dirty.get(&idx) {
                 Some(d) => out[done..done + n].copy_from_slice(&d[within..within + n]),
                 None => {
-                    let b = self.block(idx)?;
+                    let b = match self.recent.take() {
+                        Some((at, b)) if at == idx => b,
+                        _ => self.block(idx)?,
+                    };
                     out[done..done + n].copy_from_slice(&b[within..within + n]);
+                    if self.keeps_recent {
+                        self.recent = Some((idx, b));
+                    }
                 }
             }
             done += n;
@@ -177,6 +198,7 @@ impl Pages {
     }
 
     fn write(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        self.recent = None;
         let mut done = 0;
         while done < data.len() {
             let pos = offset + done as u64;
@@ -196,6 +218,7 @@ impl Pages {
     }
 
     fn set_len(&mut self, len: u64) -> Result<()> {
+        self.recent = None;
         if len < self.len {
             let keep = len.div_ceil(BLOCK);
             self.dirty.retain(|&idx, _| idx < keep);
@@ -249,7 +272,7 @@ impl Pages {
     /// at level `none`. Returns how many blocks it marked.
     ///
     /// Encodes each candidate once to decide (the flush encodes it again,
-    /// with the same result: encoding is deterministic), so a block that
+    /// with the same codec: that choice is deterministic), so a block that
     /// doesn't compress is never rewritten: rewriting it would only move it,
     /// possibly up.
     pub(crate) fn mark_recompressing(&mut self) -> Result<usize> {
@@ -261,7 +284,8 @@ impl Pages {
             .blocks
             .iter()
             .enumerate()
-            .filter_map(|(idx, b)| b.as_ref()?.is_raw().then_some(idx as u64))
+            // By codec alone: on an encrypted image every block is sealed.
+            .filter_map(|(idx, b)| (b.as_ref()?.codec == CodecId::RAW).then_some(idx as u64))
             .filter(|idx| !self.dirty.contains_key(idx))
             .collect();
         let mut marked = 0;
@@ -331,7 +355,7 @@ impl Pages {
         if let Some(old) = self.root.take() {
             self.store.free_mirrored(&old)?;
         }
-        let root = self.store.write_mirrored(&encoded)?;
+        let root = self.store.write_record(&encoded)?;
         self.root = Some(root);
         self.dirty.clear();
         Ok(root)
@@ -389,7 +413,7 @@ impl Pages {
 
     /// Redb's whole file, read through the page reader (dirty blocks and
     /// holes included).
-    pub(crate) fn logical_bytes(&self) -> Result<Vec<u8>> {
+    pub(crate) fn logical_bytes(&mut self) -> Result<Vec<u8>> {
         let len = usize::try_from(self.len)
             .map_err(|_| MetaError::PageTable(format!("logical length {}", self.len)))?;
         let mut out = Vec::new();
@@ -611,6 +635,41 @@ mod tests {
         assert_eq!(out[BLOCK as usize..], noise[..]);
     }
 
+    /// On an encrypted image the table is stored sealed and loads back, and a
+    /// table in the clear is refused.
+    #[test]
+    fn an_encrypted_image_has_a_sealed_page_table() {
+        use chonkfs_crypt::{Label, NewKeys, SlotKind, Unlock};
+        let mut keys = NewKeys::generate().unwrap();
+        keys.add(
+            Unlock::from_secret(SlotKind::KEY_FILE, &[1; 32]).unwrap(),
+            Label::new("key", 0).unwrap(),
+        );
+        let opts = CreateOptions {
+            features: chonkfs_format::CREATE_FEATURES,
+            ..CreateOptions::default()
+        };
+        let store = Arc::new(Store::create_encrypted(SimDisk::new(), opts, keys).unwrap());
+        let mut p = Pages::empty(store.clone());
+        p.write(0, &compressible()).unwrap();
+        let root = p.flush().unwrap();
+        assert_eq!(&table_bytes(&p)[..2], &4u16.to_le_bytes());
+        let table = store.read_record(&root).unwrap();
+        assert_eq!(&table[..2], &3u16.to_le_bytes());
+        let mut out = vec![0; BLOCK as usize];
+        Pages::load(store.clone(), root)
+            .unwrap()
+            .read(0, &mut out)
+            .unwrap();
+        assert_eq!(out, compressible());
+
+        let clear = store.write_mirrored(&table).unwrap();
+        assert!(matches!(
+            Pages::load(store, clear),
+            Err(MetaError::Store(chonkfs_store::StoreError::Format(_)))
+        ));
+    }
+
     /// Level `none` keeps blocks raw, still in a kind-3 table.
     #[test]
     fn level_none_stores_raw_blocks() {
@@ -690,7 +749,7 @@ mod tests {
         let (s, _) = Store::open(disk, OpenOptions::default()).unwrap();
         let s = Arc::new(s);
         let root = s.meta_root().unwrap().unwrap();
-        let p = Pages::load(s, root).unwrap();
+        let mut p = Pages::load(s, root).unwrap();
         let mut out = vec![0; model.len()];
         p.read(0, &mut out).unwrap();
         prop_assert!(out == model);

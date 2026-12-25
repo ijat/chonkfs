@@ -26,6 +26,7 @@ use common::unique_name;
 #[cfg(target_os = "linux")]
 use common::wait_child;
 use common::{BOUND, Env, POLL, commit_marker, enabled, os, text, try_commit_marker, within};
+use common::{run_bounded, run_input};
 #[cfg(unix)]
 use rustix::process::{Pid, Signal, kill_process};
 
@@ -1226,4 +1227,142 @@ fn info_of_a_mounted_image_says_where_and_shows_the_counted_size() {
         after.contains("contents  8 B in 2 files, image "),
         "{after}"
     );
+}
+
+#[test]
+#[ignore = "mounts volumes: CHONKFS_MOUNT_TESTS=1, --ignored --test-threads=1"]
+fn an_encrypted_image_mounts_with_its_key_and_the_serving_process_shows_none_of_it() {
+    if !enabled() {
+        return;
+    }
+    let env = Env::new();
+    let img = env.dir().join("enc.chonk");
+    let key = env.dir().join("enc.key");
+    let o = env.chonkfs(&[
+        Path::new("create"),
+        Path::new("--encrypt"),
+        Path::new("--new-key-file"),
+        &key,
+        &img,
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let out = text(&o.stdout);
+    let code = out
+        .lines()
+        .skip_while(|l| !l.starts_with("recovery code, shown only now"))
+        .nth(1)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let secrets = secrets_of(&key, &code);
+    let mp = env.mountpoint();
+
+    // No key, or a wrong one: its own exit code, and nothing is started.
+    let mount = |typed: Option<&str>, key_file: Option<&Path>| {
+        let mut cmd = env.command();
+        // The probe shows the instrument below sees a child's environment.
+        cmd.env("CHONKFS_PROBE", "visible")
+            .args(["-vvv", "mount"])
+            .arg(&img)
+            .arg(&mp);
+        if let Some(path) = key_file {
+            cmd.arg("--key-file").arg(path);
+        }
+        match typed {
+            Some(typed) => run_input(cmd.arg("--recovery-code"), typed.as_bytes()),
+            None => run_bounded(&mut cmd),
+        }
+    };
+    let o = mount(None, None);
+    assert_eq!(o.status.code(), Some(20), "{o:?}");
+    let o = mount(Some("00000000"), None);
+    assert_eq!(o.status.code(), Some(21), "{o:?}");
+    assert!(env.registry_entries().is_empty());
+    os::assert_unmounted(&mp);
+
+    for (round, typed, key_file) in [
+        (1, None, Some(key.as_path())),
+        (2, Some(code.as_str()), None),
+    ] {
+        let o = mount(typed, key_file);
+        assert_eq!(o.status.code(), Some(0), "{o:?}\nlog:\n{}", env.log("enc"));
+        assert!(text(&o.stdout).starts_with("mounted "), "{o:?}");
+        let name = format!("round{round}.bin");
+        write_file(mp.join(&name), pattern(300_000, round));
+        assert_eq!(read_file(mp.join(&name)), pattern(300_000, round));
+        if round == 2 {
+            assert_eq!(read_file(mp.join("round1.bin")), pattern(300_000, 1));
+        }
+
+        let entries = chonkfs_registry::entry::list_in(&env.registry_dir()).unwrap();
+        let [(entry, _)] = entries.as_slice() else {
+            panic!("one mount: {entries:?}");
+        };
+        let shown = os::shown_process(entry.pid);
+        assert!(shown.contains("--unlock-stdin"), "{shown}");
+        // only-on: macos, linux: Windows shows another process's arguments, not its environment
+        #[cfg(unix)]
+        assert!(shown.contains("CHONKFS_PROBE=visible"), "{shown}");
+        assert_holds_no_secret("the serving process", shown.as_bytes(), &secrets);
+
+        // What the mount has written about itself so far: the log, the
+        // registry entry and the status file.
+        let kept = [
+            chonkfs_registry::entry::logs_dir_in(env.home()),
+            env.registry_dir(),
+        ];
+        let mut read = 0;
+        for dir in kept {
+            for file in fs::read_dir(dir).unwrap() {
+                let file = file.unwrap().path();
+                // An empty file holds nothing, and Windows refuses to read
+                // the entry's lock file while the daemon holds it.
+                if fs::metadata(&file).unwrap().len() == 0 {
+                    continue;
+                }
+                let bytes = fs::read(&file).unwrap();
+                read += bytes.len();
+                assert_holds_no_secret(&file.display().to_string(), &bytes, &secrets);
+            }
+        }
+        assert!(read > 1000, "the log is in there: {read} B");
+
+        let o = env.eject(&mp);
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        os::assert_unmounted(&mp);
+    }
+    assert_holds_no_secret("the image", &fs::read(&img).unwrap(), &secrets);
+    let o = env.chonkfs(&[Path::new("check"), Path::new("--key-file"), &key, &img]);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(
+        text(&o.stdout).contains("state     closed cleanly"),
+        "{o:?}"
+    );
+}
+
+/// The key file's and the code's secrets, as text and as bytes.
+fn secrets_of(key: &Path, code: &str) -> Vec<Vec<u8>> {
+    use chonkfs_crypt::{KeyFile, RecoveryCode, Unlock};
+
+    let line = fs::read_to_string(key).unwrap();
+    let hex = line.split(':').nth(1).unwrap();
+    assert_eq!(hex.len(), 64);
+    let file = Unlock::KeyFile(KeyFile::read(key).unwrap());
+    let typed = Unlock::RecoveryCode(RecoveryCode::parse(code.as_bytes()).unwrap());
+    vec![
+        hex.as_bytes().to_vec(),
+        code.as_bytes().to_vec(),
+        code.replace('-', "").into_bytes(),
+        file.expose_secret().to_vec(),
+        typed.expose_secret().to_vec(),
+    ]
+}
+
+fn assert_holds_no_secret(what: &str, bytes: &[u8], secrets: &[Vec<u8>]) {
+    for (i, secret) in secrets.iter().enumerate() {
+        assert!(
+            !bytes.windows(secret.len()).any(|w| w == secret),
+            "{what} holds secret {i}"
+        );
+    }
 }

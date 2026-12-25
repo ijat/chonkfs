@@ -446,3 +446,87 @@ pub fn check_ring(
     }
     Seen { ring, newest }
 }
+
+// ---- encrypted volumes (encrypted tests) ----
+
+use chonkfs_core::testing::{OWNER, START};
+use chonkfs_core::{FsckReport, ManualClock};
+use chonkfs_crypt::{Label, NewKeys, SlotKind, Unlock};
+use chonkfs_format::Settings;
+use chonkfs_store::CreateOptions;
+
+/// The key file of every encrypted test volume.
+pub fn way() -> Unlock {
+    Unlock::from_secret(SlotKind::KEY_FILE, &[1; 32]).unwrap()
+}
+
+fn test_options(clock: &Arc<ManualClock>) -> VolumeOptions {
+    VolumeOptions {
+        clock: clock.clone(),
+        ..VolumeOptions::default()
+    }
+}
+
+/// Formats an encrypted image on `disk`; the clock stays the caller's.
+pub fn format_encrypted(
+    disk: &Arc<SimDisk>,
+    settings: Settings,
+    features: chonkfs_format::FeatureSet,
+    clock: &Arc<ManualClock>,
+) -> chonkfs_core::Result<Volume> {
+    let mut keys = NewKeys::generate().unwrap();
+    keys.add(way(), Label::new("test key", 0).unwrap());
+    let options = CreateOptions {
+        settings,
+        features,
+        image_uuid: Some([7; 16]),
+    };
+    let meta = Meta::create(Arc::new(Store::create_encrypted(
+        disk.clone(),
+        options,
+        keys,
+    )?))?;
+    Volume::format(&meta, OWNER, clock.as_ref())?;
+    Volume::open(meta, test_options(clock))
+}
+
+/// Like `testing::fixture_configured`, but encrypted with [`way`].
+pub fn encrypted_fixture(settings: Settings, features: chonkfs_format::FeatureSet) -> Fixture {
+    let disk = SimDisk::new();
+    let clock = Arc::new(ManualClock::new(START));
+    let vol = format_encrypted(&disk, settings, features, &clock).unwrap();
+    Fixture { disk, clock, vol }
+}
+
+/// The store of the encrypted image `image`, at ring entry `rollback`.
+pub fn open_encrypted_store(
+    disk: &Arc<SimDisk>,
+    writable: bool,
+    rollback: usize,
+) -> Result<Store, chonkfs_store::StoreError> {
+    Store::open_with(disk.clone(), OpenOptions { writable, rollback }, &way()).map(|(s, _)| s)
+}
+
+/// Opens the encrypted image bytes `image` writable.
+pub fn reopen_encrypted(image: Vec<u8>) -> (Arc<SimDisk>, Volume) {
+    let disk = SimDisk::from_image(image);
+    let store = open_encrypted_store(&disk, true, 0).unwrap();
+    let meta = Meta::open(Arc::new(store)).unwrap();
+    let clock = Arc::new(ManualClock::new(START));
+    let vol = Volume::open(meta, test_options(&clock)).unwrap();
+    (disk, vol)
+}
+
+/// [`open_read_only`] of an encrypted image at ring entry `rollback`.
+pub fn read_encrypted(image: Vec<u8>, rollback: usize) -> Volume {
+    let store = open_encrypted_store(&SimDisk::from_image(image), false, rollback).unwrap();
+    let meta = Meta::open(Arc::new(store)).unwrap();
+    Volume::open(meta, VolumeOptions::default()).unwrap()
+}
+
+/// `chonkfs check` of an encrypted image.
+pub fn verify_encrypted(image: Vec<u8>) -> FsckReport {
+    let store = open_encrypted_store(&SimDisk::from_image(image), false, 0).unwrap();
+    let mut meta = Meta::open(Arc::new(store)).unwrap();
+    fsck(&mut meta).unwrap()
+}
