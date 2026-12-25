@@ -561,6 +561,11 @@ fn a_folder_that_takes_no_new_file_is_refused() {
     let f = Fixture::new();
     let mode = |m| fs::set_permissions(f.env.dir(), fs::Permissions::from_mode(m)).unwrap();
     mode(0o500);
+    if File::create(f.env.dir().join("probe")).is_ok() {
+        // Running as root: no folder refuses a file.
+        mode(0o700);
+        return;
+    }
     let o = run_bounded(&mut f.encrypt());
     mode(0o700);
     assert_exit(&o, 2, "can't write to the folder");
@@ -1524,16 +1529,21 @@ mod access {
     #[cfg(windows)]
     pub fn open_folder(folder: &Path) {
         let everyone = "*S-1-1-0:(OI)(CI)R";
+        // The caller too: a folder may have no other rule to hand down, and
+        // then the new files would be for reading only.
+        let caller = format!("{}:(OI)(CI)F", std::env::var("USERNAME").unwrap());
         tool(
             Command::new("icacls")
                 .arg(folder)
-                .args(["/grant", everyone]),
+                .args(["/grant", everyone, &caller]),
         );
     }
 
     #[cfg(windows)]
     pub fn rules(path: &Path) -> String {
         let mut acl = Command::new("powershell");
+        // One inherited from PowerShell 7 hides `Get-Acl` from this one.
+        acl.env_remove("PSModulePath");
         acl.args([
             "-NoProfile",
             "-Command",

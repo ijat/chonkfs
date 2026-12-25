@@ -846,7 +846,10 @@ mod saved_key {
         let mut read_only = fs::metadata(&v.image).unwrap().permissions();
         read_only.set_readonly(true);
         fs::set_permissions(&v.image, read_only.clone()).unwrap();
-        assert_exit(&v.keyed(&["key", "forget"], &[]), 2, "can't open");
+        // Root writes to a read-only file all the same.
+        if fs::OpenOptions::new().write(true).open(&v.image).is_err() {
+            assert_exit(&v.keyed(&["key", "forget"], &[]), 2, "can't open");
+        }
         assert_eq!(v.items().len(), 1);
         #[allow(clippy::permissions_set_readonly_false)] // a temp file of this test
         read_only.set_readonly(false);

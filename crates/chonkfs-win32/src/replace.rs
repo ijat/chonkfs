@@ -359,6 +359,8 @@ mod tests {
                 "-Command",
                 "(Get-Acl -LiteralPath $env:OF).Sddl",
             ])
+            // One inherited from PowerShell 7 hides `Get-Acl` from this one.
+            .env_remove("PSModulePath")
             .env("OF", path)
             .output()
             .unwrap();
@@ -441,6 +443,14 @@ mod tests {
             .output()
             .unwrap();
         assert!(narrowed.status.success(), "{narrowed:?}");
+        // A folder that hands down no rules leaves each new file entries of
+        // its own for the system and the administrators.
+        let removed = Command::new("icacls")
+            .arg(&a)
+            .args(["/remove", "*S-1-5-18", "*S-1-5-32-544"])
+            .output()
+            .unwrap();
+        assert!(removed.status.success(), "{removed:?}");
         assert_ne!(rules(&a), rules(&b));
         copy_access(&open(&a), &open(&b)).unwrap();
         assert_eq!(rules(&a), rules(&b));
